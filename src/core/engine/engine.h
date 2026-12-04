@@ -143,6 +143,10 @@ public:
     bool verifyDownload(const QString &id) override;
     bool canRestartDownload(const QString &id, QString *why = nullptr) const override;
     bool restartDownload(const QString &id) override;
+    // [trk-1]
+    bool canEditTrackers(const QString &id, QString *why = nullptr) const override;
+    void requestTrackers(const QString &id) override;
+    bool editTrackers(const QString &id, const TrackerEdit &edit) override;
 
     // ---- engine extras (tests, mxcli)
     void setTuning(const engine::Tuning &t);       // before start()

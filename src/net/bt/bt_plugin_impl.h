@@ -69,6 +69,9 @@ public:
     void setStreamCacheDir(const QString &dir) override;   // [str-1]
     bool confirmPiecesOnDisk(const QString &id, const QList<int> &pieces) override;   // [str-1]
     bool flushTorrent(const QString &id) override;   // [safe-1]
+    bool requestTrackers(const QString &id) override;   // [trk-1]
+    bool editTrackers(const QString &id, const TrackerEdit &edit) override;
+    TorrentTrackers trackersIn(const QString &uri) const override;
     void injectPiece(const QString &id, int piece, const QByteArray &data) override;
     bool seedLocalFile(const QString &path, QString *error) override { return startSeed(path, error, false); }
     QObject *torrentEvents() override { return m_events; }
@@ -90,6 +93,7 @@ public:
     void wTorrentRemoved(const QString &id) override;
     void wTorrentError(const QString &id, const QString &text) override;
     void wStorageMoved(const QString &id, const QString &path, bool ok, const QString &error) override;
+    void wTrackers(const QString &id, const TorrentTrackers &trackers) override;   // [trk-1]
     void wStatus(const NetworkStatus &st, int dhtNodes) override;
     void wUploads(const QList<TransferInfo> &changed, const QStringList &finished) override;
     void wLog(const QString &text) override;
@@ -128,6 +132,7 @@ private:
     QHash<QString, TorrentSnapshot> m_snap;
     QStringList m_order;
     QHash<QString, QByteArray> m_pieceHashes;
+    QHash<QString, TrackerEdit> m_trackerEdits;   // [trk-1] for torrents that are not added yet
     QHash<QString, QString> m_seedPathToId;      // canonical path → id
     QSet<QString> m_hashing;                      // canonical paths being hashed
     QList<SharedFile> m_lastShared;               // [net-3] the Library's last list

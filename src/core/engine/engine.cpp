@@ -1003,6 +1003,10 @@ struct DownloadEngine::Private : public engine::EngineHost {
                     if (Download *d = findByTorrent(id)) d->onTorrentError(text);
                     for (Download *d : std::as_const(list)) d->onUrlTorrentFailed(id, text);   // id = url for fetch errors
                 });
+                QObject::connect(te, &TorrentEvents::torrentTrackers, q, [this](const QString &id, const TorrentTrackers &t) {   // [trk-1]
+                    for (const Download *d : std::as_const(list))
+                        if (d->trackerTorrent() == id) emit q->downloadTrackers(d->id(), t);
+                });
                 QObject::connect(te, &TorrentEvents::torrentStorageMoved, q,   // [engine-3]
                                  [this](const QString &id, const QString &path, bool ok, const QString &err) {
                     if (Download *d = findByTorrent(id)) d->onTorrentStorageMoved(path, ok, err);
@@ -1378,6 +1382,32 @@ bool DownloadEngine::restartDownload(const QString &id)
     if (!x || !x->canRestart(nullptr)) return false;
     d->restart(x);
     return true;
+}
+
+// [trk-1] Edit Trackers
+bool DownloadEngine::canEditTrackers(const QString &id, QString *why) const
+{
+    const Download *x = d->byId.value(id);
+    if (!x) {
+        if (why) *why = QStringLiteral("The download is gone.");
+        return false;
+    }
+    return x->canEditTrackers(why);
+}
+
+void DownloadEngine::requestTrackers(const QString &id)
+{
+    const Download *x = d->byId.value(id);
+    if (!x || (d->ctx.torrents && d->ctx.torrents->requestTrackers(x->trackerTorrent()))) return;
+    QTimer::singleShot(0, this, [this, id] {
+        if (const Download *y = d->byId.value(id)) emit downloadTrackers(id, y->plannedTrackers());
+    });
+}
+
+bool DownloadEngine::editTrackers(const QString &id, const TrackerEdit &edit)
+{
+    Download *x = d->byId.value(id);
+    return x && x->editTrackers(edit);
 }
 
 void DownloadEngine::setAutoEnterQueue(const QString &id, int n)

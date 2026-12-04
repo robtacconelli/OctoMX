@@ -87,3 +87,6 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/str1_tests.cmake OPTIONAL)
 
 # [crash-1] crash file and problem report
 include(${CMAKE_CURRENT_SOURCE_DIR}/crash1_tests.cmake OPTIONAL)
+
+# [trk-1] Edit Trackers
+include(${CMAKE_CURRENT_SOURCE_DIR}/trk1_tests.cmake OPTIONAL)

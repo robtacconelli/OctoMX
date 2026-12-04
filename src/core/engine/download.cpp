@@ -205,6 +205,10 @@ void Download::restoreState(const QByteArray &blob)
     m_singleSource = m.value(QStringLiteral("singleSource")).toBool();
     m_wholeFileFailures = m.value(QStringLiteral("wholeFails")).toInt();
     m_trackers = m.value(QStringLiteral("trackers")).toStringList();
+    const QVariantMap te = m.value(QStringLiteral("trackerEdit")).toMap();   // [trk-1]
+    m_trackerEdit = TrackerEdit::fromVariant(te);
+    m_trackerTorrent = te.value(QStringLiteral("torrent")).toString();
+    m_trackerPending = te.value(QStringLiteral("pending")).toBool();
     const QVariantMap vbn = m.value(QStringLiteral("verifiedByNet")).toMap();
     for (auto it = vbn.constBegin(); it != vbn.constEnd(); ++it) m_verifiedByNet.insert(it.key().toInt(), it.value().toLongLong());
     if (m.value(QStringLiteral("errorPaused")).toBool()) m_userPaused = true;
@@ -316,6 +320,7 @@ QByteArray Download::saveState() const
     if (m_singleSource) m.insert(QStringLiteral("singleSource"), true);
     if (m_wholeFileFailures) m.insert(QStringLiteral("wholeFails"), m_wholeFileFailures);
     if (!m_trackers.isEmpty()) m.insert(QStringLiteral("trackers"), m_trackers);
+    if (!m_trackerEdit.isEmpty()) m.insert(QStringLiteral("trackerEdit"), trackerEditState(m_trackerPending));   // [trk-1]
     QVariantMap vbn;
     for (auto it = m_verifiedByNet.constBegin(); it != m_verifiedByNet.constEnd(); ++it) vbn.insert(QString::number(it.key()), it.value());
     if (!vbn.isEmpty()) m.insert(QStringLiteral("verifiedByNet"), vbn);
@@ -443,6 +448,7 @@ void Download::ensureStore()
             l.hashes.btih = hash::fromHex(m_fallbackTorrent);
             l.trackers = m_trackers;
             QString err;
+            giveTrackerEdit(m_fallbackTorrent);   // [trk-1]
             m_host->backend()->addTorrent(hash::formatMagnet(l), QByteArray(), m_rec.saveDir.isEmpty() ? m_host->incomingDir() : m_rec.saveDir,
                                           false, {-1}, &err);
         }
@@ -540,6 +546,7 @@ bool Download::startTorrent(QString *error)
             uri = hash::formatMagnet(l);
         }
         QString err;
+        giveTrackerEdit(!id.isEmpty() ? id : m_rec.hashes.btih.isEmpty() ? QString() : hexId(m_rec.hashes.btih));   // [trk-1]
         id = be->addTorrent(uri, QByteArray(), saveDir, true, m_rec.wantedFiles, &err);
         if (id.isEmpty()) {
             if (err.isEmpty() && uri.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
@@ -554,6 +561,7 @@ bool Download::startTorrent(QString *error)
     }
     m_pendingTorrentUrl.clear();
     m_torrentId = id;
+    giveTrackerEdit(id);   // [trk-1] changed before the torrent was known
     const QByteArray raw = hash::fromHex(id);
     if (raw.size() == 20 && m_rec.hashes.btih.isEmpty()) m_rec.hashes.btih = raw;
     m_torrent = std::make_unique<TorrentStore>(be, id, m_host->pool(), &m_host->tuning());
@@ -2993,6 +3001,7 @@ void Download::considerPromotion()
     l.hashes.btih = btih;
     l.trackers = m_trackers;
     l.name = m_btNames.value(btih);
+    giveTrackerEdit(id);   // [trk-1]
     QString err;
     const QString saveDir = m_rec.saveDir.isEmpty() ? m_host->incomingDir() : m_rec.saveDir;
     m_promoteSinceMs = m_promoteAnnounceMs = nowMs();   // [eng-1] the fetch clock (watchPromotion)
@@ -6269,6 +6278,78 @@ DownloadRecord Download::restartRecord() const
     return r;
 }
 
+// ---- [trk-1] Edit Trackers
+QString Download::trackerTorrent() const
+{
+    if (!m_torrent && !m_promoteTorrent.isEmpty()) return m_promoteTorrent;
+    if (!m_torrentId.isEmpty()) return m_torrentId;
+    return m_rec.hashes.btih.isEmpty() ? QString() : hexId(m_rec.hashes.btih);
+}
+
+bool Download::canEditTrackers(QString *why) const
+{
+    auto no = [why](const QString &t) {
+        if (why) *why = t;
+        return false;
+    };
+    const TorrentBackend *be = m_host->backend();
+    const QString id = trackerTorrent();
+    const bool link = m_rec.uri.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive) || m_rec.uri.endsWith(QLatin1String(".torrent"), Qt::CaseInsensitive);
+    if (!be || (id.isEmpty() && !link && m_pendingTorrentUrl.isEmpty())) return no(QStringLiteral("It does not come from BitTorrent."));
+    if (m_restartPending) return no(QStringLiteral("It is starting again from zero now."));
+    if (isFinished() && !be->torrents().contains(id)) return no(QStringLiteral("Its torrent is not shared any more."));
+    return true;
+}
+
+bool Download::editTrackers(const TrackerEdit &edit)
+{
+    if (!canEditTrackers(nullptr)) return false;
+    m_trackerEdit = edit;
+    m_trackerTorrent = trackerTorrent();
+    TorrentBackend *be = m_host->backend();
+    m_trackerPending = !be->torrents().contains(m_trackerTorrent) || !be->editTrackers(m_trackerTorrent, edit);
+    persist(true);
+    return true;
+}
+
+void Download::giveTrackerEdit(const QString &torrentId)
+{
+    TorrentBackend *be = m_host->backend();
+    if (!be || torrentId.isEmpty() || m_trackerEdit.isEmpty()) return;
+    if (m_trackerTorrent.isEmpty()) m_trackerTorrent = torrentId;
+    if (m_trackerTorrent != torrentId || (!m_trackerPending && be->torrents().contains(torrentId))) return;
+    be->editTrackers(torrentId, m_trackerEdit);
+    m_trackerPending = false;
+}
+
+QVariantMap Download::trackerEditState(bool pending) const
+{
+    QVariantMap m = m_trackerEdit.toVariant();
+    if (!m_trackerTorrent.isEmpty()) m.insert(QStringLiteral("torrent"), m_trackerTorrent);
+    if (pending) m.insert(QStringLiteral("pending"), true);
+    return m;
+}
+
+TorrentTrackers Download::plannedTrackers() const
+{
+    TorrentBackend *be = m_host->backend();
+    if (!be) return {};
+    QString uri = m_rec.uri;
+    if (!uri.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive) && !uri.endsWith(QLatin1String(".torrent"), Qt::CaseInsensitive)) {
+        hash::ParsedLink l;
+        l.kind = hash::ParsedLink::Magnet;
+        l.hashes.btih = hash::fromHex(trackerTorrent());
+        l.trackers = m_trackers;
+        uri = hash::formatMagnet(l);
+    }
+    TorrentTrackers r = be->trackersIn(uri);
+    if (m_trackerTorrent == trackerTorrent()) {
+        r.list = trackersSorted(m_trackerEdit.apply(r.list));
+        r.removed = m_trackerEdit.removed;
+    }
+    return r;
+}
+
 QByteArray Download::restartBlob(bool keepTorrent) const
 {
     QVariantMap m;
@@ -6292,6 +6373,7 @@ QByteArray Download::restartBlob(bool keepTorrent) const
     for (const FileHashes &h : m_rejected) rej << h.toVariant();
     if (!rej.isEmpty()) m.insert(QStringLiteral("rejected"), rej);
     if (!m_trackers.isEmpty()) m.insert(QStringLiteral("trackers"), m_trackers);
+    if (!m_trackerEdit.isEmpty()) m.insert(QStringLiteral("trackerEdit"), trackerEditState(true));   // [trk-1]
     // the user's choices: per-source priorities, removed sources, AFS / AEQ, the download order
     QVariantMap prio;
     for (auto it = m_srcPriority.constBegin(); it != m_srcPriority.constEnd(); ++it) prio.insert(it.key(), it.value());

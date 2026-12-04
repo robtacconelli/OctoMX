@@ -487,17 +487,7 @@ QString BtPlugin::addTorrent(const QString &uri, const QByteArray &torrentFile, 
             return fail(QStringLiteral("Invalid magnet link: %1").arg(QString::fromStdString(ec.message())));
         rec.uri = u;
         rec.name = QString::fromStdString(atp->name);
-        int tier = 0;
-        for (int t : atp->tracker_tiers)
-            tier = qMax(tier, t + 1);
-        for (const QString &tr : m_cfg.extraTrackers) {
-            const std::string s = tr.trimmed().toStdString();
-            if (s.empty() || std::find(atp->trackers.begin(), atp->trackers.end(), s) != atp->trackers.end())
-                continue;
-            atp->tracker_tiers.resize(atp->trackers.size(), 0);
-            atp->trackers.push_back(s);
-            atp->tracker_tiers.push_back(tier);
-        }
+        addExtraTrackers(*atp, m_cfg.extraTrackers);   // [trk-1]
     } else {
         return fail(QStringLiteral("Nothing to add (no magnet link and no .torrent data)"));
     }
@@ -523,11 +513,13 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
         const std::vector<std::string> tr = atp->trackers;
         if (!tr.empty()) {
             Worker *w = m_worker;
-            toWorker([w, id, tr] { w->mergeTrackers(id, tr); });
+            const bool link = !atp->ti;   // [trk-1]
+            toWorker([w, id, tr, link] { w->mergeTrackers(id, tr, link); });
         }
         return id;
     }
     rec.id = id;
+    rec.trackers = m_trackerEdits.take(id);   // [trk-1]
     rec.added = QDateTime::currentDateTime();
     if (rec.name.isEmpty() && atp->ti)
         rec.name = QString::fromStdString(atp->ti->name());
@@ -714,6 +706,27 @@ void BtPlugin::reannounce(const QString &id)
         return;
     Worker *w = m_worker;
     toWorker([w, id] { w->reannounce(id); });
+}
+
+// [trk-1] the rest is in bt_trackers.cpp
+bool BtPlugin::requestTrackers(const QString &id)
+{
+    if (!m_snap.contains(id))
+        return false;
+    Worker *w = m_worker;
+    toWorker([w, id] { w->requestTrackers(id); });
+    return true;
+}
+
+bool BtPlugin::editTrackers(const QString &id, const TrackerEdit &edit)
+{
+    if (!m_snap.contains(id)) {
+        m_trackerEdits.insert(id, edit);
+        return true;
+    }
+    Worker *w = m_worker;
+    toWorker([w, id, edit] { w->editTrackers(id, edit); });
+    return true;
 }
 
 QByteArray BtPlugin::pieceHash(const QString &id, int piece) const

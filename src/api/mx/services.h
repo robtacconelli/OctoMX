@@ -10,6 +10,7 @@
 
 #include <QtCore/QObject>
 #include "mx/diagnostics.h"
+#include "mx/trackers.h"
 #include "mx/types.h"
 
 namespace mx {
@@ -275,6 +276,18 @@ public:
     }
     virtual bool restartDownload(const QString &id) { Q_UNUSED(id) return false; }
 
+    // ---- [added by trk-1] "Edit Trackers..." of a download that is a torrent or has one among its
+    // sources. requestTrackers answers with downloadTrackers; editTrackers is kept with the download
+    // (restart of OctoMX, Restart Download). canEditTrackers: false with *why for the tool tip.
+    virtual bool canEditTrackers(const QString &id, QString *why = nullptr) const
+    {
+        Q_UNUSED(id)
+        if (why) *why = tr("This core cannot change trackers.");
+        return false;
+    }
+    virtual void requestTrackers(const QString &id) { Q_UNUSED(id) }
+    virtual bool editTrackers(const QString &id, const TrackerEdit &edit) { Q_UNUSED(id) Q_UNUSED(edit) return false; }
+
     // ---- [added by ui-l] the traffic of the file behind every row of both lists (key: the transfer id),
     // over all networks, each byte counted once. Built on every call: ask only while it is shown.
     virtual QHash<QString, FileTraffic> fileTraffic() const { return {}; }
@@ -295,6 +308,7 @@ signals:
     // [added by ver-1] the outcome of verifyDownload() / restartDownload() in one plain sentence
     // ("Verified: 'name' is intact."), for the Transfers page's notice
     void downloadNotice(const QString &id, const QString &text);
+    void downloadTrackers(const QString &id, const mx::TorrentTrackers &trackers);   // [trk-1] answer to requestTrackers()
 };
 
 // ---------------------------------------------------------------- shared files page

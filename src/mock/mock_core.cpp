@@ -1071,6 +1071,58 @@ public:
         emit downloadNotice(id, text + QLatin1Char('.'));
         return true;
     }
+    // ---- [trk-1] Edit Trackers: every demo torrent has the same four; the bundle is a private one
+    bool canEditTrackers(const QString &id, QString *why) const override
+    {
+        const TransferInfo t = transfer(id);
+        if (why && t.hashes.btih.isEmpty())
+            *why = QStringLiteral("It does not come from BitTorrent.");
+        return !t.hashes.btih.isEmpty();
+    }
+    void requestTrackers(const QString &id) override
+    {
+        const TransferInfo t = transfer(id);
+        if (t.hashes.btih.isEmpty())
+            return;
+        if (!m_trackers.contains(id)) {
+            TorrentTrackers n;
+            auto add = [&n](const char *url, int tier, Tracker::State state, int seeds, int peers, const char *message) {
+                Tracker x(QString::fromLatin1(url), tier);
+                x.state = state;
+                x.seeds = seeds;
+                x.peers = peers;
+                x.message = QString::fromLatin1(message);
+                n.list << x;
+            };
+            n.isPrivate = t.isBundle;
+            add(t.isBundle ? "https://members.example.org/announce" : "udp://tracker.example.org:1337/announce", 0, Tracker::Working, 192, 31, "");
+            n.original = n.list;
+            if (!t.isBundle) {
+                add("https://tracker.example.net/announce", 0, Tracker::Working, 188, 40, "");
+                n.original = n.list;
+                add("udp://open.example.com:6969/announce", 1, Tracker::Waiting, -1, -1, "");
+                add("http://old.example.net:8080/announce", 2, Tracker::Failed, -1, -1, "Host not found (authoritative)");
+            }
+            m_trackers.insert(id, n);
+        }
+        QTimer::singleShot(0, this, [this, id] { emit downloadTrackers(id, m_trackers.value(id)); });
+    }
+    bool editTrackers(const QString &id, const TrackerEdit &edit) override
+    {
+        TorrentTrackers &n = m_trackers[id];
+        QList<Tracker> list = trackersSorted(edit.apply(n.list));
+        for (Tracker &x : list)
+            for (const Tracker &old : std::as_const(n.list))
+                if (old.url == x.url) {
+                    const int tier = x.tier;
+                    x = old;
+                    x.tier = tier;
+                }
+        n.list = list;
+        n.removed = edit.removed;
+        return true;
+    }
+    QHash<QString, TorrentTrackers> m_trackers;
     // ---- glue-2 per-transfer actions
     void findMoreSources(const QString &id) override
     {

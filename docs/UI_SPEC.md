@@ -1674,6 +1674,18 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   disk`). Yes: the same row (same id, sources, folder, name, priority, wanted files, order flags, AFS / AEQ)
   starts from zero, running even if it was paused; the notice `'name' starts again from zero: its old data
   went to the trash.` Script driver: `verify-file <name part>`, `restart-download <name part> [yes|no]`.
+* **Edit Trackers** [trk-1] (issues #12, #13): `Edit Trackers...` after `Restart Download...` in the download
+  file-row menu, for every selected download that is a torrent or has one among its sources (greyed with the reason
+  in the tool tip otherwise). One torrent: a list (`Address`, `Tier`, `State`, `Seeds`, `Peers`, `Message`, the
+  states go on while the window is open) with `Add...`, `Change...`, `Remove`, `Tier Up`, `Tier Down`, `Reset` (what
+  the link or the .torrent came with). A step up or down leaves a shared tier for one of its own, the next one joins
+  the neighbour. Several torrents: `Add`, `Remove` (select what to remove, with the number of torrents that have it),
+  `Replace one address`, `Replace the whole list`; a line and a list say what changes for which torrent before `OK`.
+  Addresses start with http://, https:// or udp:// and are checked as they are typed; a list has one address per
+  line, a blank line starts the next tier. A removed tracker is not added again by OctoMX (extra trackers, searches,
+  trackers added to all torrents); after `Replace the whole list` it adds none at all. Kept over a restart, an update
+  and Restart Download. A private torrent: a line in the window, and a question (default `Cancel`) before trackers of
+  other servers are added.
 * **[ui-h] No control that does nothing.** Every visible setting either works (proven by a test or
   a reader the settings registry `tests/ui/settings_registry.h` names) or is off the UI; its key stays
   readable (hidden in the schema) so old profiles load. Removed from the original pages, because

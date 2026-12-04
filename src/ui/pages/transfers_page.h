@@ -72,6 +72,8 @@ private:
     void addVerifyEntries(QMenu *menu, const mx::TransferInfo &t);
     void verifyDownloads(const QStringList &ids);
     QString restartQuestion(const QList<mx::TransferInfo> &items) const;
+    void addTrackersEntry(QMenu *menu, const mx::TransferInfo &t);   // [trk-1]
+    void editTrackers(const QStringList &ids);
     bool restartDownloads(const QStringList &ids, int answer = 0);   // answer: 0 = ask (default No)
     void previewTransfer(const mx::TransferInfo &t, int fileIndex);
     void cancelSelected();

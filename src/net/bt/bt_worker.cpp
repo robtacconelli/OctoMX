@@ -388,6 +388,7 @@ void Worker::loadPersisted()
                 if (std::find(atp.trackers.begin(), atp.trackers.end(), u.toStdString()) == atp.trackers.end())
                     atp.trackers.push_back(u.toStdString());
         }
+        applyTrackerEdit(atp, rec.trackers);   // [trk-1]
         atp.max_connections = m_cfg.maxConnectionsPerTorrent;
         atp.max_uploads = m_cfg.maxUploadsPerTorrent;
         if (!m_cfg.pex)
@@ -840,7 +841,8 @@ void Worker::setUserNodes(const QStringList &nodes, const QStringList &trackers)
         if (!t.inSession || (t.ti && t.ti->priv()))
             continue;
         for (const QString &u : newTrackers)
-            t.h.add_tracker(lt::announce_entry(u.toStdString()));
+            if (t.rec.trackers.allows(u))   // [trk-1]
+                t.h.add_tracker(lt::announce_entry(u.toStdString()));
     }
 }
 
@@ -892,6 +894,7 @@ void Worker::addTorrent(const AddRequest &req)
             if (std::find(atp.trackers.begin(), atp.trackers.end(), u.toStdString()) == atp.trackers.end())
                 atp.trackers.push_back(u.toStdString());
     }
+    applyTrackerEdit(atp, req.rec.trackers);   // [trk-1]
     try {
         writeFileAtomic(resumeFile(m_dataDir, req.id), toBytes(lt::write_resume_data_buf(atp)), nullptr, !librarySeed(t));
     } catch (const std::exception &e) {
@@ -900,15 +903,17 @@ void Worker::addTorrent(const AddRequest &req)
     m_ses->async_add_torrent(std::move(atp));
 }
 
-void Worker::mergeTrackers(const QString &id, const std::vector<std::string> &trackers)
+// link: from a magnet link (an index), not from a .torrent file
+void Worker::mergeTrackers(const QString &id, const std::vector<std::string> &trackers, bool link)
 {
     Torrent *t = find(id);
-    if (defer(t, [this, id, trackers] { mergeTrackers(id, trackers); }))
+    if (defer(t, [this, id, trackers, link] { mergeTrackers(id, trackers, link); }))
         return;
-    if (!t || !t->inSession)
+    if (!t || !t->inSession || (link && t->ti && t->ti->priv()))   // [trk-1] never public trackers for a private torrent
         return;
     for (const std::string &u : trackers)
-        t->h.add_tracker(lt::announce_entry(u));
+        if (t->rec.trackers.allows(qs(u)))   // [trk-1] a tracker the user removed stays removed
+            t->h.add_tracker(lt::announce_entry(u));
     t->resumeDirty = true;
 }
 

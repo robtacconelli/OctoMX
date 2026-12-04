@@ -21,6 +21,8 @@ chat rooms, hotlist, the lot), plugged into the networks that are alive today.
 * **Verify File, Restart Download.** A finished or paused download can be checked again on the
   disk (right-click it, Verify File): only the blocks that are damaged are downloaded again, the
   file stays where it is. Restart Download throws away what was received and starts from zero.
+* **Edit Trackers.** Right-click one or several torrents: see their trackers and what they say, add,
+  change, remove or replace them.
 * **Careful with your files.** Closing waits until every download is written to the disk, an
   update never interrupts a write, and after a crash or a power cut the unfinished downloads are
   checked before they continue.

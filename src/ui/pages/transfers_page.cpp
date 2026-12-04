@@ -36,6 +36,7 @@
 #include "ui/dialogs/remove_dialogs.h"
 #include "ui/dialogs/save_folder.h"
 #include "ui/dialogs/simple_dialogs.h"
+#include "ui/dialogs/trackers_dialog.h"
 #include "ui/kit/tips.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
@@ -920,6 +921,37 @@ void TransfersPage::addVerifyEntries(QMenu *menu, const TransferInfo &t)
                                              .arg(trash::placeName()));
 }
 
+// [trk-1] Edit Trackers... for every selected download with a torrent
+void TransfersPage::addTrackersEntry(QMenu *menu, const TransferInfo &t)
+{
+    QStringList ids;
+    QString whyNot;
+    for (const TransferInfo &x : actionTargets(t)) {
+        QString why;
+        if (core()->transfers()->canEditTrackers(x.id, &why))
+            ids << x.id;
+        else if (whyNot.isEmpty())
+            whyNot = why;
+    }
+    QAction *a = menu->addAction(tr("Edit Trackers..."), this, [this, ids] { editTrackers(ids); });
+    a->setObjectName(QStringLiteral("actEditTrackers"));
+    a->setEnabled(!ids.isEmpty());
+    a->setToolTip(ids.isEmpty() ? tr("There are no trackers to edit: %1").arg(whyNot)
+                                : tr("See, add, change and remove the trackers of the torrent; with several selected, of all of them at once"));
+}
+
+void TransfersPage::editTrackers(const QStringList &ids)
+{
+    QList<TransferInfo> items;
+    for (const QString &id : ids)
+        if (const TransferInfo t = core()->transfers()->transfer(id); !t.id.isEmpty())
+            items << t;
+    if (items.size() == 1)
+        (new EditTrackersDialog(core()->transfers(), items.first(), this))->open();
+    else if (!items.isEmpty())
+        (new EditManyTrackersDialog(core()->transfers(), items, this))->open();
+}
+
 void TransfersPage::verifyDownloads(const QStringList &ids)
 {
     for (const QString &id : ids)
@@ -1135,6 +1167,7 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
         a->setCheckable(true);
         a->setChecked(t.priority == p.v);
     }
+    addTrackersEntry(menu, t);   // [trk-1] Edit Trackers...
     addOrderEntries(menu, t, finished);   // [dl-1] Download In Sequential Order / First And Last Pieces First
     if (t.isBundle)
         menu->addAction(tr("Select Files..."), this, [this, t] { selectBundleFiles(t); })->setEnabled(!t.files.isEmpty());

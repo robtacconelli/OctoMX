@@ -63,6 +63,9 @@ add_library(mxapi STATIC
     background.cpp
     mx/hash_gate.h
     hash_gate.cpp
+    # [trk-1] the trackers of a torrent as the user edits them
+    mx/trackers.h
+    trackers.cpp
 )
 target_include_directories(mxapi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mxapi PUBLIC Qt6::Core Qt6::Network)

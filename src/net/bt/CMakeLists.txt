@@ -11,6 +11,7 @@ add_library(mxnet_bt STATIC
     bt_common.h
     bt_common.cpp
     bt_worker.h
+    bt_trackers.cpp
     bt_worker.cpp
     bt_pacing.h
     bt_pacing.cpp

@@ -125,6 +125,8 @@ QVariantMap Record::toVariant() const
         m.insert(QStringLiteral("sharedFiles"), sharedFiles);
     if (notShared)
         m.insert(QStringLiteral("notShared"), true);
+    if (!trackers.isEmpty())
+        m.insert(QStringLiteral("trackers"), trackers.toVariant());   // [trk-1]
     return m;
 }
 
@@ -141,6 +143,7 @@ Record Record::fromVariant(const QVariantMap &m)
     r.seedLimitReached = m.value(QStringLiteral("seedLimitReached")).toBool();
     r.sharedFiles = m.value(QStringLiteral("sharedFiles")).toStringList();
     r.notShared = m.value(QStringLiteral("notShared")).toBool();
+    r.trackers = TrackerEdit::fromVariant(m.value(QStringLiteral("trackers")).toMap());   // [trk-1]
     return r;
 }
 

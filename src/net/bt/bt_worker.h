@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -49,6 +50,7 @@ public:
     // [engine-3] move_storage finished (ok → path is the new save path)
     virtual void wStorageMoved(const QString &id, const QString &path, bool ok, const QString &error)
     { Q_UNUSED(id) Q_UNUSED(path) Q_UNUSED(ok) Q_UNUSED(error) }
+    virtual void wTrackers(const QString &id, const TorrentTrackers &trackers) { Q_UNUSED(id) Q_UNUSED(trackers) }   // [trk-1]
     virtual void wStatus(const NetworkStatus &st, int dhtNodes) = 0;
     virtual void wUploads(const QList<TransferInfo> &changed, const QStringList &finished) = 0;
     virtual void wLog(const QString &text) = 0;
@@ -96,7 +98,9 @@ public:
     void addDhtNode(const QString &host, int port);
 
     void addTorrent(const AddRequest &req);
-    void mergeTrackers(const QString &id, const std::vector<std::string> &trackers);
+    void mergeTrackers(const QString &id, const std::vector<std::string> &trackers, bool link);
+    void requestTrackers(const QString &id);   // [trk-1] -> wTrackers
+    void editTrackers(const QString &id, const TrackerEdit &edit);
     void removeTorrent(const QString &id, bool deleteFiles);
     // [net-3] the upload rows of a torrent end now with this reason (it stops being offered)
     void endUploads(const QString &id, const QString &why);
@@ -185,6 +189,7 @@ private:
         QList<TransferSource> trackerRows;
         QStringList webSeeds;   // refreshed with the tracker rows
         qint64 lastTrackersMs = 0;
+        std::optional<QList<Tracker>> trackersBefore;   // [trk-1] what the link or the .torrent came with (read once)
         qint64 lastResumeMs = 0;
         qint64 nextDhtAskMs = 0;         // [lt-1] findPeersNow()
         int dhtAsks = 0;

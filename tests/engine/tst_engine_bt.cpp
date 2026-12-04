@@ -63,6 +63,17 @@ void writeFile(const QString &path, const QByteArray &data)
     QVERIFY(f.open(QIODevice::WriteOnly));
     f.write(data);
 }
+
+// [trk-1] the tracker list as Edit Trackers shows it
+QStringList trackersOf(Env &env, const QString &id)
+{
+    QSignalSpy spy(env.engine.get(), &TransferService::downloadTrackers);
+    env.engine->requestTrackers(id);
+    if (!QTest::qWaitFor([&] { return !spy.isEmpty(); }, 10000)) return {QStringLiteral("no answer")};
+    QStringList out;
+    for (const Tracker &t : spy.last().at(1).value<TorrentTrackers>().list) out << t.url;
+    return out;
+}
 } // namespace
 
 class TstEngineBt : public QObject {
@@ -77,6 +88,7 @@ private slots:
     void firstLastWithRealLibtorrent();    // [dl-1]
     void removeKeepResumeAndDelete();      // [ui-j]
     void verifyAndRestartWithRealLibtorrent();   // [ver-1]
+    void editedTrackers();                       // [trk-1]
 
 private:
     void run(bool withPeer);
@@ -225,6 +237,10 @@ void TstEngineBt::promotionWithRealLibtorrent()
     all.btih = QByteArray::fromHex(tid.toLatin1());
     links->emitHashLinks(r.hashes, all, data.size());
     QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(tid); }, 10000));
+    // [trk-1] the torrent among the sources of a download from several networks has trackers to edit
+    const QString tracker = QStringLiteral("udp://127.0.0.1:9/mine");
+    QVERIFY(env.engine->canEditTrackers(id));
+    QVERIFY(env.engine->editTrackers(id, trackerEdit({}, {Tracker(tracker)})));
     b.ctl->addPeer(tid, a.endpoint());
     QVERIFY(QTest::qWaitFor([&] { return env.engine->debugInfo(id).value(QStringLiteral("store")).toString() == QLatin1String("torrent"); }, 30000));
     QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
@@ -243,6 +259,7 @@ void TstEngineBt::promotionWithRealLibtorrent()
     QVERIFY2(fromPeer > 0, "nothing came from the BitTorrent peer");
     QVERIFY2(fromPeer <= data.size() - verifiedBefore + 4LL * L, "verified data was downloaded again");
     QVERIFY(QFileInfo(env.info(id).savePath).absolutePath() == QFileInfo(env.root + QStringLiteral("/incoming/x")).absolutePath());
+    QCOMPARE(trackersOf(env, id), QStringList{tracker});   // [trk-1]
 }
 
 // [engine-3] TransferService::setDownloadTarget on a running torrent: libtorrent move_storage with a
@@ -645,6 +662,53 @@ void TstEngineBt::verifyAndRestartWithRealLibtorrent()
     const qint64 sent2 = uploaded(sent1 + data.size());
     qInfo("the seed sent %lld bytes for the restart", sent2 - sent1);
     QVERIFY(sent2 - sent1 >= qint64(data.size()));   // every byte again
+}
+
+// [trk-1] a changed tracker list holds for a download that has not started yet, over Restart Download
+// and over a restart of the program
+void TstEngineBt::editedTrackers()
+{
+    Env env(QStringLiteral("bt-trackers"));
+    env.settings.setValue(QString(keys::transfers::MaxDownloads), 1);
+    const QString t1 = QStringLiteral("udp://127.0.0.1:9/one"), t2 = QStringLiteral("udp://127.0.0.1:9/two"), t3 = QStringLiteral("udp://127.0.0.1:9/three");
+    const QString first(40, QLatin1Char('a')), second(40, QLatin1Char('b'));
+    auto link = [&](const QString &btih) { return QStringLiteral("magnet:?xt=urn:btih:%1&dn=Big+Buck+Bunny&tr=%2&tr=%3").arg(btih, t1, t2); };
+    auto edit = [&](const QString &id, const QStringList &list) {
+        QSignalSpy spy(env.engine.get(), &TransferService::downloadTrackers);
+        env.engine->requestTrackers(id);
+        if (!QTest::qWaitFor([&] { return !spy.isEmpty(); }, 10000)) return false;
+        QList<Tracker> l;
+        for (const QString &u : list) l << Tracker(u);
+        return env.engine->editTrackers(id, trackerEdit(spy.last().at(1).value<TorrentTrackers>(), l));
+    };
+    BtNode b(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b.start());
+    env.engineUp(b.be, b.plugin.get());
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    DownloadRequest r;
+    r.uri = link(first);
+    const QString id = env.engine->download(r);
+    r.uri = link(second);
+    const QString queued = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(first); }, 10000));
+    QVERIFY(!b.be->torrents().contains(second));
+    QCOMPARE(trackersOf(env, queued), (QStringList{t1, t2}));
+    QVERIFY(edit(queued, {t2, t3}));
+    QCOMPARE(trackersOf(env, queued), (QStringList{t2, t3}));
+
+    QVERIFY(edit(id, {t3}));
+    QCOMPARE(trackersOf(env, id), QStringList{t3});
+    QVERIFY(env.engine->restartDownload(id));
+    QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(first); }, 30000));
+    QCOMPARE(trackersOf(env, id), QStringList{t3});
+
+    env.engineDown(false);
+    env.engineUp(b.be, b.plugin.get());
+    QCOMPARE(trackersOf(env, id), QStringList{t3});
+    QCOMPARE(trackersOf(env, queued), (QStringList{t2, t3}));
+    env.engine->pause(id);
+    QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(second); }, 10000));   // its turn
+    QCOMPARE(trackersOf(env, queued), (QStringList{t2, t3}));
 }
 
 QTEST_GUILESS_MAIN(TstEngineBt)

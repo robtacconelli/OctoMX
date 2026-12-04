@@ -15,6 +15,7 @@
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/sha1_hash.hpp>
 
+#include "mx/trackers.h"
 #include "mx/types.h"
 
 Q_DECLARE_LOGGING_CATEGORY(lcBt)
@@ -86,6 +87,7 @@ struct Record {
     // seeding (notShared) until every such file is shared again
     QStringList sharedFiles;
     bool notShared = false;
+    TrackerEdit trackers;   // [trk-1] the user changed the tracker list
     QVariantMap toVariant() const;
     static Record fromVariant(const QVariantMap &m);
 };
@@ -95,6 +97,10 @@ QString hexId(const lt::info_hash_t &ih);
 // libtorrent never asks them (removing them after the torrent was added came too late)
 void stripWebSeeds(lt::add_torrent_params &atp, bool webSeedsOn);          // v1 hex, else truncated v2 hex
 QString toHex(const lt::sha1_hash &h);
+// [trk-1] (bt_trackers.cpp) the trackers of a torrent that is being added
+QList<Tracker> trackersOf(const lt::add_torrent_params &atp);
+void addExtraTrackers(lt::add_torrent_params &atp, const QStringList &extra);   // bt/extraTrackers, in a tier of their own
+void applyTrackerEdit(lt::add_torrent_params &atp, const TrackerEdit &edit);     // what the user changed wins
 QString endpointString(const QString &host, int port);
 bool parseHostPort(const QString &s, QString *host, int *port, int defaultPort);
 

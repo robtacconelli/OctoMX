@@ -216,6 +216,13 @@ public:
     void setRestartPending(bool on);
     bool restartPending() const { return m_restartPending; }
 
+    // ---- [trk-1] Edit Trackers: the user's change belongs to one torrent and is given to the backend
+    // whenever that torrent is added
+    QString trackerTorrent() const;             // whose trackers are edited (empty: not known yet)
+    bool canEditTrackers(QString *why) const;
+    bool editTrackers(const TrackerEdit &edit);
+    TorrentTrackers plannedTrackers() const;    // of a torrent that is not in the backend yet
+
     // ---- library hand-over
     void onFileHashed(const SharedFile &f);
     bool awaitsHashOf(const QString &path) const { return m_awaitHashPaths.contains(path); }
@@ -488,6 +495,11 @@ private:
     QString m_torrentUrlHint;                  // extra["torrentUrl"] of a BitTorrent source
     bool m_triedTorrentUrl = false;                        // persisted once the part file exists
     QStringList m_trackers;                    // from BitTorrent sources' magnets
+    TrackerEdit m_trackerEdit;                 // [trk-1]
+    QString m_trackerTorrent;                  // ... of this torrent (empty: the one the download gets)
+    bool m_trackerPending = false;             // ... not given to the backend yet
+    void giveTrackerEdit(const QString &torrentId);
+    QVariantMap trackerEditState(bool pending) const;
     std::vector<std::unique_ptr<SourceSlot>> m_slots;
     QHash<QString, SourceSlot *> m_byKey;
     QHash<QString, int> m_strikes;             // persisted per source key

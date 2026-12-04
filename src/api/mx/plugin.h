@@ -508,6 +508,13 @@ public:
     // memory is written to the files; TorrentEvents::torrentFlushed follows (also for a torrent that
     // is gone meanwhile). false = unsupported, or the torrent is not known: nothing to wait for.
     virtual bool flushTorrent(const QString &id) { Q_UNUSED(id) return false; }
+    // [trk-1] The tracker list of a torrent. requestTrackers: the answer is TorrentEvents::torrentTrackers
+    // (false = the torrent is not known). editTrackers: kept with the torrent, OctoMX's own additions
+    // do not undo it; for a torrent that is not there yet it holds from the moment it is added.
+    // trackersIn: what a magnet link or a .torrent file on the disk would be added with.
+    virtual bool requestTrackers(const QString &id) { Q_UNUSED(id) return false; }
+    virtual bool editTrackers(const QString &id, const TrackerEdit &edit) { Q_UNUSED(id) Q_UNUSED(edit) return false; }
+    virtual TorrentTrackers trackersIn(const QString &uri) const { Q_UNUSED(uri) return {}; }
 };
 // The QObject returned by TorrentBackend::torrentEvents() has these signals:
 class TorrentEvents : public QObject {
@@ -525,6 +532,7 @@ signals:
     // [safe-1] answer to flushTorrent(): what was verified is in the files
     void torrentFlushed(const QString &id);
     void torrentFinished(const QString &id);
+    void torrentTrackers(const QString &id, const mx::TorrentTrackers &trackers);   // [trk-1]
     void torrentRemoved(const QString &id);
     void torrentError(const QString &id, const QString &text);
     // [engine-3] answer to moveStorage(): ok → files now under savePath; else error (old place kept)
