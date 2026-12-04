@@ -91,7 +91,7 @@ QString probeKind(Net n, const QString &proto)
 {
     if (proto != QLatin1String("UDP")) return QString();
     if (n == Net::BitTorrent) return QStringLiteral("dht");
-    if (n == Net::ED2K || n == Net::Kad || n == Net::Gnutella) return QStringLiteral("datagram");
+    if (n == Net::ED2K || n == Net::Kad || n == Net::Gnutella || n == Net::Ed3k) return QStringLiteral("datagram");
     return QStringLiteral("none");
 }
 } // namespace

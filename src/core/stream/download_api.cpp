@@ -113,6 +113,7 @@ QJsonObject hashesJson(const FileHashes &h)
     b32("aich", h.aich);
     hex("sha256", h.sha256);
     hex("md5", h.md5);
+    hex("blake3", h.blake3);
     return o;
 }
 

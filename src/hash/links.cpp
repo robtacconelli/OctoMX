@@ -123,6 +123,10 @@ bool applyXt(ParsedLink &l, const QString &xt)
         h = decodeHash(tail("urn:md5:"), 16);
         if (h.isEmpty()) return false;
         l.hashes.md5 = h;
+    } else if (startsWithCi(xt, "urn:blake3:")) {   // [ed3k-1]
+        h = decodeHash(tail("urn:blake3:"), 32);
+        if (h.isEmpty()) return false;
+        l.hashes.blake3 = h;
     } else {
         appendExtra(l.extras, QStringLiteral("xt"), xt);
     }
@@ -266,6 +270,7 @@ QString formatMagnet(const ParsedLink &l)
         parts << QStringLiteral("xt=urn:tree:tiger:") + toBase32(h.tth);
     if (!h.aich.isEmpty()) parts << QStringLiteral("xt=urn:aich:") + toBase32(h.aich);
     if (!h.md5.isEmpty()) parts << QStringLiteral("xt=urn:md5:") + toHex(h.md5);
+    if (!h.blake3.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + toHex(h.blake3);
     if (l.size >= 0) parts << QStringLiteral("xl=%1").arg(l.size);
     if (!l.name.isEmpty()) parts << QStringLiteral("dn=") + encodeComponent(l.name);
     for (const QString &t : l.trackers) parts << QStringLiteral("tr=") + encodeComponent(t);

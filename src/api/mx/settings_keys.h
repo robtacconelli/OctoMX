@@ -261,6 +261,14 @@ inline constexpr K Server{"soulseek/server"};             // host:port
 inline constexpr K Confirmed{"soulseek/confirmed"};       // hidden: the account Log In was pressed for (mx/soulseek_account.h)
 }
 
+// [ed3k-1] the experimental ed3k network
+namespace ed3k {
+inline constexpr K Enabled{"ed3k/enabled"};
+inline constexpr K Port{"ed3k/port"};
+inline constexpr K Nodes{"ed3k/nodes"};             // first nodes: ed3k:node links
+inline constexpr K IndexNode{"ed3k/indexNode"};     // keep an index for other users
+}
+
 namespace http {
 inline constexpr K Enabled{"http/enabled"};
 inline constexpr K MaxConnectionsPerServer{"http/maxConnectionsPerServer"};

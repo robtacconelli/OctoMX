@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ed3k with the real core: its settings, and the download engine fetching a file it knows only by its
+// BLAKE3 root. Everything runs on this computer, in a named test network, with generated data.
+#include <QtNetwork/QUdpSocket>
+#include <QtTest/QtTest>
+
+#include "ed3k_plugin_impl.h"
+#include "engine_env.h"
+#include "mxhash/blake3.h"
+#include "core/network_manager.h"
+
+using namespace mx;
+using namespace mx::ed3k;
+using namespace mx::etest;
+
+static const QString kNet = QStringLiteral("octomx test");
+
+static quint16 freePort()
+{
+    QUdpSocket s;
+    return s.bind(QHostAddress::LocalHost, 0) ? s.localPort() : 0;
+}
+
+static std::unique_ptr<Node> indexNode(Contact *c)
+{
+    Node::Options o;
+    o.network = kNet;
+    o.indexNode = true;
+    o.storeNeedsContacts = 1;
+    auto n = std::make_unique<Node>(Identity::generate(), o);
+    auto *s = new QUdpSocket;
+    if (!s->bind(QHostAddress::LocalHost, 0)) qFatal("no port");
+    n->start(s);
+    *c = {n->id(), n->adopted()};
+    return n;
+}
+
+class MemoryLibrary : public LibraryAccess {
+public:
+    QByteArray data;
+    QList<SharedFile> sharedFiles() const override { return {}; }
+    bool findByHash(const FileHashes &, SharedFile *) const override { return false; }
+    QByteArray read(const FileHashes &, qint64 off, qint64 len) override { return data.mid(off, len); }
+    QList<QByteArray> ed2kPartHashes(const FileHashes &) const override { return {}; }
+};
+
+class TstEd3kCore : public QObject {
+    Q_OBJECT
+private slots:
+    void everySettingHasItsEffect()
+    {
+        SimpleSettings settings;
+        QVERIFY(!settings.b(keys::ed3k::Enabled));                      // experimental: off until the user turns it on
+        const quint16 port = freePort(), port2 = freePort();
+        settings.setValue(keys::ed3k::Port, int(port));
+        auto *p = new Ed3kPlugin(nullptr, kNet);
+        QTemporaryDir dir;
+        NetworkManager net(&settings, {p});
+        net.initPlugins(dir.path(), nullptr, nullptr);
+        net.startNetworks(true);
+        QTest::qWait(200);
+        QVERIFY(!net.isRunning(Net::Ed3k) && p->status().listenPort == 0);
+        // ed3k/enabled
+        settings.setValue(keys::ed3k::Enabled, true);
+        QTRY_VERIFY_WITH_TIMEOUT(net.isRunning(Net::Ed3k), 5000);
+        // ed3k/port
+        QTRY_COMPARE_WITH_TIMEOUT(p->status().listenPort, int(port), 5000);
+        settings.setValue(keys::ed3k::Port, int(port2));
+        QTRY_COMPARE_WITH_TIMEOUT(p->status().listenPort, int(port2), 5000);
+        // ed3k/nodes
+        Contact c;
+        auto index = indexNode(&c);
+        QCOMPARE(p->status().state, ConnState::Connecting);
+        settings.setValue(keys::ed3k::Nodes, QStringList{nodeLink(c)});
+        QTRY_COMPARE_WITH_TIMEOUT(p->status().state, ConnState::Connected, 10000);
+        QCOMPARE(p->servers().size(), 1);
+        // ed3k/indexNode: others find an index here
+        const auto capsSeen = [&] {
+            QuicConn *q = index->connectionTo(p->node()->id());
+            const Node::Session *s = q ? index->session(q) : nullptr;
+            return s ? s->hello.caps : quint64(99);
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(0), 10000);
+        settings.setValue(keys::ed3k::IndexNode, true);
+        QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(CapIndex | CapRelay), 20000);
+        settings.setValue(keys::ed3k::Enabled, false);
+        QTRY_VERIFY_WITH_TIMEOUT(!net.isRunning(Net::Ed3k) && p->status().listenPort == 0, 5000);
+    }
+
+    void engineDownloadsByRoot()
+    {
+        Contact c;
+        auto index = indexNode(&c);
+        MemoryLibrary lib;
+        lib.data = mx::ed3k::randomBytes(7 * 1000 * 1000);
+        QTemporaryDir dirA, dirB;
+        const auto plugin = [](QTemporaryDir &dir, LibraryAccess *l) {
+            auto p = std::make_unique<Ed3kPlugin>(nullptr, kNet);
+            PluginContext x;
+            x.library = l;
+            x.profileDir = dir.path();
+            x.dataDir = dir.filePath("ed3k");
+            p->init(x);
+            p->start();
+            return p;
+        };
+        auto sharer = plugin(dirA, &lib);
+        SharedFile f;
+        f.name = "Big Buck Bunny.mkv";
+        f.size = lib.data.size();
+        f.hashed = true;
+        f.hashes = hashesOf(lib.data, 3);
+        sharer->setSharedFiles({f});
+        sharer->addServer(nodeLink(c), {});
+        QTRY_COMPARE_WITH_TIMEOUT(index->kad()->records()->sources(), 1, 20000);
+
+        auto mine = plugin(dirB, nullptr);                              // the engine goes first
+        Env env(QStringLiteral("ed3k-root"));
+        env.settings.setValue(keys::ed3k::Enabled, true);
+        QSignalSpy found(mine.get(), &NetworkPlugin::sourcesFound);
+        mine->addServer(nodeLink(c), {});
+        QTRY_COMPARE_WITH_TIMEOUT(mine->status().state, ConnState::Connected, 10000);
+        EngineContext ctx;
+        ctx.settings = &env.settings;
+        ctx.db = env.db.get();
+        ctx.uploads = env.uploads.get();
+        ctx.plugins << mine.get();
+        ctx.profileDir = env.root;
+        env.engine = std::make_unique<DownloadEngine>(ctx);
+        env.engine->setTuning(env.tuning);
+        env.engine->start();
+        DownloadRequest r;
+        r.name = f.name;
+        r.size = f.size;
+        r.hashes.blake3 = mx::hash::Blake3::hash(lib.data);
+        SearchSource hit;                                              // as a search result names it: no address
+        hit.net = Net::Ed3k;
+        hit.uri = "ed3k:root?b3=" + r.hashes.blake3.toHex();
+        r.sources << hit;
+        const QString id = env.engine->download(r);
+        QVERIFY2(env.waitDone(id, 20000), qPrintable(env.info(id).statusText + QString(" found %1").arg(found.size())));
+        QVERIFY(readFile(env.info(id).savePath) == lib.data);
+        QCOMPARE(env.info(id).hashes.blake3, r.hashes.blake3);
+        QCOMPARE(env.info(id).hashes.ed2k, f.hashes.ed2k);             // checked over the whole file by now
+        env.engineDown(true);
+    }
+
+    void engineRefusesAnotherFile()
+    {
+        // bytes from anywhere that do not make the file of this root are never a finished download
+        Env env(QStringLiteral("ed3k-wrong"));
+        env.settings.setValue(keys::ed3k::Enabled, true);
+        auto *p = env.addPlugin(Net::Ed3k, NetworkPlugin::CanFetchRanges);
+        const QByteArray data = etest::randomBytes(2 * 1000 * 1000, 5);
+        SourceConfig sc;
+        sc.data = etest::randomBytes(2 * 1000 * 1000, 6);
+        const SearchSource s = p->addSource(QStringLiteral("ed3k:x"), sc, QStringLiteral("192.0.2.9:4680"));
+        env.engineUp();
+        DownloadRequest r;
+        r.name = "x.bin";
+        r.size = data.size();
+        r.hashes.blake3 = mx::hash::Blake3::hash(data);
+        r.sources << s;
+        const QString id = env.engine->download(r);
+        QVERIFY(!env.waitDone(id, 8000));
+        QVERIFY(env.info(id).hashes.blake3 == r.hashes.blake3);
+        sc.data = data;
+        const SearchSource good = p->addSource(QStringLiteral("ed3k:y"), sc, QStringLiteral("192.0.2.10:4680"));
+        emit p->sourcesFound(id, {good});
+        QVERIFY2(env.waitDone(id, 60000), qPrintable(env.info(id).statusText));
+        QCOMPARE(readFile(env.info(id).savePath), data);
+    }
+};
+
+QTEST_GUILESS_MAIN(TstEd3kCore)
+#include "tst_ed3k_core.moc"

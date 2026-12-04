@@ -39,10 +39,11 @@ enum class Net : int {
     Web,          // web torrent index sites (search only)
     Rats,         // rats-search P2P network: other people's DHT torrent indexes (search only)
     Soulseek = 9, // [slsk-1] Soulseek: one server for login and searches, transfers between the users
+    Ed3k = 10,    // [ed3k-1] the experimental ed3k network (9 is Soulseek)
 };
 // [slsk-1] the last one: for loops over all networks. A new network changes it here
-inline constexpr Net LastNet = Net::Soulseek;
-QString netName(Net n);        // "BitTorrent", "eD2k", "Kad", "Gnutella", "HTTP", "OctoMX", "Web", "Rats", "Soulseek"
+inline constexpr Net LastNet = Net::Ed3k;   // [ed3k-1]
+QString netName(Net n);        // "BitTorrent", "eD2k", "Kad", "Gnutella", "HTTP", "OctoMX", "Web", "Rats", "Soulseek", "ed3k"
 QString netShortName(Net n);   // "BT", "ed2k", "Kad", "Gnut", "HTTP", "MX", "Web"
 Net netFromName(const QString &name);
 
@@ -58,6 +59,7 @@ struct FileHashes {
     QByteArray tth;           // 24 bytes: Tiger tree root (Gnutella/DC)
     QByteArray sha256;        // 32 bytes: whole-file SHA-256
     QByteArray md5;           // 16 bytes
+    QByteArray blake3;        // [ed3k-1] 32 bytes: BLAKE3 of the whole file (the ed3k root)
 
     bool isEmpty() const;
     // true if both sides carry at least one hash of the same kind and it is equal (same file)

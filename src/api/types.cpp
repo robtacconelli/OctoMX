@@ -56,6 +56,7 @@ QString netName(Net n)
     case Net::Web:        return QStringLiteral("Web");
     case Net::Rats:       return QStringLiteral("Rats");
     case Net::Soulseek:   return QStringLiteral("Soulseek");   // [slsk-1]
+    case Net::Ed3k:       return QStringLiteral("ed3k");   // [ed3k-1]
     case Net::Unknown:    break;
     }
     return QStringLiteral("Unknown");
@@ -73,6 +74,7 @@ QString netShortName(Net n)
     case Net::Web:        return QStringLiteral("Web");
     case Net::Rats:       return QStringLiteral("Rats");
     case Net::Soulseek:   return QStringLiteral("Slsk");   // [slsk-1]
+    case Net::Ed3k:       return QStringLiteral("ed3k");   // [ed3k-1]
     case Net::Unknown:    break;
     }
     return QStringLiteral("?");
@@ -82,7 +84,7 @@ Net netFromName(const QString &name)
 {
     const QString s = name.trimmed().toLower();
     for (Net n : {Net::BitTorrent, Net::ED2K, Net::Kad, Net::Gnutella, Net::Http, Net::Overlay, Net::Web, Net::Rats,
-                  Net::Soulseek /* [slsk-1] */}) {
+                  Net::Soulseek /* [slsk-1] */, Net::Ed3k /* [ed3k-1] */}) {
         if (s == netName(n).toLower() || s == netShortName(n).toLower())
             return n;
     }
@@ -96,7 +98,7 @@ Net netFromName(const QString &name)
 bool FileHashes::isEmpty() const
 {
     return btih.isEmpty() && btFileRoot.isEmpty() && ed2k.isEmpty() && aich.isEmpty()
-        && sha1.isEmpty() && tth.isEmpty() && sha256.isEmpty() && md5.isEmpty();
+        && sha1.isEmpty() && tth.isEmpty() && sha256.isEmpty() && md5.isEmpty() && blake3.isEmpty();
 }
 
 namespace {
@@ -121,6 +123,7 @@ bool FileHashes::matches(const FileHashes &o) const
     if (conflicts(o)) return false;
     return cmp(ed2k, o.ed2k) == 1 || cmp(sha1, o.sha1) == 1 || cmp(tth, o.tth) == 1
         || cmp(sha256, o.sha256) == 1 || cmp(md5, o.md5) == 1 || cmp(aich, o.aich) == 1
+        || cmp(blake3, o.blake3) == 1
         || cmp(btFileRoot, o.btFileRoot) == 1 || cmpBt(*this, o) == 1;
 }
 
@@ -128,6 +131,7 @@ bool FileHashes::conflicts(const FileHashes &o) const
 {
     return cmp(ed2k, o.ed2k) == -1 || cmp(sha1, o.sha1) == -1 || cmp(tth, o.tth) == -1
         || cmp(sha256, o.sha256) == -1 || cmp(md5, o.md5) == -1 || cmp(aich, o.aich) == -1
+        || cmp(blake3, o.blake3) == -1
         || cmp(btFileRoot, o.btFileRoot) == -1 || cmpBt(*this, o) == -1;
 }
 
@@ -141,6 +145,7 @@ void FileHashes::mergeFrom(const FileHashes &o)
     if (tth.isEmpty()) tth = o.tth;
     if (sha256.isEmpty()) sha256 = o.sha256;
     if (md5.isEmpty()) md5 = o.md5;
+    if (blake3.isEmpty()) blake3 = o.blake3;
 }
 
 QVariantMap FileHashes::toVariant() const
@@ -158,6 +163,7 @@ QVariantMap FileHashes::toVariant() const
     put("tth", tth);
     put("sha256", sha256);
     put("md5", md5);
+    put("blake3", blake3);
     return m;
 }
 
@@ -176,6 +182,7 @@ FileHashes FileHashes::fromVariant(const QVariantMap &m)
     h.tth = get("tth");
     h.sha256 = get("sha256");
     h.md5 = get("md5");
+    h.blake3 = get("blake3");
     return h;
 }
 
@@ -210,6 +217,7 @@ QString FileHashes::toMagnet(const QString &name, qint64 size) const
     else if (!tth.isEmpty())  parts << QStringLiteral("xt=urn:tree:tiger:") + base32(tth);
     if (!aich.isEmpty())  parts << QStringLiteral("xt=urn:aich:") + base32(aich);
     if (!md5.isEmpty())   parts << QStringLiteral("xt=urn:md5:") + QString::fromLatin1(md5.toHex());
+    if (!blake3.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + QString::fromLatin1(blake3.toHex());   // [ed3k-1]
     if (!btih.isEmpty() && btFileIndex >= 0) parts << QStringLiteral("so=%1").arg(btFileIndex);
     if (size > 0) parts << QStringLiteral("xl=%1").arg(size);
     if (!name.isEmpty())

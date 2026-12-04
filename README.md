@@ -158,6 +158,7 @@ Each network can be switched on and off on the Networks page and in the settings
 | **Kad** | The eMule Kademlia DHT: serverless keyword search and source finding for eD2k files. |
 | **Gnutella** | A Gnutella 0.6 leaf: connects to ultrapeers, searches, downloads and serves files. |
 | **Soulseek** | Searches, downloads, uploads, remote queue positions, browsing a user's files and private messages. It needs a user name and a password of your choice (Settings, Soulseek) and does nothing before. Soulseek knows no file hashes: a file only found there comes from one user, and where another network knows a hash every part of a Soulseek copy is checked against it. |
+| **ed3k** (experimental, off by default) | A new serverless network by eMule developers over encrypted QUIC: searches, downloads (every 256 KB block checked before it is used) and serves files. Its specification is a draft and can still change, so it may need updates to stay connected. |
 | **HTTP** | Downloads from http(s):// links and from web mirrors found by the other networks, in parallel ranges. |
 | **Web** | Searches public torrent index sites and the Internet Archive over HTTPS (search only; the results are downloaded through BitTorrent / HTTP). |
 | **Rats** | The rats-search P2P torrent search network (search only). |
@@ -233,6 +234,7 @@ Defaults (all changeable in the settings or in the wizard):
 | Kad | UDP 4672 (shared with eD2k) |
 | Gnutella | TCP + UDP 6346 |
 | Soulseek | TCP 2234, TCP 2235 (obfuscated) |
+| ed3k (experimental) | UDP 4680 |
 | rats-search | 4444, plus a random UDP port for its DHT |
 
 Downloading and searching work without any open port. To be reachable by others (High ID on
@@ -321,6 +323,10 @@ Plainly, from the status reports of the people who built it:
   bitrate and length of Gnutella hits stay unknown.
 * **Soulseek:** no chat rooms, no wish list of your own, no children in the distributed search (OctoMX
   is a leaf there); only tested between our own programs and a server of our own.
+* **ed3k (experimental):** IPv4 only; a client and, if you allow it, an index node, but never a Kad router;
+  partly downloaded files are not served to others; none of the specification's optional extensions
+  (chat, rooms, credits, markets, proxies). It starts from a node list file
+  (`.ed3knod`) you import on the Networks page, or from node links in Settings.
 * **HTTP:** FTP is not supported. **Proxy:** SOCKS4 is not supported; see "Proxy and VPN adapter"
   for what is switched off while a proxy is set.
 * **OctoMX network:** two OctoMX users behind the same home router cannot connect to each other

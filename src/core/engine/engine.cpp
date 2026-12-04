@@ -975,7 +975,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 // for them: provisional (a hint, its tree kept aside) until the whole-file check
                 // against the trusted kinds confirms or refutes them; a liar is banned then, the
                 // download goes on. Other networks' hashes are bound to the hash they were asked by.
-                const bool provisional = pp && pp->net() == Net::Gnutella;
+                // [ed3k-1] an eD2k hash from an ed3k uploader is a claim too
+                const bool provisional = pp && (pp->net() == Net::Gnutella || pp->net() == Net::Ed3k);
                 if (Download *d = byId.value(id); d && !d->isFinished())
                     d->learnHashes(h, !provisional, pp ? netName(pp->net()) : QStringLiteral("plugin"));
             });
@@ -1485,7 +1486,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         // a link of the web can lead to a torrent: nothing is fetched to find out. With the hash of the
         // file itself it is a file (and stays one, see HostView::addTorrent)
         const FileHashes &h = req.hashes;
-        const bool file = !torrentFile && !(h.ed2k + h.sha1 + h.tth + h.sha256 + h.md5 + h.aich).isEmpty();
+        const bool file = !torrentFile && !(h.ed2k + h.sha1 + h.tth + h.sha256 + h.md5 + h.aich + h.blake3 /* [ed3k-1] */).isEmpty();
         if (h.btih.isEmpty() && !file) {
             emit downloadNotStarted(link, QStringLiteral("Torrents are only used over I2P, and this link may be one: fetching it would show your address. "
                                                          "Use a magnet link or a .torrent file, or choose \"Normal\" in Add Link."));

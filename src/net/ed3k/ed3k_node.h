@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ed3k: one node: its connections with their Hello, requests and answers, what others see as our
+// address, relays and hole punching (Protocol.md 4.6, 5.5, 8, 9). It is a leaf: it uses Kad, it is never
+// put into routing tables. With Options::indexNode it also keeps records for others (11) and relays.
+#pragma once
+
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QHash>
+#include <QtCore/QObject>
+#include <QtCore/QPointer>
+#include <QtCore/QSet>
+#include <QtCore/QTimer>
+#include <functional>
+#include <memory>
+
+#include "ed3k_quic.h"
+#include "ed3k_wire.h"
+
+namespace mx::ed3k {
+
+class Kad;
+
+// A peer as records describe it
+struct PeerAddr {
+    QByteArray id;                     // 16 bytes
+    Endpoint ep;                       // direct address, may be invalid
+    QList<Contact> relays;             // at most 2
+    bool usable() const { return id.size() == 16 && (ep.isValid() || !relays.isEmpty()); }
+    static PeerAddr from(const PeerRec &p, bool namedNetwork);   // checked as 10.3 says
+    PeerRec rec() const;                                         // without the id
+};
+
+// One exchange seen as frames
+class Exchange : public QObject {
+    Q_OBJECT
+public:
+    Exchange(QuicStream *s, QObject *parent);
+    QuicStream *stream() const { return m_s; }
+    FrameReader reader;
+    void send(Msg type, const QByteArray &body, bool finish = false) { if (m_s) m_s->write(frame(type, body), finish); }
+    void error(Err code, quint32 retryAfter = 0);                // an Error, then the end
+private:
+    QPointer<QuicStream> m_s;
+};
+
+class Node : public QObject {
+    Q_OBJECT
+public:
+    struct Options {
+        QString network;               // empty = the public one
+        QString agent;
+        bool indexNode = false;
+        int storeNeedsContacts = 10;   // bootstrap.md 4.1
+        bool assumeClosed = false;     // tests: behave as behind a router
+    };
+    enum Nat : int { NatUnknown = 0, NatOpen, NatCone, NatSymmetric };
+    struct Session {
+        QPointer<QuicConn> conn;
+        HelloMsg hello;                // theirs
+        bool helloDone = false;
+        bool relayForUs = false;       // we hold a reservation there
+        bool leafOfOurs = false;       // it holds one here
+        bool asked = false;            // a reservation was asked for
+        qint64 since = 0, lastUse = 0;
+    };
+    using Answer = std::function<void(int type, const QByteArray &body)>;     // type -1: failed
+    using Connected = std::function<void(QuicConn *c)>;                        // null: not reached
+
+    Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent = nullptr);
+    ~Node() override;
+    QuicEndpoint *quic() const { return m_quic; }
+    Kad *kad() const { return m_kad; }
+    const Options &options() const { return m_opt; }
+    QByteArray id() const { return m_quic->identity().nodeId(); }
+    bool named() const { return m_quic->namedNetwork(); }
+    void start(QUdpSocket *s);
+    void shutdown();                                  // closes every connection
+
+    // Reaches a peer: an open connection, a direct dial, or a punch through its relays.
+    void reach(const PeerAddr &p, const Connected &cb, int timeoutMs = 25000);
+    void request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs, const Answer &cb);
+    const Session *session(QuicConn *c) const;
+    QuicConn *connectionTo(const QByteArray &id) const;
+    void touch(QuicConn *c);                          // keeps it from being closed as idle
+
+    Endpoint ownEndpoint() const;                     // what we advertise; invalid when not known
+    Endpoint adopted() const { return m_adopted; }
+    Nat nat() const;
+    QList<Contact> relays() const;                    // at most 2 that hold a reservation for us
+    PeerAddr ownAddr() const;
+    bool sourceReachable() const;                     // 10.4 "Unreachable source"
+    void setMappedPort(quint16 external) { m_mapped = external; }
+    int sessions() const { return int(m_sessions.size()); }
+    int incomingCount() const { return m_incoming; }
+    void recheckReachability();
+
+    void ban(const QByteArray &id, qint64 seconds);
+    bool banned(const QByteArray &id) const;
+    // failed dials are limited per file (root; empty = none) and address (ip-diversity.md 2.5)
+    bool mayDial(const Endpoint &e, const QByteArray &root) const;
+    void dialFailed(const Endpoint &e, const QByteArray &root);
+
+    // exchanges that belong to file transfers
+    std::function<void(Exchange *x, QuicConn *c, const QByteArray &fileRequest)> onFileRequest;
+    static qint64 now();                              // ms, monotonic
+signals:
+    void sessionReady(mx::ed3k::QuicConn *c);
+    void addressChanged();
+    void logLine(const QString &text);
+private:
+    friend class PeerDial;
+    struct Report { Endpoint ep; qint64 at = 0; };
+    void addConn(QuicConn *c);
+    void onStream(QuicConn *c, QuicStream *s);
+    void dispatch(Exchange *x, QuicConn *c, int type, const QByteArray &body);
+    void helloReceived(QuicConn *c, const HelloMsg &h);
+    HelloMsg ownHello(QuicConn *c) const;
+    void onPunch(Exchange *x, QuicConn *c, const PunchMsg &p);
+    void onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t);
+    void probeBurst(const QByteArray &id, const Endpoint &to, quint64 nonce, int left);
+    void observe(QuicConn *c, const Endpoint &seen);
+    void reclassify();
+    void askReachTest();
+    void wantRelays();
+    void sweep();
+
+    Options m_opt;
+    QuicEndpoint *m_quic = nullptr;
+    Kad *m_kad = nullptr;
+    QHash<QuicConn *, Session> m_sessions;
+    QHash<QuicConn *, QList<QPointer<Exchange>>> m_early;      // exchanges that wait for the Hello
+    QHash<QByteArray, QPointer<QObject>> m_dials;              // node ID -> PeerDial
+    QHash<QByteArray, qint64> m_unreachable;                   // node ID -> until
+    QHash<QByteArray, qint64> m_bans;                          // node ID -> until
+    QHash<QByteArray, QList<qint64>> m_budget;                 // new connections, per node ID and host
+    QHash<QByteArray, QList<qint64>> m_failedDials;
+    QHash<QByteArray, QList<qint64>> m_punchBudget;
+    QHash<QByteArray, Report> m_reports;                       // site -> what it sees as our address
+    QHash<QByteArray, qint64> m_sentTo;                        // host -> last time we dialled it
+    QHash<QByteArray, qint64> m_unasked;                       // site -> a connection we did not ask for
+    QHash<quint64, qint64> m_testNonces;                       // reach tests of ours: nonce -> expires
+    QHash<quint64, QByteArray> m_testSites;
+    int m_testsWithoutProbe = 0;
+    QHash<QByteArray, qint64> m_probed;                        // site of the asked peer -> a PROBE arrived
+    Endpoint m_adopted;
+    quint16 m_mapped = 0;
+    int m_incoming = 0;
+    qint64 m_nextTest = 0;
+    QTimer m_sweep;
+    bool m_down = false;
+signals:
+    void probeSeen(quint64 nonce, const mx::ed3k::Endpoint &from);
+};
+
+// One attempt to reach a peer (9.5)
+class PeerDial : public QObject {
+    Q_OBJECT
+public:
+    PeerDial(Node *n, const PeerAddr &p, int timeoutMs);
+    QList<Node::Connected> waiting;
+private:
+    void dial(const Endpoint &to, int timeoutMs);
+    void punch();
+    void finish(QuicConn *c);
+    void checkOver();
+    Node *m_node;
+    PeerAddr m_peer;
+    int m_open = 0;                    // handshakes running
+    int m_relay = 0, m_tries = 0;
+    quint64 m_nonce = 0;
+    bool m_asking = false, m_done = false;
+    QSet<QByteArray> m_dialled;
+    QTimer m_punchTimer;
+};
+
+} // namespace mx::ed3k

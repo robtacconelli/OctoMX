@@ -511,11 +511,15 @@ void NetworksPage::importList()
 {
     const QString path = s_importHook ? s_importHook(this)
                                       : QFileDialog::getOpenFileName(this, tr("Import .MET"), QString(),
-                                                                     tr("Server lists (*.met *.met.gz *.txt *.dat);;All files (*)"));
+                                                                     tr("Server lists (*.met *.met.gz *.txt *.dat *.ed3knod);;All files (*)"));
     if (path.isEmpty())
         return;
     // binary eD2k server.met (also gzip'ed), "host:port name" text lists and ed2k://|server| links
-    const int n = core()->network()->importServerList(Net::ED2K, path);
+    // [ed3k-1] an ed3k node list (.ed3knod) says what it is in its first bytes
+    QFile head(path);
+    const bool ed3kNodes = head.open(QIODevice::ReadOnly) && head.read(7) == "ed3knod";
+    head.close();
+    const int n = core()->network()->importServerList(ed3kNodes ? Net::Ed3k : Net::ED2K, path);
     const QString msg = n < 0 ? tr("%1 is not a server list OctoMX can read.").arg(QFileInfo(path).fileName())
                               : n == 1 ? tr("1 server imported.") : tr("%1 servers imported.").arg(n);   // [qa-2] no "(s)"
     if (s_importHook)

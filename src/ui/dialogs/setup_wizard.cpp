@@ -429,6 +429,7 @@ QWizardPage *SetupWizard::makeNetworks()
         {http::Enabled, QT_TR_NOOP("HTTP and FTP web sources")},
         {web::Enabled, QT_TR_NOOP("Web torrent indexes")},
         {rats::Enabled, QT_TR_NOOP("rats-search torrent network")},
+        {ed3k::Enabled, QT_TR_NOOP("ed3k (experimental, its rules can still change)")},   // [ed3k-1]
     };
     for (const auto &n : nets) {
         auto *c = new QCheckBox(tr(n.t));
@@ -484,11 +485,14 @@ QWizardPage *SetupWizard::makeFinish()
     return p;
 }
 
+// [ed3k-1] "everything on" does not turn on what is still an experiment
+static bool isExperimental(const QString &key) { return key == ed3k::Enabled; }
+
 void SetupWizard::updateSummary()
 {
     QStringList on;
     for (const auto &n : std::as_const(m_nets))
-        if (recommended() || n.second->isChecked())
+        if ((recommended() && !isExperimental(n.first)) || n.second->isChecked())
             on << n.second->text().section(QLatin1String(" ("), 0, 0);
     const QString name = m_name->text().trimmed().isEmpty() ? m_core->network()->screenName() : m_name->text().trimmed();
     QString conn;
@@ -528,7 +532,7 @@ void SetupWizard::applySettings()
     if (in != s->s(transfers::IncomingDir))
         s->setValue(transfers::IncomingDir, in);
     for (const auto &n : std::as_const(m_nets))
-        s->setValue(n.first, rec || n.second->isChecked());
+        s->setValue(n.first, (rec && !isExperimental(n.first)) || n.second->isChecked());
     if (rec || m_assoc->checkState() != Qt::PartiallyChecked) {   // [set-1] partly checked: left as they are
         const bool assoc = rec || m_assoc->isChecked();
         s->setValue(misc::AssociateMagnet, assoc);

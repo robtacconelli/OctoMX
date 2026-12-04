@@ -16,7 +16,7 @@ target_link_libraries(octomx PRIVATE mxui mxmock mxapi Qt6::Widgets Qt6::Network
 if(NOT MX_UI_ONLY AND TARGET mxcore)
     target_link_libraries(octomx PRIVATE mxcore)
     target_compile_definitions(octomx PRIVATE MX_HAVE_CORE)
-    foreach(p bt ed2k web gnutella soulseek http overlay)
+    foreach(p bt ed2k web gnutella soulseek ed3k http overlay)
         string(TOUPPER ${p} P)
         if(TARGET mxnet_${p} AND NOT "net/${p}" IN_LIST MX_SKIP_MODULES)
             target_link_libraries(octomx PRIVATE mxnet_${p})

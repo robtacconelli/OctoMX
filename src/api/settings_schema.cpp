@@ -111,6 +111,7 @@ QString settingsPrefixForNet(Net n)
     case Net::Web:        return QStringLiteral("web");
     case Net::Rats:       return QStringLiteral("rats");
     case Net::Soulseek:   return QStringLiteral("soulseek");   // [slsk-1]
+    case Net::Ed3k:       return QStringLiteral("ed3k");   // [ed3k-1]
     case Net::Unknown:    break;
     }
     return QString();
@@ -372,6 +373,12 @@ QList<SettingDef> buildSchema()
     B.b(soulseek::Obfuscation, true, "Use obfuscated connections between Soulseek users when both can");
     B.s(soulseek::Server, QStringLiteral("server.slsknet.org:2242"), "Soulseek server (host:port)");
     B.s(soulseek::Confirmed, QString(), "Soulseek account the user logged in with"); B.hide();
+
+    // ---- [ed3k-1] ed3k: experimental, its specification is a draft
+    B.b(ed3k::Enabled, false, "Enable the ed3k network (experimental)");
+    B.port(ed3k::Port, 4680, "ed3k port (UDP)");
+    B.sl(ed3k::Nodes, QStringList(), "ed3k first nodes (ed3k:node links)");
+    B.b(ed3k::IndexNode, false, "Keep an ed3k index for other users");
 
     // ---- HTTP
     B.b(http::Enabled, true, "Enable HTTP/FTP sources");

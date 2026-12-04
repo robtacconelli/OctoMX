@@ -1547,6 +1547,13 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   visit:"); the demo data uses our own names (room `OctoMX Help`, bots `HelpBot` / `NewsBot`, links to the
   project page). Functional endpoints the user can change stay (eD2k server.met / nodes.dat sources,
   GWebCaches, trackers, DHT routers, the port checker named in the Connection Test).
+* **ed3k (experimental)** [ed3k-1] (issue 1; not in 3.53): Settings ▸ `ed3k (experimental)`, one group with a
+  line that says its rules are a draft, `Enable ed3k (experimental)` (ed3k/enabled, off by default), `UDP port`
+  (ed3k/port), `First nodes (ed3k:node links; separated by ;)` (ed3k/nodes) and `Keep an index for other ed3k
+  users` (ed3k/indexNode, off). The network appears as `ed3k` on the Networks page, in the search's network
+  menu (`ed3k (experimental)`), in results and transfers, and as an unticked box in the Setup Wizard;
+  `Recommended settings (everything on)` does not turn it on. Networks ▸ Import .MET also reads an ed3k node list
+  (`.ed3knod`): the first nodes of a user who knows nobody yet.
 * **Gnutella encryption** [enc-1] (owner: "encryption/obfuscation ... must be actived by default ...";
   later narrowed to "just Gnutella could be a good idea to add encryption"): Settings ▸ Gnutella, group
   Gnutella Network, a combo `Encryption` (`Prefer encryption` default / `Require encryption` / `Disable
