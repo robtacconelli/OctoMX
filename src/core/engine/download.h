@@ -253,6 +253,9 @@ public:
     // [up-1] Files (or a torrent's folder) this unfinished download writes into: the library must
     // not hash or share them as complete files.
     QStringList busyPaths() const;
+    // [hash-1] what it does to the disk right now: a whole file or torrent is read for its check / data arrives
+    bool checksDisk() const;
+    bool receivesData() const { return m_active && !isFinished() && m_rateEma >= 16 * 1024; }
 
     // ---- [str-1] streaming (download_stream.cpp): a player reads the file through the local API.
     // A stream download fetches only the bytes ahead of the open read positions (restrict = it was

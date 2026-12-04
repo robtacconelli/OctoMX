@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "core/background.h"
+
+#include <QtCore/QStringList>
+
+#if defined(Q_OS_WIN)
+#include <qt_windows.h>
+#elif defined(Q_OS_MACOS)
+#include <fcntl.h>
+#include <pthread/qos.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#if defined(Q_OS_LINUX)
+#include <sys/syscall.h>
+#endif
+
+namespace mx::background {
+
+namespace {
+thread_local int t_level = -1;   // the Level this thread was lowered to
+
+#if defined(Q_OS_LINUX)
+// <linux/ioprio.h>, not in every libc
+constexpr int IoWhoProcess = 1, IoClassShift = 13, IoClassBestEffort = 2, IoClassIdle = 3;
+#endif
+
+bool lowerNow(Level level)
+{
+#if defined(Q_OS_WIN)
+    if (level == Level::Idle) {
+        if (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) return true;
+        return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) != 0;
+    }
+    return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0;
+#elif defined(Q_OS_MACOS)
+    const bool cpu = pthread_set_qos_class_self_np(level == Level::Idle ? QOS_CLASS_BACKGROUND : QOS_CLASS_UTILITY, 0) == 0;
+    const bool io = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, level == Level::Idle ? IOPOL_THROTTLE : IOPOL_UTILITY) == 0;
+    return cpu && io;
+#elif defined(Q_OS_LINUX)
+    const int tid = int(syscall(SYS_gettid));
+    // nice, not SCHED_IDLE: a thread that gets next to no time on a fully busy machine would hold the
+    // locks it shares with the window (the event queue, the allocator) for long
+    bool ok = setpriority(PRIO_PROCESS, id_t(tid), level == Level::Idle ? 19 : 10) == 0;
+    if (level == Level::Idle) {
+        sched_param sp{};
+        ok = sched_setscheduler(tid, SCHED_BATCH, &sp) == 0 && ok;
+    }
+    const int io = level == Level::Idle ? (IoClassIdle << IoClassShift) : ((IoClassBestEffort << IoClassShift) | 7);
+    ok = syscall(SYS_ioprio_set, IoWhoProcess, tid, io) == 0 && ok;
+    return ok;
+#else
+    Q_UNUSED(level)
+    return false;
+#endif
+}
+} // namespace
+
+bool lowerThread(Level level)
+{
+    if (t_level >= int(level)) return true;
+    t_level = int(level);
+    return lowerNow(level);
+}
+
+QString threadPriorityText()
+{
+    QStringList out;
+#if defined(Q_OS_WIN)
+    out << QStringLiteral("priority %1").arg(GetThreadPriority(GetCurrentThread()));
+#elif defined(Q_OS_MACOS)
+    out << QStringLiteral("qos %1").arg(uint(qos_class_self()));
+    out << QStringLiteral("io policy %1").arg(getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD));
+#elif defined(Q_OS_LINUX)
+    const int tid = int(syscall(SYS_gettid));
+    out << QStringLiteral("nice %1").arg(getpriority(PRIO_PROCESS, id_t(tid)));
+    const int io = int(syscall(SYS_ioprio_get, IoWhoProcess, tid));
+    const int cls = io >> IoClassShift;
+    out << (cls == IoClassIdle ? QStringLiteral("io idle") : QStringLiteral("io class %1 level %2").arg(cls).arg(io & 0xFF));
+#endif
+    return out.join(QStringLiteral(", "));
+}
+
+// ------------------------------------------------------------------------------------------- Reader
+Reader::Reader(qint64 blockSize)
+    : m_block(blockSize)
+{
+}
+
+Reader::~Reader() { close(); }
+
+bool Reader::open(const QString &path, qint64 offset)
+{
+    close();
+    m_file.setFileName(path);
+    if (!m_file.open(QIODevice::ReadOnly | QIODevice::Unbuffered) || (offset > 0 && !m_file.seek(offset))) {
+        m_error = m_file.errorString();
+        m_file.close();
+        return false;
+    }
+    m_pos = offset;
+    m_nextFrom = -1;
+#if defined(Q_OS_MACOS)
+    fcntl(m_file.handle(), F_NOCACHE, 1);
+#elif defined(Q_OS_LINUX)
+    // no read-ahead of the kernel's own: it would put pages of the next block in the cache before
+    // look() asks whether they were there (the next block is asked for in read())
+    posix_fadvise(m_file.handle(), 0, 0, POSIX_FADV_RANDOM);
+#endif
+    return true;
+}
+
+void Reader::close()
+{
+    if (!m_file.isOpen()) return;
+    dropCached();
+#if defined(Q_OS_LINUX)
+    if (m_nextFrom >= 0) {   // read ahead, never used
+        m_dropFrom = m_nextFrom;
+        m_now.swap(m_next);
+        dropCached();
+        m_nextFrom = -1;
+    }
+#endif
+    m_file.close();
+}
+
+void Reader::look(qint64 from, std::vector<unsigned char> *resident)
+{
+    resident->clear();
+#if defined(Q_OS_LINUX)
+    const qint64 len = qMin(m_block, m_file.size() - from);
+    if (len <= 0) return;
+    const qint64 page = sysconf(_SC_PAGESIZE);
+    void *map = mmap(nullptr, size_t(len), PROT_READ, MAP_SHARED, m_file.handle(), off_t(from));
+    if (map == MAP_FAILED) return;
+    resident->resize(size_t((len + page - 1) / page));
+    // a file of another user that we cannot write: the kernel answers "all there" and nothing is dropped
+    if (mincore(map, size_t(len), resident->data()) != 0) resident->clear();
+    munmap(map, size_t(len));
+#else
+    Q_UNUSED(from)
+#endif
+}
+
+void Reader::dropCached()
+{
+#if defined(Q_OS_LINUX)
+    if (m_dropFrom < 0) return;
+    const qint64 page = sysconf(_SC_PAGESIZE);
+    for (size_t i = 0; i < m_now.size();) {
+        if (m_now[i] & 1) { ++i; continue; }
+        size_t e = i;
+        while (e < m_now.size() && !(m_now[e] & 1)) ++e;
+        posix_fadvise(m_file.handle(), off_t(m_dropFrom + qint64(i) * page), off_t(qint64(e - i) * page), POSIX_FADV_DONTNEED);
+        i = e;
+    }
+    m_dropFrom = -1;
+#endif
+}
+
+qint64 Reader::read(char *buf)
+{
+#if defined(Q_OS_LINUX)
+    dropCached();
+    if (m_nextFrom == m_pos) m_now.swap(m_next);
+    else look(m_pos, &m_now);
+    m_nextFrom = -1;
+    m_dropFrom = m_pos;
+#endif
+    qint64 got = 0;
+    while (got < m_block) {
+        const qint64 n = m_file.read(buf + got, m_block - got);
+        if (n < 0) {
+            m_error = m_file.errorString();
+            return -1;
+        }
+        if (n == 0) break;
+        got += n;
+    }
+    m_pos += got;
+#if defined(Q_OS_LINUX)
+    if (got == m_block) {   // the disk works while the caller hashes
+        look(m_pos, &m_next);
+        if (!m_next.empty()) {
+            m_nextFrom = m_pos;
+            posix_fadvise(m_file.handle(), off_t(m_pos), off_t(m_block), POSIX_FADV_WILLNEED);
+        }
+    }
+#endif
+    return got;
+}
+
+double cachedShare(const QString &path)
+{
+#if defined(Q_OS_UNIX)
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly) || f.size() <= 0) return -1;
+    const size_t len = size_t(f.size());
+    const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    void *map = mmap(nullptr, len, PROT_READ, MAP_SHARED, f.handle(), 0);
+    if (map == MAP_FAILED) return -1;
+#if defined(Q_OS_LINUX)
+    std::vector<unsigned char> v((len + page - 1) / page);
+#else
+    std::vector<char> v((len + page - 1) / page);
+#endif
+    const bool ok = mincore(map, len, v.data()) == 0;
+    munmap(map, len);
+    if (!ok) return -1;
+    size_t in = 0;
+    for (const auto c : v) in += size_t(c & 1);
+    return double(in) / double(v.size());
+#else
+    Q_UNUSED(path)
+    return -1;
+#endif
+}
+
+} // namespace mx::background

@@ -130,6 +130,7 @@ private:
     QHash<QString, QString> m_seedPathToId;      // canonical path → id
     QSet<QString> m_hashing;                      // canonical paths being hashed
     QList<SharedFile> m_lastShared;               // [net-3] the Library's last list
+    QHash<QString, QString> m_canon;    // [hash-1] shared path -> canonicalPath()
     QSet<QString> m_seedWanted;                   // [net-3] canonical paths that may be seeded (bt/seedLibrary)
     bool m_haveShared = false;
     QHash<QString, QString> m_libraryDupes;       // [net-3] shared file -> the download torrent that is the same

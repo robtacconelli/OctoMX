@@ -4,6 +4,7 @@
 #include <QtCore/QCoreApplication>
 #include "mx/app_paths.h"
 #include <QtCore/QDir>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFileInfo>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
@@ -17,6 +18,7 @@
 #include <QtWidgets/QScrollBar>
 
 #include "mx/services.h"
+#include "mx/settings_keys.h"
 #include "mx/trash.h"
 #include "ui/dialogs/remove_dialogs.h"
 #include "ui/dialogs/share_dialogs.h"
@@ -70,6 +72,19 @@ SharedPage::SharedPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     connect(m_buttons[3], &QAbstractButton::clicked, this, &SharedPage::showFileTypes);
     connect(m_buttons[4], &QAbstractButton::clicked, this, &SharedPage::scanForMedia);
 
+    // [hash-1] only while files are being hashed, or hashing is paused
+    m_pause = new ThinButton(QString(), this);
+    m_pause->setObjectName(QStringLiteral("sharedPauseHashing"));
+    m_pause->setCentered(true);
+    m_pause->setVisible(false);
+    connect(m_pause, &QAbstractButton::clicked, this, [this] {
+        Settings *st = this->core()->settings();
+        st->setValue(keys::library::HashPaused, !st->b(keys::library::HashPaused));
+    });
+    connect(core->settings(), &Settings::changed, this, [this](const QString &key, const QVariant &) {
+        if (key == keys::library::HashPaused) updatePause();
+    });
+
     m_model = new SharedFilesModel(this);
     m_proxy = new SharedProxy(this);
     m_proxy->setSourceModel(m_model);
@@ -97,26 +112,71 @@ SharedPage::SharedPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     connect(lib, &LibraryService::foldersChanged, this, &SharedPage::scheduleReload);
     connect(lib, &LibraryService::filesChanged, this, &SharedPage::scheduleReload);
     connect(lib, &LibraryService::scanProgress, this, [this](int done, int total, const QString &file) {
-        if (total <= 0 || done >= total) {
+        const bool was = m_hashing;
+        m_hashing = total > 0 && done < total;
+        if (!m_hashing) {
             m_scan.clear();
-            scheduleReload();   // final hashed state
+            if (was) reloadSoon();   // final hashed state
+            else scheduleReload();
         } else {
             m_scan = file.isEmpty() ? tr("Hashing %1 of %2").arg(done).arg(total)
                                     : tr("Hashing %1 of %2: %3").arg(done).arg(total).arg(QFileInfo(file).fileName());
+            // [hash-1] "paused", "slower while downloads run"
+            if (const QString note = this->core()->library()->hashingNote(); !note.isEmpty())
+                m_scan += QStringLiteral(" (%1)").arg(note);
         }
+        updatePause();
         emit statusChanged();
     });
+    updatePause();
     reload();
+}
+
+void SharedPage::updatePause()
+{
+    const bool paused = core()->settings()->b(keys::library::HashPaused);
+    m_pause->setText(paused ? tr("Resume Hashing") : tr("Pause Hashing"));
+    m_pause->setToolTip(paused ? tr("Go on reading the new shared files for their hashes (other users find a file by them)")
+                               : tr("Stop reading the new shared files for their hashes until you resume it. Files that are hashed "
+                                    "already stay shared, finished downloads are still hashed at once."));
+    const bool show = paused || m_hashing;
+    if (m_pause->isHidden() == show) {
+        m_pause->setVisible(show);
+        placeButtons();
+    }
 }
 
 void SharedPage::scheduleReload()
 {
+    // [hash-1] hashing changes the list all the time: nobody sees it on another page or in the tray
+    if (!isVisible()) {
+        m_stale = true;
+        return;
+    }
     if (!m_reloadTimer->isActive())
         m_reloadTimer->start();
 }
 
+void SharedPage::reloadSoon()
+{
+    if (isVisible())
+        m_reloadTimer->start(300);
+    else
+        m_stale = true;
+}
+
+void SharedPage::showEvent(QShowEvent *e)
+{
+    Page::showEvent(e);
+    if (m_stale)
+        reload();
+}
+
 void SharedPage::reload()
 {
+    QElapsedTimer clock;
+    clock.start();
+    m_stale = false;
     // keep expanded folders, selection and scroll position across the rebuild
     QSet<QString> expanded;
     for (int r = 0; r < m_proxy->rowCount(); ++r) {
@@ -162,6 +222,8 @@ void SharedPage::reload()
         m_scan = lib->scanStatus();
     else if (!lib->isScanning() && m_scan == lib->scanStatus())
         m_scan.clear();
+    // [hash-1] a list of 100 000 files takes half a second: the next one waits ten times as long
+    m_reloadTimer->setInterval(int(qBound(qint64(300), clock.elapsed() * 10, qint64(30000))));
     emit statusChanged();
 }
 
@@ -222,6 +284,7 @@ void SharedPage::showUnshareMenu()
 
 void SharedPage::unshareFolderKey(const QString &key)
 {
+    reloadSoon();
     LibraryService *lib = core()->library();
     for (const SharedFolder &f : lib->folders())
         if (shared::dirKey(f.path) == key) {
@@ -333,6 +396,7 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
         menu->addAction(paths.size() > 1 ? tr("Un-share %1 Files").arg(paths.size()) : tr("Un-share File"), this, [this, paths] {
             for (const QString &p : paths)
                 core()->library()->unshareFile(p);
+            reloadSoon();
         });
         // [ui-j] the file (or the selection) from the disk
         bool inSel = false;
@@ -474,12 +538,20 @@ void SharedPage::launch(bool open, const QString &path)
 
 void SharedPage::resizeEvent(QResizeEvent *)
 {
+    placeButtons();
+    m_list->setGeometry(0, S(29), width(), qMax(0, height() - S(29)));
+}
+
+void SharedPage::placeButtons()
+{
     // measured on web/shared_files_page_columns_353.png: row C at page y 5, list frame from y 29
     static const int xs[] = {2, 139, 277, 414, 551};
     static const int ws[] = {133, 134, 133, 133, 133};
+    // [hash-1] Pause Hashing: right of the band where there is room, else the six share it
+    const bool six = !m_pause->isHidden() && width() < S(689 + 112);
     for (int i = 0; i < m_buttons.size(); ++i)
-        m_buttons[i]->setGeometry(SR(xs[i], 5, ws[i], 21));
-    m_list->setGeometry(0, S(29), width(), qMax(0, height() - S(29)));
+        m_buttons[i]->setGeometry(six ? SR(2 + i * 114, 5, 110, 21) : SR(xs[i], 5, ws[i], 21));
+    m_pause->setGeometry(six ? SR(572, 5, 112, 21) : SR(689, 5, 110, 21));
 }
 
 } // namespace mx::ui

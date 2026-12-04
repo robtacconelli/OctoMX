@@ -1264,6 +1264,12 @@ rather than removing it. Proposed relabellings (old → new):
 Unchanged (Share Folder / Unshare Folder / Refresh / Shared File Types / Scan For Media; columns
 File Path / Size / Bitrate / Time / Freq). Shared files are published on all networks that support
 publishing (eD2k/Kad, Gnutella, overlay; BitTorrent only for torrents we created/seed).
+[hash-1] While shared files are hashed the status bar shows `Hashing 12 of 340: name`, with the
+reason when it is held back: `(paused)`, `(slower while downloads run)`, `(slower while a download is
+checked)`. A sixth button, `Pause Hashing` / `Resume Hashing`, is shown only then and while hashing
+is paused: right of the 682-px band, in a narrow window the six buttons share the band. Settings ▸
+Library ▸ Hashing: `Hashing threads` (1), `Hashing speed limit` (MB/s, 0 = none), `Hash slower while
+downloads run or are checked` (on), `Pause hashing of shared files` (off).
 
 ### 8.4 Search
   The network rows start folded (their servers and peers open with the plus sign; owner's request:

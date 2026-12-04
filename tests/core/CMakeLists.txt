@@ -25,6 +25,7 @@ endfunction()
 mx_core_test(tst_settings)
 mx_core_test(tst_database)
 mx_core_test(tst_library)
+mx_core_test(tst_hashing)          # [hash-1] background hashing: pause, limit, giving way, never twice
 mx_core_test(tst_search)
 mx_core_test(tst_network)
 mx_core_test(tst_ratelimiter)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/library.h"
+#include "core/background.h"
 #include "core/dao.h"
 #include "core/database.h"
 #include "core/log.h"
@@ -21,6 +22,10 @@
 #include <QtCore/QStandardPaths>
 #include <QtCore/QUuid>
 
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
+
 namespace mx {
 
 struct Library::ScanItem {
@@ -41,6 +46,10 @@ struct Library::HashResult {
     QString path;
     bool ok = false;
     QString error;
+    bool read = false;          // [hash-1] by a job (not from the hash cache)
+    bool prompt = false;        // ... of m_promptPool
+    bool busy = false;          // not read: a download is writing the file
+    qint64 startedMs = 0;
     qint64 size = 0;
     qint64 mtimeMs = 0;
     FileHashes hashes;
@@ -72,6 +81,47 @@ bool isUnder(const QString &path, const QString &dir)
     if (path == dir) return true;
     const QString d = dir.endsWith(QLatin1Char('/')) ? dir : dir + QLatin1Char('/');
     return path.startsWith(d);
+}
+
+// [hash-1] path or a folder above it is in the set (the set can be large: every file of a torrent)
+bool underAny(const QString &path, const QSet<QString> &set)
+{
+    if (set.isEmpty()) return false;
+    for (QString p = path;;) {
+        if (set.contains(p)) return true;
+        const qsizetype slash = p.lastIndexOf(QLatin1Char('/'));
+        if (slash < 0 || p.size() == 1) return false;
+        if (slash == p.size() - 1) return false;                   // "D:/"
+        p.truncate(slash == 0 || p.at(slash - 1) == QLatin1Char(':') ? slash + 1 : slash);
+    }
+}
+
+// [hash-1] where a file or folder really is: links followed and, on Windows, names as they are on the
+// disk (case, short names, substituted drives). Empty when it does not exist.
+QString truePath(const QString &path)
+{
+#ifdef Q_OS_WIN
+    const HANDLE h = CreateFileW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16()), 0,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return QString();
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetFinalPathNameByHandleW(h, buf.data(), DWORD(buf.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0 || n >= buf.size()) return QFileInfo(path).canonicalFilePath();
+    QString s = QString::fromWCharArray(buf.data(), int(n));
+    if (s.startsWith(QLatin1String("\\\\?\\UNC\\"))) s = QLatin1String("\\\\") + s.mid(8);
+    else if (s.startsWith(QLatin1String("\\\\?\\"))) s = s.mid(4);
+    return QDir::cleanPath(QDir::fromNativeSeparators(s));
+#else
+    return QFileInfo(path).canonicalFilePath();
+#endif
+}
+
+QString joined(const QString &dir, const QString &rest)
+{
+    if (rest.isEmpty()) return dir;
+    return dir.endsWith(QLatin1Char('/')) ? dir + rest : dir + QLatin1Char('/') + rest;
 }
 
 QList<QRegularExpression> compilePatterns(const QStringList &patterns)
@@ -109,16 +159,22 @@ Library::Library(Settings *settings, Database *db, QObject *parent)
         m_settings->setValue(keys::library::SharedTypes,
                              normalizeSharedTypeIds(types.toStringList(), m_settings->b(keys::library::ShareUnlistedTypes)));
     m_scanPool.setMaxThreadCount(1);
-    m_hashPool.setMaxThreadCount(qBound(1, m_settings->i(keys::library::HashThreads), 8));
-    m_hashPool.setThreadPriority(QThread::LowPriority);
-    m_scanPool.setThreadPriority(QThread::LowPriority);
+    // [hash-1] the threads lower themselves (core/background.h): what Qt's priorities do not reach
+    applyHashSettings();
 
     m_updateTimer.setSingleShot(true);
     m_updateTimer.setInterval(500);
     connect(&m_updateTimer, &QTimer::timeout, this, [this] { emit filesChanged(); emit foldersChanged(); });
     m_pushTimer.setSingleShot(true);
     m_pushTimer.setInterval(2000);
-    connect(&m_pushTimer, &QTimer::timeout, this, [this] { emit sharedFilesUpdated(sharedFiles()); });
+    connect(&m_pushTimer, &QTimer::timeout, this, [this] {
+        QElapsedTimer t;
+        t.start();
+        emit sharedFilesUpdated(sharedFiles());
+        // [hash-1] with 100 000 files one push takes a second of the main thread, and hashing wants one
+        // every 2 s for hours
+        m_pushTimer.setInterval(pushIntervalMs(t.elapsed()));
+    });
     m_watchDebounce.setSingleShot(true);
     m_watchDebounce.setInterval(3000);
     connect(&m_watchDebounce, &QTimer::timeout, this, &Library::startScan);
@@ -138,12 +194,44 @@ Library::Library(Settings *settings, Database *db, QObject *parent)
             if (min > 0) m_rescanTimer.start(min * minuteMs());
             else m_rescanTimer.stop();
         } else if (key == keys::library::HashThreads) {
-            m_hashPool.setMaxThreadCount(qBound(1, m_settings->i(keys::library::HashThreads), 8));
+            applyHashSettings();
+            pumpHashQueue();
+        } else if (key == keys::library::HashPaused || key == keys::library::HashGiveWay || key == keys::library::HashLimit) {
+            applyHashSettings();
+            m_lastProgressMs = 0;
+            emitProgress(m_current);
             pumpHashQueue();
         } else if (key == keys::library::WatchFolders) {
             startScan(); // rebuilds the watcher list
         }
     });
+}
+
+void Library::applyHashSettings()
+{
+    const int threads = qBound(1, m_settings->i(keys::library::HashThreads), 8);
+    m_hashPool.setMaxThreadCount(threads);
+    m_promptPool.setMaxThreadCount(threads);
+    m_gate.setPaused(m_settings->b(keys::library::HashPaused));
+    m_gate.setLimit(qint64(m_settings->i(keys::library::HashLimit)) << 20);
+    m_gate.setLoad(m_settings->b(keys::library::HashGiveWay) ? m_load : HashGate::Load::None);
+}
+
+void Library::setEngineLoad(HashGate::Load load)
+{
+    if (load == m_load) return;
+    m_load = load;
+    applyHashSettings();
+}
+
+QString Library::hashingNote() const
+{
+    if (!m_bulkRunning && m_hashQueue.isEmpty()) return QString();
+    if (m_settings->b(keys::library::HashPaused)) return QStringLiteral("paused");
+    if (!m_settings->b(keys::library::HashGiveWay)) return QString();
+    if (m_load == HashGate::Load::Check) return QStringLiteral("slower while a download is checked");
+    if (m_load == HashGate::Load::Downloads) return QStringLiteral("slower while downloads run");
+    return QString();
 }
 
 Library::~Library()
@@ -162,6 +250,8 @@ void Library::start()
     m_started = true;
     m_stopped = false;
     m_cancel = false;
+    m_gate.reset();
+    applyHashSettings();
     m_db->flush();   // pending hash-cache writes of an earlier instance
     m_folders.clear();
     for (const SharedFolder &f : m_dao->folders()) {
@@ -209,12 +299,15 @@ void Library::stop(int waitMs)
     if (m_stopped) return;
     m_stopped = true;
     m_cancel = true;
+    m_gate.cancel();
     m_hashQueue.clear();
+    m_promptQueue.clear();
     m_queued.clear();
     m_hashPool.clear();
+    m_promptPool.clear();
     m_rescanTimer.stop();
     m_watchDebounce.stop();
-    if (!m_hashPool.waitForDone(waitMs))
+    if (!m_hashPool.waitForDone(waitMs) || !m_promptPool.waitForDone(waitMs))
         qCWarning(lcLibrary) << "hash workers did not stop in time";
     m_scanPool.waitForDone(waitMs);
     if (m_pushTimer.isActive()) {
@@ -233,7 +326,7 @@ bool Library::waitIdle(int timeoutMs)
     QDeadlineTimer dl(timeoutMs);
     while (!dl.hasExpired()) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-        if (!m_scanning && !m_rescanPending && m_inFlight == 0 && m_hashQueue.isEmpty())
+        if (!m_scanning && !m_rescanPending && m_inFlight == 0 && m_hashQueue.isEmpty() && m_promptQueue.isEmpty())
             return true;
         QThread::msleep(5);
     }
@@ -360,7 +453,7 @@ void Library::unshareFile(const QString &path)
             }
         }
     }
-    m_hashQueue.removeIf([&](const QString &q) { return isUnder(q, p); });
+    dequeue([&](const QString &q) { return isUnder(q, p); });
     pushRemovalNow();
 }
 
@@ -387,8 +480,18 @@ void Library::forgetPaths(const QStringList &paths)
             }
         }
     }
-    m_hashQueue.removeIf([&](const QString &q) { return gone(q); });
+    dequeue(gone);
     pushRemovalNow();
+}
+
+// [hash-1] (the paths stayed in m_queued: shared again, they were not hashed until the next start)
+void Library::dequeue(const std::function<bool(const QString &)> &gone)
+{
+    m_hashQueue.removeIf([&](const QString &q) {
+        if (!gone(q)) return false;
+        if (m_queued.remove(q)) --m_hashTotal;
+        return true;
+    });
 }
 
 void Library::reshareFile(const QString &path)
@@ -494,6 +597,7 @@ void Library::startScan()
         return;
     }
     m_scanning = true;
+    m_scanClock.start();
     m_rescanPending = false;
     m_current.clear();
     emitProgress(QString());
@@ -514,7 +618,9 @@ void Library::startScan()
     m_db->flush(); // make our deferred hash results visible to the scanner's connection
 
     m_scanWatcher.setFuture(QtConcurrent::run(&m_scanPool, [=]() -> ScanResult * {
+        background::lowerThread(background::Level::Low);
         auto *res = new ScanResult;
+        QSet<QString> dirsSeen;   // [hash-1] (a list was searched for every folder)
         const QString conn = QStringLiteral("mxlib-scan-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         QHash<QString, LibraryRecord> cache;
         if (!dbPath.isEmpty()) {
@@ -535,7 +641,8 @@ void Library::startScan()
             QStringList stack{folder.path};
             while (!stack.isEmpty() && !cancel->load()) {
                 const QString dir = stack.takeLast();
-                if (res->dirs.contains(dir)) continue;
+                if (dirsSeen.contains(dir)) continue;
+                dirsSeen.insert(dir);
                 res->dirs << dir;
                 QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::System;
                 if (hidden) filters |= QDir::Hidden;
@@ -558,10 +665,7 @@ void Library::startScan()
                         if (re.match(fi.fileName()).hasMatch()) { skip = true; break; }
                     }
                     if (skip || seen.contains(path)) continue;
-                    bool inUse = false;
-                    for (const QString &b : busy)
-                        if (isUnder(path, b)) { inUse = true; break; }
-                    if (inUse) continue;   // [up-1] its hashes would be computed over a half-written file
+                    if (underAny(path, busy)) continue;   // [up-1] its hashes would be computed over a half-written file
                     seen.insert(path);
                     ScanItem item;
                     item.path = path;
@@ -609,7 +713,8 @@ void Library::onScanDone()
             if (it != m_entries.end() && it->file.size == item.size
                 && it->file.mtime.toMSecsSinceEpoch() == item.mtimeMs) {
                 it->shared = true;
-                if (!it->file.hashed && !m_queued.contains(item.path)) toQueue << item.path;
+                // [hash-1] not again while it is being read (a rescan during a long file queued it twice)
+                if (!it->file.hashed && !m_queued.contains(item.path) && !m_running.contains(item.path)) toQueue << item.path;
                 continue;
             }
             Entry e;
@@ -634,6 +739,7 @@ void Library::onScanDone()
             if (it != m_entries.end()) unindexLocked(*it);
             m_entries.insert(item.path, e);
             if (e.file.hashed) indexEntryLocked(e);
+            else if (m_running.contains(item.path)) m_again.insert(item.path);   // [hash-1]
             else toQueue << item.path;
         }
         for (auto it = m_entries.begin(); it != m_entries.end();) {
@@ -657,6 +763,7 @@ void Library::onScanDone()
     qCInfo(lcLibrary) << "scan done:" << r->items.size() << "files," << cachedCount << "from cache,"
                       << toQueue.size() << "to hash," << r->stale.size() << "stale cache rows";
     delete r;
+    m_watchDebounce.setInterval(rescanDelayMs(m_scanClock.elapsed()));   // [hash-1]
     if (removed > 0 && m_started) pushRemovalNow();
     else scheduleUpdate();
     if (m_rescanPending) {
@@ -664,7 +771,7 @@ void Library::onScanDone()
         return;
     }
     pumpHashQueue();
-    if (m_inFlight == 0 && m_hashQueue.isEmpty()) {
+    if (m_inFlight == 0 && m_hashQueue.isEmpty() && m_promptQueue.isEmpty()) {
         m_hashTotal = m_hashDone = 0;
         emitProgress(QString());
         emit scanFinished();
@@ -697,10 +804,49 @@ void Library::updateWatcher(const QStringList &dirs)
 }
 
 // ---------------------------------------------------------------- hashing
+QList<Library::Root> Library::realRoots() const
+{
+    QList<Root> out;
+    for (const SharedFolder &f : effectiveFolders())
+        if (const QString real = truePath(f.path); !real.isEmpty()) out << Root{f.path, real};
+    return out;
+}
+
+// The path under which the scan knows this file; the path itself when it is in no shared folder.
+QString Library::sharedSpelling(const QString &path) const
+{
+    const QString real = truePath(path);
+    if (real.isEmpty()) return path;
+    QString found;
+    for (const Root &r : realRoots()) {
+        if (!isUnder(real, r.real)) continue;
+        const QString q = joined(r.path, real.mid(r.real.size() + (r.real.endsWith(QLatin1Char('/')) ? 0 : 1)));
+        if (q == path) return path;
+        if (found.isEmpty()) found = q;
+    }
+    return found.isEmpty() ? path : found;
+}
+
+void Library::announce(const SharedFile &f)
+{
+    const QStringList others = m_spellings.values(f.path);
+    m_spellings.remove(f.path);
+    emit fileHashed(f);
+    for (const QString &p : others) {
+        SharedFile o = f;
+        o.path = p;
+        o.name = QFileInfo(p).fileName().normalized(QString::NormalizationForm_C);
+        emit fileHashed(o);
+    }
+}
+
 void Library::requestHash(const QString &path)
 {
-    const QString p = normPath(path);
-    if (p.isEmpty() || m_stopped) return;
+    const QString asked = normPath(path);
+    if (asked.isEmpty() || m_stopped) return;
+    // [hash-1] the file may be known under another spelling (issue #16: it was read again)
+    const QString p = sharedSpelling(asked);
+    if (p != asked && !m_spellings.contains(p, asked)) m_spellings.insert(p, asked);
     const QFileInfo fi(p);
     {
         QReadLocker l(&m_lock);
@@ -708,19 +854,24 @@ void Library::requestHash(const QString &path)
         if (it != m_entries.constEnd() && it->file.hashed && it->file.size == fi.size()
             && it->file.mtime.toMSecsSinceEpoch() == fi.lastModified().toMSecsSinceEpoch()) {
             const SharedFile f = it->file;
-            QMetaObject::invokeMethod(this, [this, f] { emit fileHashed(f); }, Qt::QueuedConnection);
+            QMetaObject::invokeMethod(this, [this, f] { announce(f); }, Qt::QueuedConnection);
             return;
         }
     }
     // the DB hash cache (path + size + mtime): e.g. hashes the engine stored with addHashed()
     if (deliverFromCache(p, true)) {
         m_hashQueue.removeAll(p);
+        m_promptQueue.removeAll(p);
         if (m_queued.remove(p)) --m_hashTotal;
         return;
     }
     m_priority.insert(p);
+    if (const auto job = m_running.value(p)) {   // [hash-1] it is being read right now: not a second time
+        m_gate.promote(*job);
+        return;
+    }
     m_hashQueue.removeAll(p);
-    m_hashQueue.prepend(p);
+    if (!m_promptQueue.contains(p)) m_promptQueue << p;
     if (!m_queued.contains(p)) {
         m_queued.insert(p);
         ++m_hashTotal;
@@ -732,6 +883,7 @@ bool Library::deliverFromCache(const QString &p, bool priority)
 {
     const QFileInfo fi(p);
     LibraryRecord rec;
+    m_db->flush();   // [hash-1] hashes stored a moment ago
     if (!fi.exists() || !m_dao->lookup(p, fi.size(), fi.lastModified().toMSecsSinceEpoch(), &rec) || rec.hashes.ed2k.isEmpty())
         return false;
     HashResult r;
@@ -756,7 +908,7 @@ bool Library::deliverFromCache(const QString &p, bool priority)
 void Library::addHashed(const QString &path, const FileHashes &hashes, const QList<QByteArray> &ed2kParts,
                         const QList<QByteArray> &aichParts)
 {
-    const QString p = normPath(path);
+    const QString p = m_stopped ? normPath(path) : sharedSpelling(normPath(path));
     const QFileInfo fi(p);
     if (p.isEmpty() || !fi.isFile() || hashes.ed2k.isEmpty() || m_stopped) {
         requestHash(path);
@@ -774,67 +926,174 @@ void Library::addHashed(const QString &path, const FileHashes &hashes, const QLi
     rec.hashedAt = QDateTime::currentDateTime();
     m_dao->store(rec);
     m_db->flush();   // visible to requestHash() below and to the scanner's own connection
-    requestHash(p);
+    m_storedAside.insert(p);
+    requestHash(path);
 }
 
 void Library::pumpHashQueue()
 {
     if (m_stopped) return;
-    const int maxInFlight = qMax(1, m_hashPool.maxThreadCount()) * 2;
-    while (m_inFlight < maxInFlight && !m_hashQueue.isEmpty()) {
+    while (m_promptRunning < m_promptPool.maxThreadCount() && !m_promptQueue.isEmpty()) {
+        const QString path = m_promptQueue.takeFirst();
+        m_queued.remove(path);
+        startHashJob(path, true);
+    }
+    // [hash-1] one job per thread: a job never waits in the pool behind a paused one
+    while (m_bulkRunning < m_hashPool.maxThreadCount() && !m_hashQueue.isEmpty()
+           && !m_settings->b(keys::library::HashPaused)) {
         const QString path = m_hashQueue.takeFirst();
         m_queued.remove(path);
-        if (deliverFromCache(path, m_priority.contains(path))) {   // stored meanwhile (addHashed)
+        // stored while the scan that queued it was running (addHashed)
+        if (m_storedAside.remove(path) && deliverFromCache(path, m_priority.contains(path))) {
             --m_hashTotal;   // deliverFromCache counted it again
             continue;
         }
-        ++m_inFlight;
-        m_current = QFileInfo(path).fileName();
-        emitProgress(m_current);
-        std::atomic<bool> *cancel = &m_cancel;
-        m_hashPool.start([this, path, cancel] {
-            HashResult r;
-            r.path = path;
-            const QFileInfo before(path);
-            r.size = before.size();
-            r.mtimeMs = before.lastModified().toMSecsSinceEpoch();
-            hash::MultiHasher h(hash::MultiHasher::Default);
-            QString err;
-            ++m_hashRuns;
-            {   // [set-1] files hashed at the same time (library/hashThreads), for the tests
-                const int now = ++m_hashingNow;
-                int peak = m_hashPeak.load();
-                while (now > peak && !m_hashPeak.compare_exchange_weak(peak, now)) {}
-            }
-            r.ok = hash::MultiHasher::hashFile(path, h, cancel, {}, &err);
-            --m_hashingNow;
-            if (r.ok) {
-                const QFileInfo after(path);
-                if (after.size() != r.size || after.lastModified().toMSecsSinceEpoch() != r.mtimeMs) {
-                    r.ok = false;
-                    err = QStringLiteral("file changed while hashing");
-                }
-            }
-            if (r.ok) {
-                r.hashes = h.hashes();
-                r.ed2kParts = h.ed2kPartHashes();
-                r.aichParts = h.aichPartHashes();
-                if (mediaTypeForFileName(path) == MediaType::Audio) r.media = readMediaInfo(path);
-            }
-            r.error = err;
-            QMetaObject::invokeMethod(this, [this, r] { onHashed(r); }, Qt::QueuedConnection);
-        });
+        startHashJob(path, false);
     }
+}
+
+void Library::startHashJob(const QString &path, bool prompt)
+{
+    ++m_inFlight;
+    auto job = std::make_shared<HashGate::Job>();
+    job->prompt = prompt;
+    m_running.insert(path, job);
+    if (prompt) m_gate.setPromptJobs(++m_promptRunning);
+    else ++m_bulkRunning;
+    m_current = QFileInfo(path).fileName();
+    emitProgress(m_current);
+    (prompt ? m_promptPool : m_hashPool).start([this, path, job, prompt] {
+        background::lowerThread(prompt ? background::Level::Low : background::Level::Idle);
+        HashResult r = hashNow(path, *job);
+        r.read = true;
+        r.prompt = prompt;
+        QMetaObject::invokeMethod(this, [this, r] { onHashed(r); }, Qt::QueuedConnection);
+    });
+}
+
+// On a hashing thread.
+Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &job)
+{
+    HashResult r;
+    r.path = path;
+    r.error = QStringLiteral("cancelled");
+    if (m_gate.mustWait(job) && !m_gate.wait(job)) return r;
+    if (!job.prompt && isBusy(path)) {   // [hash-1] hashes of a file that is being written are worthless: not read at all
+        r.busy = true;
+        r.error = QStringLiteral("a download is writing it");
+        return r;
+    }
+    ++m_hashRuns;
+    {   // [set-1] files hashed at the same time (library/hashThreads), for the tests
+        const int now = ++m_hashingNow;
+        int peak = m_hashPeak.load();
+        while (now > peak && !m_hashPeak.compare_exchange_weak(peak, now)) {}
+    }
+    struct Done { std::atomic<int> &n; ~Done() { --n; } } done{m_hashingNow};
+
+    constexpr qint64 Block = 2 * 1024 * 1024;
+    QElapsedTimer clock;
+    clock.start();
+    r.startedMs = QDateTime::currentMSecsSinceEpoch();
+    const QFileInfo before(path);
+    r.size = before.size();
+    r.mtimeMs = before.lastModified().toMSecsSinceEpoch();
+    hash::MultiHasher h(hash::MultiHasher::Default);
+    background::Reader in(Block);
+    QByteArray buf(Block, Qt::Uninitialized);
+    if (!in.open(path)) {
+        r.error = in.errorString();
+        return r;
+    }
+    for (;;) {
+        if (m_cancel.load(std::memory_order_relaxed)) return r;
+        if (m_gate.mustWait(job)) {   // paused for a while: the file is not held open meanwhile
+            const qint64 at = in.offset();
+            in.close();
+            if (!m_gate.wait(job)) return r;
+            clock.start();
+            if (!in.open(path, at)) {
+                r.error = in.errorString();
+                return r;
+            }
+        }
+        const qint64 n = in.read(buf.data());
+        const qint64 readUs = clock.nsecsElapsed() / 1000;
+        if (n < 0) {
+            r.error = in.errorString();
+            return r;
+        }
+        if (n == 0) break;
+        h.update(buf.constData(), n);
+        if (!m_gate.pace(job, n, clock.nsecsElapsed() / 1000, readUs)) return r;
+        clock.start();
+    }
+    in.close();
+    h.finish();
+    const QFileInfo after(path);
+    if (after.size() != r.size || after.lastModified().toMSecsSinceEpoch() != r.mtimeMs) {
+        r.error = QStringLiteral("file changed while hashing");
+        return r;
+    }
+    // every file costs the main thread a moment (its row in the database, the progress): thousands of small
+    // ones a second took a quarter of it. At most 500 a second
+    m_gate.pace(job, 0, 0, 2000);
+    r.ok = true;
+    r.error.clear();
+    r.hashes = h.hashes();
+    r.ed2kParts = h.ed2kPartHashes();
+    r.aichParts = h.aichPartHashes();
+    if (mediaTypeForFileName(path) == MediaType::Audio) r.media = readMediaInfo(path);
+    return r;
+}
+
+void Library::store(const HashResult &r)
+{
+    LibraryRecord rec;
+    rec.path = r.path;
+    rec.size = r.size;
+    rec.mtimeMs = r.mtimeMs;
+    rec.hashes = r.hashes;
+    rec.ed2kParts = r.ed2kParts;
+    rec.aichParts = r.aichParts;
+    rec.durationSec = r.media.durationSec;
+    rec.bitrateKbps = r.media.bitrateKbps;
+    rec.sampleRateHz = r.media.sampleRateHz;
+    rec.hashedAt = QDateTime::currentDateTime();
+    m_dao->store(rec);
 }
 
 void Library::onHashed(const HashResult &r)
 {
     --m_inFlight;
+    if (r.read) {
+        m_running.remove(r.path);
+        if (r.prompt) m_gate.setPromptJobs(--m_promptRunning);
+        else --m_bulkRunning;
+    }
+    if (!r.ok && r.read && !r.prompt && !m_stopped && m_priority.contains(r.path)) {
+        // [hash-1] asked for while the shares' own job was at it, and that one gave nothing (the file was
+        // being written then): read for the one who asked
+        startHashJob(r.path, true);
+        return;
+    }
     ++m_hashDone;
     const bool priority = m_priority.remove(r.path);
-    if (r.ok && !priority && isBusy(r.path)) {
+    if (m_again.remove(r.path) && !r.ok && !m_stopped && !r.busy && !m_queued.contains(r.path)) {
+        // [hash-1] a scan found a newer version of the file while the old one was read
+        m_queued.insert(r.path);
+        m_hashQueue << r.path;
+        ++m_hashTotal;
+    }
+    if (r.busy || (r.ok && !priority && isBusy(r.path))) {
         // [up-1] queued before a download started writing it: hashes of a changing file are worthless
         qCInfo(lcLibrary) << "not sharing" << r.path << ": a download is still writing it";
+        // [hash-1] unless nothing has written it yet (a torrent added for a file that is complete): every
+        // write from now on changes its time, so these hashes are kept for exactly the file that was read
+        if (r.ok && r.read && r.mtimeMs < r.startedMs - 2000) {
+            store(r);
+            m_storedAside.insert(r.path);
+        }
     } else if (r.ok) {   // also while stopping: finished work is still worth caching
         SharedFile file;
         bool keep = false;
@@ -868,19 +1127,8 @@ void Library::onHashed(const HashResult &r)
             }
         }
         if (keep || priority) {
-            LibraryRecord rec;
-            rec.path = r.path;
-            rec.size = r.size;
-            rec.mtimeMs = r.mtimeMs;
-            rec.hashes = r.hashes;
-            rec.ed2kParts = r.ed2kParts;
-            rec.aichParts = r.aichParts;
-            rec.durationSec = r.media.durationSec;
-            rec.bitrateKbps = r.media.bitrateKbps;
-            rec.sampleRateHz = r.media.sampleRateHz;
-            rec.hashedAt = QDateTime::currentDateTime();
-            m_dao->store(rec);
-            emit fileHashed(file);
+            store(r);
+            announce(file);
         }
     } else if (!r.ok && !m_cancel) {
         qCInfo(lcLibrary) << "could not hash" << r.path << r.error;
@@ -888,11 +1136,12 @@ void Library::onHashed(const HashResult &r)
             SharedFile f;
             f.path = r.path;
             f.name = QFileInfo(r.path).fileName().normalized(QString::NormalizationForm_C);   // [mac-1] NFC (macOS: NFD names)
-            emit fileHashed(f); // hashed == false tells the requester it failed
+            announce(f); // hashed == false tells the requester it failed
         }
     }
-    scheduleUpdate();
-    if (m_inFlight == 0 && m_hashQueue.isEmpty()) {
+    const bool idle = m_inFlight == 0 && m_hashQueue.isEmpty() && m_promptQueue.isEmpty();
+    scheduleUpdate(priority || idle);
+    if (idle) {
         const int total = m_hashTotal;
         m_hashTotal = m_hashDone = 0;
         m_current.clear();
@@ -916,12 +1165,14 @@ void Library::emitProgress(const QString &current)
 
 bool Library::isScanning() const
 {
-    return m_scanning || m_inFlight > 0 || !m_hashQueue.isEmpty();
+    return m_scanning || m_inFlight > 0 || !m_hashQueue.isEmpty() || !m_promptQueue.isEmpty();
 }
 
 QString Library::scanStatus() const
 {
-    if (m_inFlight > 0 || !m_hashQueue.isEmpty())
+    if (hashingNote() == QLatin1String("paused"))
+        return QStringLiteral("Hashing paused, %1 of %2 done").arg(m_hashDone).arg(m_hashTotal);
+    if (m_inFlight > 0 || !m_hashQueue.isEmpty() || !m_promptQueue.isEmpty())
         return QStringLiteral("Hashing %1 of %2: %3").arg(qMin(m_hashDone + 1, m_hashTotal)).arg(m_hashTotal).arg(m_current);
     if (m_scanning) return QStringLiteral("Scanning shared folders...");
     return QStringLiteral("Sharing %1 (%2)").arg(countNoun(fileCount(), QStringLiteral("file"))).arg(humanSize(totalBytes()));
@@ -937,10 +1188,13 @@ void Library::pushRemovalNow()
     m_pushTimer.start();   // the next push (additions) not before 2 s
 }
 
-void Library::scheduleUpdate()
+void Library::scheduleUpdate(bool soon)
 {
     if (!m_updateTimer.isActive()) m_updateTimer.start();
-    if (!m_pushTimer.isActive()) m_pushTimer.start(); // at most one push per 2 s
+    // at most one push per 2 s, fewer when one takes long [hash-1]; soon: the last one of a series, or a
+    // file somebody waited for
+    if (!m_pushTimer.isActive()) m_pushTimer.start(soon ? qMin(2000, m_pushTimer.interval()) : m_pushTimer.interval());
+    else if (soon && m_pushTimer.remainingTime() > 2000) m_pushTimer.start(2000);
 }
 
 // ---------------------------------------------------------------- index
@@ -984,9 +1238,7 @@ QString Library::findPathLocked(const FileHashes &h) const
 
 bool Library::busyLocked(const QString &path) const
 {
-    for (const QString &b : m_busy)
-        if (isUnder(path, b)) return true;
-    return false;
+    return underAny(path, m_busy);
 }
 
 bool Library::isBusy(const QString &path) const
@@ -998,8 +1250,38 @@ bool Library::isBusy(const QString &path) const
 void Library::setBusyPaths(const QSet<QString> &paths)
 {
     QSet<QString> norm;
-    for (const QString &p : paths)
-        if (!p.isEmpty()) norm.insert(normPath(p));
+    // [hash-1] and as the shares spell it: a torrent saved through a link to a shared folder writes shared files
+    const QList<Root> roots = realRoots();
+    QHash<QString, QString> dirs;   // folder -> where it really is (a torrent: many files in few folders)
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    QHash<QString, QHash<QString, QString>> names;   // folder -> its entries, by name in lower case
+#endif
+    for (const QString &path : paths) {
+        const QString p = normPath(path);
+        if (p.isEmpty()) continue;
+        norm.insert(p);
+        const qsizetype slash = p.lastIndexOf(QLatin1Char('/'));
+        const QString dir = p.left(qMax<qsizetype>(slash, 0));
+        if (dir.isEmpty()) continue;
+        auto d = dirs.constFind(dir);
+        if (d == dirs.constEnd()) d = dirs.insert(dir, truePath(dir));
+        if (d->isEmpty()) continue;
+        QString name = p.mid(slash + 1);
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        {   // names are found in any case here: take the one on the disk
+            auto n = names.find(*d);
+            if (n == names.end()) {
+                n = names.insert(*d, {});
+                for (const QString &e : QDir(*d).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+                    n->insert(e.normalized(QString::NormalizationForm_C).toCaseFolded(), e);
+            }
+            name = n->value(name.normalized(QString::NormalizationForm_C).toCaseFolded(), name);
+        }
+#endif
+        const QString real = joined(*d, name);
+        for (const Root &r : roots)
+            if (isUnder(real, r.real)) norm.insert(joined(r.path, real.mid(r.real.size() + (r.real.endsWith(QLatin1Char('/')) ? 0 : 1))));
+    }
     bool released = false, hidden = false;
     {
         QWriteLocker l(&m_lock);
@@ -1008,11 +1290,9 @@ void Library::setBusyPaths(const QSet<QString> &paths)
             if (!norm.contains(p)) released = true;
         // [ver-1] a shared file that became busy (a finished download found damaged by Verify File):
         // every network stops offering it at once, as for an unshared file
-        for (const QString &p : std::as_const(norm)) {
-            if (m_busy.contains(p)) continue;
-            for (auto it = m_entries.constBegin(); it != m_entries.constEnd() && !hidden; ++it)
-                if (it->shared && isUnder(it.key(), p)) hidden = true;
-        }
+        const QSet<QString> added = QSet<QString>(norm).subtract(m_busy);
+        for (auto it = m_entries.constBegin(); !added.isEmpty() && it != m_entries.constEnd() && !hidden; ++it)
+            if (it->shared && underAny(it.key(), added)) hidden = true;
         m_busy = norm;
     }
     if (hidden && m_started) pushRemovalNow();

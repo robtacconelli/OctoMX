@@ -433,8 +433,17 @@ void buildLibraryPages(SettingsDialog *d)
         f.check(library::ShareHidden);
         f.check(library::ShareUnlistedTypes, QObject::tr("Share files of types not listed in Shared File Types"));
         f.spin(library::RescanIntervalMin, QObject::tr("Rescan shared folders every"), QObject::tr("minutes (0 = never)"));
-        f.spin(library::HashThreads, QObject::tr("Hashing threads"));
         f.edit(library::ExcludePatterns, QObject::tr("Never share files matching (separated by ;)"));
+    }
+    // ---- NG: [hash-1] reading the shared files for their hashes
+    {
+        PageKit k(d, d->addPage(QStringLiteral("library/hashing"), QObject::tr("Hashing"), QStringLiteral("library")));
+        Form f(k);
+        f.group(QObject::tr("Hashing Shared Files"));
+        f.check(library::HashPaused);
+        f.check(library::HashGiveWay);
+        f.spin(library::HashLimit, QObject::tr("Hashing speed limit"), QObject::tr("MB/s (0 = none)"));
+        f.spin(library::HashThreads, QObject::tr("Hashing threads"));
     }
 }
 

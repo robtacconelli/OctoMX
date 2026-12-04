@@ -307,6 +307,9 @@ public:
     virtual qint64 totalBytes() const = 0;
     virtual bool isScanning() const = 0;
     virtual QString scanStatus() const = 0;                   // "Hashing 12 of 340: foo.mp3"
+    // [added by hash-1] why the hashing shown by scanStatus() does not run at full speed: "paused",
+    // "slower while downloads run"; empty = nothing holds it back
+    virtual QString hashingNote() const { return QString(); }
     virtual void unshareFile(const QString &path) = 0;        // exclude one file (persisted)
     // [added by glue-3] "Shared File Types" dialog: checked group ids (see mx::sharedTypeIds()) and the
     // "Other file extensions" line. The core shares / announces / serves / lets browse only matching

@@ -359,6 +359,7 @@ public:
     QHash<QString, FakeTorrent> known;   // "swarm knowledge": id → torrent (metadata + data)
     QHash<QString, FakeTorrent> active;
     int metadataDelayMs = 100;
+    bool checking = false;               // [hash-1] libtorrent reads the files of every torrent for its check
     bool checkOnAdd = false;             // [ui-j] like libtorrent: data already at the save path counts once the metadata is known
     QList<QPair<int, bool>> reserveLog;  // (piece, reserve)
     int maxReservedSeen = 0;
@@ -523,6 +524,7 @@ public:
         s.seeds = t.peers;
         s.rateDownBps = (t.peerPiecesPerTick > 0 && !t.paused && !all) ? t.peerPiecesPerTick * t.pieceLength * 5 : 0;
         s.state = all ? TransferState::Seeding : TransferState::Transferring;
+        if (checking) { s.state = TransferState::Verifying; s.finished = false; s.rateDownBps = 0; }   // [hash-1]
         return s;
     }
     QByteArray pieceHash(const QString &id, int p) const override

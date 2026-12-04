@@ -810,9 +810,12 @@ struct DownloadEngine::Private : public engine::EngineHost {
         QList<PartialEntry> l;
         QSet<QString> busy;
         const bool on = !ctx.settings || ctx.settings->b(keys::library::ShareIncomplete);
+        HashGate::Load load = HashGate::Load::None;   // [hash-1] hashing the shares gives way
         for (Download *d : std::as_const(list)) {
             // [up-1] files a running download writes are never hashed or shared as complete files
             for (const QString &p : d->busyPaths()) busy.insert(p);
+            if (d->checksDisk()) load = HashGate::Load::Check;
+            else if (load == HashGate::Load::None && d->receivesData()) load = HashGate::Load::Downloads;
             if (!on) continue;
             // [up-1] part files and single-file torrents: only what trusted hashes verified
             engine::Download::ServeView v = d->serveView();
@@ -833,6 +836,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             QMutexLocker lock(partialMutex.get());
             *partials = l;
         }
+        if (ctx.library) ctx.library->setEngineLoad(load);
         if (ctx.library && busy != lastBusy) {
             lastBusy = busy;
             ctx.library->setBusyPaths(busy);

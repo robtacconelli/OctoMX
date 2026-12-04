@@ -6,7 +6,11 @@
 // * Scanning walks the folders in a worker thread; the hash cache (library_files, keyed by
 //   path+size+mtime) is consulted there, so unchanged files are never re-hashed.
 // * New/changed files are hashed by mxhash::MultiHasher (ed2k + part hashes, AICH, SHA-1, TTH,
-//   SHA-256) on a low-priority thread pool (library/hashThreads), with best-effort audio metadata.
+//   SHA-256) on background threads (library/hashThreads), with best-effort audio metadata.
+// * [hash-1] Hashing the shares must not be felt: the threads run behind everything else (CPU and disk,
+//   core/background.h) and ask core/hash_gate.h between two blocks, which pauses them (library/hashPaused),
+//   slows them while the engine downloads or checks (library/hashGiveWay) and keeps the speed limit
+//   (library/hashLimit). Files somebody waits for (requestHash) have a pool of their own and never wait.
 // * QFileSystemWatcher + a periodic timer (library/rescanIntervalMin) trigger rescans.
 // * sharedFilesUpdated() (debounced 2 s) carries the list of HASHED files; the NetworkManager
 //   forwards it to every plugin's setSharedFiles().
@@ -15,6 +19,7 @@
 
 #include <QtCore/QRegularExpression>
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFileSystemWatcher>
 #include <QtCore/QFutureWatcher>
 #include <QtCore/QHash>
@@ -28,6 +33,8 @@
 
 #include "mx/plugin.h"
 #include "mx/services.h"
+
+#include "core/hash_gate.h"
 
 namespace mx {
 
@@ -55,6 +62,7 @@ public:
     qint64 totalBytes() const override;
     bool isScanning() const override;
     QString scanStatus() const override;
+    QString hashingNote() const override;             // [hash-1] "paused", "slower while downloads run"
     void unshareFile(const QString &path) override;   // a file or a whole sub-directory
     void forgetPaths(const QStringList &paths) override;   // [ui-j] deleted from the disk
     // [glue-3] Shared File Types filter (settings library/sharedTypes, otherExtensions,
@@ -84,6 +92,8 @@ public:
     // Hash a file now (front of the queue), whether shared or not; the result is cached in the DB
     // and reported with fileHashed(). Used by the engine on download completion. If the file lies in
     // a shared folder (or the shared incoming dir) it becomes shared.
+    // [hash-1] A file that is in the shares under another spelling (a link, another case on Windows) is
+    // not read a second time: fileHashed() comes for both spellings.
     void requestHash(const QString &path);
     // [engine] The caller already hashed `path` (e.g. the download engine's final verification
     // pass): store the result in the hash cache (path+size+mtime) and index it like requestHash()
@@ -110,6 +120,14 @@ public:
     // it (a torrent's folder). Set by the engine whenever its downloads change.
     void setBusyPaths(const QSet<QString> &paths);
     bool isBusy(const QString &path) const;
+    // [hash-1] What the download engine is doing now: hashing the shares gives way to it
+    void setEngineLoad(HashGate::Load load);
+    HashGate::Load engineLoad() const { return m_load; }
+    // The network plugins get the list again after at least this time when the last push took costMs
+    // on the main thread (at most one per cent of it), and a change on the disk starts the next scan
+    // after at least this time when the last scan took costMs.
+    static int pushIntervalMs(qint64 costMs) { return int(qBound(qint64(2000), costMs * 100, qint64(300 * 1000))); }
+    static int rescanDelayMs(qint64 costMs) { return int(qBound(qint64(3000), costMs * 10, qint64(600 * 1000))); }
 
 signals:
     void sharedFilesUpdated(const QList<mx::SharedFile> &files);
@@ -133,10 +151,19 @@ private:
     void onScanDone();
     void pumpHashQueue();
     bool deliverFromCache(const QString &path, bool priority);
+    void startHashJob(const QString &path, bool prompt);       // [hash-1]
+    HashResult hashNow(const QString &path, const HashGate::Job &job);   // on a hashing thread
+    void store(const HashResult &r);
+    void dequeue(const std::function<bool(const QString &)> &gone);
+    void announce(const SharedFile &f);                         // fileHashed(), for every spelling asked for
+    struct Root { QString path, real; };
+    QList<Root> realRoots() const;
+    QString sharedSpelling(const QString &path) const;
+    void applyHashSettings();
     void onHashed(const HashResult &r);
     void indexEntryLocked(const Entry &e);
     void unindexLocked(const Entry &e);
-    void scheduleUpdate();
+    void scheduleUpdate(bool soon = false);
     void pushRemovalNow();   // [net-3] a file left the shares: every network hears it at once
     void emitProgress(const QString &current);
     void updateWatcher(const QStringList &dirs);
@@ -158,12 +185,21 @@ private:
     QList<SharedFolder> m_folders;     // user folders (main thread)
     QSet<QString> m_excluded;
 
+    HashGate m_gate;                   // [hash-1] before the pools: their threads use it until they end
     QThreadPool m_scanPool;
-    QThreadPool m_hashPool;
+    QThreadPool m_hashPool;            // the shares: background priority
+    QThreadPool m_promptPool;          // [hash-1] requestHash(): somebody waits for these
+    HashGate::Load m_load = HashGate::Load::None;
+    QHash<QString, std::shared_ptr<HashGate::Job>> m_running;   // read right now
+    QMultiHash<QString, QString> m_spellings;   // shared path -> other spellings whose hashes were asked for
+    QSet<QString> m_again;             // changed on the disk while being read
+    QSet<QString> m_storedAside;       // in the hash cache, maybe not yet when the running scan read it
+    int m_bulkRunning = 0, m_promptRunning = 0;
     QFutureWatcher<ScanResult *> m_scanWatcher;
     bool m_scanning = false;
     bool m_rescanPending = false;
     QStringList m_hashQueue;
+    QStringList m_promptQueue;         // [hash-1] served first, by m_promptPool
     QSet<QString> m_queued;
     QSet<QString> m_priority;          // requested via requestHash (always hashed)
     int m_inFlight = 0;
@@ -180,6 +216,7 @@ private:
     QTimer m_pushTimer;                // debounced sharedFilesUpdated (2 s)
     QTimer m_rescanTimer;              // periodic
     QTimer m_watchDebounce;
+    QElapsedTimer m_scanClock;         // [hash-1] how long a scan takes
     QFileSystemWatcher *m_watcher = nullptr;
     qint64 m_lastProgressMs = 0;
     bool m_suggestHome = true;

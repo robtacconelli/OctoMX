@@ -1701,6 +1701,7 @@ public:
         return s;
     }
     bool isScanning() const override { return !m_pending.isEmpty() || unhashed() > 0; }
+    QString hashingNote() const override { return m_settings->b(keys::library::HashPaused) && unhashed() > 0 ? QStringLiteral("paused") : QString(); }
     QString scanStatus() const override
     {
         if (!m_pending.isEmpty())
@@ -1853,6 +1854,10 @@ private:
     {
         int total = int(m_files.size()), done = 0;
         QString current;
+        if (m_settings->b(keys::library::HashPaused)) {   // [hash-1]
+            emit scanProgress(total - unhashed(), total, QString());
+            return;
+        }
         int budget = 3;
         for (SharedFile &f : m_files) {
             if (!f.hashed && budget > 0) {

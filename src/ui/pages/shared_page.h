@@ -49,10 +49,14 @@ public:
 
 protected:
     void resizeEvent(QResizeEvent *) override;
+    void showEvent(QShowEvent *e) override;
 
 private:
     void launch(bool open, const QString &path);   // [ui-e]
     void scheduleReload();
+    void reloadSoon();                  // [hash-1] after something the user did
+    void updatePause();
+    void placeButtons();
     void unshareFolderKey(const QString &key);
     void activate(const QModelIndex &viewIndex);
     void message(const QString &title, const QString &text);   // [ui-j]
@@ -61,6 +65,9 @@ private:
     SharedFilesModel *m_model;
     SharedProxy *m_proxy;
     QTimer *m_reloadTimer;
+    ThinButton *m_pause;                // [hash-1]
+    bool m_hashing = false;
+    bool m_stale = false;               // the list changed while the page was not visible
     QString m_scan;                     // "Hashing 12 of 340: foo.mp3"
 };
 

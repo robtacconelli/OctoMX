@@ -498,6 +498,9 @@ inline constexpr K PreviewProgram{"launch/previewProgram"};
 namespace library {
 inline constexpr K RescanIntervalMin{"library/rescanIntervalMin"}; // 0 = never (watcher still active)
 inline constexpr K HashThreads{"library/hashThreads"};
+inline constexpr K HashPaused{"library/hashPaused"};         // [hash-1] the user's pause (button on the Shared Files page)
+inline constexpr K HashGiveWay{"library/hashGiveWay"};       // [hash-1] slower while downloads run or a torrent is checked
+inline constexpr K HashLimit{"library/hashLimit"};           // [hash-1] MB/s read for hashing the shares, 0 = no limit
 inline constexpr K WatchFolders{"library/watchFolders"};
 inline constexpr K ShareHidden{"library/shareHidden"};
 inline constexpr K ExcludePatterns{"library/excludePatterns"}; // wildcard patterns on file names

@@ -372,9 +372,11 @@ void BtPlugin::setSharedFiles(const QList<SharedFile> &files)
     m_haveShared = true;
     const bool seedLibrary = m_ctx.settings && m_ctx.settings->value(QString(keys::bt::SeedLibrary)).toBool();
     QSet<QString> paths;
+    QHash<QString, QString> canon;   // [hash-1] the disk is asked once per file, not for every file at every push
     for (const SharedFile &f : files)
         if (f.size > 0)
-            paths.insert(canonicalPath(f.path));
+            paths.insert(*canon.insert(f.path, m_canon.contains(f.path) ? m_canon.value(f.path) : canonicalPath(f.path)));
+    m_canon.swap(canon);
     // [net-3] a library file seeded as a torrent that is no longer shared (or every one of them, with
     // bt/seedLibrary off) stops being offered at once: its peers' rows end with the reason, the torrent
     // goes; a file still being hashed for it is dropped when the hash is done

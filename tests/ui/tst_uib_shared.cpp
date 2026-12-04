@@ -4,8 +4,11 @@
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
+#include <QtTest/QSignalSpy>
+#include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QHeaderView>
 
+#include "mx/settings_keys.h"
 #include "uib_helpers.h"
 #include "ui/kit/list_view.h"
 #include "ui/models/roles.h"
@@ -69,6 +72,51 @@ private slots:
         for (const char *n : {"sharedShareFolder", "sharedUnshareFolder", "sharedRefresh", "sharedFileTypes", "sharedScanForMedia"})
             QVERIFY2(p->findChild<QWidget *>(QString::fromLatin1(n)), n);
         QCOMPARE(p->findChild<QWidget *>(QStringLiteral("sharedScanForMedia"))->geometry().right(), 683);
+    }
+
+    // [hash-1] the list is not rebuilt while nobody sees it (hashing changes it all the time: with many
+    // files that kept the window busy), and is current when the page comes back
+    void hiddenPageIsNotRebuilt()
+    {
+        SharedPage *p = page();
+        QSignalSpy reset(p->model(), &QAbstractItemModel::modelReset);
+        m_app.mw->showPage(QStringLiteral("networks"));
+        QVERIFY(!p->isVisible());
+        QTest::qWait(400);   // a rebuild that was already due
+        reset.clear();
+        for (int i = 0; i < 5; ++i) {
+            emit m_app.core->library()->filesChanged();
+            QTest::qWait(100);
+        }
+        QTest::qWait(400);
+        QCOMPARE(reset.count(), 0);
+        m_app.mw->showPage(QStringLiteral("shared"));
+        QCOMPARE(reset.count(), 1);
+    }
+
+    // [hash-1] Pause Hashing / Resume Hashing
+    void pauseButton()
+    {
+        SharedPage *p = page();
+        auto *b = p->findChild<QAbstractButton *>(QStringLiteral("sharedPauseHashing"));
+        QVERIFY(b);
+        Settings *st = m_app.core->settings();
+        LibraryService *lib = m_app.core->library();
+        emit lib->scanProgress(5, 5, QString());
+        QVERIFY(b->isHidden());
+        emit lib->scanProgress(3, 5, QStringLiteral("a.mp3"));
+        QVERIFY(!b->isHidden());
+        QCOMPARE(b->text(), QStringLiteral("Pause Hashing"));
+        QVERIFY(!b->toolTip().isEmpty());
+        b->click();
+        QVERIFY(st->b(keys::library::HashPaused));
+        QCOMPARE(b->text(), QStringLiteral("Resume Hashing"));
+        emit lib->scanProgress(5, 5, QString());
+        QVERIFY(!b->isHidden());   // paused: new files would not be hashed, so it stays
+        b->click();
+        QVERIFY(!st->b(keys::library::HashPaused));
+        QVERIFY(b->isHidden());
+        QVERIFY(p->findChild<QWidget *>(QStringLiteral("sharedScanForMedia"))->geometry().right() == 683);
     }
 
     void shareRealFolderUpdatesList()

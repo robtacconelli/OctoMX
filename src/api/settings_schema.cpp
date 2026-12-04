@@ -607,7 +607,10 @@ QList<SettingDef> buildSchema()
 
     // ---- library
     B.i(library::RescanIntervalMin, 60, 0, 10080, "Rescan shared folders every (minutes, 0 = never)");
-    B.i(library::HashThreads, 2, 1, 8, "Hashing threads");
+    B.i(library::HashThreads, 1, 1, 8, "Hashing threads");   // [hash-1] one: two files at once make a hard disk jump
+    B.b(library::HashPaused, false, "Pause hashing of shared files");
+    B.b(library::HashGiveWay, true, "Hash slower while downloads run or are checked");
+    B.i(library::HashLimit, 0, 0, 10000, "Hashing speed limit (MB/s, 0 = none)");
     B.b(library::WatchFolders, true, "Watch shared folders for changes");
     B.b(library::ShareHidden, false, "Share hidden files");
     B.sl(library::ExcludePatterns, L({"*.part", "*.tmp", "*.!ut", "*.crdownload", "desktop.ini",

@@ -5566,6 +5566,15 @@ QStringList Download::busyPaths() const
     return out;
 }
 
+// [hash-1]
+bool Download::checksDisk() const
+{
+    if (m_verify.running) return true;
+    if (isFinished()) return false;
+    if (m_active && m_torrent && m_torrent->snap().state == TransferState::Verifying) return true;
+    return finishing() == Finishing::FinalCheck || finishing() == Finishing::Moving;
+}
+
 // ============================================================================ [ver-1] Verify File
 
 namespace {
