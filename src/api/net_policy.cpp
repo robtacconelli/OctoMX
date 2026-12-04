@@ -233,7 +233,7 @@ Verdict verdictFor(Net n, const Policy &p, const Adapter &a, const Routes &r)
     if (p.bindWanted()) {
         if (!a.present)
             return no(QStringLiteral("Waiting for the network adapter \"%1\": OctoMX uses no other one").arg(p.bind));
-        const bool v4only = n == Net::ED2K || n == Net::Kad || n == Net::Gnutella;
+        const bool v4only = n == Net::ED2K || n == Net::Kad || n == Net::Gnutella || n == Net::Ed3k;
         if (v4only && a.v4().isNull())
             return no(QStringLiteral("Off: the network adapter \"%1\" has no IPv4 address (this network is IPv4 only)").arg(p.bind));
         if (p.proxy.active() && !r.proxyViaAdapter)
@@ -243,6 +243,8 @@ Verdict verdictFor(Net n, const Policy &p, const Adapter &a, const Routes &r)
         switch (n) {
         case Net::Kad:
             return no(QStringLiteral("Off while a proxy is set: Kad works over UDP only, which cannot go through the proxy"));
+        case Net::Ed3k:   // [ed3k-1]
+            return no(QStringLiteral("Off while a proxy is set: ed3k works over UDP only, which cannot go through the proxy"));
         case Net::Overlay:
             return no(QStringLiteral("Off while a proxy is set: the OctoMX network cannot run through a proxy"));
         case Net::Rats:

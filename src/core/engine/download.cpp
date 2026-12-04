@@ -38,7 +38,7 @@ FileHashes sanitized(const FileHashes &h)
     FileHashes o = h;
     auto chk = [](QByteArray &b, int n) { if (!b.isEmpty() && b.size() != n) b.clear(); };
     chk(o.btih, 20); chk(o.btFileRoot, 32); chk(o.ed2k, 16); chk(o.aich, 20); chk(o.sha1, 20);
-    chk(o.tth, 24); chk(o.sha256, 32); chk(o.md5, 16);
+    chk(o.tth, 24); chk(o.sha256, 32); chk(o.md5, 16); chk(o.blake3, 32);
     if (o.btFileIndex < -1 || o.btFileIndex > 1000000) o.btFileIndex = -1;
     return o;
 }
@@ -46,7 +46,8 @@ FileHashes sanitized(const FileHashes &h)
 int kindCount(const FileHashes &h)
 {
     return int(!h.btih.isEmpty()) + int(!h.ed2k.isEmpty()) + int(!h.aich.isEmpty()) + int(!h.sha1.isEmpty())
-           + int(!h.tth.isEmpty()) + int(!h.sha256.isEmpty()) + int(!h.md5.isEmpty());
+           + int(!h.tth.isEmpty()) + int(!h.sha256.isEmpty()) + int(!h.md5.isEmpty())
+           + int(!h.blake3.isEmpty());
 }
 
 // kinds present in `more` but not in `base`
@@ -60,6 +61,7 @@ FileHashes newKinds(const FileHashes &base, const FileHashes &more)
     if (base.tth.isEmpty()) n.tth = more.tth;
     if (base.sha256.isEmpty()) n.sha256 = more.sha256;
     if (base.md5.isEmpty()) n.md5 = more.md5;
+    if (base.blake3.isEmpty()) n.blake3 = more.blake3;
     return n;
 }
 
@@ -83,6 +85,7 @@ QString stateTextOf(RangeSource *rs)
 // and is asked for them (findSources); such an entry is nothing anyone can connect to.
 bool isPlaceholder(const SearchSource &s)
 {
+    if (s.net == Net::Ed3k) return s.user.id.isEmpty();   // [ed3k-1]
     if (s.net != Net::ED2K && s.net != Net::Kad) return false;
     if (!s.user.address.isEmpty() || !s.user.id.isEmpty()) return false;
     return s.uri.isEmpty() || s.uri.startsWith(QLatin1String("ed2k://"), Qt::CaseInsensitive);
@@ -1107,6 +1110,7 @@ void Download::learnHashes(const FileHashes &moreIn, bool trusted, const QString
         if (!m_rec.hashes.aich.isEmpty()) m_hinted.aich.clear();
         if (!m_rec.hashes.sha256.isEmpty()) m_hinted.sha256.clear();
         if (!m_rec.hashes.md5.isEmpty()) m_hinted.md5.clear();
+        if (!m_rec.hashes.blake3.isEmpty()) m_hinted.blake3.clear();
     }
     qCInfo(lcEngine) << m_rec.id << "learned" << fresh.toVariant().keys() << "from" << why;
     if (m_ed2kProvisional && !fresh.ed2k.isEmpty()) {
@@ -2553,6 +2557,7 @@ void Download::finalizePart()
         cmp(t.sha1, r.hashes.sha1, cc.sha1, "sha1");
         cmp(t.sha256, r.hashes.sha256, cc.sha256, "sha256");
         cmp(t.md5, r.hashes.md5, cc.md5, "md5");
+        cmp(t.blake3, r.hashes.blake3, cc.blake3, "blake3");
         cmp(t.tth, r.hashes.tth, cc.tth, "tth");
         cmp(t.aich, r.hashes.aich, cc.aich, "aich");
         // the judge's kinds all agree: a disagreeing kind of another network is that copy's fault
@@ -2589,12 +2594,12 @@ void Download::finalizePart()
         // whatever arrived); one that had: the block hashes of the checked file are kept for Verify File
         const FileHashes &id = m_rec.hashes;
         const bool hadSum = !id.ed2k.isEmpty() || !id.sha1.isEmpty() || !id.sha256.isEmpty() || !id.md5.isEmpty()
-                            || !id.tth.isEmpty() || !id.aich.isEmpty();
+                            || !id.tth.isEmpty() || !id.aich.isEmpty() || !id.blake3.isEmpty();
         if (!hadSum) m_noChecksum = true;
         else if (!m_rec.hashes.conflicts(r.hashes)) keepBlockHashes(r.tthUnit, r.tthLevel, r.ed2kParts, r.hashes);
         setCheckFirst(false);   // [safe-1] every byte was just checked
         finishPart(r.hashes, r.ed2kParts, r.aichParts, true);
-    });
+    }, !m_rec.hashes.blake3.isEmpty());
 }
 
 void Download::wholeFileFailed(const QStringList &mismatch)
@@ -2868,6 +2873,7 @@ void Download::onFileHashed(const SharedFile &f)
                 diff(m_rec.hashes.aich, h.aich, "aich");
                 diff(m_rec.hashes.sha256, h.sha256, "sha256");
                 diff(m_rec.hashes.md5, h.md5, "md5");
+                diff(m_rec.hashes.blake3, h.blake3, "blake3");
                 m_completionNote = disagreementNote(kinds);
                 qCWarning(lcEngine).noquote() << m_rec.id << "torrent complete, but" << m_completionNote;
                 forgetKinds(kinds);
@@ -2940,7 +2946,8 @@ void Download::fallBackToPart()
     // only matched by name and size, their hashes judge the part file now and the torrent becomes the
     // copy to check (its piece must match our data before it is taken)
     const FileHashes &t = m_rec.hashes;
-    if (t.ed2k.isEmpty() && t.sha1.isEmpty() && t.tth.isEmpty() && t.sha256.isEmpty() && t.md5.isEmpty() && t.aich.isEmpty()) {
+    if (t.ed2k.isEmpty() && t.sha1.isEmpty() && t.tth.isEmpty() && t.sha256.isEmpty() && t.md5.isEmpty() && t.aich.isEmpty()
+        && t.blake3.isEmpty()) {
         FileHashes claim = m_candidateHints;
         if (claim.isEmpty()) {
             QList<QPair<FileHashes, int>> claims;
@@ -3624,7 +3631,8 @@ void Download::updateStatus()
         // [engine-4] what source discovery is doing right now, so a waiting download is not a mystery
         const QString disc = discoveryText(now);
         const bool btihOnly = !m_rec.hashes.btih.isEmpty() && m_rec.hashes.ed2k.isEmpty() && m_rec.hashes.sha1.isEmpty()
-                              && m_rec.hashes.tth.isEmpty() && m_rec.hashes.sha256.isEmpty() && m_rec.hashes.md5.isEmpty();
+                              && m_rec.hashes.tth.isEmpty() && m_rec.hashes.sha256.isEmpty() && m_rec.hashes.md5.isEmpty()
+                              && m_rec.hashes.blake3.isEmpty();
         if (waiting > 0)
             setState(TransferState::FindingSources,
                      QStringLiteral("Finding sources... (%1 unverified source%2 wait for %3) %4").arg(waiting).arg(waiting == 1 ? "" : "s")
@@ -4473,7 +4481,7 @@ QString Download::judgeText() const
     if (!t.ed2k.isEmpty() && !m_confirmedClaims.ed2k.size()) return QStringLiteral("the eD2k file hash (part hashes not there yet)");
     if (!t.sha1.isEmpty() && !m_confirmedClaims.sha1.size()) return QStringLiteral("the whole-file SHA-1");
     if (!t.btih.isEmpty()) return QStringLiteral("BitTorrent piece hashes, once the torrent's file list is there");
-    if (!t.sha256.isEmpty() || !t.md5.isEmpty() || !t.tth.isEmpty()) return QStringLiteral("the whole-file hash");
+    if (!t.sha256.isEmpty() || !t.md5.isEmpty() || !t.tth.isEmpty() || !t.blake3.isEmpty()) return QStringLiteral("the whole-file hash");
     return QStringLiteral("nothing yet (no hash known)");
 }
 
@@ -4503,6 +4511,7 @@ void Download::forgetKinds(const QStringList &kinds)
         else if (k == QLatin1String("aich")) { r.aich = m_rec.hashes.aich; m_rec.hashes.aich.clear(); }
         else if (k == QLatin1String("sha256")) { r.sha256 = m_rec.hashes.sha256; m_rec.hashes.sha256.clear(); }
         else if (k == QLatin1String("md5")) { r.md5 = m_rec.hashes.md5; m_rec.hashes.md5.clear(); }
+        else if (k == QLatin1String("blake3")) { r.blake3 = m_rec.hashes.blake3; m_rec.hashes.blake3.clear(); }
     }
     if (!r.isEmpty()) m_rejected << r;
     for (const QString &k : kinds) {
@@ -4696,7 +4705,8 @@ void Download::considerProvisional(qint64 now)
     // the whole-file check must be able to decide: a trusted whole-file hash is required (a torrent
     // identity alone cannot check a part file: its pieces need the metadata)
     const FileHashes &t = m_rec.hashes;
-    if (t.ed2k.isEmpty() && t.sha1.isEmpty() && t.sha256.isEmpty() && t.md5.isEmpty() && t.tth.isEmpty() && t.aich.isEmpty()) return;
+    if (t.ed2k.isEmpty() && t.sha1.isEmpty() && t.sha256.isEmpty() && t.md5.isEmpty() && t.tth.isEmpty() && t.aich.isEmpty()
+        && t.blake3.isEmpty()) return;
     if (m_lastTrustedDataMs > m_activatedMs && now - m_lastTrustedDataMs < 30000) return;   // something verifiable flows
     QList<QPair<FileHashes, int>> claims;
     for (const auto &sp : m_slots) {
@@ -5115,7 +5125,7 @@ QString Download::sourceStatus(const SourceSlot *s, qint64 now, int *rank) const
         *rank = 6;
         if (m_provisional) return QStringLiteral("Not used: claims a different file");
         if (!m_rec.hashes.btih.isEmpty() && m_rec.hashes.ed2k.isEmpty() && m_rec.hashes.sha1.isEmpty() && m_rec.hashes.tth.isEmpty()
-            && m_rec.hashes.sha256.isEmpty() && m_rec.hashes.md5.isEmpty())
+            && m_rec.hashes.sha256.isEmpty() && m_rec.hashes.md5.isEmpty() && m_rec.hashes.blake3.isEmpty())
             return QStringLiteral("Not used yet: unverified (waiting for the torrent's file list to check it)");
         return QStringLiteral("Not used yet: unverified (needs a part hash set)");
     }
@@ -5571,7 +5581,8 @@ namespace {
 QString quotedName(const QString &n) { return QStringLiteral("'%1'").arg(n); }
 bool anyChecksum(const FileHashes &h)
 {
-    return !h.ed2k.isEmpty() || !h.sha1.isEmpty() || !h.sha256.isEmpty() || !h.md5.isEmpty() || !h.tth.isEmpty() || !h.aich.isEmpty();
+    return !h.ed2k.isEmpty() || !h.sha1.isEmpty() || !h.sha256.isEmpty() || !h.md5.isEmpty() || !h.tth.isEmpty() || !h.aich.isEmpty()
+           || !h.blake3.isEmpty();
 }
 } // namespace
 

@@ -646,6 +646,19 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.spin(gnutella::UploadQueuePollSec, QObject::tr("Queued users ask every"), QObject::tr("seconds"), 150);
         f.endGroup();
     }
+    // ---- [ed3k-1] ed3k (experimental)
+    {
+        PageKit k(d, d->addPage(QStringLiteral("ed3k"), QObject::tr("ed3k (experimental)"), parent));
+        Form f(k);
+        f.group(QObject::tr("ed3k Network (experimental)"));
+        f.text(QObject::tr("A new network by eMule developers. Its rules are a draft and can still change: OctoMX may then "
+                           "need an update to stay in touch."), 3);
+        f.check(ed3k::Enabled, QObject::tr("Enable ed3k (experimental)"));
+        f.spin(ed3k::Port, QObject::tr("UDP port"));
+        f.edit(ed3k::Nodes, QObject::tr("First nodes (ed3k:node links; separated by ;)"));
+        f.check(ed3k::IndexNode, QObject::tr("Keep an index for other ed3k users"));
+        f.endGroup();
+    }
     // ---- HTTP
     {
         PageKit k(d, d->addPage(QStringLiteral("http"), QObject::tr("HTTP / Web Sources"), parent));

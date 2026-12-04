@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ed3k: what we share: the BLAKE3 trees of the library's files, their records on the network, and the
+// uploads (Protocol.md 10.4, 10.7, 12). Files are read through LibraryAccess by their known hashes only:
+// what the library does not share (any more) cannot be read here.
+#pragma once
+
+#include <QtCore/QHash>
+#include <QtCore/QObject>
+#include <QtCore/QPointer>
+#include <QtCore/QThreadPool>
+#include <QtCore/QTimer>
+#include <atomic>
+#include <memory>
+
+#include "ed3k_kad.h"
+#include "ed3k_node.h"
+#include "ed3k_tree.h"
+#include "mx/plugin.h"
+
+namespace mx::ed3k {
+
+struct SharedRoot {
+    QByteArray root;
+    SharedFile file;
+};
+
+class ShareIndex : public QObject {
+    Q_OBJECT
+public:
+    ShareIndex(LibraryAccess *lib, const QString &dataDir, QObject *parent = nullptr);
+    ~ShareIndex() override;
+    void setFiles(const QList<SharedFile> &files);
+    const QHash<QByteArray, SharedRoot> &files() const { return m_files; }
+    const SharedRoot *find(const QByteArray &root) const;
+    std::shared_ptr<HashTree> tree(const QByteArray &root);     // null for a file of one block
+    void forget(const QByteArray &root);                        // its data does not match any more
+    int waiting() const { return int(m_queue.size()) + (m_busy ? 1 : 0); }
+    LibraryAccess *library() const { return m_lib; }
+    QThreadPool *pool() { return &m_pool; }                     // disk reads; done before this object goes
+signals:
+    void changed();
+private:
+    void next();
+    static QByteArray keyOf(const SharedFile &f);
+    QString treeFile(const QByteArray &root) const;
+    LibraryAccess *m_lib;
+    QString m_dir;
+    QHash<QByteArray, QByteArray> m_roots;                      // key of a file -> root (saved)
+    QHash<QByteArray, SharedRoot> m_files;                      // root -> file shared now
+    QList<SharedFile> m_queue;
+    QHash<QByteArray, std::shared_ptr<HashTree>> m_trees;
+    std::shared_ptr<std::atomic_bool> m_stop;
+    QThreadPool m_pool;
+    bool m_busy = false;
+};
+
+// Puts source and keyword records on the network and renews them.
+class Publisher : public QObject {
+    Q_OBJECT
+public:
+    Publisher(Node *n, ShareIndex *s, QObject *parent = nullptr);
+    void start() { m_timer.start(1000); }
+    void stop() { m_timer.stop(); }
+    void filesChanged();
+    void addressChanged();
+    int published() const { return m_published; }               // files whose source record is out
+private:
+    struct Item { QByteArray target; QByteArray root; QString word; qint64 due = 0; bool out = false; };
+    void tick();
+    void storeSource(int i);
+    void storeKeyword(int i);
+    QList<SignedMsg> signedFor(const QString &word, const QByteArray &target) const;
+    Node *m_node;
+    ShareIndex *m_share;
+    QList<Item> m_sources, m_words;
+    QTimer m_timer;
+    qint64 m_lastRestore = 0, m_restoreWait = 0;
+    bool m_busy = false;
+    int m_published = 0;
+};
+
+class Uploads : public QObject {
+    Q_OBJECT
+public:
+    Uploads(Node *n, ShareIndex *s, const PluginContext &ctx, QObject *parent = nullptr);
+    ~Uploads() override;
+    void accept(Exchange *x, QuicConn *c, const QByteArray &request);
+    void cancel(const QString &uploadId);
+    void stopAll();
+    int active() const;
+    int waiting() const;
+signals:
+    void changed(const mx::TransferInfo &t);
+    void finished(const QString &uploadId);
+    void fileBytes(qint64 up);
+private:
+    struct Up {
+        QString id;
+        QPointer<Exchange> x;
+        QPointer<QuicConn> c;
+        QByteArray peer, root;
+        QList<QPair<quint64, quint32>> want;
+        QByteArray block;                                       // being sent
+        qint64 at = 0;                                          // bytes of it handed to QUIC
+        qint64 queued = 0, slotSince = 0, slotBytes = 0, total = 0, lastWant = 0, lastPing = 0, mark = 0, markAt = 0;
+        int rate = 0;
+        bool slot = false, mustAnswer = false, pinged = false, reading = false;
+    };
+    Up *of(const QByteArray &peer);
+    void message(const QByteArray &peer);
+    void status(Up *u, bool full, bool brief);
+    void promote();
+    void takeSlot(Up *u, const QByteArray &why);
+    void pump(const QByteArray &peer);
+    void drop(const QByteArray &peer, const QString &text);
+    void tick();
+    void report(const Up &u, const QString &endText = {});
+    int rank(const Up &u) const;
+    Node *m_node;
+    ShareIndex *m_share;
+    PluginContext m_ctx;
+    QHash<QByteArray, Up> m_ups;                                // one per node ID
+    QHash<QByteArray, qint64> m_places;                         // a lost connection keeps its place for 30 min
+    QHash<QByteArray, qint64> m_valuesSent;                     // peer + root -> hash values in this day
+    QHash<QByteArray, int> m_badReports;
+    QTimer m_timer;
+    int m_next = 1;
+    qint64 m_day = 0;
+};
+
+} // namespace mx::ed3k

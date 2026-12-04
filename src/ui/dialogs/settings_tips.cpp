@@ -106,6 +106,11 @@ const QHash<QString, const char *> &tipTable()
         {"gnutella/uploadQueueSize", QT_TR_NOOP("How many Gnutella requests wait in your queue when the slots are busy.")},
         {"gnutella/uploadQueuePollSec", QT_TR_NOOP("How often a queued Gnutella user must ask again to keep his place.")},
         {"gnutella/encryption", nullptr},
+        // ---- [ed3k-1] ed3k (experimental)
+        {"ed3k/enabled", QT_TR_NOOP("Search, download and share on ed3k too. Experimental: its specification is a draft and can still change.")},
+        {"ed3k/port", QT_TR_NOOP("The UDP port other ed3k users connect to. A change reconnects ed3k at once.")},
+        {"ed3k/nodes", QT_TR_NOOP("Where ed3k starts when it knows nobody yet: ed3k:node links of nodes you know. Separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.")},
+        {"ed3k/indexNode", QT_TR_NOOP("Keep the names and addresses other ed3k users publish to you and answer their searches, as an eD2k server does. Never their files.")},
         // ---- HTTP / web / rats
         {"http/enabled", QT_TR_NOOP("Download from web and FTP addresses, and use web sources of torrents and eD2k links.")},
         {"http/maxConnectionsPerServer", QT_TR_NOOP("Connections to one web server at most, for all downloads together.")},

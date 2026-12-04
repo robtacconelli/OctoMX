@@ -673,6 +673,7 @@ static QString hashDisplayName(const FileHashes &h)
     if (!h.tth.isEmpty()) return QStringLiteral("tth:") + hash::toBase32(h.tth);
     if (!h.sha256.isEmpty()) return QStringLiteral("sha256:") + QString::fromLatin1(h.sha256.toHex());
     if (!h.md5.isEmpty()) return QStringLiteral("md5:") + QString::fromLatin1(h.md5.toHex());
+    if (!h.blake3.isEmpty()) return QStringLiteral("blake3:") + QString::fromLatin1(h.blake3.toHex());   // [ed3k-1]
     return QStringLiteral("unknown file");
 }
 
@@ -768,7 +769,7 @@ void SearchManager::onHashesLearned(const QString &downloadId, const FileHashes 
     const bool grew = !(before.ed2k == s->hashBase.hashes.ed2k && before.sha1 == s->hashBase.hashes.sha1
                         && before.btih == s->hashBase.hashes.btih && before.tth == s->hashBase.hashes.tth
                         && before.aich == s->hashBase.hashes.aich && before.sha256 == s->hashBase.hashes.sha256
-                        && before.md5 == s->hashBase.hashes.md5);
+                        && before.md5 == s->hashBase.hashes.md5 && before.blake3 == s->hashBase.hashes.blake3);
     for (int i = 0; i < s->merger->size(); ++i) {
         SearchHit &x = s->merger->hitAt(i);
         if (!x.hashes.matches(before) && !x.hashes.matches(more)) continue;

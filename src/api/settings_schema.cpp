@@ -110,6 +110,7 @@ QString settingsPrefixForNet(Net n)
     case Net::Overlay:    return QStringLiteral("overlay");
     case Net::Web:        return QStringLiteral("web");
     case Net::Rats:       return QStringLiteral("rats");
+    case Net::Ed3k:       return QStringLiteral("ed3k");   // [ed3k-1]
     case Net::Unknown:    break;
     }
     return QString();
@@ -348,6 +349,12 @@ QList<SettingDef> buildSchema()
     // [enc-1] TLS on TCP connections (ultrapeers, transfers, push, browse); UDP stays plain
     B.e(gnutella::Encryption, QStringLiteral("enabled"), L({"enabled", "forced", "disabled"}), "Gnutella encryption (TLS)",
         L({"Prefer encryption", "Require encryption", "Disable encryption"}));
+
+    // ---- [ed3k-1] ed3k: experimental, its specification is a draft
+    B.b(ed3k::Enabled, false, "Enable the ed3k network (experimental)");
+    B.port(ed3k::Port, 4680, "ed3k port (UDP)");
+    B.sl(ed3k::Nodes, QStringList(), "ed3k first nodes (ed3k:node links)");
+    B.b(ed3k::IndexNode, false, "Keep an ed3k index for other users");
 
     // ---- HTTP
     B.b(http::Enabled, true, "Enable HTTP/FTP sources");

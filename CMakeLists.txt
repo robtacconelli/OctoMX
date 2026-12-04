@@ -49,7 +49,7 @@ endif()
 #   net/*     mxnet_<name>    protocol plugins (bt, ed2k, gnutella, http, overlay, web)
 #   ui        mxui            the classic WinMX-style look (Qt Widgets); depends on mxapi only
 #   app       octomx          the executable
-set(MX_MODULES api hash core mock net/bt net/ed2k net/gnutella net/http net/overlay net/web ui app)
+set(MX_MODULES api hash core mock net/bt net/ed2k net/gnutella net/ed3k net/http net/overlay net/web ui app)
 # [ui-a] MX_UI_ONLY=ON: build only api + mock + ui + app (demo core), skipping core and the
 # network plugins, so the UI can be built while those modules are in flux.
 option(MX_UI_ONLY "Build only the UI with the demo core" OFF)

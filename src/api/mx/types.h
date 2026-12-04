@@ -38,6 +38,7 @@ enum class Net : int {
     Overlay,      // our own OctoMX peer network: chat, browse, hash links, PMs, direct transfers
     Web,          // web torrent index sites (search only)
     Rats,         // rats-search P2P network: other people's DHT torrent indexes (search only)
+    Ed3k = 10,    // [ed3k-1] the experimental ed3k network (9 is Soulseek)
 };
 QString netName(Net n);        // "BitTorrent", "eD2k", "Kad", "Gnutella", "HTTP", "OctoMX", "Web", "Rats"
 QString netShortName(Net n);   // "BT", "ed2k", "Kad", "Gnut", "HTTP", "MX", "Web"
@@ -55,6 +56,7 @@ struct FileHashes {
     QByteArray tth;           // 24 bytes: Tiger tree root (Gnutella/DC)
     QByteArray sha256;        // 32 bytes: whole-file SHA-256
     QByteArray md5;           // 16 bytes
+    QByteArray blake3;        // [ed3k-1] 32 bytes: BLAKE3 of the whole file (the ed3k root)
 
     bool isEmpty() const;
     // true if both sides carry at least one hash of the same kind and it is equal (same file)

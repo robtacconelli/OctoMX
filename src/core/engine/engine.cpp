@@ -891,7 +891,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 // for them: provisional (a hint, its tree kept aside) until the whole-file check
                 // against the trusted kinds confirms or refutes them; a liar is banned then, the
                 // download goes on. Other networks' hashes are bound to the hash they were asked by.
-                const bool provisional = pp && pp->net() == Net::Gnutella;
+                // [ed3k-1] an eD2k hash from an ed3k uploader is a claim too
+                const bool provisional = pp && (pp->net() == Net::Gnutella || pp->net() == Net::Ed3k);
                 if (Download *d = byId.value(id); d && !d->isFinished())
                     d->learnHashes(h, !provisional, pp ? netName(pp->net()) : QStringLiteral("plugin"));
             });

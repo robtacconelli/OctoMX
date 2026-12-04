@@ -1006,6 +1006,7 @@ void StreamService::apiCall(const HttpRequest &req, HttpResponse &resp)
                 }
                 if (!named) {
                     for (int n = int(Net::BitTorrent); n <= int(Net::Rats); ++n) q.networks << Net(n);
+                    q.networks << Net::Ed3k;   // [ed3k-1]
                 }
                 for (Net n : std::as_const(asked)) askedNames << netName(n);
                 q.maxResults = m_settings->i(keys::search::MaxResults);

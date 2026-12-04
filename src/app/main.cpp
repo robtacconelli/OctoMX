@@ -76,6 +76,9 @@
 #ifdef MX_HAVE_GNUTELLA
 #include "gnutella_plugin.h"
 #endif
+#ifdef MX_HAVE_ED3K   // [ed3k-1]
+#include "ed3k_plugin.h"
+#endif
 #ifdef MX_HAVE_HTTP
 #include "http_plugin.h"
 #endif
@@ -191,6 +194,9 @@ mx::Core *createCore(const QString &profile, bool demo, bool frozen)
 #endif
 #ifdef MX_HAVE_GNUTELLA
         plugins << mx::createGnutellaPlugin();
+#endif
+#ifdef MX_HAVE_ED3K
+        plugins << mx::createEd3kPlugin();
 #endif
 #ifdef MX_HAVE_HTTP
         plugins << mx::createHttpPlugin();

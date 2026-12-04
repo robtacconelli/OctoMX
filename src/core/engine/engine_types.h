@@ -67,6 +67,7 @@ inline bool netUsesHashOf(Net n, const FileHashes &h)
     case Net::Kad:        return !h.ed2k.isEmpty();
     case Net::Gnutella:   return !h.sha1.isEmpty() || !h.tth.isEmpty();
     case Net::BitTorrent: return !h.btih.isEmpty();
+    case Net::Ed3k:       return !h.blake3.isEmpty();   // [ed3k-1]
     case Net::Overlay:    // libraries are indexed by file hashes; a btih alone finds nothing there
         return !h.ed2k.isEmpty() || !h.sha1.isEmpty() || !h.tth.isEmpty() || !h.sha256.isEmpty()
                || !h.md5.isEmpty() || !h.aich.isEmpty();

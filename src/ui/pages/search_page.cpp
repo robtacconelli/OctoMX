@@ -389,6 +389,7 @@ void SearchTab::buildControls()
     m_networks->addChoice(tr("eD2k Servers"), netName(Net::ED2K));
     m_networks->addChoice(tr("Kad"), netName(Net::Kad));
     m_networks->addChoice(tr("Gnutella"), netName(Net::Gnutella));
+    m_networks->addChoice(tr("ed3k (experimental)"), netName(Net::Ed3k));   // [ed3k-1]
     m_networks->addChoice(tr("Web Torrent Indexes"), netName(Net::Web));
     m_networks->setCurrentData(st->s(keys::ui::SearchNetworkFilter));
     m_networks->setToolTip(tr("Which network the next search asks: all networks that are online, or only one of them"));
