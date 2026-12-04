@@ -9,3 +9,5 @@ endif()
 # [set-1] every setting does what its label says: behaviour tests of the windows' settings, the colours
 mx_ui_test(tst_set1)
 mx_ui_test(tst_set1_colors)
+# [set-2] the search field of the Settings window
+mx_ui_test(tst_set2)

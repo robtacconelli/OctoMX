@@ -1063,6 +1063,14 @@ Tree (3.53/3.54) [obs: web/settings_*]:
     File Launching
     Miscellaneous
 ```
+[set-2] Not in the original: a search field (`settingsFind`, hint `Search settings`) in the last rows of
+the tree (client 9,287 194 x 20; the tree ends at y 283). While it has text, only the pages with matching
+settings stay in the tree, all open, and the matching settings of the open page get a yellow ground and a
+frame. Enter goes to the next match (dark blue frame) and its page, Tab from the field into that setting,
+Esc clears, Ctrl+F goes to the field. Found are captions, group titles, tool tips, choices, schema labels
+and a list of other words (`settings_search.cpp`), in any case and word order. Empty field: the window
+as before.
+
 (3.31 used `Colors` instead of `Appearance` and lacked Library/Channels [obs: ref4]. "Advanced
 Settings" appears only with the community patch, omit.)
 

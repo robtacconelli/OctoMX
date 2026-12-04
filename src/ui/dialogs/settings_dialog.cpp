@@ -4,8 +4,10 @@
 #include <QtGui/QCloseEvent>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QPainter>
+#include <QtGui/QShortcut>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QHeaderView>
+#include <QtWidgets/QLineEdit>
 #include <QtWidgets/QStackedWidget>
 #include <QtWidgets/QStyledItemDelegate>
 #include <QtWidgets/QTreeWidget>
@@ -14,6 +16,7 @@
 #include "mx/settings_keys.h"
 #include "ui/dialogs/settings_binding.h"
 #include "ui/dialogs/settings_pages.h"
+#include "ui/dialogs/settings_search.h"
 #include "ui/kit/classic_style.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
@@ -97,7 +100,7 @@ SettingsDialog::SettingsDialog(mx::Core *core, MainWindow *mw, QWidget *parent)
 
     m_tree = new QTreeWidget(this);
     m_tree->setObjectName(QStringLiteral("settingsTree"));
-    m_tree->setGeometry(SR(9, 40, 194, 267));
+    m_tree->setGeometry(SR(9, 40, 194, 243));
     m_tree->setHeaderHidden(true);
     m_tree->setIndentation(S(19));
     m_tree->setRootIsDecorated(true);
@@ -110,6 +113,19 @@ SettingsDialog::SettingsDialog(mx::Core *core, MainWindow *mw, QWidget *parent)
     m_tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_tree->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     m_tree->setExpandsOnDoubleClick(true);
+
+    // [set-2] in the last rows of the tree, so nothing else of the classic window moves
+    m_find = new QLineEdit(this);
+    m_find->setObjectName(QStringLiteral("settingsFind"));
+    m_find->setGeometry(SR(9, 287, 194, 20));
+    m_find->setPlaceholderText(tr("Search settings"));
+    m_find->setAccessibleName(tr("Search settings"));
+    m_find->setToolTip(tr("Type a word to see only the pages with matching settings. Enter goes to the next match, Tab into it, Esc clears the search. Ctrl+F comes back here."));
+    auto *findKey = new QShortcut(QKeySequence(QKeySequence::Find), this);
+    connect(findKey, &QShortcut::activated, this, [this] {
+        m_find->setFocus(Qt::ShortcutFocusReason);
+        m_find->selectAll();
+    });
 
     m_closeBtn = new PushButton(tr("Close"), this);
     m_closeBtn->setObjectName(QStringLiteral("settingsClose"));
@@ -148,6 +164,8 @@ SettingsDialog::SettingsDialog(mx::Core *core, MainWindow *mw, QWidget *parent)
             emit pageShown(id);
         }
     });
+
+    m_search = new SettingsSearch(this, m_find);
 
     const QString last = m_core->settings()->s(keys::ui::SettingsPage);
     if (!showPage(last))
@@ -203,6 +221,8 @@ bool SettingsDialog::showPage(const QString &idOrLabel)
     QTreeWidgetItem *it = m_items.value(id);
     if (!it)
         return false;
+    if (it->isHidden())   // asked for from outside while a search hides it
+        m_search->clear();
     QList<QTreeWidgetItem *> chain;
     for (QTreeWidgetItem *p = it->parent(); p; p = p->parent())
         chain << p;
@@ -219,6 +239,43 @@ bool SettingsDialog::showPage(const QString &idOrLabel)
     m_tree->scrollToItem(it);
     m_stack->setCurrentWidget(m_pages.value(id));
     return true;
+}
+
+void SettingsDialog::filterTree(bool on, const QStringList &ids)
+{
+    QList<QTreeWidgetItem *> all;
+    for (const QString &id : std::as_const(m_order))
+        all << m_items.value(id);
+    if (on && !m_filtered) {
+        m_openBefore.clear();
+        for (QTreeWidgetItem *it : std::as_const(all))
+            if (it->isExpanded() && !m_autoExpanded.contains(it))
+                m_openBefore.insert(it);
+        m_autoExpanded.clear();
+    }
+    if (!on && !m_filtered)
+        return;
+    m_filtered = on;
+    QSet<QTreeWidgetItem *> keep;
+    for (const QString &id : ids)
+        for (QTreeWidgetItem *it = m_items.value(id); it; it = it->parent())
+            keep.insert(it);
+    for (QTreeWidgetItem *it : std::as_const(all)) {
+        it->setHidden(on && !keep.contains(it));
+        it->setExpanded(on || m_openBefore.contains(it));
+    }
+    if (on)
+        return;
+    // the open page stays in sight, as showPage() leaves it
+    m_autoExpanded.clear();
+    if (QTreeWidgetItem *cur = m_items.value(currentPageId())) {
+        for (QTreeWidgetItem *p = cur->parent(); p; p = p->parent())
+            if (!p->isExpanded()) {
+                p->setExpanded(true);
+                m_autoExpanded << p;
+            }
+        m_tree->scrollToItem(cur);
+    }
 }
 
 QString SettingsDialog::currentPageId() const
@@ -297,6 +354,12 @@ void SettingsDialog::reject()
 
 void SettingsDialog::keyPressEvent(QKeyEvent *e)
 {
+    // [set-2] the first Esc ends the search, the next one closes the window
+    if (e->key() == Qt::Key_Escape && !m_find->text().isEmpty()) {
+        m_search->clear();
+        e->accept();
+        return;
+    }
     // Enter in an edit commits it; it must not close the dialog
     if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
         if (QWidget *f = focusWidget())

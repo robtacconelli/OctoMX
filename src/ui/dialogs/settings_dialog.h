@@ -15,8 +15,10 @@
 
 #include <QtCore/QHash>
 #include <QtCore/QPointer>
+#include <QtCore/QSet>
 #include <QtWidgets/QDialog>
 
+class QLineEdit;
 class QStackedWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -30,6 +32,7 @@ namespace mx::ui {
 class MainWindow;
 class PushButton;
 class SettingsBinder;
+class SettingsSearch;
 
 class SettingsDialog : public QDialog {
     Q_OBJECT
@@ -57,6 +60,11 @@ public:
     QStringList pageKeys() const;        // keys bound on the regular pages
     QStringList advancedKeys() const;    // keys listed on the Advanced page
 
+    // [set-2] the search field below the tree
+    SettingsSearch *search() const { return m_search; }
+    // on: only these pages (and the pages they are under) stay in the tree, all open; off: the tree as before
+    void filterTree(bool on, const QStringList &ids);
+
     // page construction (used by the page builders in settings_pages*.cpp)
     QWidget *addPage(const QString &id, const QString &label, const QString &parentId = QString());
 
@@ -81,6 +89,8 @@ private:
     SettingsBinder *m_binder;
     QTreeWidget *m_tree;
     QStackedWidget *m_stack;
+    QLineEdit *m_find;
+    SettingsSearch *m_search = nullptr;
     PushButton *m_wizardBtn;
     PushButton *m_closeBtn;
     QHash<QString, QWidget *> m_pages;
@@ -88,6 +98,8 @@ private:
     QHash<QString, QString> m_labels;
     QStringList m_order;
     QList<QTreeWidgetItem *> m_autoExpanded;   // opened by showPage(), closed again by the next one
+    bool m_filtered = false;
+    QSet<QTreeWidgetItem *> m_openBefore;      // expanded when the search began
     bool m_finishing = false;
 };
 

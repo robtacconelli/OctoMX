@@ -15,6 +15,7 @@
 
 #include "mx/services.h"
 #include "ui/dialogs/settings_pages.h"
+#include "ui/dialogs/settings_search.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/widgets.h"
 #include "ui/kit/scale.h"
@@ -184,6 +185,8 @@ void buildAdvancedPage(SettingsDialog *d)
             QObject::connect(reset, &QPushButton::clicked, d, [d, keyName] { d->binder()->resetKeys({keyName}); });
             r.widgets << ed;
         }
+        for (QWidget *part : {static_cast<QWidget *>(desc), static_cast<QWidget *>(key), static_cast<QWidget *>(reset)})
+            part->setProperty(kPartOfProp, def.key);   // [set-2] one setting for the search
         r.widgets << reset;
         r.dy << 27 << 27;
         list->rows << r;
