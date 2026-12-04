@@ -186,6 +186,57 @@ private slots:
         QCOMPARE(v.uploadedSession, qint64(0));
     }
 
+    // [lt-1] a shared file seeded as a torrent: switched off and on, or renamed (then it is another
+    // torrent), what it uploaded stays with the file and counts once
+    void seededFileKeepsItsCount()
+    {
+        FakeTorrentBackend be;
+        Env env(QStringLiteral("u-seed"), true);
+        auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges);
+        env.settings.setValue(QString(keys::transfers::ShareCompleted), true);
+        env.engineUp(&be);
+        const QByteArray data = randomBytes(100 * 1000, 47);
+        const QString id = finished(env, ed, QStringLiteral("bunny.mkv"), data);
+        QVERIFY(!id.isEmpty());
+        const QString path = env.info(id).savePath;
+        SharedFile f;
+        QTRY_VERIFY_WITH_TIMEOUT(env.library->findByHash(hashesOf(data, 2), &f), 20000);
+        const auto seed = [&](const QString &name, qint64 sent, qint64 session) {
+            const QString tid = be.makeTorrent(name, {{name, data}}, 32 * 1024);
+            QString err;
+            be.addTorrent(QStringLiteral("magnet:?xt=urn:btih:") + tid, {}, QFileInfo(path).absolutePath(), false, {}, &err);
+            if (!QTest::qWaitFor([&] { return be.active.value(tid).metadata; }, 5000)) return QString();
+            const QString now = QFileInfo(path).absolutePath() + QLatin1Char('/') + name;   // where the file lies now
+            if (now != path) {
+                QFile::rename(path, now);
+                env.library->rescan();
+                SharedFile g;
+                if (!QTest::qWaitFor([&] { return env.library->findByHash(hashesOf(data, 2), &g) && g.path == now; }, 20000)) return QString();
+            }
+            be.active[tid].seededPath = now;
+            be.active[tid].uploaded = sent;
+            be.active[tid].uploadedSession = session;
+            QMetaObject::invokeMethod(env.engine.get(), "onSeedReady", Q_ARG(QString, now), Q_ARG(QString, tid));
+            emit be.events->torrentChanged(tid);
+            return tid;
+        };
+        const auto total = [&] { return env.engine->fileTraffic().value(id).uploadedTotal; };
+        const QString first = seed(QStringLiteral("bunny.mkv"), 50000, 20000);
+        QCOMPARE(total(), qint64(50000));
+        be.removeTorrent(first, false);
+        QTest::qWait(300);
+        QCOMPARE(total(), qint64(50000));
+        QCOMPARE(env.engine->fileTraffic().value(id).uploadedSession, qint64(20000));
+        QCOMPARE(seed(QStringLiteral("bunny.mkv"), 5, 5), first);   // on again
+        QCOMPARE(total(), qint64(50005));
+        be.removeTorrent(first, false);
+        QTest::qWait(300);
+        QCOMPARE(total(), qint64(50005));
+        const QString second = seed(QStringLiteral("renamed.mkv"), 7, 7);
+        QVERIFY(!second.isEmpty() && second != first);
+        QCOMPARE(total(), qint64(50012));
+    }
+
     // one file of a folder torrent sent over another network: it counts for the folder, its own row shows its own
     void filesOfAFolder()
     {

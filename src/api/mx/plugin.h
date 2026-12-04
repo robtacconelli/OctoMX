@@ -370,6 +370,7 @@ struct TorrentSnapshot {
     QString   id;                  // info-hash v1, 40 hex chars (lower case)
     QString   name;
     QString   savePath;
+    QString   seededPath;          // [lt-1] a shared file seeded as a torrent: that file
     bool      hasMetadata = false;
     qint64    totalSize = 0;       // of wanted files
     qint64    totalDone = 0;

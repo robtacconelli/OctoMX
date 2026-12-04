@@ -244,6 +244,12 @@ private:
     void onFlushed(Torrent &t);                    // [lt-1]
     void checkWritten();                           // [lt-1] which verified pieces are in the files now
     void saveForQuit(Torrent &t);                  // [lt-1]
+    // [lt-1] what the library seeds uploaded, ever: one small file for all of them (one sync, and only when
+    // something was uploaded since), because they have no resume data of their own
+    void saveSeedUploads(bool exact);              // exact: asks libtorrent (quit); else the last status
+    QHash<QString, qint64> m_seedUploads;          // torrent id → bytes
+    QSet<QString> m_droppedSeeds;                  // a crash took their record: their count goes on when seeded again
+    bool m_seedUploadsDirty = false;
     void findPeersNow(Torrent &t, qint64 nowMs);   // [lt-1] a download without peers asks the DHT itself
     void checkListening(qint64 nowMs);             // [lt-1] nothing listens: another port
     void writeResume(const lt::add_torrent_params &p);

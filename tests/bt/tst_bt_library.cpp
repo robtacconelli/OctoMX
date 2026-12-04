@@ -57,6 +57,7 @@ private slots:
     void downloadsFindPeersWhileALibraryIsSeeded();
     void changedLibraryFileIsNeverWrittenTo();
     void hashingKeepsToTheLibrarysGate();
+    void uploadsAreCountedOverRestarts();
     void refusedPortIsReplaced();
     void magnetLinkAsksTheDhtFirst();
 };
@@ -186,6 +187,58 @@ void TstBtLibrary::hashingKeepsToTheLibrarysGate()
         a.plugin->setSharedFiles(files);
         QTest::qWait(300);
     }   // closing does not wait for a paused file (else this test never ends)
+}
+
+// What a shared file uploaded is kept without resume data for every seed: over a clean end, after a crash
+// that took the seed's record, and not counted twice when it is removed and seeded again
+void TstBtLibrary::uploadsAreCountedOverRestarts()
+{
+    const QString root = freshDir(QStringLiteral("uploads"));
+    const QString src = root + QStringLiteral("/lib/movie.bin");
+    makeFile(src, 1500000, 12);
+    const QString rec = root + QStringLiteral("/a/bt/torrents/");
+    QString id, err;
+    qint64 sent = 0;
+    auto seed = [&](Node &a) {
+        a.seeded.clear();
+        return a.be->seedLocalFile(src, &err) && QTest::qWaitFor([&] { return !a.seeded.isEmpty(); }, 20000);
+    };
+    {
+        Node a(root + QStringLiteral("/a")), b(root + QStringLiteral("/b"));
+        a.create();
+        b.create();
+        QVERIFY(a.start() && b.start());
+        QVERIFY(seed(a));
+        id = a.seeded.begin().value();
+        QVERIFY(metadataMs(b, a, id, root + QStringLiteral("/dl")) >= 0);
+        QVERIFY(QTest::qWaitFor([&] { return b.snap(id).finished; }, 30000));
+        QVERIFY(QTest::qWaitFor([&] { return a.snap(id).uploadedBytes >= 1500000; }, 10000));
+        QTest::qWait(1500);
+        sent = a.snap(id).uploadedBytes;
+        a.plugin->stop();
+    }
+    {
+        Node a(root + QStringLiteral("/a"));
+        a.create();
+        QCOMPARE(a.snap(id).uploadedBytes, sent);
+        QCOMPARE(a.snap(id).uploadedSession, qint64(0));
+    }
+    QFile f(rec + id + QStringLiteral(".json"));   // as a power cut leaves a file written without a sync
+    QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    f.close();
+    Node a(root + QStringLiteral("/a"));
+    a.create();
+    QVERIFY(a.start());
+    QVERIFY(!a.be->torrents().contains(id));
+    QVERIFY(seed(a));
+    QVERIFY(QTest::qWaitFor([&] { return a.snap(id).uploadedBytes == sent; }, 5000));
+    QCOMPARE(a.snap(id).uploadedSession, qint64(0));
+    // removed: whoever is told keeps the count, the next one starts at 0
+    a.be->removeTorrent(id, false);
+    QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(id); }, 10000));
+    QVERIFY(seed(a));
+    QTest::qWait(1500);
+    QCOMPARE(a.snap(id).uploadedBytes, qint64(0));
 }
 
 // The system refuses the port (Windows: the ranges Hyper-V and WSL reserve; here: a port below 1024):

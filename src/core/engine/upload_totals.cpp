@@ -134,6 +134,13 @@ void UploadTotals::add(const FileHashes &fileIn, qint64 bytes, const QString &pa
     changed(key);
 }
 
+void UploadTotals::addSeed(const FileHashes &file, qint64 total, qint64 session, const QString &path)
+{
+    if (total <= 0) return;
+    add(file, total, path);
+    for (int id : ofFile(file)) m_entries[id].session = qMax<qint64>(0, m_entries[id].session - total + session);
+}
+
 void UploadTotals::addTorrent(const QString &torrentId, qint64 total, qint64 session)
 {
     if (torrentId.isEmpty() || total <= 0) return;
@@ -302,6 +309,9 @@ QHash<QString, FileTraffic> fileTraffic(const QList<TrafficRow> &downloads, cons
             const QString at = totals.place(d.info.savePath);
             if (d.info.isBundle) p.files += totals.below(at);          // files of it sent over the other networks
             else if (const QString t = torrentAt.value(at); !t.isEmpty()) p.torrents.insert(t);   // the finished file, seeded
+            if (!d.info.isBundle)   // [lt-1] ... under the name it has now
+                for (int id : std::as_const(p.files))
+                    if (const QString t = torrentAt.value(totals.pathOf(id)); !t.isEmpty()) p.torrents.insert(t);
         }
         FileTraffic v = value(p);
         v.size = d.info.size;

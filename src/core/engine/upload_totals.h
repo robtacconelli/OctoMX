@@ -30,6 +30,9 @@ public:
     // file: path = where it lies (empty = not known; kept from before)
     void add(const FileHashes &file, qint64 bytes, const QString &path = QString());
     void addTorrent(const QString &torrentId, qint64 total, qint64 session);   // it left the session
+    // [lt-1] the same for a shared file seeded as a torrent: kept with the file, so it is still there when
+    // the file comes back as another torrent (a new name)
+    void addSeed(const FileHashes &file, qint64 total, qint64 session, const QString &path);
     void flush();
     void setClosing() { m_closing = true; flush(); }   // from now on every change is written at once
 

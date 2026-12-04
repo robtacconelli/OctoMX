@@ -46,6 +46,7 @@ QString qs(const std::string &s) { return QString::fromStdString(s); }
 QString sessionFile(const QString &dataDir) { return dataDir + QStringLiteral("/session.dat"); }
 QString recordFile(const QString &dataDir, const QString &id) { return Worker::torrentsDir(dataDir) + QLatin1Char('/') + id + QStringLiteral(".json"); }
 QString resumeFile(const QString &dataDir, const QString &id) { return Worker::torrentsDir(dataDir) + QLatin1Char('/') + id + QStringLiteral(".fastresume"); }
+QString seedUploadsFile(const QString &dataDir) { return dataDir + QStringLiteral("/seed-uploads.json"); }
 QString torrentFile(const QString &dataDir, const QString &id) { return Worker::torrentsDir(dataDir) + QLatin1Char('/') + id + QStringLiteral(".torrent"); }
 
 QByteArray toBytes(const std::vector<char> &v) { return QByteArray(v.data(), int(v.size())); }
@@ -101,6 +102,7 @@ TorrentSnapshot snapshotFromParams(const lt::add_torrent_params &atp, const Reco
     s.savePath = atp.save_path.empty() ? rec.savePath : qs(atp.save_path);
     s.added = rec.added;
     s.uploadedBytes = atp.total_uploaded;   // [ui-l]
+    s.seededPath = rec.seededPath;
     const auto ti = atp.ti;
     s.name = ti && ti->is_valid() ? qs(ti->name()) : (!atp.name.empty() ? qs(atp.name) : rec.name);
     if (s.name.isEmpty())
@@ -292,6 +294,9 @@ void Worker::loadPersisted()
     const QStringList recs = d.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
     QList<TorrentSnapshot> snaps;
     int loaded = 0;
+    const QVariantMap sent = QJsonDocument::fromJson(readFile(seedUploadsFile(m_dataDir))).object().toVariantMap();   // [lt-1]
+    for (auto it = sent.cbegin(); it != sent.cend(); ++it)
+        m_seedUploads.insert(it.key(), it.value().toLongLong());
     for (const QString &fn : recs) {
         const QJsonDocument doc = QJsonDocument::fromJson(readFile(d.filePath(fn)));
         Record rec = Record::fromVariant(doc.object().toVariantMap());
@@ -308,6 +313,7 @@ void Worker::loadPersisted()
                 qCWarning(lcBt) << "fastresume of" << rec.id << "rejected:" << qs(ec.message());
         }
         if (!doc.isObject() && (!haveResume || (atp.flags & lt::torrent_flags::seed_mode))) {
+            m_droppedSeeds.insert(rec.id);
             deletePersisted(rec.id);   // [lt-1] a library seed whose record a crash took: the library seeds it again
             continue;
         }
@@ -348,8 +354,10 @@ void Worker::loadPersisted()
                 }
             } else {
                 qCWarning(lcBt) << "cannot restore" << rec.id << ": no resume data, no metadata";
-                if (!rec.seededPath.isEmpty())   // [lt-1] as above
+                if (!rec.seededPath.isEmpty()) {   // [lt-1] as above
+                    m_droppedSeeds.insert(rec.id);
                     deletePersisted(rec.id);
+                }
                 continue;
             }
         }
@@ -390,6 +398,8 @@ void Worker::loadPersisted()
         t.replayed.assign(atp.have_pieces.size(), false);
         for (std::size_t i = 0; i < t.replayed.size(); ++i)
             t.replayed[i] = atp.have_pieces[lt::piece_index_t(int(i))];
+        if (librarySeed(t))   // [lt-1]
+            atp.total_uploaded = qMax<std::int64_t>(atp.total_uploaded, m_seedUploads.value(id));
         t.uploadedAtStart = atp.total_uploaded;   // [ui-l]
         snaps.append(snapshotFromParams(atp, rec));
         if (atp.ti)
@@ -397,6 +407,8 @@ void Worker::loadPersisted()
         m_ses->async_add_torrent(std::move(atp));
         ++loaded;
     }
+    for (auto it = m_seedUploads.begin(); it != m_seedUploads.end();)   // [lt-1] removed since
+        it = m_t.count(it.key()) || m_droppedSeeds.contains(it.key()) ? std::next(it) : m_seedUploads.erase(it);
     qCInfo(lcBt) << "restored" << loaded << "torrents from" << torrentsDir(m_dataDir);
     // hand the preliminary snapshots to the facade (it is blocked in init(); it will process them)
     for (const TorrentSnapshot &s : snaps) {
@@ -506,10 +518,40 @@ void Worker::writeResume(const lt::add_torrent_params &p0)
     t->resumeDirty = again;
 }
 
+void Worker::saveSeedUploads(bool exact)
+{
+    auto note = [this](const Torrent &t, qint64 sent) {
+        if (!librarySeed(t) || t.removing || sent <= m_seedUploads.value(t.id))
+            return;
+        m_seedUploads.insert(t.id, sent);
+        m_seedUploadsDirty = true;
+    };
+    if (exact) {
+        for (const lt::torrent_status &st : m_ses->get_torrent_status([](const lt::torrent_status &s) { return s.all_time_upload > 0; }))
+            if (const Torrent *t = find(st.handle))
+                note(*t, st.all_time_upload);
+    } else {
+        for (const auto &kv : m_t)
+            if (kv.second.haveStatus)
+                note(kv.second, kv.second.st.all_time_upload);
+    }
+    if (!m_seedUploadsDirty)
+        return;
+    QJsonObject o;
+    for (auto it = m_seedUploads.cbegin(); it != m_seedUploads.cend(); ++it)
+        o.insert(it.key(), double(it.value()));
+    QString err;
+    if (writeFileAtomic(seedUploadsFile(m_dataDir), QJsonDocument(o).toJson(QJsonDocument::Compact), &err))
+        m_seedUploadsDirty = false;
+    else
+        qCWarning(lcBt) << "cannot write what the shared files uploaded:" << err;
+}
+
 void Worker::saveSessionState()
 {
     if (!m_ses)
         return;
+    saveSeedUploads(true);   // [lt-1]
     try {
         const lt::session_params sp = m_ses->session_state(lt::session_handle::save_dht_state);
         const std::vector<char> buf = lt::write_session_params_buf(sp, lt::session_handle::save_dht_state);
@@ -564,6 +606,7 @@ void Worker::saveForQuit(Torrent &t)
 
 void Worker::periodicSave()
 {
+    saveSeedUploads(false);   // [lt-1]
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
         if (t.inSession && !t.removing && t.haveStatus && ((needSave(t.st) && !librarySeed(t)) || t.resumeDirty))
@@ -812,14 +855,21 @@ void Worker::addTorrent(const AddRequest &req)
 {
     if (!m_ses || !req.atp)
         return;
+    qint64 sentBefore = 0, atStart = 0;
     if (Torrent *old = find(req.id)) {
         if (!old->removing)
             return;   // duplicate: the facade already merged trackers
         // re-added while the old instance is still being removed: forget the old one now
+        // [lt-1] nobody is told of that removal: the count goes on
+        sentBefore = qMax<qint64>(old->st.all_time_upload, old->uploadedAtStart);
+        atStart = old->uploadedAtStart;
         m_byHandle.erase(old->h);
         m_t.erase(req.id);
     }
+    if (m_droppedSeeds.remove(req.id))
+        sentBefore = atStart = m_seedUploads.value(req.id);
     Torrent &t = m_t[req.id];
+    t.uploadedAtStart = atStart;
     t.id = req.id;
     t.rec = req.rec;
     t.ti = req.atp->ti;
@@ -832,6 +882,7 @@ void Worker::addTorrent(const AddRequest &req)
         t.torrentFileWritten = true;
     }
     lt::add_torrent_params atp = *req.atp;
+    atp.total_uploaded = qMax<std::int64_t>(atp.total_uploaded, sentBefore);
     if (streamCache && atp.ti) {   // [str-1] a stream fetches nothing until the engine names the pieces players read
         atp.piece_priorities.assign(std::size_t(atp.ti->num_pieces()), lt::dont_download);
         t.streamOn = t.streamRestrict = true;
@@ -967,6 +1018,8 @@ void Worker::removeTorrent(const QString &id, bool deleteFiles)
         return;
     t->removing = true;
     t->deleteFiles = deleteFiles;
+    if (m_seedUploads.remove(id))   // [lt-1] whoever is told of the removal keeps the count
+        m_seedUploadsDirty = true;
     if (std::exchange(t->saveAfterFlush, false) && m_resumePending > 0)
         --m_resumePending;
     deletePersisted(id);
@@ -2749,6 +2802,7 @@ TorrentSnapshot Worker::makeSnapshot(Torrent &t, bool withFiles)
     s.rateDownBps = moving ? st.download_payload_rate : 0;
     s.rateUpBps = moving ? st.upload_payload_rate : 0;
     s.uploadedBytes = qMax<qint64>(st.all_time_upload, t.uploadedAtStart);   // [ui-l] no status yet: what the resume data says
+    s.seededPath = t.rec.seededPath;
     s.uploadedSession = s.uploadedBytes - t.uploadedAtStart;
     s.seeds = st.num_seeds;
     s.peers = qMax(0, st.num_peers - st.num_seeds);

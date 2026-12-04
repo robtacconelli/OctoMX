@@ -143,12 +143,30 @@ struct DownloadEngine::Private : public engine::EngineHost {
     std::unique_ptr<DownloadsDao> daoPtr;
     std::unique_ptr<HashLinksDao> linksDao;
     std::unique_ptr<engine::UploadTotals> uploadTotals;                 // [ui-l]
-    QHash<QString, QPair<qint64, qint64>> torrentUploads;               // [ui-l] torrent → uploaded ever / this session
+    struct TorrentUpload { qint64 total = 0, session = 0; QString seededPath; };
+    QHash<QString, TorrentUpload> torrentUploads;                       // [ui-l] torrent → uploaded ever / this session
     // [ui-l] libtorrent's numbers of a torrent go with it: keep the last ones at hand
     void noteTorrentUploads(const QString &id)
     {
         const TorrentSnapshot sn = ctx.torrents->snapshot(id);
-        if (sn.uploadedBytes > 0) torrentUploads.insert(id, {sn.uploadedBytes, sn.uploadedSession});
+        if (sn.uploadedBytes > 0) torrentUploads.insert(id, {sn.uploadedBytes, sn.uploadedSession, sn.seededPath});
+    }
+    void torrentLeft(const QString &id)
+    {
+        const TorrentUpload up = torrentUploads.take(id);
+        if (up.total <= 0) return;
+        if (!up.seededPath.isEmpty() && linksDao) {   // [lt-1] linkSeed() stored which file it is
+            FileHashes h;
+            h.btih = hash::fromHex(id);
+            h = linksDao->expand(h);
+            h.btih.clear();
+            h.btFileRoot.clear();
+            if (!h.isEmpty()) {
+                uploadTotals->addSeed(h, up.total, up.session, up.seededPath);
+                return;
+            }
+        }
+        uploadTotals->addTorrent(id, up.total, up.session);
     }
     QThreadPool threadPool;
     engine::Tuning tune;
@@ -195,6 +213,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             if (x.hashed && QFileInfo(x.path).absoluteFilePath() == path) { f = x; found = true; break; }
         if (!found) return;   // fileHashed will call us again
         pendingSeeds.remove(path);
+        if (!uploadTotals->ofFile(f.hashes).isEmpty()) uploadTotals->add(f.hashes, 0, path);   // [lt-1] where it lies now
         FileHashes all = f.hashes;
         all.btih = hash::fromHex(id);
         all.btFileIndex = -1;   // seedLocalFile makes single-file torrents: torrent == file (matches magnets)
@@ -955,6 +974,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             auto *te = qobject_cast<TorrentEvents *>(ev);
             if (te) {
                 QObject::connect(te, &TorrentEvents::torrentAdded, q, [this](const QString &id) { noteTorrentUploads(id); });   // [ui-l]
+                for (const QString &id : ctx.torrents->torrents()) noteTorrentUploads(id);   // [lt-1] restored before the engine started
                 QObject::connect(te, &TorrentEvents::torrentMetadata, q, [this](const QString &id) {
                     if (Download *d = findByTorrent(id)) d->onTorrentMetadata();
                     else if (Download *p = findByPromote(id)) p->onTorrentMetadata();
@@ -988,7 +1008,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
                     if (Download *d = findByTorrent(id)) d->onTorrentStorageMoved(path, ok, err);
                 });
                 QObject::connect(te, &TorrentEvents::torrentRemoved, q, [this](const QString &id) {
-                    if (const auto up = torrentUploads.take(id); up.first > 0) uploadTotals->addTorrent(id, up.first, up.second);   // [ui-l]
+                    torrentLeft(id);   // [ui-l]
                     // [ui-j] a torrent we removed with its download: its files may go now; a download
                     // that took the same torrent again meanwhile adds it anew
                     if (removingTorrents.remove(id)) {
