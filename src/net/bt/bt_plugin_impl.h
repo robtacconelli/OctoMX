@@ -15,6 +15,7 @@
 
 #include "bt_plugin.h"
 #include "bt_worker.h"
+#include "mx/hash_gate.h"
 
 class QNetworkAccessManager;
 
@@ -70,7 +71,6 @@ public:
     bool flushTorrent(const QString &id) override;   // [safe-1]
     void injectPiece(const QString &id, int piece, const QByteArray &data) override;
     bool seedLocalFile(const QString &path, QString *error) override { return startSeed(path, error, false); }
-    void setDownloadsRunning(bool on) override { m_downloadsRunning->store(on); }   // [lt-1]
     QObject *torrentEvents() override { return m_events; }
 
     // BitTorrentControl
@@ -150,10 +150,11 @@ private:
     PluginDiagnostics m_sessionDiag;
     QHash<QString, TorrentDiag> m_torrentDiag;
     int m_announcePort = 0;
-    // [lt-1] background: a file of the library: lowest priority, one at a time, and it waits (the file is
-    // closed meanwhile) while a download runs or a torrent is checked
+    // [lt-1] background: a file of the library: lowest priority, one at a time, after the library's own
+    // hashing, and the library's gate holds for it (pause, speed limit, slower while downloads run)
     bool startSeed(const QString &path, QString *error, bool background);
-    std::shared_ptr<std::atomic<bool>> m_downloadsRunning = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<HashGate> m_gate;
+    std::shared_ptr<HashGate::Job> m_gateJob = std::make_shared<HashGate::Job>(true);
     QThreadPool m_hashPool, m_libraryPool;
     std::shared_ptr<std::atomic<bool>> m_cancelHashing = std::make_shared<std::atomic<bool>>(false);
 };

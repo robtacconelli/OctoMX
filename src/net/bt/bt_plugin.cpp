@@ -21,6 +21,7 @@
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/torrent_info.hpp>
 
+#include "mx/background.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -53,7 +54,6 @@ BtPlugin::BtPlugin(QObject *parent) : NetworkPlugin(parent)
     m_clock.start();
     m_hashPool.setMaxThreadCount(1);
     m_libraryPool.setMaxThreadCount(1);
-    m_libraryPool.setThreadPriority(QThread::IdlePriority);
     m_changedTimer.setInterval(250);
     connect(&m_changedTimer, &QTimer::timeout, this, &BtPlugin::flushChanged);
     m_cfgTimer.setSingleShot(true);
@@ -66,6 +66,8 @@ BtPlugin::BtPlugin(QObject *parent) : NetworkPlugin(parent)
 BtPlugin::~BtPlugin()
 {
     m_cancelHashing->store(true);
+    if (m_gate)
+        m_gate->cancel(*m_gateJob);
     m_hashPool.waitForDone();
     m_libraryPool.waitForDone();
     if (m_worker) {
@@ -101,6 +103,7 @@ void BtPlugin::init(const PluginContext &ctx)
     if (m_inited)
         return;
     m_ctx = ctx;
+    m_gate = ctx.library ? ctx.library->hashGate() : nullptr;   // [lt-1]
     m_dataDir = !ctx.dataDir.isEmpty() ? ctx.dataDir : ctx.profileDir + QStringLiteral("/bt");
     QDir().mkpath(m_dataDir);
     m_cfg = Config::fromSettings(ctx.settings);
@@ -410,7 +413,7 @@ void BtPlugin::setSharedFiles(const QList<SharedFile> &files)
     for (const SharedFile &f : files) {
         if (f.size <= 0)
             continue;
-        const QString c = canonicalPath(f.path);
+        const QString c = m_canon.value(f.path);
         if (m_seedPathToId.contains(c) || m_hashing.contains(c) || m_libraryDupes.contains(c))
             continue;
         QString err;
@@ -825,50 +828,82 @@ bool BtPlugin::startSeed(const QString &path, QString *error, bool background)
     const QString name = fi.fileName();
     const qint64 size = fi.size();
     auto cancel = m_cancelHashing;
-    const auto checking = m_worker->checkingFlag();
-    const auto running = m_downloadsRunning;
+    const auto gate = background ? m_gate : nullptr;
+    const auto job = m_gateJob;
     const QString creator = QStringLiteral("%1 %2").arg(m_cfg.clientName, m_cfg.clientVersion);
-    (background ? m_libraryPool : m_hashPool).start([this, c, name, size, cancel, checking, running, background, creator] {
+    (background ? m_libraryPool : m_hashPool).start([this, c, name, size, cancel, gate, job, background, creator] {
+        if (background)
+            mx::background::lowerThread(mx::background::Level::Idle);
         QString err;
         QByteArray out;
+        // the program ends (nobody waits for an answer), or only the library stopped: then the file is
+        // asked for again with the next list of shared files
+        auto stopped = [&] {
+            if (!cancel->load())
+                QMetaObject::invokeMethod(this, [this, c] { m_hashing.remove(c); }, Qt::QueuedConnection);
+        };
         try {
-            QFile f(c);
-            if (!f.open(QIODevice::ReadOnly))
-                throw std::runtime_error(f.errorString().toStdString());
+            constexpr qint64 Block = 2 * 1024 * 1024;
+            if (gate && gate->mustWait(*job) && !gate->wait(*job))
+                return stopped();
             const QDateTime modified = QFileInfo(c).lastModified();
+            mx::background::Reader in(Block);
+            if (!in.open(c))
+                throw std::runtime_error(in.errorString().toStdString());
             std::vector<lt::create_file_entry> files;
             files.emplace_back(name.toStdString(), size);
             lt::create_torrent ct(std::move(files), 0, lt::create_torrent::v1_only);
             const int n = ct.num_pieces();
-            QByteArray buf;
-            QElapsedTimer report;
+            QByteArray buf(Block, Qt::Uninitialized);
+            QElapsedTimer report, clock;
             report.start();
+            clock.start();
+            lt::hasher h;
+            int piece = 0, inPiece = 0;
             qint64 hashed = 0;
-            for (int i = 0; i < n; ++i) {
-                // [lt-1] a download or a torrent check needs the disk: two readers slow both down (much, on a hard disk)
-                if (background && (checking->load() || running->load())) {
-                    f.close();
-                    while ((checking->load() || running->load()) && !cancel->load())
-                        QThread::msleep(100);
-                    const QFileInfo now(c);
-                    if (!cancel->load() && (now.size() != size || now.lastModified() != modified || !f.open(QIODevice::ReadOnly) || !f.seek(hashed)))
-                        throw std::runtime_error("the file changed while it was hashed");
-                }
+            for (;;) {
                 if (cancel->load())
                     return;
-                const int len = ct.piece_size(lt::piece_index_t(i));
-                buf.resize(len);
-                if (f.read(buf.data(), len) != len)
-                    throw std::runtime_error("short read (file changed while hashing?)");
-                lt::hasher h(buf.constData(), len);
-                ct.set_hash(lt::piece_index_t(i), h.final());
-                hashed += len;
-                if (report.elapsed() >= 250 || i == n - 1) {
+                if (gate && gate->mustWait(*job)) {   // paused: the file is not held open meanwhile
+                    in.close();
+                    if (!gate->wait(*job))
+                        return stopped();
+                    if (!in.open(c, hashed))
+                        throw std::runtime_error(in.errorString().toStdString());
+                    clock.start();
+                }
+                const qint64 got = in.read(buf.data());
+                const qint64 readUs = clock.nsecsElapsed() / 1000;
+                if (got < 0)
+                    throw std::runtime_error(in.errorString().toStdString());
+                if (got == 0)
+                    break;
+                for (qint64 at = 0; at < got && piece < n;) {
+                    const int len = ct.piece_size(lt::piece_index_t(piece));
+                    const int take = int(qMin<qint64>(got - at, len - inPiece));
+                    h.update(buf.constData() + at, take);
+                    at += take;
+                    inPiece += take;
+                    if (inPiece == len) {
+                        ct.set_hash(lt::piece_index_t(piece++), h.final());
+                        h.reset();
+                        inPiece = 0;
+                    }
+                }
+                hashed += got;
+                if (report.elapsed() >= 250 || hashed >= size) {
                     report.restart();
                     QMetaObject::invokeMethod(this, [this, c, hashed, size] { emit m_events->seedProgress(c, hashed, size); },
                                               Qt::QueuedConnection);
                 }
+                if (gate && !gate->pace(*job, got, clock.nsecsElapsed() / 1000, readUs))
+                    return stopped();
+                clock.start();
             }
+            in.close();
+            const QFileInfo after(c);
+            if (piece != n || hashed != size || after.size() != size || after.lastModified() != modified)
+                throw std::runtime_error("the file changed while it was hashed");
             ct.set_creator(creator.toStdString().c_str());
             const lt::entry e = ct.generate();
             std::vector<char> v;

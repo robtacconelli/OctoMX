@@ -57,6 +57,12 @@ add_library(mxapi STATIC
     # [net-3] one pool of upload slots for the OctoMX network, eD2k and Gnutella (transfers/maxUploads)
     mx/upload_slots.h
     upload_slots.cpp
+    # [hash-1] background work that is not felt: thread priority, a reader that spares the disk cache, and
+    # the gate (pause, speed limit, giving way) of everything that reads the shared files
+    mx/background.h
+    background.cpp
+    mx/hash_gate.h
+    hash_gate.cpp
 )
 target_include_directories(mxapi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mxapi PUBLIC Qt6::Core Qt6::Network)

@@ -19,15 +19,22 @@ public:
     enum class Load { None, Downloads, Check };
     // One file being hashed. prompt = somebody waits for its hashes (a download just finished): it
     // neither pauses nor rests, also when it was started as a file of the shares.
+    // last = torrents built of the shared files (bt/seedLibrary): they wait until the library has read all
+    // of its own, so that only one of the two reads the disk.
     struct Job {
+        explicit Job(bool last = false) : last(last) {}
         std::atomic<bool> prompt{false};
+        std::atomic<bool> cancelled{false};
+        const bool last;
     };
 
     void setPaused(bool on);                     // the user's pause
     void setLimit(qint64 bytesPerSec);           // 0 = none; one limit for all threads together
     void setLoad(Load load);                     // what the download engine is doing
     void setPromptJobs(int n);                   // finished downloads being hashed right now
+    void setBulkJobs(int n);                     // shared files the library reads now or still has to read
     void promote(Job &job);                      // it became prompt
+    void cancel(Job &job);                       // only this job: its waits return false
     void cancel();                               // the program ends: every wait returns false
     void reset();                                // ... and starts again (Library::start)
 
@@ -51,6 +58,7 @@ private:
     bool m_paused = false;
     bool m_cancelled = false;
     int m_promptJobs = 0;
+    int m_bulkJobs = 0;
     Load m_load = Load::None;
     qint64 m_limit = 0;
     qint64 m_freeAtUs = 0;                       // the speed limit: when the bytes so far are paid for

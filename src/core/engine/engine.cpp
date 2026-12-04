@@ -802,12 +802,6 @@ struct DownloadEngine::Private : public engine::EngineHost {
             startChecks();   // [safe-1]
             startNameSearches(now);
             updatePartials();
-            if (ctx.torrents) {   // [lt-1]
-                bool running = false;
-                for (Download *d : std::as_const(list))
-                    running = running || d->isVerifying() || (d->isActive() && !d->isFinished() && d->info().rateDownBps >= 16 * 1024);
-                ctx.torrents->setDownloadsRunning(running);
-            }
             if (now - lastKeptCheck > 30000) {   // [ui-j]
                 lastKeptCheck = now;
                 pruneKept();

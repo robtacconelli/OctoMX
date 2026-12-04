@@ -88,8 +88,6 @@ public:
     // requests of this step are still outstanding
     void beginOffline();
     bool quitSaving() const { return m_quitSaving.load(); }
-    // [lt-1] a torrent's files are being checked: whoever reads whole files in the background waits
-    std::shared_ptr<std::atomic<bool>> checkingFlag() const { return m_checking; }   // any thread
     void armQuitSaving() { m_quitSaving = true; }   // any thread: beginOffline() was posted
     void teardown(int timeoutMs);                  // save everything + destroy the session
     void applyConfig(const Config &cfg);
@@ -287,7 +285,6 @@ private:
     Config m_cfg;
     bool m_online = false;
     std::atomic<bool> m_quitSaving{false};   // [safe-1]
-    std::shared_ptr<std::atomic<bool>> m_checking = std::make_shared<std::atomic<bool>>(false);   // [lt-1]
     int m_port = 0;              // configured/derived port for listen_interfaces
     int listenPortFor(const Config &cfg);   // [lt-1] the configured port, or a random one that works
     bool m_listenFailed = false;

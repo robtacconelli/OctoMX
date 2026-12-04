@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/library.h"
-#include "core/background.h"
+#include "mx/background.h"
 #include "core/dao.h"
 #include "core/database.h"
 #include "core/log.h"
@@ -159,7 +159,7 @@ Library::Library(Settings *settings, Database *db, QObject *parent)
         m_settings->setValue(keys::library::SharedTypes,
                              normalizeSharedTypeIds(types.toStringList(), m_settings->b(keys::library::ShareUnlistedTypes)));
     m_scanPool.setMaxThreadCount(1);
-    // [hash-1] the threads lower themselves (core/background.h): what Qt's priorities do not reach
+    // [hash-1] the threads lower themselves (mx/background.h): what Qt's priorities do not reach
     applyHashSettings();
 
     m_updateTimer.setSingleShot(true);
@@ -212,9 +212,9 @@ void Library::applyHashSettings()
     const int threads = qBound(1, m_settings->i(keys::library::HashThreads), 8);
     m_hashPool.setMaxThreadCount(threads);
     m_promptPool.setMaxThreadCount(threads);
-    m_gate.setPaused(m_settings->b(keys::library::HashPaused));
-    m_gate.setLimit(qint64(m_settings->i(keys::library::HashLimit)) << 20);
-    m_gate.setLoad(m_settings->b(keys::library::HashGiveWay) ? m_load : HashGate::Load::None);
+    m_gate->setPaused(m_settings->b(keys::library::HashPaused));
+    m_gate->setLimit(qint64(m_settings->i(keys::library::HashLimit)) << 20);
+    m_gate->setLoad(m_settings->b(keys::library::HashGiveWay) ? m_load : HashGate::Load::None);
 }
 
 void Library::setEngineLoad(HashGate::Load load)
@@ -250,7 +250,7 @@ void Library::start()
     m_started = true;
     m_stopped = false;
     m_cancel = false;
-    m_gate.reset();
+    m_gate->reset();
     applyHashSettings();
     m_db->flush();   // pending hash-cache writes of an earlier instance
     m_folders.clear();
@@ -299,7 +299,7 @@ void Library::stop(int waitMs)
     if (m_stopped) return;
     m_stopped = true;
     m_cancel = true;
-    m_gate.cancel();
+    m_gate->cancel();
     m_hashQueue.clear();
     m_promptQueue.clear();
     m_queued.clear();
@@ -492,6 +492,7 @@ void Library::dequeue(const std::function<bool(const QString &)> &gone)
         if (m_queued.remove(q)) --m_hashTotal;
         return true;
     });
+    m_gate->setBulkJobs(m_bulkRunning + int(m_hashQueue.size()));
 }
 
 void Library::reshareFile(const QString &path)
@@ -867,7 +868,7 @@ void Library::requestHash(const QString &path)
     }
     m_priority.insert(p);
     if (const auto job = m_running.value(p)) {   // [hash-1] it is being read right now: not a second time
-        m_gate.promote(*job);
+        m_gate->promote(*job);
         return;
     }
     m_hashQueue.removeAll(p);
@@ -950,6 +951,7 @@ void Library::pumpHashQueue()
         }
         startHashJob(path, false);
     }
+    m_gate->setBulkJobs(m_bulkRunning + int(m_hashQueue.size()));   // [lt-1] torrents of the shares come after them
 }
 
 void Library::startHashJob(const QString &path, bool prompt)
@@ -958,7 +960,7 @@ void Library::startHashJob(const QString &path, bool prompt)
     auto job = std::make_shared<HashGate::Job>();
     job->prompt = prompt;
     m_running.insert(path, job);
-    if (prompt) m_gate.setPromptJobs(++m_promptRunning);
+    if (prompt) m_gate->setPromptJobs(++m_promptRunning);
     else ++m_bulkRunning;
     m_current = QFileInfo(path).fileName();
     emitProgress(m_current);
@@ -977,7 +979,7 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
     HashResult r;
     r.path = path;
     r.error = QStringLiteral("cancelled");
-    if (m_gate.mustWait(job) && !m_gate.wait(job)) return r;
+    if (m_gate->mustWait(job) && !m_gate->wait(job)) return r;
     if (!job.prompt && isBusy(path)) {   // [hash-1] hashes of a file that is being written are worthless: not read at all
         r.busy = true;
         r.error = QStringLiteral("a download is writing it");
@@ -1007,10 +1009,10 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
     }
     for (;;) {
         if (m_cancel.load(std::memory_order_relaxed)) return r;
-        if (m_gate.mustWait(job)) {   // paused for a while: the file is not held open meanwhile
+        if (m_gate->mustWait(job)) {   // paused for a while: the file is not held open meanwhile
             const qint64 at = in.offset();
             in.close();
-            if (!m_gate.wait(job)) return r;
+            if (!m_gate->wait(job)) return r;
             clock.start();
             if (!in.open(path, at)) {
                 r.error = in.errorString();
@@ -1025,7 +1027,7 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
         }
         if (n == 0) break;
         h.update(buf.constData(), n);
-        if (!m_gate.pace(job, n, clock.nsecsElapsed() / 1000, readUs)) return r;
+        if (!m_gate->pace(job, n, clock.nsecsElapsed() / 1000, readUs)) return r;
         clock.start();
     }
     in.close();
@@ -1037,7 +1039,7 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
     }
     // every file costs the main thread a moment (its row in the database, the progress): thousands of small
     // ones a second took a quarter of it. At most 500 a second
-    m_gate.pace(job, 0, 0, 2000);
+    m_gate->pace(job, 0, 0, 2000);
     r.ok = true;
     r.error.clear();
     r.hashes = h.hashes();
@@ -1068,7 +1070,7 @@ void Library::onHashed(const HashResult &r)
     --m_inFlight;
     if (r.read) {
         m_running.remove(r.path);
-        if (r.prompt) m_gate.setPromptJobs(--m_promptRunning);
+        if (r.prompt) m_gate->setPromptJobs(--m_promptRunning);
         else --m_bulkRunning;
     }
     if (!r.ok && r.read && !r.prompt && !m_stopped && m_priority.contains(r.path)) {

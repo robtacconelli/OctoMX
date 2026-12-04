@@ -2286,13 +2286,10 @@ void Worker::tick()
     const qint64 now = m_clock.elapsed();
     checkListening(now);   // [lt-1]
     QStringList toRemove;
-    bool checking = false;
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
         if (!t.inSession || t.removing)
             continue;
-        if (m_online && t.haveStatus && t.st.state == lt::torrent_status::checking_files && !(t.st.flags & lt::torrent_flags::paused))
-            checking = true;
         // [net-3] libtorrent refreshes the status of a torrent only when it changes: an idle seed's seeding
         // time would never reach bt/seedTimeLimitMin. Look at it every 10 s while such a limit is set
         if (m_cfg.seedTimeLimitMin > 0 && t.haveStatus && t.st.is_seeding && !(t.st.flags & lt::torrent_flags::paused)
@@ -2311,7 +2308,6 @@ void Worker::tick()
         if (t.resumeDirty && now - t.lastResumeMs > 1000 && !(t.haveStatus && needSave(t.st) && now - t.lastResumeMs < 30000))
             requestResume(t);
     }
-    m_checking->store(checking);   // [lt-1]
     for (const QString &id : toRemove) {
         qCInfo(lcBt) << "seed limit reached, removing" << id;
         removeTorrent(id, false);

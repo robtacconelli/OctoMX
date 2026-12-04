@@ -3,6 +3,8 @@
 // peers and metadata, at the start of the program and while the library is added (issue #6).
 #include "bt_test_util.h"
 
+#include "mx/hash_gate.h"
+
 #include <QtCore/QElapsedTimer>
 #include <QtNetwork/QNetworkInterface>
 #include <QtNetwork/QTcpServer>
@@ -54,7 +56,7 @@ class TstBtLibrary : public QObject {
 private slots:
     void downloadsFindPeersWhileALibraryIsSeeded();
     void changedLibraryFileIsNeverWrittenTo();
-    void hashingWaitsForDownloads();
+    void hashingKeepsToTheLibrarysGate();
     void refusedPortIsReplaced();
     void magnetLinkAsksTheDhtFirst();
 };
@@ -148,20 +150,42 @@ void TstBtLibrary::changedLibraryFileIsNeverWrittenTo()
     QCOMPARE(sha1File(mine), sha);
 }
 
-// The shared files are read to make torrents of them only while no download needs the disk
-void TstBtLibrary::hashingWaitsForDownloads()
+// The shared files are read to make torrents of them under the gate of the library's own hashing: they
+// wait for its pause and until it has read all of its own, and go on (slower) while downloads run
+void TstBtLibrary::hashingKeepsToTheLibrarysGate()
 {
-    const QString root = freshDir(QStringLiteral("waits"));
-    Node a(root + QStringLiteral("/a"));
-    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
-    a.create();
-    QVERIFY(a.start());
-    a.be->setDownloadsRunning(true);
-    a.plugin->setSharedFiles(makeLibrary(root + QStringLiteral("/lib"), 5));
-    QTest::qWait(1500);
-    QCOMPARE(a.seeded.size(), 0);
-    a.be->setDownloadsRunning(false);
-    QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == 5; }, 20000));
+    struct Lib : mx::LibraryAccess {
+        std::shared_ptr<mx::HashGate> gate = std::make_shared<mx::HashGate>();
+        QList<mx::SharedFile> sharedFiles() const override { return {}; }
+        bool findByHash(const mx::FileHashes &, mx::SharedFile *) const override { return false; }
+        QByteArray read(const mx::FileHashes &, qint64, qint64) override { return {}; }
+        QList<QByteArray> ed2kPartHashes(const mx::FileHashes &) const override { return {}; }
+        std::shared_ptr<mx::HashGate> hashGate() const override { return gate; }
+    } lib;
+    const QString root = freshDir(QStringLiteral("gate"));
+    const QList<mx::SharedFile> files = makeLibrary(root + QStringLiteral("/lib"), 12);
+    lib.gate->setLoad(mx::HashGate::Load::Downloads);
+    lib.gate->setPaused(true);
+    {
+        Node a(root + QStringLiteral("/a"));
+        a.library = &lib;
+        a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        a.create();
+        a.plugin->setSharedFiles(files.mid(0, 4));
+        QTest::qWait(1000);
+        QCOMPARE(a.seeded.size(), 0);
+        lib.gate->setPaused(false);   // downloads still run
+        QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == 4; }, 20000));
+        lib.gate->setBulkJobs(3);     // the library hashes
+        a.plugin->setSharedFiles(files.mid(0, 8));
+        QTest::qWait(1000);
+        QCOMPARE(a.seeded.size(), 4);
+        lib.gate->setBulkJobs(0);
+        QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == 8; }, 20000));
+        lib.gate->setPaused(true);
+        a.plugin->setSharedFiles(files);
+        QTest::qWait(300);
+    }   // closing does not wait for a paused file (else this test never ends)
 }
 
 // The system refuses the port (Windows: the ranges Hyper-V and WSL reserve; here: a port below 1024):

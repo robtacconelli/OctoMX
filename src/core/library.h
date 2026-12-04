@@ -8,7 +8,7 @@
 // * New/changed files are hashed by mxhash::MultiHasher (ed2k + part hashes, AICH, SHA-1, TTH,
 //   SHA-256) on background threads (library/hashThreads), with best-effort audio metadata.
 // * [hash-1] Hashing the shares must not be felt: the threads run behind everything else (CPU and disk,
-//   core/background.h) and ask core/hash_gate.h between two blocks, which pauses them (library/hashPaused),
+//   mx/background.h) and ask mx/hash_gate.h between two blocks, which pauses them (library/hashPaused),
 //   slows them while the engine downloads or checks (library/hashGiveWay) and keeps the speed limit
 //   (library/hashLimit). Files somebody waits for (requestHash) have a pool of their own and never wait.
 // * QFileSystemWatcher + a periodic timer (library/rescanIntervalMin) trigger rescans.
@@ -34,7 +34,7 @@
 #include "mx/plugin.h"
 #include "mx/services.h"
 
-#include "core/hash_gate.h"
+#include "mx/hash_gate.h"
 
 namespace mx {
 
@@ -122,6 +122,7 @@ public:
     bool isBusy(const QString &path) const;
     // [hash-1] What the download engine is doing now: hashing the shares gives way to it
     void setEngineLoad(HashGate::Load load);
+    std::shared_ptr<HashGate> hashGate() const override { return m_gate; }   // [lt-1]
     HashGate::Load engineLoad() const { return m_load; }
     // The network plugins get the list again after at least this time when the last push took costMs
     // on the main thread (at most one per cent of it), and a change on the disk starts the next scan
@@ -185,7 +186,7 @@ private:
     QList<SharedFolder> m_folders;     // user folders (main thread)
     QSet<QString> m_excluded;
 
-    HashGate m_gate;                   // [hash-1] before the pools: their threads use it until they end
+    std::shared_ptr<HashGate> m_gate = std::make_shared<HashGate>();   // [hash-1] before the pools: their threads use it until they end
     QThreadPool m_scanPool;
     QThreadPool m_hashPool;            // the shares: background priority
     QThreadPool m_promptPool;          // [hash-1] requestHash(): somebody waits for these

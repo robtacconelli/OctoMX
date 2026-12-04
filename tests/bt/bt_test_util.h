@@ -104,6 +104,7 @@ class Node {
 public:
     explicit Node(const QString &profile, bool limitLan = false) : profile(profile), m_limitLan(limitLan) {}
     mx::RateLimiter *limiter = nullptr;   // [bw-1] set before create()
+    mx::LibraryAccess *library = nullptr;
     ~Node() { destroy(); }
 
     void create()
@@ -138,6 +139,7 @@ public:
         ctx.dataDir = profile + QStringLiteral("/bt");
         ctx.clientName = QStringLiteral("OctoMX");
         ctx.clientVersion = QStringLiteral(MX_VERSION_STRING);
+        ctx.library = library;
         ctx.limiter = limiter;   // [bw-1] optional shared limiter (tst_bt_limits)
         plugin->init(ctx);
     }

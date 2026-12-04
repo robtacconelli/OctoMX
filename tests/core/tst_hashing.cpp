@@ -6,10 +6,10 @@
 #include <QtTest/QSignalSpy>
 #include <QtTest/QtTest>
 
-#include "core/background.h"
+#include "mx/background.h"
 #include "core/dao.h"
 #include "core/database.h"
-#include "core/hash_gate.h"
+#include "mx/hash_gate.h"
 #include "core/library.h"
 #include "mx/settings_keys.h"
 #include "mx/simple_settings.h"
@@ -261,6 +261,8 @@ private slots:
         t.settings.setValue(keys::library::HashLimit, 1);   // long enough to see the note
         t.pause(false);
         QCOMPARE(t.lib->hashingNote(), QStringLiteral("slower while downloads run"));
+        const HashGate::Job torrents(true);   // [lt-1] made of the shares once the library has read them all
+        QVERIFY(t.lib->hashGate()->mustWait(torrents));
         t.lib->setEngineLoad(HashGate::Load::Check);
         QCOMPARE(t.lib->hashingNote(), QStringLiteral("slower while a download is checked"));
         t.settings.setValue(keys::library::HashGiveWay, false);
@@ -269,6 +271,7 @@ private slots:
         t.settings.setValue(keys::library::HashLimit, 0);
         QVERIFY(t.lib->waitIdle(60000));
         QCOMPARE(t.lib->sharedFiles().size(), 2);
+        QVERIFY(!t.lib->hashGate()->mustWait(torrents));
     }
 
     // ------------------------------------------------------------------ issue #16: never twice

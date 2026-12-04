@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "core/hash_gate.h"
+#include "mx/hash_gate.h"
 
 #include <algorithm>
 #include <chrono>
@@ -38,6 +38,18 @@ void HashGate::setPromptJobs(int n)
     m_cond.notify_all();
 }
 
+void HashGate::setBulkJobs(int n)
+{
+    { std::lock_guard<std::mutex> l(m_mutex); if (m_bulkJobs == n) return; m_bulkJobs = n; }
+    m_cond.notify_all();
+}
+
+void HashGate::cancel(Job &job)
+{
+    { std::lock_guard<std::mutex> l(m_mutex); job.cancelled = true; }
+    m_cond.notify_all();
+}
+
 void HashGate::promote(Job &job)
 {
     { std::lock_guard<std::mutex> l(m_mutex); job.prompt = true; }
@@ -54,11 +66,12 @@ void HashGate::reset()
 {
     std::lock_guard<std::mutex> l(m_mutex);
     m_cancelled = false;
+    m_bulkJobs = 0;
 }
 
 bool HashGate::mustWaitLocked(const Job &job) const
 {
-    return !job.prompt && (m_paused || m_promptJobs > 0);
+    return !job.prompt && (m_paused || m_promptJobs > 0 || (job.last && m_bulkJobs > 0));
 }
 
 bool HashGate::mustWait(const Job &job) const
@@ -70,8 +83,8 @@ bool HashGate::mustWait(const Job &job) const
 bool HashGate::wait(const Job &job)
 {
     std::unique_lock<std::mutex> l(m_mutex);
-    m_cond.wait(l, [&] { return m_cancelled || !mustWaitLocked(job); });
-    return !m_cancelled;
+    m_cond.wait(l, [&] { return m_cancelled || job.cancelled || !mustWaitLocked(job); });
+    return !m_cancelled && !job.cancelled;
 }
 
 qint64 HashGate::restUs(Load load, qint64 workUs, qint64 readUs)
@@ -93,7 +106,7 @@ bool HashGate::pace(const Job &job, qint64 bytes, qint64 workUs, qint64 readUs)
     }
     const qint64 limitNow = m_limit;
     for (;;) {
-        if (m_cancelled) return false;
+        if (m_cancelled || job.cancelled) return false;
         if (job.prompt || mustWaitLocked(job)) return true;   // a pause is the caller's to handle
         // every change (a download that started or ended, another limit) is looked at again at once
         qint64 until = start + restUs(m_load, workUs, readUs);
