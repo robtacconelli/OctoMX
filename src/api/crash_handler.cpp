@@ -470,21 +470,36 @@ void step(void (*fn)())
 
 void restoreSignals()
 {
-    for (int i = 0; i < kSignalCount; ++i) sigaction(kSignals[i], &g_old[i], nullptr);
+    for (int i = 0; i < kSignalCount; ++i) {
+        // ignored (inherited from the program that started this one): a crash must still end the process
+        if (!(g_old[i].sa_flags & SA_SIGINFO) && g_old[i].sa_handler == SIG_IGN) g_old[i].sa_handler = SIG_DFL;
+        sigaction(kSignals[i], &g_old[i], nullptr);
+    }
 }
 
-// the report takes too long: the program ends now, with the signal of the crash
+// the report takes too long, or the program still runs after it: it ends now, with the signal of the crash
 void onAlarm(int)
 {
     struct sigaction sa = {};
     sa.sa_handler = SIG_DFL;
     sigemptyset(&sa.sa_mask);
     sigaction(g_signal, &sa, nullptr);
-    kill(getpid(), g_signal);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, g_signal);
+    pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
+    pthread_kill(pthread_self(), g_signal);          // ends the whole process
+    _exit(128 + g_signal);                           // not reached
 }
 
-// by kill() and the like, not by an instruction that failed (Linux: 0 and below; macOS: 0 or its own values)
+// by kill() and the like, not by an instruction that failed: Linux says so (0 and below), macOS gives a
+// sent SIGSEGV the code of a real one
 bool wasSent(const siginfo_t *si) { return si->si_code <= 0 || si->si_code == SI_USER || si->si_code == SI_QUEUE; }
+#ifdef Q_OS_MACOS
+constexpr bool kSentIsKnown = false;
+#else
+constexpr bool kSentIsKnown = true;
+#endif
 
 void writeReport(int sig, const siginfo_t *si)
 {
@@ -540,7 +555,7 @@ void onSignal(int sig, siginfo_t *si, void *context)
         readContext(context);
         writeReport(sig, si);
         g_finished = true;
-        alarm(0);
+        alarm(kMaxSeconds);                          // whatever happens now, the program does not stay
     } else if (nobody == self) {
         if (g_canJump) {                             // a crash inside the handler: only that step is lost
             g_canJump = 0;
@@ -554,9 +569,11 @@ void onSignal(int sig, siginfo_t *si, void *context)
         }
     }
     // As if there had been no handler: the instruction runs again and fails again. What was sent
-    // (abort, kill, a trap that does not repeat) is sent again and arrives when this function returns.
+    // (abort, kill, a trap that does not repeat) is sent again, blocked, and arrives when this function
+    // returns and the thread's own signal mask is back: at the original place, before the next instruction.
+    // Where a sent signal cannot be told from a real one, it is always sent again.
     restoreSignals();
-    if (sig == SIGABRT || sig == SIGTRAP || sig == SIGSYS || wasSent(si)) {
+    if (!kSentIsKnown || sig == SIGABRT || sig == SIGTRAP || sig == SIGSYS || wasSent(si)) {
         sigset_t s;
         sigemptyset(&s);
         sigaddset(&s, sig);
@@ -615,7 +632,7 @@ QByteArray buildId()
 // deleted when the program ends; writing a report takes that mark away.
 
 LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
-HANDLE g_go = nullptr, g_done = nullptr;
+HANDLE g_go = nullptr, g_done = nullptr, g_main = nullptr;
 DWORD g_helper = 0, g_mainThread = 0;
 ULONGLONG g_started = 0;
 LONG g_busy = 0;
@@ -704,7 +721,13 @@ void writeReport()
 
 DWORD WINAPI helper(void *)
 {
-    WaitForSingleObject(g_go, INFINITE);
+    const HANDLE events[] = {g_go, g_main};
+    if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0) {
+        // The main thread ended but the program did not (wine does that after a stack overflow): without it
+        // there is only a dead window. An ordinary end of the program ends this thread within the pause.
+        Sleep(2000);
+        TerminateProcess(GetCurrentProcess(), EXCEPTION_STACK_OVERFLOW);
+    }
     writeReport();
     put("end\n");
     flushOut();
@@ -760,8 +783,9 @@ bool installHandlers(const QString &path)
     g_mainThread = GetCurrentThreadId();
     g_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_go || !g_done || !DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_main, SYNCHRONIZE, FALSE, 0)) return false;
     HANDLE t = CreateThread(nullptr, 64 * 1024, helper, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, &g_helper);
-    if (!g_go || !g_done || !t) return false;
+    if (!t) return false;
     CloseHandle(t);
     ULONG room = 64 * 1024;                          // left for the handler after a stack overflow
     SetThreadStackGuarantee(&room);

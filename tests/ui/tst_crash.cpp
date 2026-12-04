@@ -64,10 +64,6 @@ void TstCrash::crash()
     QFETCH(QString, windowsReason);
     QFETCH(bool, inStack);
     const QString how = QString::fromLatin1(QTest::currentDataTag());
-#ifdef Q_OS_WIN
-    if (how == QLatin1String("overflow") && GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))
-        QSKIP("wine ends the thread after a stack overflow, no program's handler is called");
-#endif
     const QString dir = m_dir.filePath(how);
     QVERIFY(QDir().mkpath(dir));
     QElapsedTimer clock;
@@ -78,6 +74,12 @@ void TstCrash::crash()
     QVERIFY(p.waitForStarted(20000));
     QVERIFY2(p.waitForFinished(60000), "the crashed program hangs");
     qInfo("%s: %lld ms, exit status %d, code %x", qPrintable(how), clock.elapsed(), int(p.exitStatus()), unsigned(p.exitCode()));
+#ifdef Q_OS_WIN
+    if (how == QLatin1String("overflow") && GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
+        QVERIFY(p.exitCode() != 0);
+        QSKIP("the program ended; no crash file: wine ends the thread after a stack overflow, no program's handler is called");
+    }
+#endif
 
     const QStringList where = read(dir + "/where.txt").trimmed().split(' ');
     QCOMPARE(where.value(1), QString("installed"));
@@ -176,8 +178,12 @@ void TstCrash::realProgram()
     QTRY_VERIFY_WITH_TIMEOUT(read(profile + "/logs/octomx.log").contains("starting, profile"), 30000);
     QTest::qWait(1500);
     QCOMPARE(a.state(), QProcess::Running);
+    QElapsedTimer clock;
+    clock.start();
     ::kill(pid_t(a.processId()), SIGSEGV);
     QVERIFY(a.waitForFinished(30000));
+    qInfo("the program ended %lld ms after the signal", clock.elapsed());
+    QVERIFY(clock.elapsed() < 9000);                  // by the signal, not by the 10 s limit behind it
     QCOMPARE(a.exitStatus(), QProcess::CrashExit);
     QCOMPARE(a.exitCode(), SIGSEGV);
     const QString text = read(profile + "/crash-new.txt");
