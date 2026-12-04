@@ -40,6 +40,28 @@ private slots:
     }
     void cleanupTestCase() { m_app.stop(); }
 
+    // another user names his folders: a path that looks like a link must never become one (an address in
+    // the local network, another torrent)
+    void aBrowsedPathIsNeverALink()
+    {
+        for (Net n : {Net::Overlay, Net::Gnutella}) {
+            for (const char *p : {"http://192.0.2.1/admin?reboot=1\\a.mkv", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\\a.mkv",
+                                  "ed2k://|file|x|1|00000000000000000000000000000000|/\\a.mkv", "ftp://192.0.2.1/x"}) {
+                UserRef u;
+                u.net = n;
+                u.id = u.name = QStringLiteral("eve");
+                BrowseEntry e;
+                e.path = QString::fromLatin1(p);
+                e.size = 1000;
+                const SearchHit h = BrowseWindow::hitFor(u, e);
+                QCOMPARE(h.sources.size(), 1);
+                QVERIFY2(h.sources.first().uri.isEmpty(), p);
+                QCOMPARE(h.path, e.path);
+                QCOMPARE(h.sources.first().extra.value(QStringLiteral("path")).toString(), e.path);
+            }
+        }
+    }
+
     void ignoredWindow()
     {
         const int before = uib::visibleTopLevels();
