@@ -338,7 +338,8 @@ struct FakeTorrent {
     int peers = 0;
     int metaPeers = 0;                   // [eng-1] peers connected while the metadata is missing
     int swarmTotal = -1;                 // [eng-1] TorrentSnapshot::peersTotal
-    qint64 uploaded = 0;
+    qint64 uploaded = 0, uploadedSession = 0;   // [ui-l]
+    int upBps = 0;
     QList<TransferSource> peerRows;      // [engine-4] TorrentSnapshot::sources (connected peers)
     QList<TransferSource> channels;      // [engine-4] TorrentSnapshot::channels (DHT, trackers ...)
     QBitArray downloading;               // [ui-i] the pieces the simulated peers send in the next step
@@ -498,6 +499,9 @@ public:
         s.channels = t.channels;
         s.peersTotal = t.swarmTotal;   // [eng-1]
         s.checksDone = t.checksDone;   // [ver-1]
+        s.uploadedBytes = t.uploaded;  // [ui-l]
+        s.uploadedSession = t.uploadedSession;
+        s.rateUpBps = t.upBps;
         if (!t.metadata) { s.state = TransferState::FindingSources; s.peers = t.metaPeers; return s; }
         s.hasMetadata = true;
         s.name = t.name;

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/kit/status_bar.h"
 
+#include <QtGui/QHelpEvent>
 #include <QtGui/QPainter>
 #include <QtWidgets/QSizeGrip>
+#include <QtWidgets/QToolTip>
 
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
@@ -69,6 +71,53 @@ void StatusBar::setFields(const QStringList &fields)
     update();
 }
 
+void StatusBar::setSummary(const QStringList &variants, const QString &toolTip)
+{
+    m_summaryTip = toolTip;
+    if (m_summary == variants)
+        return;
+    m_summary = variants;
+    update();
+}
+
+QString StatusBar::shownSummary() const
+{
+    QString text;
+    summaryRect(&text);
+    return text;
+}
+
+QRect StatusBar::summaryRect(QString *text) const
+{
+    const QFontMetrics fm(normalFont());
+    int x = S(5);
+    for (const QString &f : m_fields)
+        x += fm.horizontalAdvance(f) + S(11);
+    const int right = m_float->x() - S(12);
+    for (const QString &t : m_summary) {
+        const int w = fm.horizontalAdvance(t) + S(2);
+        if (x + S(16) + w > right)
+            continue;
+        *text = t;
+        return QRect(right - w, 0, w, height());
+    }
+    return {};
+}
+
+bool StatusBar::event(QEvent *e)
+{
+    if (e->type() == QEvent::ToolTip) {
+        auto *h = static_cast<QHelpEvent *>(e);
+        QString text;
+        const QRect r = summaryRect(&text);
+        if (r.contains(h->pos()) && !m_summaryTip.isEmpty()) {
+            QToolTip::showText(h->globalPos(), m_summaryTip, this, r);
+            return true;
+        }
+    }
+    return QWidget::event(e);
+}
+
 void StatusBar::setSizeGripVisible(bool v)
 {
     m_grip->setVisible(v);
@@ -99,6 +148,10 @@ void StatusBar::paintEvent(QPaintEvent *)
         p.restore();
         x += w + S(11);
     }
+    QString text;   // [ui-l]
+    const QRect r = summaryRect(&text);
+    if (!text.isEmpty())
+        draw::text(&p, r, Qt::AlignLeft, text);
 }
 
 } // namespace mx::ui

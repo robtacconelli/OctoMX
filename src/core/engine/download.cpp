@@ -3910,6 +3910,7 @@ TransferInfo Download::briefInfo() const
     t.isBundle = m_rec.isBundle;
     t.priority = m_rec.priority;
     t.savePath = m_rec.savePath;
+    t.rateDownBps = (m_active && !isFinished() && !m_verify.running) ? int(m_rateEma) : 0;   // [ui-l]
     t.sequential = m_seq;                // [dl-1]
     t.firstLastFirst = m_firstLast;
     if (m_verify.running) {              // [ver-1]
@@ -4197,7 +4198,7 @@ bool Download::setTarget(const QString &dir, const QString &name)
         markDirty(true);
         return true;
     }
-    const QString n = safeFileName(name.trimmed());
+    const QString n = name.trimmed().isEmpty() ? QString() : safeFileName(name.trimmed());   // [ui-l] no name = keep it (it became "download")
     if (dir.trimmed().isEmpty() && n.isEmpty()) return false;
     if (!dir.trimmed().isEmpty()) m_rec.saveDir = QDir::cleanPath(dir.trimmed());
     if (!n.isEmpty()) m_rec.name = n;

@@ -25,6 +25,7 @@
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
+#include "ui/dialogs/save_folder.h"
 #include "ui/dialogs/simple_dialogs.h"
 #include "ui/dialogs/file_download_dialog.h"
 #include "ui/kit/tips.h"
@@ -987,6 +988,7 @@ void SearchTab::openBundleDialog(const SearchHit &h)
     req.hashes = h.hashes;
     req.sources = h.sources;
     req.wantedFiles = dlg.selectedIndexes();
+    req.saveDir = m_saveDir;   // [ui-l]
     if (m_core->transfers()->download(req).isEmpty())   // [qa-1] never silent
         m_main->reportDownloadProblem(h.fileName, tr("The download could not be started."));
 }
@@ -1070,7 +1072,7 @@ void SearchTab::downloadIndex(const QModelIndex &viewIndex)
         // [ui-e] file list unknown (e.g. a torrent only a web index listed): the download starts at once,
         // its Transfers row appears now and fetches the torrent; files can be picked there later
         // (Select Files...). Owner report: waiting for the list looked like "nothing happens".
-        if (m_core->transfers()->downloadHit(h).isEmpty()) {
+        if (m_core->transfers()->downloadHit(h, m_saveDir).isEmpty()) {
             m_main->reportDownloadProblem(h.fileName, tr("The download could not be started."));
             return;
         }
@@ -1081,7 +1083,7 @@ void SearchTab::downloadIndex(const QModelIndex &viewIndex)
     }
     if (h.isBundle && h.files.size() > 1) {
         openBundleDialog(h);
-    } else if (m_core->transfers()->downloadHit(h).isEmpty()) {
+    } else if (m_core->transfers()->downloadHit(h, m_saveDir).isEmpty()) {
         // the core says why through TransferService::downloadNotStarted (MainWindow shows it); this
         // covers a core that refuses silently
         m_main->reportDownloadProblem(h.fileName, tr("The download could not be started."));
@@ -1125,7 +1127,9 @@ DownloadRequest SearchTab::requestFor(const SearchHit &h)
 
 bool SearchTab::resumeFrom(const SearchHit &h, const QString &file)
 {
-    const QString id = m_core->transfers()->resumeDownload(requestFor(h), file);
+    DownloadRequest req = requestFor(h);
+    req.saveDir = m_saveDir;   // [ui-l]
+    const QString id = m_core->transfers()->resumeDownload(req, file);
     if (id.isEmpty()) {
         QMessageBox::warning(this, tr("OctoMX"),
                              tr("Unable to resume from\n\n%1\n\nThe file is larger than the download, cannot be read, or is "
@@ -1156,13 +1160,19 @@ void SearchTab::manuallyResumeSelected()
     const SearchHit h = m_model->hitFor(src);
     if (h.sources.isEmpty() || !confirmDownload(h))
         return;
-    FileDownloadDialog dlg(h, m_core->transfers()->partialFiles(), m_core->transfers()->incompleteDir(), this);
+    FileDownloadDialog dlg(h, m_core->transfers()->partialFiles(), m_core->transfers()->incompleteDir(), this, m_core->settings());
     if (s_resumeDialogHook ? !s_resumeDialogHook(&dlg) : dlg.exec() != QDialog::Accepted)
         return;
     const QString file = dlg.chosenFile();
     if (file.isEmpty()) {
-        m_core->transfers()->downloadHit(h);   // "Save to a new file"
-        markDownloading(src);
+        // "Save to a new file", [ui-l] in the folder chosen beside it
+        const QPersistentModelIndex row(src);
+        const QString folder = dlg.folderBox()->folder();
+        savefolder::startChecked(this, m_core->settings(), folder, h.size, [=] {
+            withFolder(folder, [&] { m_core->transfers()->downloadHit(h, folder); });
+            if (row.isValid())
+                markDownloading(row);
+        });
     } else {
         resumeFrom(h, file);
     }
@@ -1170,20 +1180,49 @@ void SearchTab::manuallyResumeSelected()
 
 std::function<bool(FileDownloadDialog *)> SearchTab::s_resumeDialogHook;
 
+// [ui-l] what is started in `start` goes to `folder`; the core says when it was here already and stays
+void SearchTab::withFolder(const QString &folder, const std::function<void()> &start)
+{
+    const QMetaObject::Connection c = connect(m_core->transfers(), &TransferService::downloadNotice, this,
+                                              [this](const QString &, const QString &text) { m_main->showNotice(text); });
+    m_saveDir = folder;
+    start();
+    m_saveDir.clear();
+    disconnect(c);
+}
+
+void SearchTab::downloadSelectedTo(const QString &folder)
+{
+    const QList<QPersistentModelIndex> rows = selectedResults();   // the check takes a moment: these, whatever is selected then
+    qint64 bytes = 0;
+    for (const QPersistentModelIndex &i : rows) {
+        const QModelIndex src = m_list->mapToSource(i);
+        bytes += qMax<qint64>(0, m_model->hitFor(src.sibling(src.row(), 0)).size);
+    }
+    savefolder::startChecked(this, m_core->settings(), folder, bytes, [=] { withFolder(folder, [&] { downloadRows(rows); }); });
+}
+
+QList<QPersistentModelIndex> SearchTab::selectedResults() const
+{
+    QList<QPersistentModelIndex> out;
+    for (const QModelIndex &i : m_list->selectionModel()->selectedRows(0))
+        if (!m_list->isFilteredOut(i))   // [ui-g] only what the results filter shows
+            out << i;
+    return out;
+}
+
 void SearchTab::downloadSelected()
 {
-    QModelIndexList rows = m_list->selectionModel()->selectedRows(0);
-    for (int i = int(rows.size()) - 1; i >= 0; --i)   // [ui-g] only what the results filter shows
-        if (m_list->isFilteredOut(rows.at(i)))
-            rows.removeAt(i);
+    downloadRows(selectedResults());
+}
+
+void SearchTab::downloadRows(const QList<QPersistentModelIndex> &rows)
+{
     if (rows.isEmpty()) {   // [ui-e] never silent
         m_main->showNotice(tr("Select a file in the list first, then press Download."));
         return;
     }
-    QList<QPersistentModelIndex> keep;
-    for (const QModelIndex &i : rows)
-        keep << i;
-    for (const QPersistentModelIndex &i : keep)
+    for (const QPersistentModelIndex &i : rows)
         if (i.isValid())
             downloadIndex(i);
 }
@@ -1220,6 +1259,8 @@ void SearchTab::showContextMenu(const QModelIndex &viewIndex, const QPoint &glob
     menu->setAttribute(Qt::WA_DeleteOnClose);
     QAction *dl = menu->addAction(tr("Download"), this, &SearchTab::downloadSelected);
     menu->setDefaultAction(dl);
+    savefolder::addMenu(menu, tr("Download To"), tr("Download the selected results into a folder you choose, instead of the incoming folder"),
+                        this, m_core->settings(), [this](const QString &folder) { downloadSelectedTo(folder); });   // [ui-l]
     menu->addAction(tr("Manually Download"), this, &SearchTab::manuallyResumeSelected);
     menu->addSeparator();
     const bool hasUser = u.isValid();

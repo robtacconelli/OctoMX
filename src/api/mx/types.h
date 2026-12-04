@@ -285,6 +285,16 @@ struct TransferInfo {
     bool      finishedBefore = false;
 };
 
+// [ui-l] What moves for the file of a transfer row now and what was uploaded of it, over every network
+// together (TransferService::fileTraffic): the same numbers on its download row and all its upload rows.
+struct FileTraffic {
+    qint64 size = 0;               // of the file (a bundle: of its wanted files)
+    int    rateDownBps = 0;
+    int    rateUpBps = 0;
+    qint64 uploadedSession = 0;    // bytes sent to others since OctoMX started
+    qint64 uploadedTotal = 0;      // and ever
+};
+
 // [dl-1] Preview of a partly downloaded audio / video file (TransferService::previewInfo).
 struct PreviewFile {
     int     index = -1;            // bundle file index (-1 = the single file of a download)

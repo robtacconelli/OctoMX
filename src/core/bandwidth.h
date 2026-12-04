@@ -27,6 +27,8 @@ public:
     BandwidthSample current() const override;
     qint64 totalDownloaded() const override;
     qint64 totalUploaded() const override;
+    qint64 filesDownloaded() const override;   // [ui-l]
+    qint64 filesUploaded() const override;
     qint64 allTimeDownloaded() const override;
     qint64 allTimeUploaded() const override;
 

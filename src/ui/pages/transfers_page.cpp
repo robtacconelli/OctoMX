@@ -34,6 +34,7 @@
 #include "ui/dialogs/file_download_dialog.h"
 #include "ui/dialogs/preview_dialog.h"
 #include "ui/dialogs/remove_dialogs.h"
+#include "ui/dialogs/save_folder.h"
 #include "ui/dialogs/simple_dialogs.h"
 #include "ui/kit/tips.h"
 #include "ui/kit/colors.h"
@@ -210,7 +211,25 @@ TransfersPage::TransfersPage(mx::Core *core, MainWindow *mw, QWidget *parent)
             m_noticeBatch << text;
         m_noticeBatchTimer->start();
     });
+    auto *traffic = new QTimer(this);   // [ui-l]
+    traffic->setInterval(1000);
+    connect(traffic, &QTimer::timeout, this, &TransfersPage::updateTraffic);
+    traffic->start();
     updateSummary();
+}
+
+void TransfersPage::updateTraffic()
+{
+    if (!isVisible() || window()->isMinimized())
+        return;
+    for (const MxListView *v : {m_down, m_up})
+        for (int c : transfers::trafficColumns())
+            if (!v->header()->isSectionHidden(c) || v->header()->sortIndicatorSection() == c) {
+                const QHash<QString, FileTraffic> t = core()->transfers()->fileTraffic();
+                m_downModel->setTraffic(t);
+                m_upModel->setTraffic(t);
+                return;
+            }
 }
 
 QWidget *TransfersPage::buildDownloadHalf()
@@ -315,7 +334,8 @@ QWidget *TransfersPage::buildDownloadHalf()
     // [qa-1] Bytes / Status / K/s / Time Left and the File:User growth (5:1) as measured on
     // transfers_downloads_header_354b4.png at 1024 px (438 / 200 / 46 / 136 / 79 / 51 / 64)
     // [ui-e] Network (was Speed) and Size / Rate in KB / MB: the network and the status get room
-    m_down->setDefaultColumnWidths({300, 170, 96, 110, 130, 62, 60});
+    m_down->setDefaultColumnWidths({300, 170, 96, 110, 130, 62, 60, 80, 68, 116, 100, 46});
+    m_down->setDefaultHiddenColumns(transfers::trafficColumns());   // [ui-l] until chosen from the header menu
     m_down->setFillWeights({5, 1, 2});
     m_down->setStateKey(st, QStringLiteral("downloads"));
     m_down->setFillColumns({0, 1, 4});   // File, User - AFS - AEQ, Status grow on a wide window
@@ -397,7 +417,8 @@ QWidget *TransfersPage::buildUploadHalf()
     m_up->setRowHeight(14);
     sortLikeOtherLists(m_up, m_upModel);
     m_up->setModel(m_upModel);
-    m_up->setDefaultColumnWidths({230, 110, 96, 104, 130, 62, 60});
+    m_up->setDefaultColumnWidths({230, 110, 96, 104, 130, 62, 60, 80, 68, 116, 100, 46});
+    m_up->setDefaultHiddenColumns(transfers::trafficColumns());   // [ui-l]
     m_up->setStateKey(core()->settings(), QStringLiteral("uploads"));
     m_up->setFillColumns({0, 1, 4});   // File / User / Status grow; Network, Size, Rate, Time Left stay
     connect(m_up, &MxListView::deleteRequested, this, [this] {   // [qa-1] Del = Cancel
@@ -768,7 +789,7 @@ void TransfersPage::selectBundleFiles(const TransferInfo &t)
 
 void TransfersPage::pasteLinks()
 {
-    AddLinkDialog dlg(this);
+    AddLinkDialog dlg(this, core()->settings());
     const QString clip = QGuiApplication::clipboard()->text().trimmed();
     if (clip.startsWith(QLatin1String("magnet:")) || clip.startsWith(QLatin1String("ed2k://")) ||
         clip.startsWith(QLatin1String("http")))
@@ -778,25 +799,40 @@ void TransfersPage::pasteLinks()
     dlg.setOrder(st && st->b(keys::transfers::SequentialDefault), st && st->b(keys::transfers::FirstLastDefault));
     if (s_addLinkHook ? !s_addLinkHook(&dlg) : dlg.exec() != QDialog::Accepted)
         return;
-    const bool seq = dlg.sequential(), fl = dlg.firstLast();
-    const QMetaObject::Connection c = connect(mainWindow(), &MainWindow::linksAdded, this, [this, seq, fl](const QStringList &, const QStringList &ids) {
-        for (const QString &id : ids) {
-            core()->transfers()->setSequentialDownload(id, seq);
-            core()->transfers()->setFirstLastPiecesFirst(id, fl);
-        }
+    addLinksTo(dlg.links(), dlg.folderBox()->folder(), dlg.sequential(), dlg.firstLast());
+}
+
+// [ui-l] folder: for these downloads only (empty = the incoming folder)
+void TransfersPage::addLinksTo(const QStringList &links, const QString &folder, bool seq, bool fl)
+{
+    qint64 bytes = 0;
+    for (const QString &l : links)
+        bytes += savefolder::sizeInLink(l);
+    savefolder::startChecked(this, core()->settings(), folder, bytes, [=] {
+        const QMetaObject::Connection c = connect(mainWindow(), &MainWindow::linksAdded, this, [this, seq, fl](const QStringList &, const QStringList &ids) {
+            for (const QString &id : ids) {
+                core()->transfers()->setSequentialDownload(id, seq);
+                core()->transfers()->setFirstLastPiecesFirst(id, fl);
+            }
+        });
+        mainWindow()->addLinks(links, folder);
+        disconnect(c);
     });
-    mainWindow()->addLinks(dlg.links());
-    disconnect(c);
 }
 
 std::function<bool(AddLinkDialog *)> TransfersPage::s_addLinkHook;
 
 void TransfersPage::openTorrentFile()
 {
+    openTorrentFileTo(QString());
+}
+
+void TransfersPage::openTorrentFileTo(const QString &folder)
+{
     const QStringList files = QFileDialog::getOpenFileNames(this, tr("Load Incomplete"), QString(),
                                                             tr("Torrent files (*.torrent);;All files (*)"));
     if (!files.isEmpty())
-        mainWindow()->addLinks(files);
+        savefolder::startChecked(this, core()->settings(), folder, 0, [=] { mainWindow()->addLinks(files, folder); });
 }
 
 // [qa-1] per-download Auto Find Sources / Auto Enter Queue (engine-4: TransferService::
@@ -999,6 +1035,8 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     if (!viewIndex.isValid()) {
         menu->addAction(tr("Paste Link..."), this, &TransfersPage::pasteLinks);
         menu->addAction(tr("Open Torrent File..."), this, &TransfersPage::openTorrentFile);
+        savefolder::addMenu(menu, tr("Open Torrent File To"), tr("Choose the folder first, then the .torrent file: what it describes is saved there"),
+                            this, core()->settings(), [this](const QString &folder) { openTorrentFileTo(folder); });   // [ui-l]
         menu->addSeparator();
         menu->addAction(tr("Pause All"), ts, &TransferService::pauseAll);
         menu->addAction(tr("Resume All"), ts, &TransferService::resumeAll);

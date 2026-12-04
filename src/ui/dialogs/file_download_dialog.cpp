@@ -10,6 +10,7 @@
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QRadioButton>
 
+#include "ui/dialogs/save_folder.h"
 #include "ui/kit/format.h"
 #include "ui/kit/widgets.h"
 #include "ui/kit/scale.h"
@@ -55,7 +56,7 @@ int matchScore(const QString &partialName, const QString &hitName)
 std::function<QString(QWidget *, const QString &)> FileDownloadDialog::s_browseHook;
 
 FileDownloadDialog::FileDownloadDialog(const SearchHit &hit, const QList<PartialFile> &partials, const QString &incompleteDir,
-                                       QWidget *parent)
+                                       QWidget *parent, Settings *settings)
     : QDialog(parent), m_dir(incompleteDir)
 {
     // geometry measured on web/dialog_file_download_manual_resume.png (client 577 × 340)
@@ -74,7 +75,10 @@ FileDownloadDialog::FileDownloadDialog(const SearchHit &hit, const QList<Partial
     m_new = new QRadioButton(tr("Save to a new file"), this);
     m_new->setObjectName(QStringLiteral("fdNewFile"));
     m_new->setToolTip(tr("Start this download from the beginning in a new file. The partial files stay where they are."));
-    m_new->setGeometry(SR(15, 122, 300, 16));
+    m_new->setGeometry(SR(15, 122, 130, 16));
+    m_folder = new SaveFolderBox(settings, this);   // [ui-l] only a new file: a partial one brings its place along
+    m_folder->setGeometry(SR(150, 120, 419, 19));
+    connect(m_new, &QRadioButton::toggled, m_folder, &QWidget::setEnabled);
     m_browse = new QRadioButton(tr("Manually browse for the file to resume from"), this);
     m_browse->setObjectName(QStringLiteral("fdBrowse"));
     m_browse->setToolTip(tr("After OK, pick the partial file yourself, for example one kept in another folder. The download continues in it."));
@@ -114,6 +118,7 @@ FileDownloadDialog::FileDownloadDialog(const SearchHit &hit, const QList<Partial
         m_new->setChecked(true);
         m_fromList->setEnabled(false);
     }
+    m_folder->setEnabled(m_new->isChecked());
     connect(m_list, &QListWidget::itemClicked, this, [this] { m_fromList->setChecked(true); });
     connect(m_list, &QListWidget::itemDoubleClicked, this, [this] {
         m_fromList->setChecked(true);

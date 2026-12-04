@@ -19,13 +19,20 @@ class QListWidget;
 class QRadioButton;
 class QLineEdit;
 
+namespace mx {
+class Settings;
+}
+
 namespace mx::ui {
+
+class SaveFolderBox;
 
 class FileDownloadDialog : public QDialog {
     Q_OBJECT
 public:
     FileDownloadDialog(const mx::SearchHit &hit, const QList<mx::PartialFile> &partials, const QString &incompleteDir,
-                       QWidget *parent = nullptr);
+                       QWidget *parent = nullptr, mx::Settings *settings = nullptr);
+    SaveFolderBox *folderBox() const { return m_folder; }   // [ui-l] beside "Save to a new file"
 
     // empty = "Save to a new file"; otherwise the local file to resume from
     QString chosenFile() const { return m_chosen; }
@@ -38,6 +45,7 @@ public:
     void accept() override;
 
 private:
+    SaveFolderBox *m_folder;
     QRadioButton *m_new;
     QRadioButton *m_browse;
     QRadioButton *m_fromList;

@@ -70,6 +70,7 @@ class TstEngineBt : public QObject {
 private slots:
     void btPlusHttpMirror();
     void httpOnlyInjection();
+    void uploadedEverAndInThisSession();
     void promotionWithRealLibtorrent();
     void moveTorrentStorage();   // [engine-3]
     void sequentialWithRealLibtorrent();   // [dl-1]
@@ -140,6 +141,43 @@ void TstEngineBt::run(bool withPeer)
 }
 
 void TstEngineBt::btPlusHttpMirror() { run(true); }
+// [ui-l] what a torrent uploaded: ever (kept over a restart) and since the program started
+void TstEngineBt::uploadedEverAndInThisSession()
+{
+    Env env(QStringLiteral("bt-uploaded"));
+    const QByteArray data = randomBytes(3 * 1024 * 1024, 77);
+    const QString src = env.root + QStringLiteral("/seed/up.bin");
+    writeFile(src, data);
+    QString tid;
+    qint64 sent = 0;
+    {
+        BtNode a(env.root + QStringLiteral("/nodeA")), b(env.root + QStringLiteral("/nodeB"));
+        QVERIFY(a.start() && b.start());
+        QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+        QString err;
+        QVERIFY2(a.be->seedLocalFile(src, &err), qPrintable(err));
+        QVERIFY(QTest::qWaitFor([&] { return !ready.isEmpty(); }, 60000));
+        tid = ready.first().at(1).toString();
+        QCOMPARE(a.be->snapshot(tid).uploadedBytes, qint64(0));
+        QCOMPARE(b.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:") + tid, {}, env.root + QStringLiteral("/got"), false, {}, &err), tid);
+        b.ctl->addPeer(tid, a.endpoint());
+        QVERIFY(QTest::qWaitFor([&] { return b.be->snapshot(tid).finished; }, 60000));
+        QVERIFY(QTest::qWaitFor([&] { return a.be->snapshot(tid).uploadedBytes >= data.size(); }, 10000));
+        QTest::qWait(1500);   // the last status
+        sent = a.be->snapshot(tid).uploadedBytes;
+        QCOMPARE(a.be->snapshot(tid).uploadedSession, sent);
+        a.plugin->stop();
+        b.plugin->stop();
+    }
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(QTest::qWaitFor([&] { return a.be->torrents().contains(tid); }, 10000));
+    QCOMPARE(a.be->snapshot(tid).uploadedBytes, sent);   // before the network is even started
+    QVERIFY(a.start());
+    QTest::qWait(2500);
+    QCOMPARE(a.be->snapshot(tid).uploadedBytes, sent);
+    QCOMPARE(a.be->snapshot(tid).uploadedSession, qint64(0));
+}
+
 void TstEngineBt::httpOnlyInjection() { run(false); }
 
 // part-file download (eD2k-like source + part hashes) learns the btih from a hash-link plugin

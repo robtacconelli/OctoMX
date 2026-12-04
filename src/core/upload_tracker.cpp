@@ -45,9 +45,21 @@ void UploadTracker::attach(NetworkPlugin *plugin)
     connect(plugin, &NetworkPlugin::uploadFinished, this, [this, plugin](const QString &id) { onFinished(plugin, id); });
 }
 
+void UploadTracker::countBytes(NetworkPlugin *p, const QString &id, const TransferInfo &t)
+{
+    if (p->net() == Net::BitTorrent || t.hashes.isEmpty()) return;
+    const bool ended = t.state == TransferState::Completed || isIncompleteEnd(t.state);
+    qint64 &counted = m_counted[id];
+    // fewer bytes than before: a running upload began again from 0, a closed one corrects itself
+    const qint64 more = t.done < counted && !ended ? t.done : t.done - counted;
+    counted = t.done;
+    if (more != 0) emit bytesSent(t.hashes, more);
+}
+
 void UploadTracker::onChanged(NetworkPlugin *p, const TransferInfo &t)
 {
     const QString id = makeId(p, t.id);
+    countBytes(p, id, t);
     TransferInfo info = t;
     info.id = id;
     info.isUpload = true;
@@ -77,6 +89,7 @@ void UploadTracker::onChanged(NetworkPlugin *p, const TransferInfo &t)
 void UploadTracker::onFinished(NetworkPlugin *p, const QString &pluginId)
 {
     const QString id = makeId(p, pluginId);
+    m_counted.remove(id);
     auto it = m_items.find(id);
     if (it == m_items.end() || it->finished) return;
     if (it->info.done == 0 && it->info.state != TransferState::Error) {

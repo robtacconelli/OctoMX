@@ -9,6 +9,7 @@
 #include "core/download_request.h"
 #include "core/engine/download.h"
 #include "core/engine/part_store.h"
+#include "core/engine/upload_totals.h"
 #include "core/launcher.h"
 #include "core/library.h"
 #include "core/log.h"
@@ -141,6 +142,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
     EngineContext ctx;
     std::unique_ptr<DownloadsDao> daoPtr;
     std::unique_ptr<HashLinksDao> linksDao;
+    std::unique_ptr<engine::UploadTotals> uploadTotals;                 // [ui-l]
+    QHash<QString, QPair<qint64, qint64>> torrentUploads;               // [ui-l] torrent → uploaded ever / this session
+    // [ui-l] libtorrent's numbers of a torrent go with it: keep the last ones at hand
+    void noteTorrentUploads(const QString &id)
+    {
+        const TorrentSnapshot sn = ctx.torrents->snapshot(id);
+        if (sn.uploadedBytes > 0) torrentUploads.insert(id, {sn.uploadedBytes, sn.uploadedSession});
+    }
     QThreadPool threadPool;
     engine::Tuning tune;
     QList<Download *> list;                   // display / queue order
@@ -927,11 +936,13 @@ struct DownloadEngine::Private : public engine::EngineHost {
             QObject *ev = ctx.torrents->torrentEvents();
             auto *te = qobject_cast<TorrentEvents *>(ev);
             if (te) {
+                QObject::connect(te, &TorrentEvents::torrentAdded, q, [this](const QString &id) { noteTorrentUploads(id); });   // [ui-l]
                 QObject::connect(te, &TorrentEvents::torrentMetadata, q, [this](const QString &id) {
                     if (Download *d = findByTorrent(id)) d->onTorrentMetadata();
                     else if (Download *p = findByPromote(id)) p->onTorrentMetadata();
                 });
                 QObject::connect(te, &TorrentEvents::torrentChanged, q, [this](const QString &id) {
+                    noteTorrentUploads(id);   // [ui-l]
                     if (Download *d = findByTorrent(id)) d->onTorrentChanged();
                     else if (Download *p = findByPromote(id)) p->onTorrentMetadata();
                 });
@@ -959,6 +970,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
                     if (Download *d = findByTorrent(id)) d->onTorrentStorageMoved(path, ok, err);
                 });
                 QObject::connect(te, &TorrentEvents::torrentRemoved, q, [this](const QString &id) {
+                    if (const auto up = torrentUploads.take(id); up.first > 0) uploadTotals->addTorrent(id, up.first, up.second);   // [ui-l]
                     // [ui-j] a torrent we removed with its download: its files may go now; a download
                     // that took the same torrent again meanwhile adds it anew
                     if (removingTorrents.remove(id)) {
@@ -998,6 +1010,13 @@ DownloadEngine::DownloadEngine(const EngineContext &ctx, QObject *parent)
         d->daoPtr = std::make_unique<DownloadsDao>(ctx.db);
         d->linksDao = std::make_unique<HashLinksDao>(ctx.db);
     }
+    d->uploadTotals = std::make_unique<engine::UploadTotals>(ctx.db);   // [ui-l]
+    if (ctx.uploads)
+        connect(ctx.uploads, &UploadTracker::bytesSent, this, [this](const FileHashes &file, qint64 bytes) {
+            SharedFile f;
+            if (d->ctx.library) d->ctx.library->findByHash(file, &f);   // where it lies (a finished download has moved)
+            d->uploadTotals->add(file, bytes, f.path);
+        });
     d->threadPool.setMaxThreadCount(4);
     d->threadPool.setExpiryTimeout(30000);
     d->tickTimer.setInterval(250);
@@ -1037,6 +1056,7 @@ void DownloadEngine::start()
     QDir().mkpath(d->incompleteDir());
     // [dl-1] preview links / copies of the last session (one still open in a player stays)
     QDir(engine::Download::previewDirOf(d->incompleteDir())).removeRecursively();
+    d->uploadTotals->load();   // [ui-l]
     d->connectPlugins();
     d->installPartialProvider();
     d->loadKept();   // [ui-j]
@@ -1197,6 +1217,7 @@ void DownloadEngine::shutdown()
         d->ctx.library->setPartialProvider({}, {});
         d->ctx.library->setPartialDetails({});
     }
+    d->uploadTotals->setClosing();   // [ui-l] uploads end after this, when the networks stop
     if (d->ctx.db) d->ctx.db->flush();
     // the records are stored. The mark stays until the networks have stopped too (the torrents' resume
     // data is saved by the plugin's stop(), which runs after this) and the program ends: the core's part
@@ -1226,6 +1247,18 @@ QList<TransferInfo> DownloadEngine::downloadsBrief() const
     out.reserve(d->list.size());
     for (Download *x : d->list) out << x->briefInfo();
     return out;
+}
+
+QHash<QString, FileTraffic> DownloadEngine::fileTraffic() const   // [ui-l]
+{
+    QList<engine::TrafficRow> rows;
+    rows.reserve(d->list.size());
+    for (Download *x : d->list) {
+        engine::TrafficRow r{x->briefInfo(), {}};
+        if (!x->torrentId().isEmpty()) r.torrents << x->torrentId();
+        rows << r;
+    }
+    return engine::fileTraffic(rows, uploads(), d->ctx.torrents, *d->uploadTotals);
 }
 
 void DownloadEngine::setAutoFindSources(const QString &id, int minutes)
@@ -1332,6 +1365,13 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         emit downloadNotStarted(what, why);
         return QString();
     }
+    // [ui-l] asked for with a folder of its own, but it is in the list already: an unfinished one is saved
+    // there now (as "Change Destination" does); what cannot move says where it stays
+    const auto place = [&req, this](Download *x) {
+        if (req.saveDir.isEmpty() || (!x->isFinished() && x->setTarget(req.saveDir, QString()))) return;
+        emit downloadNotice(x->id(), x->isFinished() ? QStringLiteral("\"%1\" is here already: %2").arg(x->record().name, QDir::toNativeSeparators(x->record().savePath))
+                                                     : QStringLiteral("\"%1\" is in the list already and keeps its folder.").arg(x->record().name));
+    };
     // join a download of the same file
     for (Download *x : std::as_const(d->list)) {
         const bool sameHash = !req.hashes.isEmpty() && x->hashes().matches(req.hashes);
@@ -1339,15 +1379,22 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         if (!sameHash && !sameUri) continue;
         if (x->isFinished()) {
             qCInfo(lcEngine) << "download of" << req.name << "already complete:" << x->id();
+            place(x);
             return x->id();
         }
         qCInfo(lcEngine) << "joining" << req.name << "into running download" << x->id();
         x->mergeRequest(req);
+        place(x);
         d->requestRebalance();
         return x->id();
     }
     // [ui-j] removed earlier with "keep the file": it continues from its data
-    if (const int k = d->keptForRequest(req); k >= 0) return d->resurrect(k, &req)->id();
+    if (const int k = d->keptForRequest(req); k >= 0) {
+        Download *x = d->resurrect(k, &req);
+        // a torrent's partial data lies in its folder and is continued there
+        if (x->torrentId().isEmpty()) place(x);
+        return x->id();
+    }
     // already in the library?
     if (d->ctx.library && !req.hashes.isEmpty()) {
         SharedFile f;
@@ -1369,6 +1416,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
             x->setNotOwned(true);   // [ui-j] removing this row never deletes the library's file
             x->persist(true);
             emit transferAdded(x->info());
+            place(x);
             qCInfo(lcEngine) << req.name << "is already in the library:" << f.path;
             return r.id;
         }

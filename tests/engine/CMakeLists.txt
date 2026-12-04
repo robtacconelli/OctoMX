@@ -27,6 +27,7 @@ mx_engine_test(tst_engine_order)     # [dl-1] sequential / first and last pieces
 mx_engine_test(tst_engine_merge)     # [merge-1] copies matched by name and size: judge, confirm, drop, waste cap
 mx_engine_test(tst_engine_map)       # [ui-i] the map of the file for the Transfers bar
 mx_engine_test(tst_engine_join)      # [eng-1] torrents that hold the same file: ranking, no file list, restart, row
+mx_engine_test(tst_engine_folder)    # [ui-l] a folder for one download; what was uploaded of a file, counted once
 mx_engine_test(tst_engine_remove)    # [ui-j] removing a download: keep the file (and resume it) or delete it
 mx_engine_test(tst_engine_remove_finishing)   # [api-2] removing a download in its final check or its move
 # [api-2] the same with the move to the incoming folder as a copy (another volume, MX_TEST_COPY_MOVE)

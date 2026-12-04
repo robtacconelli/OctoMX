@@ -14,7 +14,13 @@ class QPlainTextEdit;
 class QTreeWidget;
 class QLabel;
 
+namespace mx {
+class Settings;
+}
+
 namespace mx::ui {
+
+class SaveFolderBox;
 
 class ChangeNameDialog : public QDialog {
     Q_OBJECT
@@ -60,7 +66,7 @@ private:
 class AddLinkDialog : public QDialog {
     Q_OBJECT
 public:
-    explicit AddLinkDialog(QWidget *parent = nullptr);
+    explicit AddLinkDialog(QWidget *parent = nullptr, mx::Settings *settings = nullptr);
     void setText(const QString &t);
     QStringList links() const;
     // [dl-1] the two order flags for the new downloads (defaults: transfers/sequentialDefault,
@@ -68,11 +74,13 @@ public:
     void setOrder(bool sequential, bool firstLast);
     bool sequential() const;
     bool firstLast() const;
+    SaveFolderBox *folderBox() const { return m_folder; }   // [ui-l] where the new downloads are saved
 
 private:
     QPlainTextEdit *m_edit;
     QCheckBox *m_seq = nullptr;
     QCheckBox *m_firstLast = nullptr;
+    SaveFolderBox *m_folder = nullptr;
 };
 
 // Choose which files of a bundle (multi-file torrent) to download. Classic white tree with check

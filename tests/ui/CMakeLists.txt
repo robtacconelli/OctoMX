@@ -74,6 +74,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/ui_h_tests.cmake OPTIONAL)
 # [ui-j] removing transfers and shared files, with a choice about the file
 include(${CMAKE_CURRENT_SOURCE_DIR}/ui_j_tests.cmake OPTIONAL)
 include(${CMAKE_CURRENT_SOURCE_DIR}/ui_k_tests.cmake OPTIONAL)
+include(${CMAKE_CURRENT_SOURCE_DIR}/ui_l_tests.cmake OPTIONAL)
 
 # [logo-1] the OctoMX application icon
 include(${CMAKE_CURRENT_SOURCE_DIR}/logo1_tests.cmake OPTIONAL)

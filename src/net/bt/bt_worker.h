@@ -162,6 +162,7 @@ private:
         std::map<int, QByteArray> held;  // injected while checking files
         lt::torrent_status st;
         bool haveStatus = false;
+        qint64 uploadedAtStart = 0;      // [ui-l] uploaded before this session (from the resume data)
         bool finishedReported = false;
         bool metadataReported = false;
         bool torrentFileWritten = false;

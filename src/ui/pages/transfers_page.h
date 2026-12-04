@@ -42,6 +42,7 @@ public:
     void showUploadMenu(const QModelIndex &viewIndex, const QPoint &globalPos);
     void pasteLinks();
     void openTorrentFile();
+    void openTorrentFileTo(const QString &folder);   // [ui-l]
     void loadIncomplete();                     // "Load Incomplete": resume an incomplete file on disk
     // tests: answer Yes/No questions, the folder chooser and the Load Incomplete dialog
     static std::function<int(const QString &title, const QString &text)> s_askHook;
@@ -97,7 +98,9 @@ private:
     void launchFailed(const QString &why);
     void searchAlternates(const mx::TransferInfo &t);
     void selectBundleFiles(const mx::TransferInfo &t);
+    void addLinksTo(const QStringList &links, const QString &folder, bool sequential, bool firstLast);   // [ui-l]
     void updateSummary();
+    void updateTraffic();                      // [ui-l] the speed / uploaded columns, while one is shown
     void updateButtons();
 
     QSplitter *m_split;

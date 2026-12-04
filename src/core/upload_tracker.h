@@ -53,6 +53,9 @@ signals:
     void uploadAdded(const mx::TransferInfo &t);
     void uploadChanged(const mx::TransferInfo &t);
     void uploadRemoved(const QString &id);
+    // [ui-l] so many more bytes of this file were sent (every network but BitTorrent, whose torrents count
+    // for themselves); negative: the last report had counted bytes that never left
+    void bytesSent(const mx::FileHashes &file, qint64 bytes);
 
 private:
     struct Item {
@@ -66,6 +69,7 @@ private:
     void onChanged(NetworkPlugin *p, const TransferInfo &t);
     void onFinished(NetworkPlugin *p, const QString &pluginId);
     void remove(const QString &id);
+    void countBytes(NetworkPlugin *p, const QString &id, const TransferInfo &t);   // [ui-l]
     qint64 clearDueMs(const Item &item) const;   // [ui-k] m_clock time this ended row leaves, -1 = it stays
     void scheduleClear();
     void clearDue();
@@ -75,6 +79,7 @@ private:
     Library *m_library = nullptr;
     QHash<QString, Item> m_items;
     QStringList m_order;
+    QHash<QString, qint64> m_counted;   // [ui-l] bytes already said in bytesSent, per upload the plugin has not ended
     QTimer m_flush;
     QTimer m_clear;          // [ui-k] the next ended row to leave the list
     QElapsedTimer m_clock;

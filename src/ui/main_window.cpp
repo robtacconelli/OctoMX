@@ -9,6 +9,7 @@
 #include "ui/tray.h"
 
 #include <QtCore/QDateTime>
+#include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFileInfo>
 #include <QtCore/QMimeData>
@@ -222,6 +223,7 @@ MainWindow::MainWindow(mx::Core *core, QWidget *parent) : QWidget(parent), m_cor
     m_titleTimer = new QTimer(this);
     m_titleTimer->setInterval(1000);
     connect(m_titleTimer, &QTimer::timeout, this, &MainWindow::updateTitle);
+    connect(m_titleTimer, &QTimer::timeout, this, &MainWindow::updateSummary);   // [ui-l]
     m_titleTimer->start();
 
     restoreState();
@@ -630,6 +632,33 @@ void MainWindow::updateNews()
     m_news->setText(text);
 }
 
+// [ui-l] "Downloaded 1.24 GB   Uploaded 340 MB   Free 154 GB"
+void MainWindow::updateSummary()
+{
+    if (!isVisible() || isMinimized())
+        return;   // nobody reads it: the disk is left alone too
+    const QString folder = m_core->transfers()->incomingDir();
+    if (folder != m_freeSpaceOf || !m_freeSpaceRead.isValid() || m_freeSpaceRead.elapsed() > 30000) {
+        m_freeSpaceOf = folder;
+        m_freeSpaceRead.start();
+        m_freeSpace.read(folder);
+    }
+    const BandwidthService *b = m_core->bandwidth();
+    const QString down = fmt::size(b->filesDownloaded()), up = fmt::size(b->filesUploaded());
+    const qint64 bytes = m_freeSpace.bytes();
+    const QString free = bytes < 0 ? QString() : tr("Free %1").arg(fmt::size(bytes));
+    const auto line = [&free](const QString &d, const QString &u) {
+        return free.isEmpty() ? d + QStringLiteral("   ") + u : d + QStringLiteral("   ") + u + QStringLiteral("   ") + free;
+    };
+    QStringList variants{line(tr("Downloaded %1").arg(down), tr("Uploaded %1").arg(up)), line(tr("Down %1").arg(down), tr("Up %1").arg(up))};
+    if (!free.isEmpty())
+        variants << free;
+    QString tip = tr("File data since OctoMX started: %1 downloaded, %2 uploaded.").arg(down, up);
+    if (!free.isEmpty())
+        tip += QLatin1Char('\n') + tr("Free space on the disk with the incoming folder (%1): %2.").arg(QDir::toNativeSeparators(folder), fmt::size(bytes));
+    m_status->setSummary(variants, tip);
+}
+
 void MainWindow::updateStatus()
 {
     Page *p = m_pages.value(m_current);
@@ -833,7 +862,7 @@ void MainWindow::notifyHotlistOnline(const QString &name)
                 icon->showMessage(tr("Hotlist"), tr("%1 is online").arg(name), appIcon(), 6000);
 }
 
-void MainWindow::addLinks(const QStringList &uris)
+void MainWindow::addLinks(const QStringList &uris, const QString &saveDir)
 {
     QStringList ids, accepted, skipped;
     for (const QString &raw : uris) {
@@ -848,7 +877,7 @@ void MainWindow::addLinks(const QStringList &uris)
             skipped << QFileInfo(u).fileName().left(60);
             continue;
         }
-        const QString id = m_core->transfers()->downloadUri(u);
+        const QString id = m_core->transfers()->downloadUri(u, saveDir);
         if (!id.isEmpty()) {
             ids << id;
             accepted << u;

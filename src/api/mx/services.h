@@ -274,6 +274,10 @@ public:
         return false;
     }
     virtual bool restartDownload(const QString &id) { Q_UNUSED(id) return false; }
+
+    // ---- [added by ui-l] the traffic of the file behind every row of both lists (key: the transfer id),
+    // over all networks, each byte counted once. Built on every call: ask only while it is shown.
+    virtual QHash<QString, FileTraffic> fileTraffic() const { return {}; }
 signals:
     void transferAdded(const mx::TransferInfo &t);
     void transferChanged(const mx::TransferInfo &t);          // throttled to ~1/s per transfer
@@ -410,6 +414,9 @@ public:
     virtual BandwidthSample current() const = 0;
     virtual qint64 totalDownloaded() const = 0;               // session
     virtual qint64 totalUploaded() const = 0;
+    // [added by ui-l] the file data in them (no searches, no messages of the networks)
+    virtual qint64 filesDownloaded() const { return totalDownloaded(); }
+    virtual qint64 filesUploaded() const { return totalUploaded(); }
     virtual qint64 allTimeDownloaded() const = 0;             // persisted
     virtual qint64 allTimeUploaded() const = 0;
 signals:

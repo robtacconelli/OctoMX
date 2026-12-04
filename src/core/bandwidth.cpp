@@ -110,6 +110,8 @@ BandwidthSample CoreBandwidth::current() const
 
 qint64 CoreBandwidth::totalDownloaded() const { return m_limiter->total(RateLimiter::Down) - m_startDown; }
 qint64 CoreBandwidth::totalUploaded() const { return m_limiter->total(RateLimiter::Up) - m_startUp; }
+qint64 CoreBandwidth::filesDownloaded() const { return m_limiter->payloadTotal(RateLimiter::Down); }
+qint64 CoreBandwidth::filesUploaded() const { return m_limiter->payloadTotal(RateLimiter::Up); }
 qint64 CoreBandwidth::allTimeDownloaded() const { return m_baseDown + totalDownloaded(); }
 qint64 CoreBandwidth::allTimeUploaded() const { return m_baseUp + totalUploaded(); }
 

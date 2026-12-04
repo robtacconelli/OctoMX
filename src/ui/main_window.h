@@ -16,6 +16,7 @@
 #include <functional>
 
 #include "mx/types.h"
+#include "ui/kit/free_space.h"
 #include "ui/kit/icons.h"
 
 class QMenu;
@@ -87,7 +88,8 @@ public:
 
     // ---- actions used by pages (stubs where another worker will plug in a window)
     void startSearch(const QString &text, const QString &text2 = QString());
-    void addLinks(const QStringList &uris);    // magnet:/ed2k:/http(s):/.torrent -> downloads
+    // magnet:/ed2k:/http(s):/.torrent -> downloads; [ui-l] saveDir: the folder for them (empty = incoming)
+    void addLinks(const QStringList &uris, const QString &saveDir = QString());
     void openHelp();                           // About / help window
     // [post-1] the Help button's menu (About OctoMX... / Check for Updates...), the Settings button's
     // right-click menu (Settings... / Color Theme ▸) and Help ▸ Check for Updates...
@@ -128,6 +130,7 @@ private:
     void updateTitle();
     void updateStatus();
     void updateNews();
+    void updateSummary();   // [ui-l] the totals of the session and the free space (status bar, right)
     void updatePageButtons();
     void restoreState();
 
@@ -149,6 +152,9 @@ private:
     StatusBar *m_status = nullptr;
     QString m_current;
     QTimer *m_titleTimer = nullptr;
+    FreeSpace m_freeSpace;                      // [ui-l] of the disk with the incoming folder
+    QElapsedTimer m_freeSpaceRead;
+    QString m_freeSpaceOf;
     int m_hotlistWidth = 200;
     bool m_restoring = false;
     QString m_notice;

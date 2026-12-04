@@ -61,7 +61,7 @@ const Entry kEntries[] = {
     {"Rename on list", QT_TRANSLATE_NOOP("MenuTips", "Show this user under a name of your choice in your Hotlist only")},
     // search
     {"Download", QT_TRANSLATE_NOOP("MenuTips", "Start downloading the selected results")},
-    {"Manually Download", QT_TRANSLATE_NOOP("MenuTips", "Download this file into a folder or under a name you choose")},
+    {"Manually Download", QT_TRANSLATE_NOOP("MenuTips", "Continue a partial file you have with this result, or save it as a new file in a folder you choose")},
     {"Clear Search History", QT_TRANSLATE_NOOP("MenuTips", "Forget the words of the recent searches")},
     // shared files
     {"Share Folder...", QT_TRANSLATE_NOOP("MenuTips", "Choose a folder whose files the other users may download")},

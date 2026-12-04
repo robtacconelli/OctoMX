@@ -66,6 +66,7 @@ public:
     void stopSearch();
     void downloadSelected();
     void downloadIndex(const QModelIndex &viewIndex);
+    void downloadSelectedTo(const QString &folder);   // [ui-l] "Download To": a folder for these downloads only
     void showContextMenu(const QModelIndex &viewIndex, const QPoint &globalPos);
     void flushPending();                         // apply queued hits now (tests)
     void manuallyResumeSelected();               // "Manually Resume..." (File Download dialog, UI_SPEC §5.7)
@@ -174,6 +175,10 @@ private:
     QList<mx::SearchHit> m_pending;
     QTimer *m_flush;
     QString m_bundleDialogKey;                   // waiting for requestBundleFiles() results
+    void withFolder(const QString &folder, const std::function<void()> &start);   // [ui-l]
+    QList<QPersistentModelIndex> selectedResults() const;
+    void downloadRows(const QList<QPersistentModelIndex> &rows);
+    QString m_saveDir;                           // [ui-l] the folder of the downloads being started (empty = incoming)
     mx::SearchHit m_bundlePendingHit;            // [qa-1] the hit waiting for its file list
     QTimer *m_bundleTimer = nullptr;             // [qa-1] no answer at all: download every file
     void startWholeBundle(const QString &why);

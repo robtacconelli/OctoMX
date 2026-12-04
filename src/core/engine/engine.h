@@ -86,6 +86,7 @@ public:
     int connectedSourceCount() const; // [engine-4] sources we exchange data / queue slots with (S=)
     // [engine-4] downloads without their source rows (cheap: search-hit flags, chat checks)
     QList<TransferInfo> downloadsBrief() const;
+    QHash<QString, FileTraffic> fileTraffic() const override;   // [ui-l]
 
     // ---- TransferService (download half)
     QString download(const DownloadRequest &req) override;

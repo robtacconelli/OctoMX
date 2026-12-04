@@ -35,6 +35,10 @@ public:
     void setFields(const QStringList &fields);
     QStringList fields() const { return m_fields; }
     QString text() const { return m_fields.join(QStringLiteral("  ")); }
+    // [ui-l] one more text at the right end, in the room the fields leave: the first of `variants` (longest
+    // first) that fits, else none. The fields always come first.
+    void setSummary(const QStringList &variants, const QString &toolTip);
+    QString shownSummary() const;
     FloatTab *floatTab() const { return m_float; }
     void setSizeGripVisible(bool v);
     QSize sizeHint() const override { return QSize(200, 20); }
@@ -42,9 +46,13 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override;
     void resizeEvent(QResizeEvent *) override;
+    bool event(QEvent *) override;
 
 private:
+    QRect summaryRect(QString *text) const;
     QStringList m_fields;
+    QStringList m_summary;
+    QString m_summaryTip;
     FloatTab *m_float;
     QSizeGrip *m_grip;
 };

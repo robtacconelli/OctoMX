@@ -379,7 +379,8 @@ struct TorrentSnapshot {
     QString   statusText;
     QString   errorText;
     int       rateDownBps = 0, rateUpBps = 0;
-    qint64    uploadedBytes = 0;
+    qint64    uploadedBytes = 0;             // payload sent to peers, ever (kept in the resume data)
+    qint64    uploadedSession = 0;           // [ui-l] the part of it since the program started
     int       seeds = 0, peers = 0;          // connected
     int       seedsTotal = -1, peersTotal = -1; // swarm (scrape/DHT)
     QList<TransferSource> sources;           // connected peers (web seeds with net = Net::Http)

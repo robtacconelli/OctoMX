@@ -97,6 +97,7 @@ TorrentSnapshot snapshotFromParams(const lt::add_torrent_params &atp, const Reco
     s.id = rec.id;
     s.savePath = atp.save_path.empty() ? rec.savePath : qs(atp.save_path);
     s.added = rec.added;
+    s.uploadedBytes = atp.total_uploaded;   // [ui-l]
     const auto ti = atp.ti;
     s.name = ti && ti->is_valid() ? qs(ti->name()) : (!atp.name.empty() ? qs(atp.name) : rec.name);
     if (s.name.isEmpty())
@@ -344,6 +345,7 @@ void Worker::loadPersisted()
         t.replayed.assign(atp.have_pieces.size(), false);
         for (std::size_t i = 0; i < t.replayed.size(); ++i)
             t.replayed[i] = atp.have_pieces[lt::piece_index_t(int(i))];
+        t.uploadedAtStart = atp.total_uploaded;   // [ui-l]
         snaps.append(snapshotFromParams(atp, rec));
         if (atp.ti)
             t.ti = atp.ti;
@@ -2469,7 +2471,8 @@ TorrentSnapshot Worker::makeSnapshot(Torrent &t, bool withFiles)
     const bool moving = m_online && !(st.flags & lt::torrent_flags::paused);
     s.rateDownBps = moving ? st.download_payload_rate : 0;
     s.rateUpBps = moving ? st.upload_payload_rate : 0;
-    s.uploadedBytes = st.all_time_upload;
+    s.uploadedBytes = qMax<qint64>(st.all_time_upload, t.uploadedAtStart);   // [ui-l] no status yet: what the resume data says
+    s.uploadedSession = s.uploadedBytes - t.uploadedAtStart;
     s.seeds = st.num_seeds;
     s.peers = qMax(0, st.num_peers - st.num_seeds);
     s.seedsTotal = st.num_complete;

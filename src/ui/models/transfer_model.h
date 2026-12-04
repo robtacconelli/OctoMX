@@ -28,8 +28,12 @@ class Settings;
 namespace mx::ui {
 
 namespace transfers {
-enum DownloadColumn { DFile = 0, DUser, DSpeed, DBytes, DStatus, DRate, DTimeLeft, DColumnCount };
-enum UploadColumn { UFile = 0, UUser, USpeed, UBytes, UStatus, URate, UTimeLeft, UColumnCount };
+enum DownloadColumn { DFile = 0, DUser, DSpeed, DBytes, DStatus, DRate, DTimeLeft,
+                      DFileDown, DFileUp, DSession, DTotal, DRatio, DColumnCount };
+enum UploadColumn { UFile = 0, UUser, USpeed, UBytes, UStatus, URate, UTimeLeft, UColumnCount = DColumnCount };
+// [ui-l] the last five, the same in both lists and hidden until the user shows them: what moves for the
+// file now and what was uploaded of it, over all networks (TransferService::fileTraffic)
+QList<int> trafficColumns();
 // colour of a status string / state (UI_SPEC §2.3)
 QColor statusColor(const QString &statusText, mx::TransferState st, bool upload);
 QColor sourceStatusColor(const mx::TransferSource &s);
@@ -76,6 +80,9 @@ public:
     mx::TransferInfo transferFor(const QModelIndex &i) const;   // the file row's transfer (also for source rows)
     mx::TransferSource sourceFor(const QModelIndex &i) const;
 
+    // [ui-l] the numbers behind trafficColumns(), by transfer id (the page asks for them while they are shown)
+    void setTraffic(const QHash<QString, mx::FileTraffic> &traffic);
+
     // "<n> downloads from <u> users at <b> bytes per second total"
     QString summaryText() const;
 
@@ -91,6 +98,7 @@ private:
     QVariant fileData(const mx::TransferInfo &t, int col, int role) const;
     QVariant sourceData(const mx::TransferInfo &t, const mx::TransferSource &s, int col, int role) const;
     QVariant uploadData(const mx::TransferInfo &t, int col, int role) const;
+    QVariant trafficData(const mx::TransferInfo &t, int col, int role) const;   // [ui-l]
     int childCount(const mx::TransferInfo &t) const { return m_uploads ? 0 : int(t.sources.size()); }
     QString afsAeq(const mx::TransferInfo &t) const;
     int userCount(const mx::TransferInfo &t) const;
@@ -111,6 +119,7 @@ private:
     QList<quintptr> m_uids;                    // [ui-k] of m_rows
     QHash<QString, quintptr> m_uidOfId;
     QHash<quintptr, int> m_rowOfUid;
+    QHash<QString, mx::FileTraffic> m_traffic;   // [ui-l]
     quintptr m_nextUid = 1;
     int m_sortColumn = -1;
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;

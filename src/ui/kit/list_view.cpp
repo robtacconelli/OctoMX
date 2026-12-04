@@ -862,6 +862,11 @@ QMenu *MxListView::columnMenu()
         QAction *a = menu->addAction(title);
         a->setCheckable(true);
         a->setChecked(!h->isSectionHidden(li));
+        if (const QString tip = m->headerData(li, Qt::Horizontal, Qt::ToolTipRole).toString(); !tip.isEmpty()) {   // [ui-l]
+            a->setToolTip(tip);
+            a->setStatusTip(tip);
+            menu->setToolTipsVisible(true);
+        }
         a->setEnabled(li != 0);   // the first column (File / Name) always stays
         connect(a, &QAction::toggled, this, [this, li](bool on) { setColumnVisible(li, on); });
     }
@@ -935,10 +940,23 @@ void MxListView::restoreState()
         h->setSectionHidden(i, m_defaultHidden.contains(i));
     if (m_settings && !m_stateName.isEmpty()) {
         const QVariantMap m = m_settings->value(keys::ui::columnsKey(m_stateName)).toMap();
-        const QVariantList widths = m.value(QStringLiteral("widths")).toList();
-        const QVariantList order = m.value(QStringLiteral("order")).toList();
-        const QVariantList hidden = m.value(QStringLiteral("hidden")).toList();
-        const QVariantList fractions = m.value(QStringLiteral("fractions")).toList();
+        QVariantList widths = m.value(QStringLiteral("widths")).toList();
+        QVariantList order = m.value(QStringLiteral("order")).toList();
+        QVariantList hidden = m.value(QStringLiteral("hidden")).toList();
+        QVariantList fractions = m.value(QStringLiteral("fractions")).toList();
+        // [ui-l] a layout of a version with fewer columns stays: the new ones follow behind, hidden
+        const int known = int(order.size());
+        bool newAreHidden = known > 0;
+        for (int i = known; i < h->count(); ++i)
+            newAreHidden = newAreHidden && m_defaultHidden.contains(i);
+        for (int i = known; newAreHidden && i < h->count(); ++i) {
+            order << i;
+            hidden << i;
+            if (widths.size() == i)
+                widths << defaultWidth(i);
+            if (fractions.size() == i)
+                fractions << -1.0;
+        }
         if (widths.size() == h->count() && !m.value(QStringLiteral("auto")).toBool()) {
             for (int i = 0; i < widths.size(); ++i)
                 h->resizeSection(i, qMax(S(8), widths.at(i).toInt()));

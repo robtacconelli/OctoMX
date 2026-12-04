@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <utility>
 
 #include <QtCore/QTimer>
 
@@ -149,6 +150,11 @@ bool showsBar(const TransferInfo &t)
         if (c != 0)
             return true;
     return false;
+}
+
+QList<int> trafficColumns()
+{
+    return {DFileDown, DFileUp, DSession, DTotal, DRatio};
 }
 
 } // namespace transfers
@@ -358,9 +364,37 @@ SortValue TransferModel::sortValue(const TransferInfo &t, int column) const
         return number(running, m_uploads ? t.rateUpBps : t.rateDownBps);
     case DTimeLeft:
         return number(running && t.etaSec >= 0, t.etaSec);
+    case DFileDown: case DFileUp: case DSession: case DTotal: case DRatio: {   // [ui-l]
+        const auto it = m_traffic.constFind(t.id);
+        if (it == m_traffic.cend())
+            return {};
+        switch (column) {
+        case DFileDown: return number(it->rateDownBps > 0, it->rateDownBps);
+        case DFileUp: return number(it->rateUpBps > 0, it->rateUpBps);
+        case DSession: return number(true, it->uploadedSession);
+        case DTotal: return number(true, it->uploadedTotal);
+        default: return number(it->size > 0, it->size > 0 ? qRound64(1e6 * double(it->uploadedTotal) / double(it->size)) : 0);
+        }
+    }
     default:
         return {};
     }
+}
+
+void TransferModel::setTraffic(const QHash<QString, FileTraffic> &traffic)
+{
+    const QHash<QString, FileTraffic> old = std::exchange(m_traffic, traffic);
+    bool moved = false;
+    for (int row = 0; row < m_rows.size(); ++row) {
+        const FileTraffic a = old.value(m_rows.at(row).id), b = traffic.value(m_rows.at(row).id);
+        if (old.contains(m_rows.at(row).id) == traffic.contains(m_rows.at(row).id) && a.size == b.size && a.rateDownBps == b.rateDownBps
+            && a.rateUpBps == b.rateUpBps && a.uploadedSession == b.uploadedSession && a.uploadedTotal == b.uploadedTotal)
+            continue;
+        emit dataChanged(index(row, DFileDown), index(row, DRatio));
+        moved = moved || (m_sortColumn >= DFileDown && !inPlace(row));
+    }
+    if (moved)
+        scheduleSort();
 }
 
 int TransferModel::compare(const SortValue &a, const SortValue &b, Qt::SortOrder order)
@@ -515,11 +549,26 @@ QVariant TransferModel::headerData(int section, Qt::Orientation o, int role) con
         case 4: return tr("Status");
         case 5: return fmt::exactSizes() ? tr("K/s") : tr("Rate");
         case 6: return tr("Time Left");
+        case DFileDown: return tr("Down Speed");   // [ui-l]
+        case DFileUp: return tr("Up Speed");
+        case DSession: return tr("Uploaded (session)");
+        case DTotal: return tr("Uploaded (total)");
+        case DRatio: return tr("Ratio");
+        default: return {};
+        }
+    }
+    if (role == Qt::ToolTipRole) {   // [ui-l] of the header and of the entry in its menu
+        switch (section) {
+        case DFileDown: return tr("How fast this file is downloaded now, from all networks together");
+        case DFileUp: return tr("How fast this file is uploaded now, to everybody on all networks together");
+        case DSession: return tr("How much of this file was uploaded since OctoMX started, on all networks together");
+        case DTotal: return tr("How much of this file was uploaded until now, on all networks together (kept when OctoMX is closed)");
+        case DRatio: return tr("Uploaded divided by the size of the file: 1.00 = as much was uploaded as the file is large");
         default: return {};
         }
     }
     if (role == Qt::TextAlignmentRole)
-        return (section == 5 || section == 6) ? int(Qt::AlignRight | Qt::AlignVCenter) : int(Qt::AlignLeft | Qt::AlignVCenter);
+        return section >= 5 ? int(Qt::AlignRight | Qt::AlignVCenter) : int(Qt::AlignLeft | Qt::AlignVCenter);
     return {};
 }
 
@@ -599,6 +648,8 @@ QVariant TransferModel::data(const QModelIndex &i, int role) const
         return i.column() == 2;
     if (role == OverflowRole)
         return i.column() == 4;
+    if (i.column() >= DFileDown && !isSourceRow(i) && (role == Qt::DisplayRole || role == Qt::ToolTipRole))   // [ui-l]
+        return trafficData(t, i.column(), role);
     if (m_uploads)
         return uploadData(t, i.column(), role);
     if (isSourceRow(i))
@@ -606,10 +657,29 @@ QVariant TransferModel::data(const QModelIndex &i, int role) const
     return fileData(t, i.column(), role);
 }
 
+QVariant TransferModel::trafficData(const TransferInfo &t, int col, int role) const
+{
+    const auto it = m_traffic.constFind(t.id);
+    if (it == m_traffic.cend())
+        return {};
+    const bool tip = role == Qt::ToolTipRole;
+    switch (col) {
+    case DFileDown: return !tip && it->rateDownBps > 0 ? QVariant(fmt::rate(it->rateDownBps)) : QVariant();
+    case DFileUp: return !tip && it->rateUpBps > 0 ? QVariant(fmt::rate(it->rateUpBps)) : QVariant();
+    case DSession: return tip ? fmt::exactBytes(it->uploadedSession) : fmt::size(it->uploadedSession);
+    case DTotal: return tip ? fmt::exactBytes(it->uploadedTotal) : fmt::size(it->uploadedTotal);
+    default:
+        if (it->size <= 0)
+            return {};
+        return tip ? tr("%1 uploaded of a file of %2").arg(fmt::exactBytes(it->uploadedTotal), fmt::exactBytes(it->size))
+                   : QString::number(double(it->uploadedTotal) / double(it->size), 'f', 2).replace(QLatin1Char('.'), fmt::decimalPoint());
+    }
+}
+
 static QVariant alignFor(int col)
 {
     // (columns 2 = Speed: clipped, 4 = Status: may overflow; see roleExtra below)
-    return (col == 5 || col == 6) ? int(Qt::AlignRight | Qt::AlignVCenter) : int(Qt::AlignLeft | Qt::AlignVCenter);
+    return col >= 5 ? int(Qt::AlignRight | Qt::AlignVCenter) : int(Qt::AlignLeft | Qt::AlignVCenter);
 }
 
 // [dl-1] the two order flags of a download: a small mark after the name, the details in the tool tip
@@ -739,7 +809,8 @@ QVariant TransferModel::sourceData(const TransferInfo &t, const TransferSource &
             if (!s.statusText.isEmpty())
                 return classicSourceStatus(s.statusText);
             return s.rateBps > 0 ? tr("Transferring") : QString();
-        case DRate: return s.rateBps > 0 ? fmt::rate(s.rateBps) : QString();
+        case DRate:
+        case DFileDown: return s.rateBps > 0 ? fmt::rate(s.rateBps) : QString();
         default: return {};
         }
     case Qt::ForegroundRole:

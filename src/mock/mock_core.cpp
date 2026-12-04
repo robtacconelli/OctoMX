@@ -764,7 +764,7 @@ public:
         t.state = TransferState::FindingSources;
         t.statusText = QStringLiteral("Finding sources...");
         t.added = QDateTime::currentDateTimeUtc();
-        t.savePath = QDir(incomingDir()).filePath(t.name);
+        t.savePath = QDir(t.savePath.isEmpty() ? incomingDir() : t.savePath).filePath(t.name);   // [ui-l] or its own folder
         m_downloads << t;
         emit transferAdded(t);
         const QString id = t.id;
@@ -795,6 +795,7 @@ public:
         t.name = req.name.isEmpty() ? QStringLiteral("download") : req.name;
         t.size = req.size;
         t.hashes = req.hashes;
+        t.savePath = req.saveDir;
         for (const SearchSource &s : req.sources) {
             TransferSource ts;
             ts.net = s.net;
@@ -847,8 +848,23 @@ public:
         if (name.endsWith(QLatin1String(".torrent")))
             name.chop(8);
         t.name = name;
-        Q_UNUSED(saveDir);
+        t.savePath = saveDir;
         return addDownload(t);
+    }
+    QHash<QString, FileTraffic> fileTraffic() const override   // [ui-l] demo numbers
+    {
+        QHash<QString, FileTraffic> out;
+        for (const QList<TransferInfo> *l : {&m_downloads, &m_uploads})
+            for (const TransferInfo &t : *l) {
+                FileTraffic v;
+                v.size = t.size;
+                v.rateDownBps = t.isUpload ? 0 : t.rateDownBps;
+                v.rateUpBps = t.isUpload ? t.rateUpBps : t.rateDownBps / 5;
+                v.uploadedSession = t.done / 4;
+                v.uploadedTotal = v.uploadedSession + t.size / 10 * (1 + t.name.size() % 9);
+                out.insert(t.id, v);
+            }
+        return out;
     }
     QList<TransferInfo> downloads() const override { return m_downloads; }
     QList<TransferInfo> uploads() const override { return m_uploads; }

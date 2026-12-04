@@ -1873,3 +1873,21 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   being checked.`, also when it crashed while the networks started or stopped; after a crash at the very
   end of closing: `OctoMX stopped unexpectedly while it was closing the last time. Everything had been
   saved, nothing is lost.`
+* **Status line** [ui-l] (issue #3): at the right end, before `Float`: `Downloaded 978 MB   Uploaded 107 MB   Free
+  115 GB`: the file data since OctoMX started and the free space of the disk with the incoming folder. The page's own
+  texts come first: with less room it reads `Down ...   Up ...   Free ...`, then only `Free ...`, then nothing. The tool
+  tip has the whole text. The disk is read every 30 seconds while the window is shown, never by the window itself.
+* **A folder for one download** [ui-l] (issue #17; a plain download and a double-click go to the incoming folder at once,
+  as always):
+  * Search menu: `Download To >` the folders used last (at most 8) and `Choose Folder...`; Transfers menu (empty part of
+    the list): `Open Torrent File To >` the same.
+  * A box `Incoming folder` / folders used last / `Choose another folder...` in File Download (beside `Save to a new file`)
+    and in Add Link (`Save in:`).
+  * Before the start, only for a folder chosen here: it must be there and writable (else it says why and nothing
+    starts), and when the download does not fit on its disk `Download it all the same?` (default No).
+  * A file that is in the list already: an unfinished one is saved in the chosen folder now, a finished one stays and
+    the status line says where it is.
+* **Transfers, more columns** [ui-l] (issue #18): `Down Speed`, `Up Speed`, `Uploaded (session)`, `Uploaded (total)` and
+  `Ratio` (uploaded / size of the file) in both lists, hidden until chosen in the header's right-click menu; a layout
+  kept by an earlier version stays as it is. The numbers are those of the file, over all networks together, the same on
+  its download row and on every upload row of it; the total survives a restart. They sort like the others.

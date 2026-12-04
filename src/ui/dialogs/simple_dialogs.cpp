@@ -12,6 +12,7 @@
 #include <QtWidgets/QPlainTextEdit>
 #include <QtWidgets/QTreeWidget>
 
+#include "ui/dialogs/save_folder.h"
 #include "ui/kit/format.h"
 #include "ui/kit/icons.h"
 #include "ui/kit/widgets.h"
@@ -199,11 +200,11 @@ QString ServerDialog::name() const
 
 // -------------------------------------------------------------------------------- AddLinkDialog
 
-AddLinkDialog::AddLinkDialog(QWidget *parent) : QDialog(parent)
+AddLinkDialog::AddLinkDialog(QWidget *parent, Settings *settings) : QDialog(parent)
 {
     setObjectName(QStringLiteral("addLinkDialog"));
     setWindowTitle(tr("Add Link"));
-    setFixedSize(SS(420, 236));
+    setFixedSize(SS(420, 264));
     auto *l = new QLabel(tr("Paste magnet:, ed2k:// or http:// links (one per line), or browse for .torrent files:"), this);
     l->setWordWrap(true);
     l->setGeometry(SR(12, 8, 396, 28));
@@ -213,7 +214,7 @@ AddLinkDialog::AddLinkDialog(QWidget *parent) : QDialog(parent)
     auto *browse = new PushButton(tr("Browse..."), this);
     browse->setObjectName(QStringLiteral("linkBrowse"));
     browse->setToolTip(tr("Pick one or more .torrent files on your computer; their paths are added to the box above."));
-    browse->setGeometry(SR(12, 200, 75, 23));
+    browse->setGeometry(SR(12, 228, 75, 23));
     // [dl-1] download order of the new downloads (qBittorrent's two flags)
     m_seq = new QCheckBox(tr("Download in sequential order"), this);
     m_seq->setObjectName(QStringLiteral("linkSequential"));
@@ -228,8 +229,12 @@ AddLinkDialog::AddLinkDialog(QWidget *parent) : QDialog(parent)
         for (const QString &f : files)
             m_edit->appendPlainText(f);
     });
-    okButton(this, 252, 200);
-    cancelButton(this, 333, 200);
+    auto *in = new QLabel(tr("Save in:"), this);   // [ui-l]
+    in->setGeometry(SR(12, 200, 50, 14));
+    m_folder = new SaveFolderBox(settings, this);
+    m_folder->setGeometry(SR(64, 197, 344, 21));
+    okButton(this, 252, 228);
+    cancelButton(this, 333, 228);
 }
 
 void AddLinkDialog::setOrder(bool sequential, bool firstLast)
