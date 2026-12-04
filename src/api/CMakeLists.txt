@@ -7,6 +7,7 @@ add_library(mxapi STATIC
     mx/plugin.h
     # settings catalogue + in-memory Settings (added by the core task)
     mx/settings_keys.h
+    mx/soulseek_account.h
     settings_schema.cpp
     mx/simple_settings.h
     simple_settings.cpp

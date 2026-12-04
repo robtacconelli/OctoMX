@@ -57,6 +57,9 @@
 #ifdef MX_HAVE_OVERLAY
 #include "overlay_plugin.h"
 #endif
+#ifdef MX_HAVE_SOULSEEK   // [slsk-1]
+#include "soulseek_plugin.h"
+#endif
 
 using namespace mx;
 
@@ -852,6 +855,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef MX_HAVE_OVERLAY
     plugins << createOverlayPlugin() << createRatsSearchPlugin();
+#endif
+#ifdef MX_HAVE_SOULSEEK   // [slsk-1]
+    plugins << createSoulseekPlugin();
 #endif
     Core *core = createRealCore(profile, plugins);
     // never write into $HOME: downloads land inside the profile unless the profile itself names another

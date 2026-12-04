@@ -187,7 +187,8 @@ private slots:
         }
         const QList<QPair<const char *, const char *>> wanted = {
             {"speed limit", "throttle"}, {"LIMIT speed", "throttle"}, {"port", "connection/incoming"},
-            {"dark", "appearance"}, {"seed", "bt/seeding"}, {"proxy", "connection/outgoing"}};
+            {"dark", "appearance"}, {"seed", "bt/seeding"}, {"proxy", "connection/outgoing"},
+            {"soulseek", "soulseek"}, {"soulseek password", "soulseek"}, {"log in soulseek", "soulseek"}, {"obfuscated connections", "soulseek"}};   // [slsk-1]
         for (const auto &w : wanted) {
             field(d)->setText(QString::fromLatin1(w.first));
             const QStringList pages = d.search()->pages();

@@ -48,6 +48,9 @@ void TstProblemReport::keepsOwnText()
     for (const QString l : {"2026-11-25 12:59:37.610 I mx.gnutella: TLS on 4 of 4 ultrapeer links (encryption preferred)",
                             "2026-11-25 12:59:36.187 I mx.net: init plugin \"BitTorrent\"",
                             "2026-11-25 12:59:36.187 W mx.core: Verify File: cannot read",
+                            "2026-11-25 12:59:36.187 I mx.net: init plugin \"Soulseek\"",   // [slsk-1]
+                            "2026-11-25 12:59:37.187 I mx.net: Soulseek: logged in, listening on port 2234",
+                            "2026-11-25 12:59:38.187 I mx.net: Soulseek: logged out: the same name logged in somewhere else",
                             "2026-11-25 12:59:36.227 I mx.bt: restored 0 torrents from disk"})
         QCOMPARE(s.line(l), l);
 }
@@ -160,12 +163,17 @@ void TstProblemReport::settings()
     s->setValue(mx::keys::api::Token, "hidden-token-123");
     s->setValue(mx::keys::connection::ProxyPassword, "hunter2hunter2");
     s->setValue(mx::keys::identity::ScreenName, "PrivateName77");
+    s->setValue(mx::keys::soulseek::UserName, "quentin_slsk");   // [slsk-1]
+    s->setValue(mx::keys::soulseek::Password, "hunter2slsk");
+    s->setValue(mx::keys::soulseek::Confirmed, "0123456789abcdef");
+    s->setValue(mx::keys::soulseek::Server, "server.quentin.example.org:2242");
+    for (const char *known : {"quentin_slsk", "hunter2slsk"}) QVERIFY(mx::report::knownNames(m_core.get()).contains(QString::fromLatin1(known)));
     s->setValue(mx::keys::transfers::IncomingDir, "/home/demo/quentin/in");
     s->setValue(mx::keys::bt::ListenPort, 45678);
     s->setValue(mx::keys::bt::ExtraTrackers, QStringList{"http://tracker.example.org/quentin"});
     s->setValue(mx::keys::transfers::MaxDownloads, 7);
     const QString t = mx::report::settingsText(s);
-    for (const char *no : {"hidden-token", "hunter2", "PrivateName77", "quentin", "45678", "example.org", "api/token", "Password", "screenName", "incomingDir"})
+    for (const char *no : {"hidden-token", "hunter2", "PrivateName77", "quentin", "45678", "example.org", "0123456789abcdef", "soulseek/userName", "api/token", "assword", "screenName", "incomingDir"})
         QVERIFY2(!t.contains(no), qPrintable(t));
     QVERIFY2(t.contains("transfers/maxDownloads = 7\n"), qPrintable(t));
     QVERIFY2(t.contains("bt/listenPort (changed)\n") && t.contains("bt/extraTrackers (changed)\n"), qPrintable(t));

@@ -78,6 +78,16 @@ ChatManager::ChatManager(Settings *settings, NetworkManager *network, UserManage
             m_wasConnected = connected;
         });
     }
+    // [slsk-1] networks with private messages but no rooms (Soulseek): messages to and from their users
+    if (m_network) {
+        for (NetworkPlugin *p : m_network->plugins()) {
+            if (!privateBackend(p->net())) continue;
+            if (auto *ce = qobject_cast<ChatEvents *>(dynamic_cast<ChatBackend *>(p)->chatEvents())) {
+                connect(ce, &ChatEvents::messageReceived, this, &ChatManager::onIncoming);
+                connect(ce, &ChatEvents::privateMessageStatus, this, &ChatService::privateMessageStatus);
+            }
+        }
+    }
     if (m_users) {
         connect(m_users, &UserService::whoisResult, this, [this](const UserRef &u, const QVariantMap &info) {
             const QString room = m_pendingWhois.take(u.key());
@@ -111,6 +121,13 @@ void ChatManager::autoJoin()
             if (j.id == r || j.name.compare(r, Qt::CaseInsensitive) == 0) joined = true;
         if (!joined) m_backend->joinRoom(r);
     }
+}
+
+NetworkPlugin *ChatManager::privateBackend(Net net) const
+{
+    if (!m_network || (m_backendPlugin && m_backendPlugin->net() == net)) return nullptr;
+    NetworkPlugin *p = m_network->plugin(net);
+    return p && !(p->capabilities() & NetworkPlugin::CanChat) && dynamic_cast<ChatBackend *>(p) ? p : nullptr;
 }
 
 bool ChatManager::backendOnline() const
@@ -196,7 +213,7 @@ void ChatManager::onIncoming(const ChatMessage &in)
         if (m_users && m_users->isIgnored(m.from)) return;
         const bool onHotlist = m_users && m_users->isOnHotlist(m.from);
         auto refuse = [&](const char *why) {
-            if (isPrivate && m_backend) m_backend->refusePrivateMessage(m, QString::fromLatin1(why));
+            if (isPrivate && m_backend && !privateBackend(m.from.net)) m_backend->refusePrivateMessage(m, QString::fromLatin1(why));
         };
         if (m_settings->b(keys::messages::IgnoreHotlistOnly) && !onHotlist) return refuse("hotlist");
         if (isPrivate && !allowedPrivate(m.from, onHotlist)) {
@@ -215,7 +232,7 @@ void ChatManager::onIncoming(const ChatMessage &in)
         if (m.kind == ChatKind::Message) m.kind = ChatKind::Private;
         append(pmKey(m.from), m);
         emit messageReceived(m);
-        if (fromUser && m_settings->b(keys::messages::AutoReply) && m_backend) {
+        if (fromUser && m_settings->b(keys::messages::AutoReply) && (m_backend || privateBackend(m.from.net))) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
             const qint64 last = m_autoReplied.value(m.from.key(), 0);
             if (now - last > 10 * 60 * 1000) {
@@ -461,6 +478,21 @@ void ChatManager::sendPrivateMessage(const UserRef &to, const QString &text)
     m.to = to;
     m.kind = ChatKind::Private;
     m.time = QDateTime::currentDateTime();
+    if (NetworkPlugin *p = privateBackend(to.net)) {   // [slsk-1]
+        auto *b = dynamic_cast<ChatBackend *>(p);
+        m.from = p->localUser();
+        m.text = text;
+        if (!m.from.isValid()) {
+            m.kind = ChatKind::Error;
+            m.text = QStringLiteral("Not connected to %1 yet.").arg(netName(to.net));
+            emit messageReceived(m);
+            return;
+        }
+        append(pmKey(to), m);
+        emit messageReceived(m);
+        b->sendPrivateMessage(to, text);
+        return;
+    }
     if (!m_backend || !backendOnline()) {
         m.kind = ChatKind::Error;
         m.text = m_backend ? kNotConnected : kOffline;

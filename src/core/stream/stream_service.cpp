@@ -1005,7 +1005,7 @@ void StreamService::apiCall(const HttpRequest &req, HttpResponse &resp)
                                            {QStringLiteral("state"), QLatin1String(connStateWord(st.state))}};
                 }
                 if (!named) {
-                    for (int n = int(Net::BitTorrent); n <= int(Net::Rats); ++n) q.networks << Net(n);
+                    for (int n = int(Net::BitTorrent); n <= int(LastNet); ++n) q.networks << Net(n);
                 }
                 for (Net n : std::as_const(asked)) askedNames << netName(n);
                 q.maxResults = m_settings->i(keys::search::MaxResults);

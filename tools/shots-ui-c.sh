@@ -62,7 +62,7 @@ PAGES="appearance appearance/main appearance/wpn appearance/other appearance/ser
 appearance/channellist appearance/channel appearance/search appearance/hotlist appearance/browse appearance/private
 appearance/ignored appearance/transfers appearance/bandwidth
 connection connection/outgoing connection/incoming connection/udp connection/dns connection/options
-wpn wpn/overlay other bt bt/seeding bt/trackers ed2k ed2k/connections kad gnutella gnutella/uploads http web rats
+wpn wpn/overlay other bt bt/seeding bt/trackers ed2k ed2k/connections kad gnutella gnutella/uploads soulseek http web rats
 messages messages/private messages/autoreply library library/sharing channels channels/options
 search search/options search/networks transfers transfers/queuing transfers/downloads transfers/uploads
 throttle throttle/schedule launching launching/options misc misc/system misc/interface advanced"

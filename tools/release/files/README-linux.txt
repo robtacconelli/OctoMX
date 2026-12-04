@@ -3,7 +3,7 @@ OctoMX @VERSION@ for Linux (x86_64)
 
 OctoMX is a file-sharing client with the classic WinMX-style interface:
 the gray window of the 90s file-sharing clients, black lists with coloured text, chat rooms,
-hotlist and transfers, working on today's networks (BitTorrent, eD2k/Kad, Gnutella, HTTP,
+hotlist and transfers, working on today's networks (BitTorrent, eD2k/Kad, Gnutella, Soulseek, HTTP,
 torrent index sites and its own OctoMX network).
 
 OctoMX is an independent open-source program. It is not affiliated with, endorsed by or derived
@@ -46,6 +46,7 @@ Ports (defaults; change them in Settings or in the wizard)
   BitTorrent         TCP+UDP 6881
   eD2k               TCP 4662, UDP 4672 (Kad shares UDP 4672)
   Gnutella           TCP+UDP 6346
+  Soulseek           TCP 2234, 2235
   rats-search        port 4444 (+ a random UDP DHT port)
 Downloading works without open ports. To be reachable by others (High ID on eD2k, non-firewalled
 on Kad/Gnutella), open these ports in your firewall (ufw/firewalld) and on your router, or leave

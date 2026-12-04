@@ -33,7 +33,7 @@ private slots:
             if (d.type == SettingType::Enum && !d.choiceLabels.isEmpty()) QCOMPARE(d.choiceLabels.size(), d.choices.size());
         }
         // every network has an enable flag
-        for (int i = int(Net::Unknown) + 1; i <= int(Net::Rats); ++i) {
+        for (int i = int(Net::Unknown) + 1; i <= int(LastNet); ++i) {
             const Net n = Net(i);
             QVERIFY2(!settingsPrefixForNet(n).isEmpty(), qPrintable(netName(n)));
             QVERIFY2(findSetting(keys::enabledKey(n)), qPrintable(keys::enabledKey(n)));

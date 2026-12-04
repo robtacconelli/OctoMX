@@ -148,6 +148,7 @@ void PartStore::open()
             }
         }
         if (!lost.isEmpty()) IoQueue::post(this, [this, lost] { onShortFile(lost); });
+        IoQueue::post(this, [this] { m_openChecked = true; });   // [slsk-1]
         if (!ok) IoQueue::post(this, [this, err, full] { m_error = true; emit storeError(err, full); });
     });
 }

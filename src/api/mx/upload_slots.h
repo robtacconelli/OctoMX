@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// [net-3] One pool of upload slots for the networks that queue uploads: the OctoMX network, eD2k and
-// Gnutella. "Max total uploads" (transfers/maxUploads) is one total over them, as the label reads; a network
+// [net-3] One pool of upload slots for the networks that queue uploads: the OctoMX network, eD2k,
+// Gnutella and Soulseek. "Max total uploads" (transfers/maxUploads) is one total over them, as the label reads; a network
 // whose own page sets a slot count (ed2k/uploadSlots, gnutella/uploadSlots above 0) keeps that count
 // to itself and does not ask the pool. BitTorrent has its own unchoke slots (bt/maxUploads).
 //

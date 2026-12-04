@@ -130,6 +130,7 @@ quint32 SearchManager::startSearch(SearchQuery q)
     auto *s = new Search;
     s->q = q;
     s->background = m_nextIsBackground;
+    s->q.background = s->background;   // [slsk-1]
     m_nextIsBackground = false;
     s->merger = std::make_unique<SearchMerger>(m_settings->i64(keys::search::MinCandidateSize),
                                                m_settings->b(keys::search::MergeByNameAndSize));

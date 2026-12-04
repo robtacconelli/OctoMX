@@ -78,6 +78,7 @@ public:
     void markAllVerified();                       // whole-file check passed
     void clearError() { m_error = false; }
     bool hasError() const { return m_error; }
+    bool openChecked() const { return m_openChecked; }   // [slsk-1] open() compared the claims with the file
     int verifyingCount() const { return m_verifying.size(); }
 
     struct FinalResult {
@@ -178,6 +179,7 @@ private:
     quint64 m_unitsGen = 0;                   // [engine-3] bumped by clearUnits(): stale checks are ignored
     qint64 m_pendingWrite = 0;
     bool m_error = false;
+    bool m_openChecked = false;
     bool m_closed = false;
 };
 

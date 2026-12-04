@@ -76,8 +76,9 @@ SearchHit BrowseWindow::hitFor(const UserRef &u, const BrowseEntry &e)
     SearchSource s;
     s.net = u.net;
     s.user = u;
-    // the path is text the other user made up: never an uri, or "http://..." and "magnet:..." would become
-    // a download source of their own (no network reads the path from there)
+    // the path is text the other user made up: never an uri, or "http://..." and "magnet:..." would
+    // become a download source of their own (no network reads the path from there)
+    s.extra = e.extra;
     s.extra.insert(QStringLiteral("path"), e.path);
     h.sources << s;
     return h;

@@ -36,7 +36,7 @@ bool ownWord(const QString &token)
     static const QSet<QString> words = [] {
         const QStringList l = QString::fromLatin1(kLogWords).split(QLatin1Char(' '), Qt::SkipEmptyParts);
         QSet<QString> s(l.begin(), l.end());
-        for (int n = 0; n <= int(Net::Rats); ++n) s.insert(netName(Net(n)));
+        for (int n = 0; n <= int(LastNet); ++n) s.insert(netName(Net(n)));
         for (const char *w : {"eD2k", "ed2k", "Ed2k", "IPv4", "IPv6", "TLSv1", "MX", "I", "a"}) s.insert(QLatin1String(w));
         return s;
     }();
@@ -228,6 +228,7 @@ QStringList knownNames(Core *core)
     for (const HotlistEntry &h : core->users()->hotlist()) user(h.user);
     for (const UserRef &u : core->users()->ignored()) user(u);
     for (const SharedFolder &f : core->library()->folders()) l << f.path;
+    l << core->settings()->s(keys::soulseek::UserName) << core->settings()->s(keys::soulseek::Password);   // [slsk-1]
     l << core->network()->screenName() << core->profileDir() << QDir::homePath() << QDir::home().dirName() << QSysInfo::machineHostName();
     return l;
 }

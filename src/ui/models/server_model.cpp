@@ -164,7 +164,7 @@ QString ServerModel::networkRowText(const NetworkStatus &s, bool enabled)
 {
     QString status = s.statusText;
     status.replace(QStringLiteral(" \u00B7 "), QStringLiteral(", "));   // [ui-e] the original WinMX wording uses commas
-    if (!enabled)
+    if (!enabled && (s.net != Net::Soulseek || status.isEmpty()))   // [slsk-1] it says what it needs (an account)
         status = QObject::tr("Disabled");
     else if (status.isEmpty())
         status = s.state == ConnState::Connected ? QObject::tr("Ready")

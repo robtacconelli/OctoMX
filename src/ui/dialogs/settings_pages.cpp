@@ -15,6 +15,7 @@
 #include <QtWidgets/QSpinBox>
 
 #include "mx/services.h"
+#include "mx/soulseek_account.h"
 #include "ui/dialogs/connection_test.h"
 #include "ui/dialogs/settings_dialog.h"
 #include "ui/kit/theme.h"
@@ -442,7 +443,7 @@ void buildConnectionPages(SettingsDialog *d)
         // [net-2] what the adapter choice really does, on every network
         f.text(QObject::tr("Every network, web request, the update check and port mapping use only this adapter (a VPN "
                            "adapter's name or address). When it is missing, every network stops until it is back. "
-                           "IPv6: BitTorrent, the OctoMX network, Rats and HTTP; eD2k, Kad and Gnutella are IPv4 only."),
+                           "IPv6: BitTorrent, the OctoMX network, Rats and HTTP; eD2k, Kad, Gnutella and Soulseek are IPv4 only."),
                5);
     }
 }
@@ -644,6 +645,49 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.spin(gnutella::UploadSlots, QObject::tr("Upload slots"), QObject::tr("(0 = global limit)"), 146);   // [qa-2] 150 cut the unit
         f.spin(gnutella::UploadQueueSize, QObject::tr("Remote queue length"), QString(), 150);
         f.spin(gnutella::UploadQueuePollSec, QObject::tr("Queued users ask every"), QObject::tr("seconds"), 150);
+        f.endGroup();
+    }
+    // ---- [slsk-1] Soulseek
+    {
+        PageKit k(d, d->addPage(QStringLiteral("soulseek"), QObject::tr("Soulseek"), parent));
+        Form f(k);
+        f.group(QObject::tr("Soulseek Network"));
+        f.check(soulseek::Enabled);
+        QLineEdit *user = f.editRow(soulseek::UserName, QObject::tr("User name"), 80);
+        user->setMaxLength(30);
+        QLineEdit *pass = f.editRow(soulseek::Password, QObject::tr("Password"), 80);
+        pass->setEchoMode(QLineEdit::Password);
+        f.text(QObject::tr("Soulseek needs a user name and a password. Choose them yourself: the first login with a name "
+                           "nobody has creates that account on the Soulseek server. Keep the password, there is no way "
+                           "to get a new one."), 4);
+        QLineEdit *server = f.editRow(soulseek::Server, QObject::tr("Server"), 80);
+        f.gap(3);
+        PushButton *in = k.button(QObject::tr("Log In"), f.left(), f.y, 75);
+        in->setObjectName(QStringLiteral("soulseekLogin"));
+        in->setToolTip(QObject::tr("Log in with this user name and password now. OctoMX does it by itself at every later start. "
+                                   "A name nobody has becomes a new account on the Soulseek server."));
+        WrapLabel *state = k.wrap(QString(), f.left() + 83, f.y - 1, f.width() - 83, 39);
+        state->setObjectName(QStringLiteral("soulseekState"));
+        f.y += 42;
+        NetworkService *net = d->core()->network();
+        auto show = [state, net] { state->setText(net->status(Net::Soulseek).statusText); };
+        QObject::connect(net, &NetworkService::networkChanged, state, [show](const NetworkStatus &st) { if (st.net == Net::Soulseek) show(); });
+        QObject::connect(in, &QPushButton::clicked, d, [d, net, show, user, pass, server] {
+            // what is typed counts, also while the cursor is still in the field
+            d->binder()->commit(QString(soulseek::UserName), user->text());
+            d->binder()->commit(QString(soulseek::Password), pass->text());
+            d->binder()->commit(QString(soulseek::Server), server->text());
+            Settings *st = d->core()->settings();
+            st->setValue(QString(soulseek::Confirmed), soulseekAccountMark(st->s(soulseek::UserName), st->s(soulseek::Password), st->s(soulseek::Server)));
+            net->disconnectNetwork(Net::Soulseek);   // one login at a time
+            net->connectNetwork(Net::Soulseek);      // switches the network on when it was off
+            show();
+        });
+        show();
+        f.endGroup();
+        f.group(QObject::tr("Connection"));
+        f.spin(soulseek::Port, QObject::tr("Listen on port"));
+        f.check(soulseek::Obfuscation, QObject::tr("Use obfuscated connections when both sides can"));
         f.endGroup();
     }
     // ---- HTTP

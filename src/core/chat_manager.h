@@ -52,6 +52,7 @@ public:
 
 private:
     bool backendOnline() const;
+    NetworkPlugin *privateBackend(Net net) const;   // [slsk-1] a network with private messages but no rooms, or null
     UserRef self() const;
     UserRef resolveUser(const QString &name, const QString &roomId) const;
     void system(const QString &roomId, const QString &text, ChatKind kind = ChatKind::System);

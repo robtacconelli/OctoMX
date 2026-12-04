@@ -112,6 +112,7 @@ QString netLabel(Net n)
     case Net::Overlay: return QStringLiteral("OctoMX");
     case Net::Web: return QStringLiteral("Web");
     case Net::Rats: return QStringLiteral("Rats");
+    case Net::Soulseek: return QStringLiteral("Soulseek");   // [slsk-1]
     case Net::Unknown: break;
     }
     return QString();
@@ -127,7 +128,7 @@ QString networkText(const SearchHit &h)
     // networks that answered themselves (a torrent index site is not a network: its BitTorrent
     // entries count as BT only next to other networks)
     static const Net order[] = {Net::Overlay, Net::BitTorrent, Net::ED2K, Net::Kad, Net::Gnutella,
-                                Net::Http, Net::Rats, Net::Web};
+                                Net::Soulseek /* [slsk-1] */, Net::Http, Net::Rats, Net::Web};
     QSet<int> live;
     QStringList indexes = h.indexes;
     bool indexBt = false;

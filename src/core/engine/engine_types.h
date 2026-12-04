@@ -50,6 +50,11 @@ struct Tuning {
     // the networks to send block hashes that locate the damage
     int     verifyBlockPauseMs = 0;
     int     verifyHashSetWaitMs = 3 * 60 * 1000;
+    // [slsk-1] a file without any hash comes from one user only. When that user sends nothing for this
+    // long, plus the time fetching the held part again takes at that speed, another user's copy is taken
+    // from the start
+    int     copyPatienceMs = 10 * 60 * 1000;
+    int     copyRefetchBps = 100 * 1000;
     // [str-1] a stream whose torrent gives no file list goes on as a part file from the other networks
     // after this (a normal download waits transfers/metadataTimeoutSec)
     int     streamMetadataFallbackMs = 10000;
@@ -101,6 +106,7 @@ private:
 struct SourceSlot {
     QString      key;                 // dedupe key (net + user id / address / uri)
     SearchSource desc;
+    QString      path;                // [slsk-1] the remote file that rs was opened for
     QPointer<RangeSource> rs;         // open RangeSource (owned by the engine) or null
     NetworkPlugin *plugin = nullptr;
     int          fileIndex = -1;      // torrent store: file the source serves (-1 = unmapped)

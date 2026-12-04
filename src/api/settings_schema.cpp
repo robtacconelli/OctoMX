@@ -110,6 +110,7 @@ QString settingsPrefixForNet(Net n)
     case Net::Overlay:    return QStringLiteral("overlay");
     case Net::Web:        return QStringLiteral("web");
     case Net::Rats:       return QStringLiteral("rats");
+    case Net::Soulseek:   return QStringLiteral("soulseek");   // [slsk-1]
     case Net::Unknown:    break;
     }
     return QString();
@@ -348,6 +349,15 @@ QList<SettingDef> buildSchema()
     // [enc-1] TLS on TCP connections (ultrapeers, transfers, push, browse); UDP stays plain
     B.e(gnutella::Encryption, QStringLiteral("enabled"), L({"enabled", "forced", "disabled"}), "Gnutella encryption (TLS)",
         L({"Prefer encryption", "Require encryption", "Disable encryption"}));
+
+    // ---- [slsk-1] Soulseek: off until a user name and a password are there and the user logged in
+    B.b(soulseek::Enabled, true, "Enable Soulseek");
+    B.s(soulseek::UserName, QString(), "Soulseek user name");
+    B.s(soulseek::Password, QString(), "Soulseek password");
+    B.port(soulseek::Port, 2234, "Soulseek port");
+    B.b(soulseek::Obfuscation, true, "Use obfuscated connections between Soulseek users when both can");
+    B.s(soulseek::Server, QStringLiteral("server.slsknet.org:2242"), "Soulseek server (host:port)");
+    B.s(soulseek::Confirmed, QString(), "Soulseek account the user logged in with"); B.hide();
 
     // ---- HTTP
     B.b(http::Enabled, true, "Enable HTTP/FTP sources");

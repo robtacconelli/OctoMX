@@ -193,6 +193,12 @@ public:
     static QString rangeNotAvailableError() { return QStringLiteral("Range not available"); }
     virtual qint64 preferredRequestSize() const { return 256 * 1024; }   // eD2k: multiples of 180 kB
     virtual int maxPendingRequests() const { return 1; }
+    // [slsk-1] A remote that sends the file from one offset to its end, in one go, and knows no ranges
+    // (Soulseek): forwardOnly(). The first request sets the offset; each later one must lie at or after
+    // streamPosition() (file offset; -1 = nothing requested yet), what lies between is received and
+    // thrown away. The engine keeps such a source on one run of missing bytes as long as it can.
+    virtual bool forwardOnly() const { return false; }
+    virtual qint64 streamPosition() const { return -1; }
     virtual void open() = 0;                        // connect / handshake / get into the queue
     // Only called in state Ready/Busy and with at most maxPendingRequests() outstanding.
     virtual void request(qint64 offset, qint64 length) = 0;

@@ -508,6 +508,7 @@ int NetworkManager::primaryOf(const NetworkStatus &st)
     case Net::ED2K:        // connected servers
     case Net::Gnutella:    // ultrapeers we are a leaf of
     case Net::Overlay:     // OctoMX overlay peers
+    case Net::Soulseek:    // [slsk-1] its server
         return qMax(0, st.peers);
     case Net::Kad:         // a DHT is one "connection", not its routing table
     case Net::BitTorrent:

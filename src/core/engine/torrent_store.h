@@ -33,6 +33,7 @@ public:
         int    file = -1;
         int    readySources = 0;
         qint64 rateBps = 0;       // measured aggregate (0 = unknown yet)
+        qint64 forwardFrom = -1;  // [slsk-1] a source that only goes forward is here (store offset): reserve upwards
     };
 
     TorrentStore(TorrentBackend *backend, const QString &id, QThreadPool *pool, const Tuning *tuning,

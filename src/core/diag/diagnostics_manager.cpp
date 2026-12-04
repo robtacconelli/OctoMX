@@ -721,6 +721,12 @@ DiagGroup DiagnosticsManager::networkGroup(const NetFacts &n) const
                         n.st.statusText, QStringLiteral("Press Connect on the Networks page."));
         return g;
     }
+    if (n.st.state == ConnState::Disabled) {   // [slsk-1] on, but it waits for something only the user can do (an account)
+        g.level = DiagLevel::Off;
+        g.result = QStringLiteral("Not set up");
+        g.items << item(p + QStringLiteral(".state"), QStringLiteral("State"), DiagLevel::Off, QStringLiteral("Not set up"), n.st.statusText);
+        return g;
+    }
     const DiagLevel stLevel = n.st.state == ConnState::Connected ? DiagLevel::Ok
                               : n.st.state == ConnState::Error ? DiagLevel::Broken
                                                                 : DiagLevel::Unknown;

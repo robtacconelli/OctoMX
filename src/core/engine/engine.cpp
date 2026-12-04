@@ -649,6 +649,31 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 if (samePath(k) == p) return i;
         return -1;
     }
+    bool keptPart(const QString &path) const override { return keptForPath(path) >= 0; }   // [slsk-1]
+    bool partInList(const QString &path, const engine::Download *except) const override   // [slsk-1]
+    {
+        const QString p = samePath(path);
+        for (const Download *x : list) if (x != except && samePath(x->partPath()) == p) return true;
+        return false;
+    }
+    // [slsk-1] After a power cut a download that was removed with its data kept can be in the list as well, from an
+    // older record. One file, one owner: the one in the list, with what is known about the file best.
+    void joinKept(DownloadRecord &r)
+    {
+        for (int i = int(kept.size()) - 1; i >= 0; --i) {
+            const KeptDownload &k = kept.at(i);
+            if (k.rec.id != r.id || k.paths.isEmpty() || TransferState(r.state) == TransferState::Completed) continue;
+            QString part;
+            const qint64 held = engine::Download::heldInState(r.engineState, &part);
+            if (part.isEmpty()) part = QDir(incompleteDir()).filePath(r.id + QStringLiteral(".part"));
+            const bool same = samePath(part) == samePath(k.paths.first());
+            if (!same && held > 0 && pathOnDisk(part)) continue;   // two files: the kept one stays a kept one
+            if (engine::Download::heldInState(k.rec.engineState, nullptr) >= held || !same) r.engineState = k.rec.engineState;
+            qCInfo(lcEngine) << "kept partial download" << r.id << "is in the list again: joined";
+            kept.removeAt(i);
+            saveKept();
+        }
+    }
     // the kept download comes back to the list and continues from its data
     Download *resurrect(int i, const DownloadRequest *req)
     {
@@ -665,6 +690,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         x->restoreState(r.engineState);
         if (x->isPausedByUser() && !paused) x->setUserPaused(false);
         if (req) {
+            x->persist(true);   // [slsk-1] its row first: the sources are stored with it
             x->mergeRequest(*req);
             x->addSources(req->sources, nullptr, true);
         }
@@ -1114,6 +1140,7 @@ void DownloadEngine::start()
         const QList<DownloadRecord> recs = d->daoPtr->all();
         for (DownloadRecord r : recs) {
             if (r.id.isEmpty()) continue;
+            d->joinKept(r);   // [slsk-1]
             Download *x = d->adopt(r);
             x->restoreState(r.engineState);
             x->noteFinishedBefore();   // [ui-k] before anything finishes in this session
@@ -1124,6 +1151,7 @@ void DownloadEngine::start()
             x->addSources(srcs, nullptr, true);
         }
     }
+    for (Download *x : std::as_const(d->list)) x->removeStaleParts();   // [slsk-1] when every one knows its file
     // [safe-1] markers of moves to the target folder whose download is gone (finished ones are
     // cleared by resolveInterruptedMove)
     const QFileInfoList markers = QDir(d->incompleteDir()).entryInfoList({QStringLiteral("*.part.moving")}, QDir::Files);

@@ -17,6 +17,7 @@
 #include <QtCore/QDirIterator>
 #include <QtCore/QFileInfo>
 #include <QtCore/QMap>
+#include <QtCore/QRandomGenerator>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
@@ -161,6 +162,7 @@ QString Download::partPath() const
 
 void Download::restoreState(const QByteArray &blob)
 {
+    m_partFresh = false;   // [slsk-1] who knows what its name held: an older record can be back
     if (blob.isEmpty()) return;
     const QVariantMap m = QCborValue::fromCbor(blob).toVariant().toMap();
     if (m.value(QStringLiteral("v")).toInt() != 1) return;
@@ -203,6 +205,11 @@ void Download::restoreState(const QByteArray &blob)
     const QVariantMap prio = m.value(QStringLiteral("srcPrio")).toMap();
     for (auto it = prio.constBegin(); it != prio.constEnd(); ++it) m_srcPriority.insert(it.key(), qBound(-1, it.value().toInt(), 1));
     m_singleSource = m.value(QStringLiteral("singleSource")).toBool();
+    m_copyKey = m.value(QStringLiteral("copyKey")).toString();   // [slsk-1]
+    m_copyPath = m.value(QStringLiteral("copyPath")).toString();
+    m_copyLatin1 = m.value(QStringLiteral("copyLatin1")).toBool();
+    m_copyMixed = m.value(QStringLiteral("copyMixed")).toBool();
+    m_partNoSum = m.value(QStringLiteral("partNoSum")).toBool();
     m_wholeFileFailures = m.value(QStringLiteral("wholeFails")).toInt();
     m_trackers = m.value(QStringLiteral("trackers")).toStringList();
     const QVariantMap te = m.value(QStringLiteral("trackerEdit")).toMap();   // [trk-1]
@@ -318,6 +325,13 @@ QByteArray Download::saveState() const
     for (auto it = m_srcPriority.constBegin(); it != m_srcPriority.constEnd(); ++it) prio.insert(it.key(), it.value());
     if (!prio.isEmpty()) m.insert(QStringLiteral("srcPrio"), prio);
     if (m_singleSource) m.insert(QStringLiteral("singleSource"), true);
+    if (!m_copyKey.isEmpty()) {   // [slsk-1]
+        m.insert(QStringLiteral("copyKey"), m_copyKey);
+        m.insert(QStringLiteral("copyPath"), m_copyPath);
+        if (m_copyLatin1) m.insert(QStringLiteral("copyLatin1"), true);
+    }
+    if (m_copyMixed) m.insert(QStringLiteral("copyMixed"), true);
+    if (m_partNoSum) m.insert(QStringLiteral("partNoSum"), true);
     if (m_wholeFileFailures) m.insert(QStringLiteral("wholeFails"), m_wholeFileFailures);
     if (!m_trackers.isEmpty()) m.insert(QStringLiteral("trackers"), m_trackers);
     if (!m_trackerEdit.isEmpty()) m.insert(QStringLiteral("trackerEdit"), trackerEditState(m_trackerPending));   // [trk-1]
@@ -873,7 +887,7 @@ DownloadDiskInfo Download::diskInfo(QStringList *pruneDirs) const
             own << p;
             const qint64 held = m_part ? m_part->written().total() : m_restoreHeld.total();   // [safe-1] in the file now
             di.bytes = qMin(QFileInfo(p).size(), qMax(m_rec.done, held));
-            if (QFileInfo(p).fileName() != m_rec.id + QStringLiteral(".part")) di.inPlaceFile = p;
+            if (!ownPartFile(p)) di.inPlaceFile = p;   // [slsk-1]
         }
     }
     di.paths = own;
@@ -1428,7 +1442,8 @@ void Download::addSources(const QList<SearchSource> &sources, NetworkPlugin *fro
     for (const SearchSource &src : sources) {
         if (++n > 1000) break;
         if (src.net == Net::Unknown) continue;
-        const bool candidate = src.extra.value(QStringLiteral("candidate")).toBool();
+        const bool candidate = src.extra.value(QStringLiteral("candidate")).toBool()
+                               || (src.net == Net::Soulseek && !m_rec.hashes.isEmpty());   // [slsk-1] no hashes there: never proven
         if (src.net == Net::BitTorrent) {
             const QString uri = src.uri.trimmed();
             const QString tu = src.extra.value(QStringLiteral("torrentUrl")).toString();
@@ -1526,7 +1541,13 @@ void Download::addSources(const QList<SearchSource> &sources, NetworkPlugin *fro
             }
         }
         if (SourceSlot *s = known) {
+            // [slsk-1] a Soulseek source may name another path: noted and stored, used once nothing is held (openSlot)
+            const QVariant path = s->desc.extra.value(QStringLiteral("path"));
             for (auto it = src.extra.constBegin(); it != src.extra.constEnd(); ++it) s->desc.extra.insert(it.key(), it.value());
+            if (s->desc.net == Net::Soulseek && s->desc.extra.value(QStringLiteral("path")) != path) {
+                if (!src.extra.contains(QStringLiteral("latin1"))) s->desc.extra.remove(QStringLiteral("latin1"));
+                if (recordDao()) recordDao()->addSources(m_rec.id, {s->desc});
+            }
             if (s->failures > 0 && !s->rs) s->retryAtMs = qMin(s->retryAtMs, nowMs() + 5000);
             continue;
         }
@@ -1644,7 +1665,10 @@ bool Download::slotUsable(const SourceSlot *s) const
     if (!m_host->pluginFor(s->desc.net)) return false;
     if (m_torrent && s->fileIndex < 0) return false;
     if (m_torrent && m_torrent->snap().files.value(s->fileIndex).priority <= 0 && !m_promoting) return false;
-    if (!s->trusted) {
+    if (spareSource(s)) return false;   // [slsk-1]
+    const bool copy = oneCopy() && (s->desc.net == Net::Soulseek || !m_copyKey.isEmpty());   // [slsk-1]
+    if (copy && !copyUsable(s, nowMs())) return false;
+    if (!s->trusted && !copy) {
         // nothing could confirm its data before the end, unless the engine decided to try the
         // candidates provisionally (no verifiable source; the whole-file check decides) [engine-4]
         if (m_part && m_part->scheme() == PartStore::NoUnits && !provisionalUsable(s)) return false;
@@ -1684,6 +1708,8 @@ void Download::openMoreSources()
     int limit = t.maxOpenSourcesPerDownload;
     if (m_host->settings()) limit = qMin(limit, qMax(1, m_host->settings()->i(keys::transfers::MaxSourcesPerDownload)));
     if (m_singleSource) limit = 1;
+    if (oneCopy() && std::any_of(m_slots.cbegin(), m_slots.cend(), [](const auto &x) { return x->desc.net == Net::Soulseek; }))
+        limit = qMin(limit, 4);   // [slsk-1] one of them sends it: no places in many queues
     int open = openSources();
     if (open >= limit) return;
     const qint64 now = nowMs();
@@ -1694,6 +1720,8 @@ void Download::openMoreSources()
         if (a->priority != b->priority) return a->priority > b->priority;   // [glue-2] user priority
         if (a->trusted != b->trusted) return a->trusted;
         if (a->strikes != b->strikes) return a->strikes < b->strikes;
+        if (a->desc.net == Net::Soulseek && b->desc.net == Net::Soulseek && a->failures == b->failures)
+            return a->desc.freeSlots > b->desc.freeSlots;   // [slsk-1] who can send at once
         return a->failures < b->failures;
     });
     for (SourceSlot *s : cands) {
@@ -1735,7 +1763,13 @@ void Download::openSlot(SourceSlot *s)
     }
     // hints help the remote identify the file (our data is verified regardless)
     if (!m_hinted.conflicts(h)) h.mergeFrom(m_hinted);
-    RangeSource *rs = p->openSource(m_rec.id, h, size, s->desc);
+    SearchSource d = s->desc;
+    if (d.net == Net::Soulseek && s->key == m_copyKey && copyHeld() && hasNoChecksum()) {   // [slsk-1] the copy goes on
+        d.extra.insert(QStringLiteral("path"), m_copyPath);
+        d.extra.insert(QStringLiteral("latin1"), m_copyLatin1);
+    }
+    s->path = d.extra.value(QStringLiteral("path")).toString();
+    RangeSource *rs = p->openSource(m_rec.id, h, size, d);
     const qint64 now = nowMs();
     if (!rs) {
         ++s->failures;
@@ -1826,7 +1860,9 @@ void Download::onSourceState(SourceSlot *s)
         m_seenSourceSinceActivation = true;
         const SearchSource d = rs->descriptor();
         if (d.extra != s->desc.extra && !d.extra.isEmpty()) {
-            for (auto it = d.extra.constBegin(); it != d.extra.constEnd(); ++it) s->desc.extra.insert(it.key(), it.value());
+            const bool slsk = s->desc.net == Net::Soulseek;   // [slsk-1] the path it was opened with is not news
+            for (auto it = d.extra.constBegin(); it != d.extra.constEnd(); ++it)
+                if (!slsk || (it.key() != QLatin1String("path") && it.key() != QLatin1String("latin1"))) s->desc.extra.insert(it.key(), it.value());
             if (recordDao()) recordDao()->addSources(m_rec.id, {s->desc});   // etag & co survive a restart [str-1]
         }
         // unknown size / name from an HTTP-like source (http plugin contract)
@@ -1940,7 +1976,17 @@ void Download::onSourceData(SourceSlot *s, qint64 fileOff, const QByteArray &byt
     s->rate.add(now, b.size());
     m_lastDataMs = now;
     if (s->trusted) m_lastTrustedDataMs = now;   // [engine-4]
+    if (s->key == m_copyKey || (m_copyKey.isEmpty() && s->desc.net != Net::Soulseek)) m_copyDataMs = now;   // [slsk-1] (a web link's copy too)
     if (s->span >= 0 && fileOff + b.size() > s->span) b.truncate(int(qMax<qint64>(0, s->span - fileOff)));
+    if (needsNewPart()) {   // [slsk-1] (its data is gone meanwhile; schedule() makes the file)
+        cancelSlotRequests(s, QStringLiteral("a new part file"));
+        return;
+    }
+    if (m_part && !m_torrent && !copyAccepts(s)) {   // [slsk-1]
+        closeSlot(s, true, QStringLiteral("Not used: it is another copy"));
+        return;
+    }
+    m_partFresh = false;
     const RangeSet acc = st->deliver(off, b);
     if (!acc.isEmpty()) {
         const qint64 n = acc.total();
@@ -2023,6 +2069,13 @@ void Download::schedule()
     Store *st = store();
     if (!m_active || !st || !st->acceptingData() || m_completing || m_promoting) return;
     if (m_host->bufferedGlobal() > m_host->tuning().maxBufferedBytes) return;
+    if (!m_partFresh && !m_torrent && !m_part->openChecked() && (m_partNoSum || hasNoChecksum())) return;   // [slsk-1] the file first
+    if (needsNewPart()) {   // [slsk-1]
+        newPart();
+        persist(true);
+        emit needsSchedule();
+        return;
+    }
     const RangeSet target = streamTarget(st->fetchTarget());   // [str-1] a stream: only what the players need
     RangeSet inflight;
     for (const auto &s : m_slots) inflight.add(s->inflight());
@@ -2038,6 +2091,11 @@ void Download::schedule()
         if (s->holdUntilMs > m_lastScheduleMs) continue;
         ready << s.get();
         avgChunk = qMax<qint64>(avgChunk, s->rs->preferredRequestSize());
+    }
+    if (ready.isEmpty()) return;
+    if (oneCopy() && !chooseCopy(ready)) {   // [slsk-1]
+        emit needsSchedule();
+        return;
     }
     if (ready.isEmpty()) return;
     const qint64 left = target.total();
@@ -2095,6 +2153,7 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
     }
     auto restrictTrust = [&](RangeSet &set) {
         if (s->trusted) return;
+        if (oneCopy() && s->key == m_copyKey) return;   // [slsk-1]
         if (m_part && m_part->scheme() == PartStore::NoUnits && provisionalUsable(s)) return;   // [engine-4]
         if (m_ed2kProvisional && m_part && m_part->scheme() == PartStore::Ed2kParts) { set = RangeSet(); return; }
         RangeSet ok;
@@ -2133,6 +2192,35 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
         out->off = s->base;
         out->len = qMin(cand.runEnd(first), fileEnd) - s->base;
         out->sequential = true;
+        return out->len > 0;
+    }
+    if (s->rs->forwardOnly()) {   // [slsk-1] one offset, then straight on to the end
+        constexpr qint64 kSkip = 8LL << 20;   // so much already held may lie in its way
+        if (cand.isEmpty()) return false;
+        qint64 from = s->rs->streamPosition(), at = -1;
+        if (from >= 0) from += s->base;
+        if (!s->reqs.isEmpty()) from = qMax(from, s->reqs.last().end());
+        if (from < 0) {
+            // where it can go on longest; with others at work, the second half of that run (they come
+            // from its beginning)
+            Range best(0, 0);
+            for (const Range &r : cand.ranges()) if (r.second - r.first > best.second - best.first) best = r;
+            bool others = false;
+            for (const auto &o : m_slots) if (o.get() != s && slotReady(o.get()) && slotUsable(o.get())) others = true;
+            at = best.first;
+            if (others) at = qMax(at, st->unitAt(at + (best.second - at) / 2).first);
+        } else {
+            for (const Range &r : cand.ranges()) {
+                if (r.second <= from) continue;
+                at = qMax(r.first, from);
+                break;
+            }
+            if (at < 0 || at - from > kSkip) return false;   // it ends, and waits for its turn again if needed
+        }
+        qint64 end = qMin(qMin(cand.runEnd(at), at + pref), fileEnd);
+        if (!s->trusted && !oneCopy()) end = qMin(end, qMax(st->unitAt(at).second, at + 1));   // [merge-1] the waste cap
+        out->off = at;
+        out->len = end - at;
         return out->len > 0;
     }
     if (cand.isEmpty()) {
@@ -2197,6 +2285,206 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
     out->off = bestPos;
     out->len = end - bestPos;
     return true;
+}
+
+// ============================================================================ [slsk-1] one copy
+
+// A Soulseek user gives up a whole upload slot and sends the file in one go: not for a few pieces of a
+// torrent whose peers are there. It helps when nobody in the swarm is.
+bool Download::spareSource(const SourceSlot *s) const
+{
+    if (!m_torrent || s->desc.net != Net::Soulseek) return false;
+    if (s->rs && s->rs->streamPosition() >= 0) return false;   // it sends already: go on
+    return m_torrent->snap().peers + m_torrent->snap().seeds > 0;
+}
+
+bool Download::oneCopy() const
+{
+    // (a magnet that never gave its file list cannot check anything either: its part file is a file without a hash)
+    return m_part && !m_torrent && !m_promoting && !m_rec.isBundle && m_part->scheme() == PartStore::NoUnits && hasNoChecksum();
+}
+
+bool Download::hasNoChecksum() const
+{
+    FileHashes h = m_rec.hashes;
+    h.btih.clear();
+    h.btFileIndex = -1;
+    return h.isEmpty();
+}
+
+// The name of a part file belongs to one copy, for ever. Without a hash the first byte needs a name that never held
+// one: an older record (power cut, restored database) that claims a part of the old file finds it gone, or as it was.
+bool Download::needsNewPart() const
+{
+    return !m_partFresh && m_part && !m_torrent && !m_promoting && !m_streamOn && m_repairPath.isEmpty()
+           && (m_partNoSum || hasNoChecksum()) && m_part->openChecked() && !copyHeld();
+}
+
+void Download::newPart()
+{
+    for (auto &s : m_slots) {
+        cancelSlotRequests(s.get(), QStringLiteral("a new part file"));
+        s->contributed.clear();
+    }
+    dropPreview();
+    disconnect(m_part.get(), nullptr, this, nullptr);
+    // a file the user had it continue, or that waits among the kept ones, stays as it is
+    if (ownPartFile(m_part->path()) && !m_host->keptPart(m_part->path())) m_part->removeFile();
+    else m_part->close();
+    m_part.release()->deleteLater();   // (it may be the sender)
+    m_partPath = freshPartPath();
+    m_partFresh = true;
+    m_partNoSum = false;
+    m_copyKey.clear();
+    m_copyPath.clear();
+    m_copyMixed = false;
+    m_restoreHeld = RangeSet();
+    m_restoreVerified = RangeSet();
+    createPartStore();
+}
+
+bool Download::copyHeld() const
+{
+    return m_part && m_part->heldBytes() + m_part->bufferedBytes() > 0;
+}
+
+// The only way for bytes into the part file. False: the source sends another copy than the held part is from,
+// and no hash could tell the two apart.
+bool Download::copyAccepts(const SourceSlot *s)
+{
+    const bool slsk = s->desc.net == Net::Soulseek;
+    if (!m_partNoSum && hasNoChecksum()) m_partNoSum = true;
+    if (!slsk && m_copyKey.isEmpty()) return true;   // no Soulseek here
+    if (!copyHeld()) {
+        m_copyKey = slsk ? s->key : QString();
+        m_copyPath = slsk ? s->path : QString();
+        m_copyLatin1 = slsk && s->rs && s->rs->descriptor().extra.value(QStringLiteral("latin1")).toBool();
+        m_copyMixed = false;
+        return true;
+    }
+    if (slsk && s->key == m_copyKey && s->path == m_copyPath) return true;
+    if (hasNoChecksum()) return false;
+    m_copyMixed = true;   // fine as long as there is a hash to check against (dropMixed)
+    return true;
+}
+
+// Held from several copies, and the hash that was to prove them turned out wrong and was forgotten.
+bool Download::dropMixed()
+{
+    if (!m_copyMixed || !m_part || m_torrent || m_promoting || !hasNoChecksum()) return false;
+    qCInfo(lcEngine) << m_rec.id << "no hash is known any more: the whole file comes from one user, from the start";
+    dropCopy();
+    return true;
+}
+
+bool Download::ownPartFile(const QString &path) const
+{
+    const QString n = QFileInfo(path).fileName();
+    return n == m_rec.id + QStringLiteral(".part")
+           || (n.startsWith(m_rec.id + QLatin1Char('-')) && n.endsWith(QLatin1String(".part")) && n.size() == m_rec.id.size() + 14);
+}
+
+QString Download::freshPartPath() const
+{
+    return QDir(m_host->incompleteDir())
+        .filePath(QStringLiteral("%1-%2.part").arg(m_rec.id).arg(QRandomGenerator::global()->generate(), 8, 16, QLatin1Char('0')));
+}
+
+void Download::dropCopy()
+{
+    if (m_streamOn || !m_repairPath.isEmpty()) {   // (a cache is never stored; a repair has a hash)
+        for (auto &s : m_slots) {
+            cancelSlotRequests(s.get(), QStringLiteral("another copy"));
+            s->contributed.clear();
+        }
+        m_copyKey.clear();
+        m_copyPath.clear();
+        m_copyMixed = false;
+        m_part->discardUnverified();
+    } else {
+        newPart();
+    }
+    persist(true);
+}
+
+// Part files of copies that this download gave up, left by a stop at the wrong moment.
+void Download::removeStaleParts() const
+{
+    const QString mine = QFileInfo(partPath()).fileName();   // (not the path: the folder can have two, a link for one)
+    if (!ownPartFile(mine)) return;
+    const QStringList names = {m_rec.id + QStringLiteral(".part"), m_rec.id + QStringLiteral("-*.part")};
+    const QFileInfoList l = QDir(m_host->incompleteDir()).entryInfoList(names, QDir::Files);
+    for (const QFileInfo &fi : l)
+        if (ownPartFile(fi.filePath()) && fi.fileName().compare(mine, Qt::CaseInsensitive) != 0 && !m_host->keptPart(fi.filePath())
+            && !m_host->partInList(fi.filePath(), this))
+            QFile::remove(fi.absoluteFilePath());
+}
+
+// May this user be asked? Everybody while nothing is held; then only the one the held part is from,
+// until that one has been away for long.
+bool Download::copyUsable(const SourceSlot *s, qint64 now) const
+{
+    if (!m_copyKey.isEmpty() && s->key == m_copyKey) return true;
+    const qint64 held = m_part->heldBytes() + m_part->bufferedBytes();
+    const SourceSlot *cur = m_copyKey.isEmpty() ? nullptr : slotFor(m_copyKey);
+    if (cur && !cur->reqs.isEmpty()) return false;
+    const bool slsk = s->desc.net == Net::Soulseek;
+    // (the copies of other networks matched by name and size wait for what can check them, as before)
+    if (!slsk && !s->trusted && !m_rec.hashes.isEmpty()) return false;
+    if (held == 0) return true;
+    if (!slsk && m_copyKey.isEmpty()) return true;   // the held part is the web links' copy
+    // (not in the list any more, as after a restart with an older database: waited for like one who is away)
+    if (!m_copyKey.isEmpty() && (m_banned.contains(m_copyKey) || (cur && (cur->banned || cur->strikes >= m_host->tuning().strikesToBan))))
+        return true;
+    // fifth review, Q: whichever network the held part came over, its source stays away: another copy, from the start
+    return now - qMax(m_copyDataMs, m_activatedMs) > m_host->tuning().copyPatienceMs
+                                                      + held * 1000 / qMax(1, m_host->tuning().copyRefetchBps);
+}
+
+bool Download::chooseCopy(QList<SourceSlot *> &ready)
+{
+    bool other = false;   // a source of another network that this download trusts without a hash (a web link)
+    SourceSlot *first = nullptr, *cur = nullptr;
+    for (SourceSlot *s : std::as_const(ready)) {
+        if (!m_copyKey.isEmpty() && s->key == m_copyKey) {
+            if (!copyHeld() || s->path == m_copyPath) cur = s;
+            else closeSlot(s, false, QStringLiteral("not needed"));   // opened again with the path of the held part
+        }
+        else if (s->desc.net == Net::Soulseek) { if (!first) first = s; }
+        else other = true;
+    }
+    if (!cur && (other || !first)) {
+        ready.erase(std::remove_if(ready.begin(), ready.end(), [](SourceSlot *s) { return s->desc.net == Net::Soulseek; }), ready.end());
+        // fifth review, Q: the held part is a user's who stayed away, and a web link is there: it starts again
+        if (!other || m_copyKey.isEmpty() || !copyHeld()) return true;
+        for (const auto &s : m_slots) if (!s->reqs.isEmpty()) { ready.clear(); return true; }
+        if (m_part->bufferedBytes() > 0) { ready.clear(); return true; }
+        qCInfo(lcEngine) << m_rec.id << "no hash is known: the user of the held part stayed away, the file comes from the start"
+                         << "from the other sources";
+        dropCopy();
+        return false;
+    }
+    if (cur) {
+        ready = {cur};
+        return true;
+    }
+    for (const auto &s : m_slots) if (!s->reqs.isEmpty()) { ready.clear(); return true; }
+    if (m_part->bufferedBytes() > 0) { ready.clear(); return true; }   // still being written
+    const bool drop = copyHeld();
+    qCInfo(lcEngine) << m_rec.id << "no hash is known: the whole file comes from one user"
+                     << (drop ? "now, from the start (the other user stayed away)" : "");
+    if (drop) dropCopy();
+    m_copyKey = first->key;
+    m_copyPath = first->path;
+    m_copyDataMs = nowMs();
+    m_dirtyBlob = true;
+    ready = {first};
+    QTimer::singleShot(0, this, [this, key = m_copyKey] {   // leave the queues of the others
+        if (m_copyKey != key || !oneCopy()) return;
+        for (auto &s : m_slots)
+            if (s->rs && s->key != key && s->desc.net == Net::Soulseek) closeSlot(s.get(), false, QStringLiteral("not needed"));
+    });
+    return !drop;
 }
 
 void Download::issue(SourceSlot *s, const Request &rIn)
@@ -2515,8 +2803,13 @@ void Download::maybeComplete()
         return;
     }
     if (!m_part || m_part->extent() < 0 || m_part->hasError()) return;
+    if (!m_part->openChecked()) return;   // [slsk-1] a record can claim what the file no longer holds
     if (m_part->bufferedBytes() > 0) return;
     if (m_repairWhole) return;   // [ver-1] damage only the whole-file checksum shows: block hashes first
+    if (dropMixed()) {   // [slsk-1]
+        emit needsSchedule();
+        return;
+    }
     if (m_part->fullyVerified()) {
         finalizePart();
         return;
@@ -2569,6 +2862,13 @@ void Download::finalizePart()
             qCWarning(lcEngine).noquote() << m_rec.id << "complete, but" << m_completionNote;
             forgetKinds(foreign);
             for (const QString &k : std::as_const(foreign)) m_confirmedFrom.remove(k);
+            if (dropMixed()) {   // [slsk-1] that was the only hash
+                m_completing = false;
+                updateStatus();
+                openMoreSources();
+                emit needsSchedule();
+                return;
+            }
         }
         if (!mismatch.isEmpty()) mismatch << foreign;
         if (!mismatch.isEmpty()) {
@@ -3453,6 +3753,10 @@ void Download::tick(qint64 now)
                 l.file = s->fileIndex;
                 ++l.readySources;
                 l.rateBps += s->rate.rate(now, 10);
+                if (s->rs->forwardOnly()) {   // [slsk-1]
+                    l.forwardFrom = s->base + qMax<qint64>(0, s->rs->streamPosition());
+                    if (!s->reqs.isEmpty()) l.forwardFrom = qMax(l.forwardFrom, s->reqs.last().end());
+                }
             }
             m_torrent->plan(lanes.values(), now);
         }
@@ -4215,6 +4519,14 @@ bool Download::setTarget(const QString &dir, const QString &name)
     persist(true);
     markDirty(true);
     return true;
+}
+
+// [slsk-1] what a stored state claims, and of which file
+qint64 Download::heldInState(const QByteArray &blob, QString *partPath)
+{
+    const QVariantMap m = QCborValue::fromCbor(blob).toVariant().toMap();
+    if (partPath) *partPath = m.value(QStringLiteral("partPath")).toString();
+    return RangeSet::fromVariant(m.value(QStringLiteral("held")).toList(), -1).total();
 }
 
 QByteArray Download::stateForExistingFile(const QString &path, qint64 held)
@@ -5070,7 +5382,9 @@ QString Download::nameSearchNote(int net, qint64 now) const
 QString Download::sourceStatus(const SourceSlot *s, qint64 now, int *rank) const
 {
     // [merge-1] a source matched only by name and size says so until a verified unit confirms it
-    const QString unv = s->trusted ? (s->wasCandidate ? QStringLiteral(" (confirmed)") : QString())
+    const bool copy = oneCopy() && s->desc.net == Net::Soulseek;   // [slsk-1]
+    const QString unv = copy ? QString()
+                        : s->trusted ? (s->wasCandidate ? QStringLiteral(" (confirmed)") : QString())
                         : s->wasCandidate ? QStringLiteral(" (same name and size, checked while downloading)")
                                           : QStringLiteral(" (unverified)");
     auto retryIn = [now](qint64 at) {
@@ -5122,7 +5436,15 @@ QString Download::sourceStatus(const SourceSlot *s, qint64 now, int *rank) const
         return m_torrent->hasMetadata() ? QStringLiteral("Not used (no matching file in the torrent)")
                                         : QStringLiteral("Waiting for the torrent's file list");
     }
-    if (!s->trusted && m_part && m_part->scheme() == PartStore::NoUnits && !provisionalUsable(s)) {
+    if (spareSource(s)) {   // [slsk-1]
+        *rank = 6;
+        return QStringLiteral("Not needed: the BitTorrent swarm has the file (used when it has nobody)");
+    }
+    if (copy && !copyUsable(s, now)) {   // [slsk-1]
+        *rank = 6;
+        return QStringLiteral("Not used: the file comes from one user (no hash tells whether two copies are the same)");
+    }
+    if (!copy && !s->trusted && m_part && m_part->scheme() == PartStore::NoUnits && !provisionalUsable(s)) {
         *rank = 6;
         if (m_provisional) return QStringLiteral("Not used: claims a different file");
         if (!m_rec.hashes.btih.isEmpty() && m_rec.hashes.ed2k.isEmpty() && m_rec.hashes.sha1.isEmpty() && m_rec.hashes.tth.isEmpty()

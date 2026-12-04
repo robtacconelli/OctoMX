@@ -46,10 +46,10 @@ endif()
 #   hash      mxhash          MD4/eD2k/AICH/SHA-1/Tiger-tree hashing (Qt Core only; usable by plugins)
 #   core      mxcore          settings, database, hashing, part files, download engine, services
 #   mock      mxmock          canned-data Core for --demo and UI work
-#   net/*     mxnet_<name>    protocol plugins (bt, ed2k, gnutella, http, overlay, web)
+#   net/*     mxnet_<name>    protocol plugins (bt, ed2k, gnutella, soulseek, http, overlay, web)
 #   ui        mxui            the classic WinMX-style look (Qt Widgets); depends on mxapi only
 #   app       octomx          the executable
-set(MX_MODULES api hash core mock net/bt net/ed2k net/gnutella net/http net/overlay net/web ui app)
+set(MX_MODULES api hash core mock net/bt net/ed2k net/gnutella net/soulseek net/http net/overlay net/web ui app)
 # [ui-a] MX_UI_ONLY=ON: build only api + mock + ui + app (demo core), skipping core and the
 # network plugins, so the UI can be built while those modules are in flux.
 option(MX_UI_ONLY "Build only the UI with the demo core" OFF)

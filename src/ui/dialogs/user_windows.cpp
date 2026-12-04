@@ -483,7 +483,7 @@ AddIgnoreDialog::AddIgnoreDialog(QWidget *parent) : QDialog(parent)
     l2->setGeometry(SR(12, 42, 70, 14));
     m_net = new QComboBox(this);
     m_net->setObjectName(QStringLiteral("ignoreNetwork"));
-    for (Net n : {Net::Overlay, Net::ED2K, Net::Gnutella, Net::BitTorrent, Net::Kad})
+    for (Net n : {Net::Overlay, Net::ED2K, Net::Gnutella, Net::Soulseek /* [slsk-1] */, Net::BitTorrent, Net::Kad})
         m_net->addItem(n == Net::Overlay ? tr("OctoMX Peer Network") : netName(n), int(n));
     m_net->setGeometry(SR(84, 39, 204, 21));
     auto *ok = new PushButton(tr("OK"), this);

@@ -65,6 +65,9 @@ Other credits
   parameters follow gtk-gnutella (GPL-2.0-or-later, https://gtk-gnutella.sourceforge.io),
   e.g. the THEX serving-depth thresholds and the 30-minute search re-query interval, and its
   default UDP host caches are a subset of gtk-gnutella's list.
+* Soulseek: an independent implementation written from the protocol documentation of Nicotine+
+  (doc/SLSKPROTOCOL.md, GPL-3.0-or-later, https://github.com/nicotine-plus/nicotine-plus) and, for the
+  obfuscated connections, the documentation of aioslsk (GPL-3.0, https://github.com/JurgenR/aioslsk).
 * The eD2k seed server list comes from the eMule Security server.met (emule-security.org).
 * Tiger: the key schedule follows the public-domain reference by R. Anderson and E. Biham.
 * The user-interface font "OctoMX Tahoma" is derived from Wine's Tahoma (LGPL-2.1-or-later);

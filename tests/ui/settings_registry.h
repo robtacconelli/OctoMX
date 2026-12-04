@@ -98,6 +98,12 @@ inline const Proof kProofs[] = {
     {"kad/publish", "test", "tests/netpolicy/tst_netsettings_p2p.cpp", "kadPublishStoreFirewallBuddies", ""},   // [net-3]
     {"kad/buddies", "test", "tests/netpolicy/tst_netsettings_p2p.cpp", "kadPublishStoreFirewallBuddies", ""},   // [net-3]
     {"kad/maxPacketsPerSec", "test", "tests/netpolicy/tst_netsettings_p2p.cpp", "kadPacketRate", ""},   // [net-3]
+    {"soulseek/enabled", "test", "tests/soulseek/tst_soulseek_engine.cpp", "privateMessagesAndState", ""},   // [slsk-1]
+    {"soulseek/userName", "test", "tests/soulseek/tst_soulseek.cpp", "offUntilTheAccountIsEntered", ""},
+    {"soulseek/password", "test", "tests/soulseek/tst_soulseek.cpp", "offUntilTheAccountIsEntered", ""},
+    {"soulseek/port", "test", "tests/soulseek/tst_soulseek.cpp", "portAndObfuscationSettings", ""},
+    {"soulseek/obfuscation", "test", "tests/soulseek/tst_soulseek.cpp", "portAndObfuscationSettings", ""},
+    {"soulseek/server", "test", "tests/soulseek/tst_soulseek.cpp", "serverSetting", ""},
     {"gnutella/enabled", "test", "tests/core/tst_network.cpp", "lifecycle", ""},
     {"gnutella/port", "test", "tests/netpolicy/tst_netsettings.cpp", "gnutellaPortUltrapeersAndCaches", ""},   // [net-2]
     {"gnutella/maxUltrapeers", "test", "tests/netpolicy/tst_netsettings_p2p.cpp", "gnutellaUltrapeerCount", ""},   // [net-3]

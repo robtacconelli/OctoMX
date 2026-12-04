@@ -33,6 +33,7 @@ networks are searched at once and a single download can pull bytes from several 
 | `src/net/bt` | `mxnet_bt` | mxapi, libtorrent | `mx::createBitTorrentPlugin()`, NetworkPlugin + TorrentBackend |
 | `src/net/ed2k` | `mxnet_ed2k` | mxapi, Qt Network | `mx::createEd2kPlugins()` → {ED2K plugin, Kad plugin} |
 | `src/net/gnutella` | `mxnet_gnutella` | mxapi, Qt Network | `mx::createGnutellaPlugin()` |
+| `src/net/soulseek` | `mxnet_soulseek` | mxapi, Qt Network | `mx::createSoulseekPlugin()`, also private messages (a ChatBackend without rooms) |
 | `src/net/http` | `mxnet_http` | mxapi, Qt Network | `mx::createHttpPlugin()`, RangeSource for http(s) URLs |
 | `src/net/overlay` | `mxnet_overlay` | mxapi, ... | `mx::createOverlayPlugin()`, NetworkPlugin + ChatBackend |
 | `src/net/web` | `mxnet_web` | mxapi, Qt Network | `mx::createWebSearchPlugin()`, search-only |
@@ -191,6 +192,23 @@ published as hash links, and the file is shared like any library file (if `trans
 Limits: `transfers/maxDownloads` active at once (others are `Queued` = "Locally Queued");
 pause/resume/cancel/priority per download; everything is restored after restart.
 
+**Networks without hashes** [slsk-1] (Soulseek). In the search list Soulseek files have rows of their own, and
+the rows of other networks with the same name and size get the same users as candidates, checked unit by unit
+as above. A copy with a hash never takes a Soulseek row over: nothing can check that hash against files without
+one, and a single fake would make every real source fail. A file no network knows
+a hash of comes from **one user only**, because nothing can prove two copies equal (`Download::oneCopy()`):
+up to four users are asked, the first one that sends is the copy, the others leave their queues. When the source of the
+held part (a user, or the web links) stays away longer than `Tuning::copyPatienceMs` plus the time fetching the held part
+again would take, another copy is taken from the start, of a user or of a web link; the two are never joined. Which copy the held bytes are from (user and remote
+path) is stored in the same blob as the held ranges, and one function, where bytes enter the part file, refuses any other
+source (`Download::copyAccepts()`). The name of a part file belongs to one copy: without a hash the first byte always goes
+into a file whose name never held a byte (`Download::needsNewPart()`), so no older record (a power cut, Restart Download, a
+kept part taken up again) can continue a file with the bytes of another copy, and nothing is finished before the part file
+was compared with what its record claims. A magnet that never gave its file list cannot check anything either: after
+`transfers/metadataTimeoutSec` its part file is such a file, and the torrent checks it piece by piece when the list comes. Such a source sends from one offset to the end
+(`RangeSource::forwardOnly()`): the scheduler gives it one long run of missing bytes (the second half when
+others work too), skips at most 8 MB others have filled meanwhile, and lets it end when nothing is left ahead of it.
+
 ## Uploads / sharing (Library)
 
 `Library` scans the shared folders, hashes files in a background thread pool (results cached in
@@ -232,10 +250,10 @@ transfers only. Search and discovery traffic is never slowed down and never char
 still counted, so the Bandwidth graph shows it.
 - Counted against the limits: BitTorrent peer connections (payload and peer protocol), HTTP / HTTPS
   sources, eD2k peer connections (file data, hello, hash sets, source exchange, queue), Gnutella
-  HTTP downloads and uploads (with their request headers), overlay file data (the data channel).
+  HTTP downloads and uploads (with their request headers), Soulseek file connections, overlay file data (the data channel).
 - Exempt (counted for the graph only): BitTorrent DHT and trackers; eD2k server connection (login,
   searches, source lists) and all eD2k / Kad UDP; Kad; Gnutella ultrapeer connections (queries, hits,
-  pings), Gnutella UDP and the first bytes of an incoming connection; web index queries; Rats
+  pings), the Soulseek server and the messages between its users, Gnutella UDP and the first bytes of an incoming connection; web index queries; Rats
   searches and file lists; overlay control channel, pub-sub, presence, chat and search; LAN peers
   unless `bandwidth/limitLan`. Plugins report exempt bytes with `accountExempt()`; the core treats
   Kad, Web and Rats as exempt whatever a plugin calls.

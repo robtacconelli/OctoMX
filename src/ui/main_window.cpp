@@ -270,7 +270,7 @@ void MainWindow::createChrome()
     struct B { const char *id; IconId icon; const char *text; const char *tip; };
     const B buttons[] = {
         {"networks", IconId::Networks, QT_TR_NOOP("Networks"),
-         QT_TR_NOOP("The networks OctoMX is connected to (OctoMX, BitTorrent, eD2k, Kad, Gnutella, web indexes): connect, disconnect, status, Connection Test (Ctrl+1)")},
+         QT_TR_NOOP("The networks OctoMX is connected to (OctoMX, BitTorrent, eD2k, Kad, Gnutella, Soulseek, web indexes): connect, disconnect, status, Connection Test (Ctrl+1)")},
         {"shared", IconId::SharedFiles, QT_TR_NOOP("Shared Files"),
          QT_TR_NOOP("The folders and files other users may download from you (Ctrl+2)")},
         {"search", IconId::Search, QT_TR_NOOP("Search"), QT_TR_NOOP("Search every network for files and download them (Ctrl+3)")},

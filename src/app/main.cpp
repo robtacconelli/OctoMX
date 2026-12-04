@@ -76,6 +76,9 @@
 #ifdef MX_HAVE_WEB
 #include "web_plugin.h"
 #endif
+#ifdef MX_HAVE_SOULSEEK   // [slsk-1]
+#include "soulseek_plugin.h"
+#endif
 #ifdef MX_HAVE_GNUTELLA
 #include "gnutella_plugin.h"
 #endif
@@ -191,6 +194,9 @@ mx::Core *createCore(const QString &profile, bool demo, bool frozen)
 #endif
 #ifdef MX_HAVE_WEB
         plugins << mx::createWebSearchPlugin();
+#endif
+#ifdef MX_HAVE_SOULSEEK   // [slsk-1]
+        plugins << mx::createSoulseekPlugin();
 #endif
 #ifdef MX_HAVE_GNUTELLA
         plugins << mx::createGnutellaPlugin();

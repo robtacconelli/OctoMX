@@ -38,8 +38,11 @@ enum class Net : int {
     Overlay,      // our own OctoMX peer network: chat, browse, hash links, PMs, direct transfers
     Web,          // web torrent index sites (search only)
     Rats,         // rats-search P2P network: other people's DHT torrent indexes (search only)
+    Soulseek = 9, // [slsk-1] Soulseek: one server for login and searches, transfers between the users
 };
-QString netName(Net n);        // "BitTorrent", "eD2k", "Kad", "Gnutella", "HTTP", "OctoMX", "Web", "Rats"
+// [slsk-1] the last one: for loops over all networks. A new network changes it here
+inline constexpr Net LastNet = Net::Soulseek;
+QString netName(Net n);        // "BitTorrent", "eD2k", "Kad", "Gnutella", "HTTP", "OctoMX", "Web", "Rats", "Soulseek"
 QString netShortName(Net n);   // "BT", "ed2k", "Kad", "Gnut", "HTTP", "MX", "Web"
 Net netFromName(const QString &name);
 
@@ -116,6 +119,9 @@ struct SearchQuery {
     // are several and filter by name. See queryExtensions(), hitMatchesFileType().
     QStringList extensions;
     int       maxBitrate = 0;      // [ui-f] kbps, 0 = any ("Bitrate at best"; "equal to" = min == max)
+    // [slsk-1] a search the program makes by itself (a running download looking for more sources), not
+    // the user: a network that limits searches answers these last, or not at all
+    bool      background = false;
 };
 
 // One place a file can be fetched from, as reported by a search.
@@ -509,6 +515,7 @@ struct BrowseEntry {               // a file in another user's share
     int     bitrateKbps = -1;
     int     sampleRateHz = -1;
     FileHashes hashes;
+    QVariantMap extra = {};        // [slsk-1] what the network needs to ask for this file (into SearchSource::extra)
 };
 
 // ---------------------------------------------------------------- bandwidth

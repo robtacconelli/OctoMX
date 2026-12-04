@@ -1910,3 +1910,12 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   `Ratio` (uploaded / size of the file) in both lists, hidden until chosen in the header's right-click menu; a layout
   kept by an earlier version stays as it is. The numbers are those of the file, over all networks together, the same on
   its download row and on every upload row of it; the total survives a restart. They sort like the others.
+* **Soulseek** [slsk-1]: Settings ▸ Other Networks ▸ Soulseek. Group `Soulseek Network`: `Enable Soulseek` (on),
+  `User name`, `Password` (dots), a text that says where the account comes from (the first login with a name
+  nobody has creates it) and that a lost password cannot be replaced, `Server`, the button `Log In` with the
+  network's state next to it. Group `Connection`: `Listen on port` (2234), `Use obfuscated connections when both
+  sides can` (on). Typing never logs in: only `Log In` does, and every later start with exactly the name,
+  password and server `Log In` was pressed for (after a change of any of them it waits for `Log In` again). When the same name logs in elsewhere the state says so and OctoMX stays out until
+  `Log In` or the Networks page's Connect. The row on the Networks page says `Needs a user name and a password
+  (Settings, Soulseek)` instead of `Disabled`. Search: `Soulseek` in the network menu and column; source rows show the
+  user's speed and free slots. Private messages, Whois, Browse, Hotlist and Ignore work for its users; no rooms.

@@ -247,6 +247,12 @@ SearchHit SearchMerger::normalise(const SearchHit &h) const
     return n;
 }
 
+// [slsk-1] a file of a network that names no hashes at all
+static bool noHashNet(const SearchHit &h)
+{
+    return h.hashes.isEmpty() && !h.sources.isEmpty() && h.sources.first().net == Net::Soulseek;
+}
+
 SearchMerger::Ident SearchMerger::identOf(const SearchHit &h) const
 {
     Ident id;
@@ -416,9 +422,11 @@ int SearchMerger::addInternal(const SearchHit &h, bool allowNew, const QString &
         }
     }
     // 2. candidate by exact size + the name rule
+    QList<int> slskRows;   // [slsk-1]
     const Ident id = identOf(h);
     if (id.valid && id.size >= m_minCandidate) {
         int best = -1;
+        QList<int> across;   // [slsk-1] the same file on the other side
         for (auto it = m_bySize.constFind(id.size); it != m_bySize.constEnd() && it.key() == id.size; ++it) {
             const int idx = it.value();
             const SearchHit &m = m_hits.at(idx);
@@ -426,7 +434,23 @@ int SearchMerger::addInternal(const SearchHit &h, bool allowNew, const QString &
             if (sharesHashKind(m.hashes, h.hashes) || m.hashes.conflicts(h.hashes)) continue;
             if (sameWholeTorrent(m.hashes, h.hashes)) continue;   // (rule 1 would have taken it)
             if (!nameMatches(idx, id)) continue;
+            if (noHashNet(m_parts.at(idx).first().hit) != noHashNet(h)) { across << idx; continue; }   // [slsk-1]
             if (best < 0 || idx < best) best = idx;
+        }
+        // [slsk-1] Soulseek names no hashes, so a hash of another network cannot be checked against its files:
+        // a fake one would take the row over and every real source would fail against it. Soulseek files have
+        // a row of their own; the rows of the other networks get the same users as candidates, too.
+        std::sort(across.begin(), across.end());
+        if (noHashNet(h)) {
+            for (int idx : std::as_const(across)) {
+                mergeInto(idx, h, true);
+                res->changedKeys << m_hits.at(idx).key;
+            }
+            if (best < 0 && !allowNew && !across.isEmpty()) {
+                res->index = across.first();
+                res->candidate = true;
+                return res->index;
+            }
         }
         if (best >= 0) {
             mergeInto(best, h, true);
@@ -440,6 +464,7 @@ int SearchMerger::addInternal(const SearchHit &h, bool allowNew, const QString &
             res->candidate = true;
             return best;
         }
+        if (!noHashNet(h)) slskRows = across;
     }
     // 3. new hit
     if (!allowNew) return -1;
@@ -455,6 +480,10 @@ int SearchMerger::addInternal(const SearchHit &h, bool allowNew, const QString &
     m_parts << QList<Part>{Part{part, false}};
     m_keys.insert(key, idx);
     indexRow(idx);
+    for (int from : std::as_const(slskRows)) {   // [slsk-1] the Soulseek users that have it by name and size
+        const QList<Part> parts = m_parts.at(from);
+        for (const Part &part : parts) mergeInto(idx, part.hit, true);
+    }
     res->index = idx;
     res->added = true;
     return idx;
@@ -485,7 +514,9 @@ void SearchMerger::mergeInto(int idx, const SearchHit &h, bool candidate)
                 if (s.pingMs >= 0) e.pingMs = s.pingMs;
                 if (!s.connection.isEmpty()) e.connection = s.connection;
                 if (e.uri.isEmpty()) e.uri = s.uri;
-                for (auto it = s.extra.constBegin(); it != s.extra.constEnd(); ++it) e.extra.insert(it.key(), it.value());
+                const bool keep = e.net == Net::Soulseek && e.extra.contains(QStringLiteral("path"));   // [slsk-1] one file of that user
+                for (auto it = s.extra.constBegin(); it != s.extra.constEnd(); ++it)
+                    if (!keep || (it.key() != QLatin1String("path") && it.key() != QLatin1String("latin1"))) e.extra.insert(it.key(), it.value());
                 if (!wasCandidate) {
                     e.extra.remove(QStringLiteral("candidate"));
                     e.extra.remove(QStringLiteral("hashes"));

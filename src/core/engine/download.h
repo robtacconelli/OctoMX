@@ -43,6 +43,9 @@ public:
     virtual const Tuning &tuning() const = 0;
     virtual QString incomingDir() const = 0;
     virtual QString incompleteDir() const = 0;
+    virtual bool keptPart(const QString &path) const { Q_UNUSED(path) return false; }   // [slsk-1] of a removed download, kept
+    // [slsk-1] another download of the list has it (a kept one taken up again under a new id keeps its file's name)
+    virtual bool partInList(const QString &path, const class Download *except) const { Q_UNUSED(path) Q_UNUSED(except) return false; }
     virtual int openSourcesGlobal() const = 0;
     virtual qint64 bufferedGlobal() const = 0;
     virtual void changed(class Download *d, bool important) = 0;   // → transferChanged (throttled)
@@ -74,6 +77,7 @@ public:
     QString partPath() const;
 
     void restoreState(const QByteArray &blob);
+    void removeStaleParts() const;   // [slsk-1] at the start
     QByteArray saveState() const;
     void persist(bool full);          // full = upsert record + blob; else progress + blob (deferred)
 
@@ -153,6 +157,7 @@ public:
     bool setSourcePriority(const QString &key, int priority);
     bool setTarget(const QString &dir, const QString &name);   // final location (part-file downloads)
     // Blob for restoreState(): `path` is an existing partial file whose first `held` bytes are data.
+    static qint64 heldInState(const QByteArray &blob, QString *partPath);   // [slsk-1]
     static QByteArray stateForExistingFile(const QString &path, qint64 held);
     // [engine-4] per-download Auto Find Sources (minutes, 0 = never) / Auto Enter Queue (max remote
     // queue rank, 0 = never); -1 = global default. Persisted in the blob.
@@ -523,6 +528,31 @@ private:
     RangeSet m_suspect;
     qint64 m_checkFirstSinceMs = 0;
     bool m_singleSource = false;               // whole-file failure policy
+    // [slsk-1] one copy: a file no network knows a hash of (Soulseek). Nothing can prove that two users
+    // hold the same file, so all its bytes come from one of them (m_copyKey)
+    bool oneCopy() const;
+    bool spareSource(const SourceSlot *s) const;
+    bool copyUsable(const SourceSlot *s, qint64 now) const;
+    bool chooseCopy(QList<SourceSlot *> &ready);   // false: the held part was dropped, schedule again
+    // Which copy the held bytes are from (user and remote path; no user: another network). Stored in the same
+    // blob as the held ranges, set and checked in one place, where bytes enter the store (copyAccepts). A copy
+    // that is given up takes its part file with it: the next one gets a file of another name, so no older
+    // record (a crash, a power cut) can ever continue it with the bytes of another copy.
+    bool copyHeld() const;
+    bool copyAccepts(const SourceSlot *s);
+    bool hasNoChecksum() const;
+    void dropCopy();
+    bool needsNewPart() const;
+    void newPart();
+    bool dropMixed();
+    QString freshPartPath() const;
+    bool ownPartFile(const QString &path) const;
+    QString m_copyKey, m_copyPath;
+    bool m_copyLatin1 = false;
+    bool m_partFresh = true;                   // the name of the part file never held a byte
+    bool m_partNoSum = false;                  // it got bytes while no hash was known
+    bool m_copyMixed = false;                  // held from more than one copy (while a hash could tell)
+    qint64 m_copyDataMs = 0;                   // when it last sent something (or the download was activated)
     int m_wholeFileFailures = 0;
     qint64 m_awaitHashSetUntil = 0;             // whole-file failure: wait for a hash set first
     bool m_promoting = false;

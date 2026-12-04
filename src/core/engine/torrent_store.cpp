@@ -188,6 +188,10 @@ void TorrentStore::plan(const QList<Lane> &lanes, qint64 nowMs)
             for (int p = pFirst; p <= pLast && need > 0; ++p) consider(p);
             continue;
         }
+        if (l.forwardFrom >= 0) {   // [slsk-1]
+            for (int p = int(qBound(fs.first, l.forwardFrom, fs.second - 1) / L); p <= pLast && need > 0; ++p) consider(p);
+            continue;
+        }
         // from the end of the file backwards: away from where the picker of a fresh torrent tends
         // to be busy, and contiguous for HTTP sources
         for (int p = pLast; p >= pFirst && need > 0; --p) consider(p);

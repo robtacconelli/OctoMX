@@ -150,7 +150,7 @@ QWizardPage *SetupWizard::makeWelcome()
     p->setObjectName(QStringLiteral("wizWelcome"));
     auto *lay = static_cast<QVBoxLayout *>(p->layout());
     lay->addWidget(wrapped(tr("This wizard sets OctoMX up for the networks it uses: the OctoMX Peer Network, BitTorrent, "
-                              "eD2k and Kad, Gnutella, web sources and torrent indexes. Everything can be changed "
+                              "eD2k and Kad, Gnutella, Soulseek, web sources and torrent indexes. Everything can be changed "
                               "later in Settings.")));
     lay->addSpacing(S(8));
     m_recommended = new QRadioButton(tr("Recommended settings (everything on)"));
@@ -425,6 +425,7 @@ QWizardPage *SetupWizard::makeNetworks()
         {ed2k::Enabled, QT_TR_NOOP("eD2k servers")},
         {kad::Enabled, QT_TR_NOOP("Kad (serverless eD2k)")},
         {gnutella::Enabled, QT_TR_NOOP("Gnutella")},
+        {soulseek::Enabled, QT_TR_NOOP("Soulseek (needs a user name: Settings, Soulseek)")},   // [slsk-1]
         {http::Enabled, QT_TR_NOOP("HTTP and FTP web sources")},
         {web::Enabled, QT_TR_NOOP("Web torrent indexes")},
         {rats::Enabled, QT_TR_NOOP("rats-search torrent network")},

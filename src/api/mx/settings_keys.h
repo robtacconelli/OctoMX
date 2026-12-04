@@ -237,6 +237,17 @@ inline constexpr K UdpHostCaches{"gnutella/udpHostCaches"}; // extra UDP host ca
 inline constexpr K Encryption{"gnutella/encryption"};   // [enc-1] Enum: enabled (prefer TLS) | forced | disabled
 }
 
+// [slsk-1]
+namespace soulseek {
+inline constexpr K Enabled{"soulseek/enabled"};
+inline constexpr K UserName{"soulseek/userName"};
+inline constexpr K Password{"soulseek/password"};         // stored like connection/proxyPassword; never logged
+inline constexpr K Port{"soulseek/port"};                 // the obfuscated port is the next one
+inline constexpr K Obfuscation{"soulseek/obfuscation"};
+inline constexpr K Server{"soulseek/server"};             // host:port
+inline constexpr K Confirmed{"soulseek/confirmed"};       // hidden: the account Log In was pressed for (mx/soulseek_account.h)
+}
+
 namespace http {
 inline constexpr K Enabled{"http/enabled"};
 inline constexpr K MaxConnectionsPerServer{"http/maxConnectionsPerServer"};

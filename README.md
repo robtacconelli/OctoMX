@@ -10,7 +10,7 @@ Remember the gray window, the black lists and the green text? OctoMX is a file-s
 with the **classic WinMX-style interface** of the 90s file-sharing clients (search, transfers,
 chat rooms, hotlist, the lot), plugged into the networks that are alive today.
 
-* **One search, every network.** BitTorrent, eD2k and Kad, Gnutella, HTTP(S) mirrors, torrent
+* **One search, every network.** BitTorrent, eD2k and Kad, Gnutella, Soulseek, HTTP(S) mirrors, torrent
   indexes, the rats-search network and OctoMX's own peer network answer the same query, merged
   into one result list.
 * **One download, many networks.** A single file can be fetched from several networks at the same
@@ -157,6 +157,7 @@ Each network can be switched on and off on the Networks page and in the settings
 | **eD2k** | Connects to an eD2k server for search and sources, downloads from and uploads to eMule/aMule-compatible clients. |
 | **Kad** | The eMule Kademlia DHT: serverless keyword search and source finding for eD2k files. |
 | **Gnutella** | A Gnutella 0.6 leaf: connects to ultrapeers, searches, downloads and serves files. |
+| **Soulseek** | Searches, downloads, uploads, remote queue positions, browsing a user's files and private messages. It needs a user name and a password of your choice (Settings, Soulseek) and does nothing before. Soulseek knows no file hashes: a file only found there comes from one user, and where another network knows a hash every part of a Soulseek copy is checked against it. |
 | **HTTP** | Downloads from http(s):// links and from web mirrors found by the other networks, in parallel ranges. |
 | **Web** | Searches public torrent index sites and the Internet Archive over HTTPS (search only; the results are downloaded through BitTorrent / HTTP). |
 | **Rats** | The rats-search P2P torrent search network (search only). |
@@ -231,6 +232,7 @@ Defaults (all changeable in the settings or in the wizard):
 | eD2k | TCP 4662, UDP 4672 |
 | Kad | UDP 4672 (shared with eD2k) |
 | Gnutella | TCP + UDP 6346 |
+| Soulseek | TCP 2234, TCP 2235 (obfuscated) |
 | rats-search | 4444, plus a random UDP port for its DHT |
 
 Downloading and searching work without any open port. To be reachable by others (High ID on
@@ -243,7 +245,7 @@ ufw, firewalld). The Gnutella module does not map its port itself.
 
 Settings > Internet Connection applies to the whole program, and it fails closed:
 
-* **Proxy** (SOCKS5 or HTTP): BitTorrent, eD2k, Gnutella, HTTP downloads, the web indexes and the
+* **Proxy** (SOCKS5 or HTTP): BitTorrent, eD2k, Gnutella, Soulseek, HTTP downloads, the web indexes and the
   update check go through it. What cannot go through a proxy does not run while one is set and
   says so on the Networks page: Kad, the OctoMX network, rats-search, the UDP parts of eD2k and
   Gnutella, listening for incoming connections and port mapping. Nothing connects directly.
@@ -295,6 +297,8 @@ Plainly, from the status reports of the people who built it:
   are not published to Kad.
 * **Gnutella:** no out-of-band results / GUESS, no TLS, IPv6 or Mojito DHT; no XML metadata, so
   bitrate and length of Gnutella hits stay unknown.
+* **Soulseek:** no chat rooms, no wish list of your own, no children in the distributed search (OctoMX
+  is a leaf there); only tested between our own programs and a server of our own.
 * **HTTP:** FTP is not supported. **Proxy:** SOCKS4 is not supported; see "Proxy and VPN adapter"
   for what is switched off while a proxy is set.
 * **OctoMX network:** two OctoMX users behind the same home router cannot connect to each other

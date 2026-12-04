@@ -55,6 +55,7 @@ QString netName(Net n)
     case Net::Overlay:    return QStringLiteral("OctoMX");
     case Net::Web:        return QStringLiteral("Web");
     case Net::Rats:       return QStringLiteral("Rats");
+    case Net::Soulseek:   return QStringLiteral("Soulseek");   // [slsk-1]
     case Net::Unknown:    break;
     }
     return QStringLiteral("Unknown");
@@ -71,6 +72,7 @@ QString netShortName(Net n)
     case Net::Overlay:    return QStringLiteral("MX");
     case Net::Web:        return QStringLiteral("Web");
     case Net::Rats:       return QStringLiteral("Rats");
+    case Net::Soulseek:   return QStringLiteral("Slsk");   // [slsk-1]
     case Net::Unknown:    break;
     }
     return QStringLiteral("?");
@@ -79,7 +81,8 @@ QString netShortName(Net n)
 Net netFromName(const QString &name)
 {
     const QString s = name.trimmed().toLower();
-    for (Net n : {Net::BitTorrent, Net::ED2K, Net::Kad, Net::Gnutella, Net::Http, Net::Overlay, Net::Web, Net::Rats}) {
+    for (Net n : {Net::BitTorrent, Net::ED2K, Net::Kad, Net::Gnutella, Net::Http, Net::Overlay, Net::Web, Net::Rats,
+                  Net::Soulseek /* [slsk-1] */}) {
         if (s == netName(n).toLower() || s == netShortName(n).toLower())
             return n;
     }

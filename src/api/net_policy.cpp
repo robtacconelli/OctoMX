@@ -233,7 +233,8 @@ Verdict verdictFor(Net n, const Policy &p, const Adapter &a, const Routes &r)
     if (p.bindWanted()) {
         if (!a.present)
             return no(QStringLiteral("Waiting for the network adapter \"%1\": OctoMX uses no other one").arg(p.bind));
-        const bool v4only = n == Net::ED2K || n == Net::Kad || n == Net::Gnutella;
+        const bool v4only = n == Net::ED2K || n == Net::Kad || n == Net::Gnutella
+                            || n == Net::Soulseek;   // [slsk-1]
         if (v4only && a.v4().isNull())
             return no(QStringLiteral("Off: the network adapter \"%1\" has no IPv4 address (this network is IPv4 only)").arg(p.bind));
         if (p.proxy.active() && !r.proxyViaAdapter)
@@ -532,7 +533,7 @@ QString Monitor::summary() const
 QString proxyCoverageText()
 {
     return QStringLiteral(
-        "Every network sends its TCP connections through the proxy: BitTorrent, eD2k servers and peers, Gnutella, "
+        "Every network sends its TCP connections through the proxy: BitTorrent, eD2k servers and peers, Gnutella, Soulseek, "
         "HTTP downloads, the web indexes and the update check. Off while a proxy is set: Kad, the OctoMX network and "
         "Rats (they cannot run through a proxy) and the UDP parts of eD2k and Gnutella. BitTorrent's DHT, uTP and UDP "
         "trackers go through a SOCKS5 proxy that relays UDP, else they are off. Nobody can connect to you through a "

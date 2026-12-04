@@ -87,7 +87,7 @@ NetworksPage::NetworksPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     m_tabs->tabButton(0)->setObjectName(QStringLiteral("subtabWpn"));
     m_tabs->tabButton(1)->setObjectName(QStringLiteral("subtabOther"));
     m_tabs->tabButton(0)->setToolTip(tr("The OctoMX peer network: connection status, screen name and connection type"));
-    m_tabs->tabButton(1)->setToolTip(tr("BitTorrent, eD2k, Kad, Gnutella and web indexes: their state and the eD2k servers"));
+    m_tabs->tabButton(1)->setToolTip(tr("BitTorrent, eD2k, Kad, Gnutella, Soulseek and web indexes: their state and the eD2k servers"));
     m_stack = new QStackedWidget(this);
     m_wpn = new QWidget(m_stack);
     m_other = new QWidget(m_stack);
@@ -130,7 +130,7 @@ void NetworksPage::buildWpn()
     m_disconnect = new PushButton(tr("Disconnect"), m_wpn);
     m_disconnect->setObjectName(QStringLiteral("btnDisconnect"));
     connect(m_connect, &QPushButton::clicked, this, [this] { core()->network()->connectAll(); });
-    m_connect->setToolTip(tr("Connect to every network that is switched on in Settings (OctoMX, BitTorrent, eD2k, Kad, Gnutella, web indexes)"));
+    m_connect->setToolTip(tr("Connect to every network that is switched on in Settings (OctoMX, BitTorrent, eD2k, Kad, Gnutella, Soulseek, web indexes)"));
     m_disconnect->setToolTip(tr("Close the connections to all networks; transfers stop until you connect again"));
     // [diag-1] Connection Test (UI_SPEC 8.11): in the Connection Status box, and on the other tab
     m_connTest = new PushButton(tr("Connection Test..."), m_wpn);

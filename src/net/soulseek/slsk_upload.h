@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Soulseek: the upload queue. A user asks for a file (by the path our list gave it), waits for a slot
+// and is then asked whether the file may come; we open the file connection and send from the offset
+// the user names. Slots are the shared ones (mx::UploadSlots) when the core gives them.
+#pragma once
+
+#include "slsk_proto.h"
+
+#include "mx/plugin.h"
+
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QPointer>
+#include <QtCore/QTimer>
+
+#include <memory>
+#include <vector>
+
+class QTcpSocket;
+
+namespace mx::slsk {
+
+class PeerLink;
+class SoulseekPlugin;
+
+class UploadQueue : public QObject {
+    Q_OBJECT
+    struct Up;
+    using UpPtr = std::shared_ptr<Up>;
+public:
+    explicit UploadQueue(SoulseekPlugin *plugin);
+    ~UploadQueue() override;
+
+    // A user asks for a file. false = refused (the user is told, unless `legacy`: the caller answers)
+    bool request(PeerLink *l, const QByteArray &rawPath, bool legacy = false);
+    void answered(const QString &user, quint32 token, bool yes, const QString &why);
+    bool makePlace(int mine);
+    int place(const QString &user, const QString &path) const;   // 1 = next, 0 = not in the queue
+    void cancel(const QString &id);
+    bool startNow(const QString &id);
+    bool setPriority(const QString &id, int priority);
+    void dropRefused();              // files no longer shared, users now ignored
+    void wentOffline();
+    void cameOnline() { promote(); }
+    void tick();
+    int slotTotal() const;
+    int queued() const;
+    bool knows(const QString &user) const;
+    bool busyWith(const QString &user) const;   // a file of his is being asked for, made ready or sent
+    int running() const;
+    bool slotFree() const;
+    QList<mx::TransferInfo> rows() const;
+
+public slots:
+    void promote();
+    void promoteSoon() { if (!m_soon.isActive()) m_soon.start(0); }
+
+private:
+    enum Stage { Waiting, Asking, Dialling, Sending, Ending };
+    struct Up {
+        QString id, user, path;
+        QByteArray rawPath;          // as the user wrote it: sent back the same way
+        mx::SharedFile file;
+        Stage stage = Waiting;
+        quint32 token = 0;
+        int priority = 0, fails = 0, shownRank = -1;
+        bool forced = false, slot = false;
+        qint64 since = 0, notBefore = 0;
+        QPointer<QTcpSocket> sock;
+        QTimer wait;                 // for the upload limit: one, however often pump() runs
+        quint32 ip = 0;              // who asked
+        QByteArray offsetBytes;
+        bool sending = false;
+        qint64 pos = 0, sent = 0, start = 0, startedAt = 0, rateBytes = 0, rateAt = 0;
+        int rate = 0;
+        mx::TransferInfo info;
+    };
+
+    UpPtr byId(const QString &id) const;
+    void begin(const UpPtr &u);
+    void dial(const UpPtr &u);
+    void onData(const UpPtr &u);
+    void pump(const UpPtr &u);
+    void socketEnded(const UpPtr &u);
+    void putBack(const UpPtr &u, const QString &why);
+    void end(const UpPtr &u, mx::TransferState st, const QString &text);
+    void tellDenied(const UpPtr &u, const QString &why);
+    void release(const UpPtr &u);
+    void report(const UpPtr &u, mx::TransferState st, const QString &text);
+    void reportQueue();
+    void sortQueue();
+
+    SoulseekPlugin *m_p;
+    QList<UpPtr> m_ups;              // in queue order
+    int m_next = 1;
+    bool m_promoting = false;
+    QTimer m_soon;
+    QElapsedTimer m_clock;
+};
+
+} // namespace mx::slsk

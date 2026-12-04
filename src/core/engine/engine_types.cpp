@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/engine/engine_types.h"
 
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QElapsedTimer>
 
 namespace mx::engine {
@@ -58,6 +59,9 @@ RangeSet SourceSlot::inflight() const
 QString sourceKey(const SearchSource &s)
 {
     const QString net = QString::number(int(s.net));
+    // [slsk-1] the key stands in the log: on Soulseek the id is the name the other user chose
+    if (s.net == Net::Soulseek && !s.user.id.isEmpty())
+        return net + QLatin1Char('|') + QString::fromLatin1(QCryptographicHash::hash(s.user.id.toUtf8(), QCryptographicHash::Sha256).toHex().left(16));
     if (!s.user.id.isEmpty()) return net + QLatin1Char('|') + s.user.id;
     if (!s.user.address.isEmpty()) return net + QLatin1Char('|') + s.user.address;
     return net + QLatin1Char('|') + s.uri;
