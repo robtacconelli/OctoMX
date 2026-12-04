@@ -34,6 +34,7 @@
 #include "mx/settings_keys.h"
 #include "ui/dialogs/about_dialog.h"
 #include "ui/dialogs/legal_notice.h"
+#include "ui/dialogs/problem_report_dialog.h"
 #include "ui/hotlist_pane.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/format.h"
@@ -249,7 +250,7 @@ void MainWindow::createChrome()
     m_ignoredBtn->setToolTip(tr("The users you ignore: their chat lines and messages are hidden, and on the OctoMX Peer Network they cannot browse your files, see your whois details or download from you; add or remove them here"));
     m_settingsBtn->setToolTip(tr("All the options of OctoMX: connection, folders, sharing, chat, appearance. "
                                  "Right-click for the colour theme."));
-    m_helpBtn->setToolTip(tr("About OctoMX (version, licence) and Check for Updates"));
+    m_helpBtn->setToolTip(tr("About OctoMX (version, licence), Check for Updates and Problem Report"));
     connect(m_ignoredBtn, &QAbstractButton::clicked, this, &MainWindow::openIgnored);
     connect(m_settingsBtn, &QAbstractButton::clicked, this, [this] { openSettings(); });
     // [post-1] right click on Settings: a small menu with the colour theme (the click stays the classic one)
@@ -753,6 +754,11 @@ void MainWindow::openHelp()
     dlg.exec();
 }
 
+void MainWindow::openProblemReport()
+{
+    ProblemReportDialog::open(m_core, this);
+}
+
 QMenu *MainWindow::helpMenu()
 {
     if (!m_helpMenu) {
@@ -760,6 +766,10 @@ QMenu *MainWindow::helpMenu()
         m_helpMenu->setObjectName(QStringLiteral("helpMenu"));
         QAction *about = m_helpMenu->addAction(tr("About OctoMX..."), this, [this] { QTimer::singleShot(0, this, &MainWindow::openHelp); });
         m_helpMenu->addAction(tr("Check for Updates..."), this, &MainWindow::checkForUpdates);
+        QAction *report = m_helpMenu->addAction(tr("Problem Report..."), this, &MainWindow::openProblemReport);
+        report->setObjectName(QStringLiteral("helpProblemReport"));
+        report->setToolTip(tr("Something does not work: show a text about this OctoMX that you can read, change and send yourself. Nothing is sent automatically."));
+        report->setStatusTip(report->toolTip());
         QAction *terms = m_helpMenu->addAction(tr("Terms of Use..."), this, [this] {
             LegalNotice dlg(true, this);
             dlg.exec();

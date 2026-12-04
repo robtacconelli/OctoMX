@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstdio>
 
+#include "mx/crash_handler.h"
+
 Q_LOGGING_CATEGORY(lcCore, "mx.core")
 Q_LOGGING_CATEGORY(lcDb, "mx.db")
 Q_LOGGING_CATEGORY(lcLibrary, "mx.library")
@@ -73,6 +75,7 @@ void handler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
             if (s.file.size() > s.maxBytes) rotateLocked(s);
         }
     }
+    if (type == QtFatalMsg) crash::noteQtFatal();   // [crash-1]
     if (s.alsoStderr && s.previous)
         s.previous(type, ctx, msg);
 }

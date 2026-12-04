@@ -120,6 +120,13 @@ On the first start a Setup Wizard opens before any network is contacted.
 The wizard can be opened again later from the settings. Nothing is shared until you add shared
 folders, except that completed downloads are shared by default (this can be turned off).
 
+**Problem reports (privacy):** OctoMX never sends a report by itself. After a crash the next start
+offers one, and Help > Problem Report... opens it at any time: you see the whole text, change or
+delete what you like, and copy or save it or paste it on the project page yourself. It holds the
+version, the system, the states of the networks, the names of changed settings and, after a crash,
+where in the program it happened; log lines only if you tick them, with file names, addresses,
+user names, searches and links replaced.
+
 **Updates (privacy):** at start, at most once a day, OctoMX asks GitHub (`api.github.com`, the
 project's latest release) whether a newer version exists; nothing else is sent (no id, no
 settings, no cookies, only the `OctoMX/<version>` user agent). A newer release is then

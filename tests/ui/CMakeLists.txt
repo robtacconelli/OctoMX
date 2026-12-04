@@ -84,3 +84,6 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/upd2_tests.cmake OPTIONAL)
 
 # [str-1] the local streaming API: its Settings page and a stream in the Transfers window
 include(${CMAKE_CURRENT_SOURCE_DIR}/str1_tests.cmake OPTIONAL)
+
+# [crash-1] crash file and problem report
+include(${CMAKE_CURRENT_SOURCE_DIR}/crash1_tests.cmake OPTIONAL)

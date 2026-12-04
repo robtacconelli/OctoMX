@@ -91,6 +91,7 @@ public:
     // magnet:/ed2k:/http(s):/.torrent -> downloads; [ui-l] saveDir: the folder for them (empty = incoming)
     void addLinks(const QStringList &uris, const QString &saveDir = QString());
     void openHelp();                           // About / help window
+    void openProblemReport();                  // [crash-1] Help, Problem Report...
     // [post-1] the Help button's menu (About OctoMX... / Check for Updates...), the Settings button's
     // right-click menu (Settings... / Color Theme ▸) and Help ▸ Check for Updates...
     QMenu *helpMenu();

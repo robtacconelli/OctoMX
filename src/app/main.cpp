@@ -28,6 +28,7 @@
 #include "app_log.h"
 #include "mock/mock_core.h"
 #include "mx/app_paths.h"
+#include "mx/crash_handler.h"
 #include "mx/legacy_names.h"
 #include "mx/net_policy.h"
 #include "mx/services.h"
@@ -41,6 +42,7 @@
 #include "ui/kit/theme.h"
 #include "ui/dialogs/closing_window.h"
 #include "ui/dialogs/legal_notice.h"
+#include "ui/dialogs/problem_report_dialog.h"
 #include "ui/dialogs/setup_wizard.h"
 #include "ui/mac_glue.h"
 #include "ui/main_window.h"
@@ -54,6 +56,7 @@
 #include <QtCore/QDirIterator>
 #include <QtGui/QSessionManager>
 #include <QtWidgets/QMessageBox>
+#include <QtWidgets/QPushButton>
 
 #ifdef MX_HAVE_CORE
 #include <QtNetwork/QNetworkAccessManager>
@@ -494,6 +497,9 @@ int main(int argc, char **argv)
             return 0;
         single.listen();
     }
+    // [crash-1] from here on a crash leaves a file in the profile (this process is the only one on it)
+    const QDateTime sessionStart = QDateTime::currentDateTime();
+    mx::crash::install(profile);
     // [qa-2] links a second instance hands over before the main window exists (first start: the Setup
     // Wizard is open) were dropped while the sender was told "ok"; they wait here instead
     QStringList earlyLinks;
@@ -700,8 +706,11 @@ int main(int argc, char **argv)
     else
         mw->show();
     // [safe-1] the last session was not closed properly (a crash, a kill, a power cut): said once
-    if (core->lastStopWasUnclean()) {
-        const QString text = core->lastStopLostNothing()
+    // [crash-1] a crash before the core had started leaves only the crash file
+    if (core->lastStopWasUnclean() || mx::crash::previousSessionCrashed()) {
+        const bool nothingLost = !core->lastStopWasUnclean() || core->lastStopLostNothing();
+        const QString text = !core->lastStopWasUnclean() ? QObject::tr("OctoMX stopped unexpectedly the last time. Nothing is lost.")
+            : nothingLost
             ? QObject::tr("OctoMX stopped unexpectedly while it was closing the last time. Everything had been saved, nothing is lost.")
             : QObject::tr("OctoMX was not closed properly the last time; the downloads are being checked.");
         qInfo("octomx: %s", qPrintable(text));
@@ -712,9 +721,18 @@ int main(int argc, char **argv)
             box->setAttribute(Qt::WA_DeleteOnClose);
             if (QAbstractButton *ok = box->button(QMessageBox::Ok)) {
                 ok->setObjectName(QStringLiteral("uncleanStopOk"));
-                ok->setToolTip(core->lastStopLostNothing() ? QObject::tr("Close this notice.")
+                ok->setToolTip(nothingLost ? QObject::tr("Close this notice.")
                                                            : QObject::tr("Close this notice. The check runs on its own."));
             }
+            // [crash-1] the report the user sees, edits and sends himself
+            QPushButton *report = box->addButton(QObject::tr("Problem Report..."), QMessageBox::ActionRole);
+            report->setObjectName(QStringLiteral("uncleanStopReport"));
+            report->setToolTip(QObject::tr("Show a report about it that you can read, change and send yourself. Nothing is sent automatically."));
+            QObject::connect(report, &QPushButton::clicked, mw, [core, mw, sessionStart] {
+                mx::ui::ProblemReportDialog::open(core, mw, true, sessionStart);
+            });
+            box->setDefaultButton(QMessageBox::Ok);
+            box->setEscapeButton(QMessageBox::Ok);
             box->open();
         }
     }

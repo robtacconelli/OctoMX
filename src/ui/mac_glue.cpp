@@ -119,6 +119,9 @@ QMenuBar *installMacGlue(MainWindow *mw)
     QAction *prefs = app->addAction(QObject::tr("Settings..."), mw, [mw] { mw->openSettings(); });
     prefs->setMenuRole(QAction::PreferencesRole);
     prefs->setShortcut(QKeySequence::Preferences);
+    // [crash-1]
+    QAction *report = app->addAction(QObject::tr("Problem Report..."), mw, &MainWindow::openProblemReport);
+    report->setMenuRole(QAction::ApplicationSpecificRole);
     QAction *quit = app->addAction(QObject::tr("Quit OctoMX"), mw, [mw] { QuitFilter::requestQuit(mw); });
     quit->setMenuRole(QAction::QuitRole);
     quit->setShortcut(QKeySequence::Quit);

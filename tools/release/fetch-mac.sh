@@ -97,5 +97,9 @@ print('Info.plist document types = %s' % [c for t in d.get('CFBundleDocumentType
 PY
 [ -f "$W/art/package-info.txt" ] && sed -n '/^--- codesign --verify/,$p' "$W/art/package-info.txt" | head -n 20
 cp "$ZIP" "$DIST/"
+# [crash-1] the symbol file of this package stays beside the release (tools/crash-names.py), never uploaded
+if [ -f "$W/art/octomx.dSYM.zip" ]; then
+  mkdir -p "$DIST/OctoMX-$VS-symbols" && cp "$W/art/octomx.dSYM.zip" "$DIST/OctoMX-$VS-symbols/"
+fi
 echo "copied to $DIST/$(basename "$ZIP"): tools/release.sh lists it in SHA256SUMS (same version), then signs"
 [ $KEEP = 1 ] || rm -rf "$W"

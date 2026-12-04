@@ -33,6 +33,12 @@ add_library(mxapi STATIC
     durable_file.cpp
     mx/quit_signals.h
     quit_signals.cpp
+    # [crash-1] the crash file, the problem report the user sees and sends himself
+    mx/crash_handler.h
+    crash_handler.cpp
+    mx/problem_report.h
+    problem_report.cpp
+    log_words.h
     # [ren-1] copies installed before 5.0: legacy profile folder, database, download folder, settings
     mx/legacy_names.h
     legacy_names.cpp

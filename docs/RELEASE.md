@@ -40,8 +40,13 @@ resource.
 Debug info is split off before packaging: `build/release/symbols/octomx.debug` and
 `octomx.exe.debug` (`objcopy --only-keep-debug`); the shipped binaries are `strip --strip-all`ed
 and carry a `.gnu_debuglink` to those files. Third-party DLLs / .so files get `--strip-debug`
-(libc++.dll and libunwind.dll ship with DWARF otherwise). Keep `symbols/` of every published
-release (they are not in the archives).
+(libc++.dll and libunwind.dll ship with DWARF otherwise). `tools/release.sh` copies the symbol
+files to `dist/OctoMX-<v>-symbols/` (`tools/release/fetch-mac.sh` adds the macOS one): keep that
+folder of every published release, they are not in the archives and are never uploaded.
+`tools/crash-names.py <report.txt>` turns the stack of a user's problem report into function names
+with them (it checks the build id, so the files of another build are never used).
+After adding log messages run `tools/make-log-words.py`: problem reports keep only words of OctoMX's
+own messages in log lines.
 
 ## Package contents
 

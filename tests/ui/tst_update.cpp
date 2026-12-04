@@ -261,10 +261,11 @@ private slots:
         QVERIFY(messages.last().contains(QStringLiteral("off in this test run")));
         QCOMPARE(m_srv->requests.size(), 0);   // nothing was asked
 
-        // the Help button's menu: About OctoMX... (default) / Check for Updates... / Terms of Use...
+        // the Help button's menu: About OctoMX... (default) / Check for Updates... / Problem Report... / Terms of Use...
         QMenu *hm = mw->helpMenu();
-        QCOMPARE(hm->actions().size(), 3);
-        QCOMPARE(hm->actions().at(2)->text(), QStringLiteral("Terms of Use..."));
+        QCOMPARE(hm->actions().size(), 4);
+        QCOMPARE(hm->actions().at(2)->text(), QStringLiteral("Problem Report..."));   // [crash-1]
+        QCOMPARE(hm->actions().at(3)->text(), QStringLiteral("Terms of Use..."));
         QCOMPARE(hm->actions().at(0)->text(), QStringLiteral("About OctoMX..."));
         QCOMPARE(hm->actions().at(1)->text(), QStringLiteral("Check for Updates..."));
         QCOMPARE(hm->defaultAction(), hm->actions().at(0));

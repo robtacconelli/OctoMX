@@ -28,6 +28,8 @@
 #                                    release is built UNSIGNED (said loudly) and is never self-installed
 #   MANIFEST.txt in each package     [upd-1] sha256, size, path of every file (tools/release/manifest.sh)
 #   build/release/symbols/           split debug info of octomx / octomx.exe (not shipped)
+#   dist/OctoMX-<v>-symbols/         [crash-1] the same files kept beside the release: tools/crash-names.py
+#                                    turns a problem report into function names with them. NEVER upload them
 #   build/release/*.log              every step's log; build/release/summary.txt the evidence
 # Exit status 0 only when every enabled build, package and verification step passed.
 # Details: docs/RELEASE.md.
@@ -136,6 +138,15 @@ if [ $DO_WIN = 1 ]; then
   (cd "$DIST" && 7z a -tzip -mx=9 "$WIN_NAME.zip" "$WIN_NAME" > "$LOG/zip-win.log")
   say "win: $WIN_NAME.zip $(du -h "$DIST/$WIN_NAME.zip" | cut -f1), $(find "$DIST/$WIN_NAME" -type f | wc -l) files, $(du -sh "$DIST/$WIN_NAME" | cut -f1) unpacked"
   grep -E '^(shipped|plugins|system)' "$LOG/pack-win.log" | sed 's/^/  /' | tee -a "$SUMMARY"
+fi
+
+if [ $HOOKS = OFF ]; then
+  step "Symbol files of this release"   # [crash-1]
+  mkdir -p "$DIST/OctoMX-$VERSION-symbols"
+  for f in $([ $DO_LINUX = 0 ] || echo octomx.debug) $([ $DO_WIN = 0 ] || echo octomx.exe.debug); do
+    cp "$SYM/$f" "$DIST/OctoMX-$VERSION-symbols/$f" || fail "symbol file $f"
+  done
+  say "symbols (not shipped): $DIST/OctoMX-$VERSION-symbols ($(du -sh "$DIST/OctoMX-$VERSION-symbols" | cut -f1))"
 fi
 
 step "SHA256SUMS"

@@ -1873,6 +1873,13 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   being checked.`, also when it crashed while the networks started or stopped; after a crash at the very
   end of closing: `OctoMX stopped unexpectedly while it was closing the last time. Everything had been
   saved, nothing is lost.`
+* **Problem report** [crash-1]: that notice has a second button, `Problem Report...`, and the Help menu has
+  `Problem Report...` (macOS: also in the application menu). The window (560 x 440, title `Problem Report`) shows
+  the whole text of the report, editable: the crash file, the system, the state of each network, the changed
+  settings (names; values only of switches, numbers and choices; never tokens, passwords, the screen name, paths).
+  `Include the last log lines` (off) adds them below; everything in them that is not a word of OctoMX's own
+  messages is replaced (`<address 1>`, `<text 2>`). Buttons `Copy`, `Save...`, `Open GitHub` (the page for a new
+  issue, with a title and a short text; the user pastes the report), `Close`. OctoMX sends nothing.
 * **Status line** [ui-l] (issue #3): at the right end, before `Float`: `Downloaded 978 MB   Uploaded 107 MB   Free
   115 GB`: the file data since OctoMX started and the free space of the disk with the incoming folder. The page's own
   texts come first: with less room it reads `Down ...   Up ...   Free ...`, then only `Free ...`, then nothing. The tool

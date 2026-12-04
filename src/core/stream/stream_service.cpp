@@ -1016,7 +1016,7 @@ void StreamService::apiCall(const HttpRequest &req, HttpResponse &resp)
             se->api = m_nextSearch++;
             se->createdMs = m_clock.elapsed();
             m_searches.insert(se->api, se);
-            qCInfo(lcCore).noquote() << "streaming API: search" << se->api << "for" << se->query.text;
+            qCInfo(lcCore).noquote() << "streaming API: search" << se->api << "for" << QLatin1Char('"') + se->query.text + QLatin1Char('"');
             QJsonObject ans{{QStringLiteral("id"), int(se->api)},
                             {QStringLiteral("url"), QStringLiteral("/api/v1/searches/%1").arg(se->api)},
                             {QStringLiteral("running"), true}};

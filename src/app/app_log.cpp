@@ -8,6 +8,8 @@
 
 #include <cstdio>
 
+#include "mx/crash_handler.h"
+
 namespace mx::app {
 
 namespace {
@@ -30,6 +32,8 @@ void handler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
             g_file->flush();
         }
     }
+    if (type == QtFatalMsg)
+        mx::crash::noteQtFatal();   // [crash-1]
     if (g_prev)
         g_prev(type, ctx, msg);
     else
