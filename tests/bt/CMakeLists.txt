@@ -2,9 +2,9 @@
 # tests/bt: offline, deterministic tests of mxnet_bt (two sessions on 127.0.0.1, DHT/LSD off).
 # Owner: bt task. Also builds bt_probe (live network proof; not a ctest).
 find_package(Qt6 REQUIRED COMPONENTS Core Network Test)
-find_package(LibtorrentRasterbar 2.0 CONFIG REQUIRED)
+find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
 
-foreach(t transfer inject restart pacing)
+foreach(t transfer inject restart pacing library)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tst_bt_${t}.cpp)
         add_executable(tst_bt_${t} tst_bt_${t}.cpp bt_test_util.h)
         target_link_libraries(tst_bt_${t} PRIVATE mxnet_bt mxapi Qt6::Core Qt6::Network Qt6::Test

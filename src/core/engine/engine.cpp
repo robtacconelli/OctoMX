@@ -453,7 +453,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         }
     }
     // [safe-1] step D: after an unclean stop every unfinished download that holds data is verified
-    // before it runs or is shared, kChecksAtOnce at a time (the others wait, their status says so)
+    // before it runs or is shared, one per disk and kChecksAtOnce at a time (the others wait, their status says so)
     static constexpr int kChecksAtOnce = 2;
     bool checksPending = false;
     void requestChecks()
@@ -465,14 +465,32 @@ struct DownloadEngine::Private : public engine::EngineHost {
     void startChecks()
     {
         if (!started || stopped || closing) return;
+        // [lt-1] one check per disk: two on the same hard disk take turns reading and each gets a fraction
         int running = 0;
+        QSet<QByteArray> busyDisks;
+        QHash<QString, QByteArray> disks;   // folder -> disk
+        const auto diskOf = [&disks](Download *d) {
+            const QString part = d->partPath();
+            const QString dir = QFileInfo(QFileInfo::exists(part) ? part : d->record().savePath).absolutePath();
+            auto it = disks.constFind(dir);
+            if (it == disks.cend()) it = disks.insert(dir, QStorageInfo(dir).device());
+            return it.value();
+        };
         for (Download *d : std::as_const(list))
-            if (d->checkFirst() && d->isVerifying()) ++running;
+            if (d->checkFirst() && d->isVerifying()) {
+                ++running;
+                busyDisks.insert(diskOf(d));
+            }
         const QList<Download *> l = list;   // a check that ends at once may change the list order
         for (Download *d : l) {
             if (running >= kChecksAtOnce) break;
             if (!byId.contains(d->id()) || !d->checkFirst() || d->isVerifying()) continue;
-            if (d->startCheckFirst() && d->isVerifying()) ++running;
+            const QByteArray disk = diskOf(d);
+            if (busyDisks.contains(disk)) continue;
+            if (d->startCheckFirst() && d->isVerifying()) {
+                ++running;
+                busyDisks.insert(disk);
+            }
         }
     }
     void requestRebalance()
@@ -784,6 +802,12 @@ struct DownloadEngine::Private : public engine::EngineHost {
             startChecks();   // [safe-1]
             startNameSearches(now);
             updatePartials();
+            if (ctx.torrents) {   // [lt-1]
+                bool running = false;
+                for (Download *d : std::as_const(list))
+                    running = running || d->isVerifying() || (d->isActive() && !d->isFinished() && d->info().rateDownBps >= 16 * 1024);
+                ctx.torrents->setDownloadsRunning(running);
+            }
             if (now - lastKeptCheck > 30000) {   // [ui-j]
                 lastKeptCheck = now;
                 pruneKept();

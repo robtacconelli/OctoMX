@@ -31,7 +31,7 @@ No shared libraries are installed. `bin/openssl[.exe]` is a by-product (handy fo
 | zlib | 1.3.2 | https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz |
 | OpenSSL | 3.5.9 (LTS line) | https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz |
 | Boost | 1.92.0, **headers only** | https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz |
-| libtorrent-rasterbar | 2.0.15 (latest 2.0.x) | https://github.com/arvidn/libtorrent/releases/download/v2.0.15/libtorrent-rasterbar-2.0.15.tar.gz |
+| libtorrent-rasterbar | 2.1.3 | https://github.com/arvidn/libtorrent/releases/download/v2.1.3/libtorrent-rasterbar-2.1.3.tar.gz |
 
 ## Exact build commands (what the script runs)
 
@@ -59,16 +59,16 @@ src/openssl-3.5.9/Configure mingw64 no-shared no-tests no-docs no-module --prefi
 The full path in `--cross-compile-prefix` matters: the host *also* has Ubuntu's mingw-w64 GCC 13
 (msvcrt) in /usr/bin; objects built with it fail to link against UCRT (`__imp__vsnprintf`).
 
-**Boost** (headers + CMake config only; Boost.System is header-only since 1.69, libtorrent 2.0 needs nothing compiled)
+**Boost** (headers + CMake config only; Boost.System is header-only since 1.69, libtorrent needs nothing compiled)
 ```
 cd src/boost-1.92.0 && ./bootstrap.sh --with-toolset=gcc && ./b2 --build-dir=build/<t>/boost --prefix=$P --with-headers install
 ```
 
 **libtorrent-rasterbar**
 ```
-cmake -S src/libtorrent-rasterbar-2.0.15 -B build/<t>/libtorrent <common> [toolchain] -DCMAKE_CXX_STANDARD=17 \
+cmake -S src/libtorrent-rasterbar-2.1.3 -B build/<t>/libtorrent <common> [toolchain] -DCMAKE_CXX_STANDARD=17 \
   -DOPENSSL_ROOT_DIR=$P -DOPENSSL_USE_STATIC_LIBS=ON -DBoost_ROOT=$P \
-  -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF
+  -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=OFF
 cmake --build ... && cmake --install ...
 # post-install: drop "$<$<CONFIG:Debug>:TORRENT_USE_ASSERTS>" from the exported target so
 # Debug consumers stay ABI-compatible with this Release library
@@ -80,7 +80,7 @@ and link deps (OpenSSL::SSL, Boost::headers, Threads; win: bcrypt mswsock ws2_32
 ## Using them
 
 ```cmake
-find_package(LibtorrentRasterbar 2.0 CONFIG REQUIRED)   # -> LibtorrentRasterbar::torrent-rasterbar
+find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)   # -> LibtorrentRasterbar::torrent-rasterbar
 find_package(OpenSSL 3 REQUIRED)                        # -> OpenSSL::SSL OpenSSL::Crypto (static)
 find_package(ZLIB REQUIRED)                             # -> ZLIB::ZLIB (static)
 find_package(Boost 1.80 CONFIG REQUIRED)                # -> Boost::headers

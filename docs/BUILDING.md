@@ -25,7 +25,7 @@ Install with your package manager (Debian/Ubuntu names):
 source toolchain/env.sh          # in every shell: sets OCTOMX_ROOT, TMPDIR, caches, PATH, Qt dirs
 tools/install-toolchain.sh       # toolchain/venv (aqtinstall, Pillow, fonttools), Qt 6.12.1 for
                                  # linux_gcc_64 + win64_llvm_mingw (~3 GB), llvm-mingw 20260602, wine prefix
-tools/build-third-party.sh       # static zlib 1.3.2, OpenSSL 3.5.9, Boost 1.92 (headers), libtorrent 2.0.15
+tools/build-third-party.sh       # static zlib 1.3.2, OpenSSL 3.5.9, Boost 1.92 (headers), libtorrent 2.1.3
                                  # for linux + win (~8 min with -j8); clones librats at its pinned commit
 ```
 

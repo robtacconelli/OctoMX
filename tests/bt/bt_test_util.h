@@ -16,6 +16,7 @@
 
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/create_torrent.hpp>
+#include <libtorrent/load_torrent.hpp>
 #include <libtorrent/torrent_info.hpp>
 
 #include "bt_plugin.h"
@@ -82,9 +83,7 @@ inline QByteArray readRange(const QString &path, qint64 offset, qint64 len)
 // .torrent (v1) for a file or directory, created with libtorrent directly.
 inline QByteArray makeTorrent(const QString &root, int pieceSize)
 {
-    lt::file_storage fs;
-    lt::add_files(fs, QDir::toNativeSeparators(root).toStdString());
-    lt::create_torrent ct(fs, pieceSize, lt::create_torrent::v1_only);
+    lt::create_torrent ct(lt::list_files(QDir::toNativeSeparators(root).toStdString()), pieceSize, lt::create_torrent::v1_only);
     lt::set_piece_hashes(ct, QDir::toNativeSeparators(QFileInfo(root).absolutePath()).toStdString());
     std::vector<char> out;
     lt::bencode(std::back_inserter(out), ct.generate());
@@ -94,10 +93,10 @@ inline QByteArray makeTorrent(const QString &root, int pieceSize)
 inline QString infoHashOf(const QByteArray &torrent)
 {
     lt::error_code ec;
-    lt::torrent_info ti(lt::span<char const>(torrent.constData(), torrent.size()), ec, lt::from_span);
-    if (ec)
+    const lt::add_torrent_params atp = lt::load_torrent_buffer(lt::span<char const>(torrent.constData(), torrent.size()), ec, lt::load_torrent_limits{});
+    if (ec || !atp.ti)
         return QString();
-    return QString::fromLatin1(QByteArray(ti.info_hashes().v1.data(), 20).toHex());
+    return QString::fromLatin1(QByteArray(atp.ti->info_hashes().v1.data(), 20).toHex());
 }
 
 // One plugin instance with its own profile.

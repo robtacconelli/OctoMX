@@ -3,8 +3,8 @@
 
 #include <algorithm>
 
+#include <libtorrent/aux_/peer_connection.hpp>
 #include <libtorrent/extensions.hpp>
-#include <libtorrent/peer_connection.hpp>
 #include <libtorrent/peer_connection_handle.hpp>
 #include <libtorrent/torrent_handle.hpp>
 
@@ -48,7 +48,7 @@ public:
 private:
     void apply()
     {
-        const std::shared_ptr<lt::peer_connection> pc = m_h.native_handle();
+        const auto pc = m_h.native_handle();
         if (!pc) return;
         const int now = pc->max_out_request_queue();
         if (now != m_set) m_orig = now;   // libtorrent (or the peer's reqq) set it: that is the default

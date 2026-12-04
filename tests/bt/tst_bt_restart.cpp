@@ -9,6 +9,10 @@
 #include <cstring>
 
 #include "bt_test_util.h"
+#include "lt2015_fixture.h"
+
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
 
 using namespace bttest;
 
@@ -62,6 +66,7 @@ private slots:
     }
     void stopMidDownloadAndRestore();
     void crashLosesAtMostOneSaveInterval();
+    void updateFromLibtorrent2015();
 };
 
 void TstBtRestart::stopMidDownloadAndRestore()
@@ -235,6 +240,73 @@ void TstBtRestart::crashLosesAtMostOneSaveInterval()
     r.ctl->addPeer(id, a.endpoint());
     QVERIFY(QTest::qWaitFor([&] { return r.finished.contains(id); }, 60000));
     QCOMPARE(sha1File(dl + QStringLiteral("/crash.bin")), sha1File(src));
+}
+
+// [lt-1] an update from a version with libtorrent 2.0.15: its resume data, .torrent and part file are read,
+// nothing is fetched again
+void TstBtRestart::updateFromLibtorrent2015()
+{
+    auto unpack = [](const char *b64) { return qUncompress(QByteArray::fromBase64(b64)); };
+    auto write = [](const QString &path, const QByteArray &d) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly) && f.write(d) == d.size();
+    };
+    const qint64 size = 100000;
+    QByteArray all(2 * size, Qt::Uninitialized);
+    for (qint64 i = 0; i < all.size(); ++i)
+        all[i] = char((i * 31 + (i >> 8)) & 0xff);
+    const QString root = freshDir(QStringLiteral("update2015"));
+    const QString id = QStringLiteral("7453d85856ae7a61c5a322143737e9e652edbeb0");
+    const QByteArray torrent = unpack(lt2015::kTorrent);
+    QCOMPARE(infoHashOf(torrent), id);
+
+    // the profile and the data as the old version left them
+    const QString dl = root + QStringLiteral("/dl"), tor = root + QStringLiteral("/b/bt/torrents/") + id;
+    QVERIFY(write(dl + QStringLiteral("/old/a.bin"), all.left(size)));
+    QVERIFY(write(dl + QLatin1Char('/') + QString::fromLatin1(lt2015::kPartsName), unpack(lt2015::kParts)));
+    QVERIFY(write(tor + QStringLiteral(".torrent"), torrent));
+    QVERIFY(write(tor + QStringLiteral(".fastresume"), unpack(lt2015::kResume)));
+    QJsonObject rec;
+    rec.insert(QStringLiteral("id"), id);
+    rec.insert(QStringLiteral("savePath"), dl);
+    rec.insert(QStringLiteral("name"), QStringLiteral("old"));
+    rec.insert(QStringLiteral("added"), QStringLiteral("2026-11-01T10:00:00.000Z"));
+    QVERIFY(write(tor + QStringLiteral(".json"), QJsonDocument(rec).toJson()));
+
+    Node b(root + QStringLiteral("/b"));
+    b.create();
+    QVERIFY(b.start());
+    QTest::qWait(1500);
+    const mx::TorrentSnapshot s = b.snap(id);
+    QVERIFY(s.hasMetadata);
+    QVERIFY(s.paused);
+    QCOMPARE(b.haveCount(id), 4);
+    QCOMPARE(s.files.size(), 2);
+    QCOMPARE(s.files.at(0).priority, 4);
+    QCOMPARE(s.files.at(0).done, size);
+    QCOMPARE(s.files.at(1).priority, 0);
+    QVERIFY2(s.errorText.isEmpty(), qPrintable(s.errorText));
+
+    // the second file is wanted now: what the old version kept in the part file is used, only the rest is fetched
+    Node a(root + QStringLiteral("/a"));
+    a.create();
+    QVERIFY(a.start());
+    QVERIFY(write(root + QStringLiteral("/share/old/a.bin"), all.left(size)));
+    QVERIFY(write(root + QStringLiteral("/share/old/b.bin"), all.mid(size)));
+    QString err;
+    QCOMPARE(a.be->addTorrent(QString(), torrent, root + QStringLiteral("/share"), false, {}, &err), id);
+    QVERIFY(QTest::qWaitFor([&] { return a.snap(id).finished; }, 30000));
+    b.be->setWantedFiles(id, {0, 1});
+    b.be->resumeTorrent(id);
+    b.ctl->addPeer(id, a.endpoint());
+    QVERIFY(QTest::qWaitFor([&] { return b.haveCount(id) == 7 && b.snap(id).finished; }, 60000));
+    for (int p = 0; p < 4; ++p)
+        QVERIFY2(!b.done.value(id).contains(p), qPrintable(QStringLiteral("piece %1 was fetched again").arg(p)));
+    b.destroy();   // everything is written
+    QFile f(dl + QStringLiteral("/old/b.bin"));
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    QVERIFY(f.readAll() == all.mid(size));
 }
 
 int main(int argc, char **argv)

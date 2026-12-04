@@ -12,7 +12,7 @@ if(TARGET mxcore AND TARGET mxnet_ed2k AND TARGET mxnet_gnutella AND TARGET mxne
 endif()
 
 if(TARGET mxnet_bt)
-    find_package(LibtorrentRasterbar 2.0 CONFIG REQUIRED)
+    find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
     add_executable(tst_netpolicy_bt tst_netpolicy_bt.cpp net_test_servers.h)
     target_include_directories(tst_netpolicy_bt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/bt)
     target_link_libraries(tst_netpolicy_bt PRIVATE mxnet_bt mxapi Qt6::Test Qt6::Network LibtorrentRasterbar::torrent-rasterbar)

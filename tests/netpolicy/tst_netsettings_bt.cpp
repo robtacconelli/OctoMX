@@ -198,9 +198,7 @@ private:
 // a .torrent of one file with a web seed
 QByteArray torrentWithWebSeed(const QString &file, const QString &url)
 {
-    lt::file_storage fs;
-    lt::add_files(fs, QDir::toNativeSeparators(file).toStdString());
-    lt::create_torrent ct(fs, 256 * 1024, lt::create_torrent::v1_only);
+    lt::create_torrent ct(lt::list_files(QDir::toNativeSeparators(file).toStdString()), 256 * 1024, lt::create_torrent::v1_only);
     ct.add_url_seed(url.toStdString());
     lt::set_piece_hashes(ct, QDir::toNativeSeparators(QFileInfo(file).absolutePath()).toStdString());
     std::vector<char> out;

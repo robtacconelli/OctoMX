@@ -109,8 +109,16 @@ lt::settings_pack makeSettingsPack(const Config &c, bool online, int effectiveLi
 // loads the Windows ROOT store itself) and when the variables are already set. Returns what it used.
 QString setupCaBundle();
 
-// Atomic file helpers (write to temp + rename).
-bool writeFileAtomic(const QString &path, const QByteArray &data, QString *error = nullptr);
+// [lt-1] A random port that TCP and UDP can both listen on now (on these addresses; none: all). libtorrent
+// binds TCP to port 0 and UDP to the port it got: on Windows that port is often reserved for UDP
+// (Hyper-V, WSL: "excluded port ranges"), the bind is refused and nothing listens, so no DHT and no
+// trackers until the next start. 0: none found.
+int pickListenPort(const QStringList &addresses, bool ipv6);
+
+// Atomic file helpers (write to temp + rename), the content is on the disk before it replaces the old
+// file. synced false: written plainly, for a file that is cheap to lose (a sync takes 10 ms and more on
+// a hard disk).
+bool writeFileAtomic(const QString &path, const QByteArray &data, QString *error = nullptr, bool synced = true);
 QByteArray readFile(const QString &path, qint64 maxSize = 64 * 1024 * 1024);
 
 } // namespace bt

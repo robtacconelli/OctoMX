@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// OctoMX: a big shared library seeded as torrents (bt/seedLibrary) must not keep downloads from finding
+// peers and metadata, at the start of the program and while the library is added (issue #6).
+#include "bt_test_util.h"
+
+#include <QtCore/QElapsedTimer>
+#include <QtNetwork/QNetworkInterface>
+#include <QtNetwork/QTcpServer>
+
+#include <libtorrent/session.hpp>
+#include <libtorrent/session_params.hpp>
+
+using namespace bttest;
+
+namespace {
+
+// n small files, every one different
+QList<mx::SharedFile> makeLibrary(const QString &dir, int n)
+{
+    QDir().mkpath(dir);
+    QList<mx::SharedFile> out;
+    for (int i = 0; i < n; ++i) {
+        const QString path = QStringLiteral("%1/file%2.bin").arg(dir).arg(i, 5, 10, QLatin1Char('0'));
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly)) return {};
+        f.write(QByteArray(8000, char(i & 0xff)) + QByteArray::number(i));
+        f.close();
+        mx::SharedFile s;
+        s.path = path;
+        s.name = QFileInfo(path).fileName();
+        s.size = QFileInfo(path).size();
+        out << s;
+    }
+    return out;
+}
+
+// a magnet link of something `seeder` has: how long until its metadata is here (ms, -1: never)
+qint64 metadataMs(Node &a, Node &seeder, const QString &id, const QString &dir)
+{
+    QString err;
+    QElapsedTimer t;
+    t.start();
+    const QString got = a.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:%1").arg(id), QByteArray(), dir, false, {}, &err);
+    if (got != id) return -1;
+    a.ctl->addPeer(id, seeder.endpoint());
+    if (!QTest::qWaitFor([&] { return a.metadata.contains(id); }, 180000)) return -1;
+    return t.elapsed();
+}
+
+} // namespace
+
+class TstBtLibrary : public QObject {
+    Q_OBJECT
+private slots:
+    void downloadsFindPeersWhileALibraryIsSeeded();
+    void changedLibraryFileIsNeverWrittenTo();
+    void hashingWaitsForDownloads();
+    void refusedPortIsReplaced();
+    void magnetLinkAsksTheDhtFirst();
+};
+
+void TstBtLibrary::downloadsFindPeersWhileALibraryIsSeeded()
+{
+    const int n = qEnvironmentVariableIntValue("MX_BT_LIBRARY_FILES") > 0 ? qEnvironmentVariableIntValue("MX_BT_LIBRARY_FILES") : 400;
+    const QString root = freshDir(QStringLiteral("library"));
+    Node s(root + QStringLiteral("/s"));
+    s.create();
+    QVERIFY(s.start());
+    QStringList ids;
+    for (int i = 0; i < 3; ++i) {
+        const QString f = QStringLiteral("%1/s-files/movie%2.bin").arg(root).arg(i);
+        makeFile(f, 300000 + i, quint32(100 + i));
+        QString err;
+        QVERIFY2(s.be->seedLocalFile(f, &err), qPrintable(err));
+        QVERIFY(QTest::qWaitFor([&] { return s.seeded.contains(QFileInfo(f).canonicalFilePath()); }, 20000));
+        ids << s.seeded.value(QFileInfo(f).canonicalFilePath());
+    }
+
+    const QList<mx::SharedFile> lib = makeLibrary(root + QStringLiteral("/lib"), n);
+    QCOMPARE(int(lib.size()), n);
+    qint64 whileAdding = -1;
+    {
+        Node a(root + QStringLiteral("/a"));
+        a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        a.create();
+        QVERIFY(a.start());
+        a.plugin->setSharedFiles(lib);
+        QTest::qWait(300);
+        whileAdding = metadataMs(a, s, ids.at(0), root + QStringLiteral("/dl0"));
+        QElapsedTimer t;
+        t.start();
+        QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() >= n; }, 600000));
+        qInfo("%d library files: all seeded after %lld ms more", n, static_cast<long long>(t.elapsed()));
+        a.plugin->stop();
+        t.restart();
+        a.destroy();
+        qInfo("closed in %lld ms", static_cast<long long>(t.elapsed()));
+    }
+    Node a(root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    QElapsedTimer t;
+    t.start();
+    a.create();
+    qInfo("restart: init %lld ms", static_cast<long long>(t.elapsed()));
+    a.plugin->start();
+    const qint64 atStart = metadataMs(a, s, ids.at(1), root + QStringLiteral("/dl1"));
+    QTest::qWait(3000);
+    const qint64 later = metadataMs(a, s, ids.at(2), root + QStringLiteral("/dl2"));
+    qInfo("metadata of a magnet link: %lld ms while the library is added, %lld ms right after a start, %lld ms a little later",
+          static_cast<long long>(whileAdding), static_cast<long long>(atStart), static_cast<long long>(later));
+    QVERIFY(whileAdding >= 0 && whileAdding < 15000);
+    QVERIFY(atStart >= 0 && atStart < 15000);
+    QVERIFY(later >= 0 && later < 15000);
+}
+
+// A library file that changed after it was hashed is not a seed any more: the old content must not come
+// back from other people over it, the torrent goes
+void TstBtLibrary::changedLibraryFileIsNeverWrittenTo()
+{
+    const QString root = freshDir(QStringLiteral("changed"));
+    const QString mine = root + QStringLiteral("/lib/notes.bin"), other = root + QStringLiteral("/other/notes.bin");
+    makeFile(mine, 2000000, 9);
+    makeFile(other, 2000000, 9);
+    QString err, id;
+    Node s(root + QStringLiteral("/s"));
+    s.create();
+    QVERIFY(s.start());
+    QVERIFY2(s.be->seedLocalFile(other, &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return !s.seeded.isEmpty(); }, 20000));
+    id = s.seeded.begin().value();
+    {
+        Node a(root + QStringLiteral("/a"));
+        a.create();
+        QVERIFY(a.start());
+        QVERIFY2(a.be->seedLocalFile(mine, &err), qPrintable(err));
+        QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == 1; }, 20000));
+        QCOMPARE(a.seeded.begin().value(), id);
+        a.plugin->stop();
+    }
+    makeFile(mine, 1500000, 10);   // the user's new version
+    const QByteArray sha = sha1File(mine);
+    Node a(root + QStringLiteral("/a"));
+    a.create();
+    a.plugin->start();
+    a.ctl->addPeer(id, s.endpoint());
+    QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(id); }, 30000));
+    QTest::qWait(500);
+    QCOMPARE(sha1File(mine), sha);
+}
+
+// The shared files are read to make torrents of them only while no download needs the disk
+void TstBtLibrary::hashingWaitsForDownloads()
+{
+    const QString root = freshDir(QStringLiteral("waits"));
+    Node a(root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    a.be->setDownloadsRunning(true);
+    a.plugin->setSharedFiles(makeLibrary(root + QStringLiteral("/lib"), 5));
+    QTest::qWait(1500);
+    QCOMPARE(a.seeded.size(), 0);
+    a.be->setDownloadsRunning(false);
+    QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == 5; }, 20000));
+}
+
+// The system refuses the port (Windows: the ranges Hyper-V and WSL reserve; here: a port below 1024):
+// libtorrent gives up listening for good, which leaves no DHT and no tracker announces until the next
+// start. The plugin listens on another port instead.
+void TstBtLibrary::refusedPortIsReplaced()
+{
+    int refused = 0;
+    for (int p = 81; p < 100 && !refused; ++p) {
+        QTcpServer probe;
+        if (!probe.listen(QHostAddress::LocalHost, quint16(p)) && probe.serverError() == QAbstractSocket::SocketAccessError)
+            refused = p;
+    }
+    if (!refused)
+        QSKIP("this system lets everybody listen on every port");
+    Node s(freshDir(QStringLiteral("refused")) + QStringLiteral("/s"));
+    s.create();
+    s.settings.setValue(QString(mx::keys::bt::ListenPort), refused);
+    QStringList log;
+    connect(s.plugin.get(), &mx::NetworkPlugin::logMessage, this, [&](const QString &t) { log << t; });
+    QVERIFY(s.start(20000));
+    QVERIFY(s.plugin->status().listenPort >= 1024);
+    QVERIFY2(!log.filter(QStringLiteral("cannot listen on port %1").arg(refused)).isEmpty(), qPrintable(log.join(QLatin1Char('\n'))));
+}
+
+// A magnet link without trackers has only the DHT to find its metadata. libtorrent asks the DHT for one
+// torrent after the other, 15 minutes for all of them: behind a library of seeds a new link waited for many
+// minutes. Needs a network address with a route (a DHT node does not run on 127.0.0.1) and answers on it, so
+// only by hand: MX_BT_TEST_DHT=1. Nothing leaves this machine.
+void TstBtLibrary::magnetLinkAsksTheDhtFirst()
+{
+    if (!qEnvironmentVariableIntValue("MX_BT_TEST_DHT"))
+        QSKIP("set MX_BT_TEST_DHT=1 (a private DHT on this machine's own network address)");
+    QString lan;
+    for (const QHostAddress &a : QNetworkInterface::allAddresses())
+        if (lan.isEmpty() && a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback() && !a.isLinkLocal())
+            lan = a.toString();
+    QVERIFY(!lan.isEmpty());
+    lt::session_params sp;   // the one other DHT node
+    sp.settings.set_str(lt::settings_pack::listen_interfaces, (lan + QStringLiteral(":0")).toStdString());
+    sp.settings.set_str(lt::settings_pack::dht_bootstrap_nodes, "");
+    sp.settings.set_bool(lt::settings_pack::enable_upnp, false);
+    sp.settings.set_bool(lt::settings_pack::enable_natpmp, false);
+    sp.settings.set_bool(lt::settings_pack::enable_lsd, false);
+    lt::session router(std::move(sp));
+    QVERIFY(QTest::qWaitFor([&] { return router.listen_port() > 0; }, 10000));
+    const QString node = QStringLiteral("%1:%2").arg(lan).arg(router.listen_port());
+    auto onDht = [&](Node &n) {
+        n.settings.setValue(QString(mx::keys::connection::BindInterface), lan);
+        n.settings.setValue(QString(mx::keys::bt::Dht), true);
+        n.settings.setValue(QString(mx::keys::bt::DhtBootstrapNodes), QStringList{node});
+    };
+
+    const int n = qEnvironmentVariableIntValue("MX_BT_LIBRARY_FILES") > 0 ? qEnvironmentVariableIntValue("MX_BT_LIBRARY_FILES") : 400;
+    const QString root = freshDir(QStringLiteral("dht"));
+    const QString src = root + QStringLiteral("/s-files/movie.bin");
+    makeFile(src, 300000, 5);
+    Node s(root + QStringLiteral("/s")), a(root + QStringLiteral("/a"));
+    s.create();
+    onDht(s);
+    QVERIFY(s.start());
+    QString err;
+    QVERIFY2(s.be->seedLocalFile(src, &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return !s.seeded.isEmpty(); }, 20000));
+    const QString id = s.seeded.begin().value();
+
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    onDht(a);
+    QVERIFY(a.start());
+    a.plugin->setSharedFiles(makeLibrary(root + QStringLiteral("/lib"), n));
+    QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() >= n; }, 60000));
+    QVERIFY(QTest::qWaitFor([&] { return a.plugin->status().peers > 0 && s.plugin->status().peers > 0; }, 30000));
+    QTest::qWait(3000);
+    s.be->reannounce(id);
+    QTest::qWait(1000);
+    QElapsedTimer t;
+    t.start();
+    QCOMPARE(a.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:%1").arg(id), QByteArray(), root + QStringLiteral("/dl"), false, {}, &err), id);
+    const bool ok = QTest::qWaitFor([&] { return a.metadata.contains(id); }, 60000);
+    qInfo("%d library seeds: metadata of a magnet link through the DHT after %lld ms", n, static_cast<long long>(t.elapsed()));
+    QVERIFY(ok);
+}
+
+QTEST_GUILESS_MAIN(TstBtLibrary)
+#include "tst_bt_library.moc"

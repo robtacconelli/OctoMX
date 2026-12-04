@@ -26,8 +26,8 @@ if [ "$PLAT" = mac ]; then   # [mac-1] no common-licenses folder on a Mac: the s
 else
 cp "$cl/LGPL-3" "$L/LGPL-3.0.txt"; cp "$cl/GPL-3" "$L/GPL-3.0.txt"     # LGPLv3 = GPLv3 + additional permissions
 fi
-cp "$TP/libtorrent-rasterbar-2.0.15/COPYING" "$L/libtorrent-rasterbar-COPYING.txt"
-cp "$TP/libtorrent-rasterbar-2.0.15/LICENSE" "$L/libtorrent-rasterbar-LICENSE.txt"
+cp "$TP/libtorrent-rasterbar-2.1.3/COPYING" "$L/libtorrent-rasterbar-COPYING.txt"
+cp "$TP/libtorrent-rasterbar-2.1.3/LICENSE" "$L/libtorrent-rasterbar-LICENSE.txt"
 cp "$TP/boost-1.92.0/LICENSE_1_0.txt" "$L/Boost-BSL-1.0.txt"
 cp "$TP/openssl-3.5.9/LICENSE.txt" "$L/OpenSSL-Apache-2.0.txt"
 cp "$TP/zlib-1.3.2/LICENSE" "$L/zlib-LICENSE.txt"
@@ -107,7 +107,7 @@ cat <<EOF
    and https://code.qt.io/cgit/qt/qtbase.git/tag/?h=v$QT_VERSION .
    Qt contains third-party code; those notices (taken from Qt's own SBOM) are in section 12.
 
-2. libtorrent-rasterbar 2.0.15  (Copyright (c) 2003-2020, Arvid Norberg)
+2. libtorrent-rasterbar 2.1.3   (Copyright (c) 2003-2020, Arvid Norberg)
    Licence: BSD-3-Clause, statically linked. licenses/libtorrent-rasterbar-COPYING.txt.
    libtorrent includes code under other permissive terms (puff.c: zlib licence, Mark Adler;
    ed25519: zlib licence, Orson Peters; SHA-1: public domain, Steve Reid; SHA-256: public

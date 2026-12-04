@@ -323,7 +323,7 @@ toolchain, cache and temporary file stays inside it:
 ```bash
 source toolchain/env.sh                       # in every shell
 tools/install-toolchain.sh                    # Qt 6.12.1 (Linux + win64_llvm_mingw), llvm-mingw, wine prefix
-tools/build-third-party.sh                    # static zlib, OpenSSL 3.5, Boost 1.92, libtorrent 2.0.15 + librats
+tools/build-third-party.sh                    # static zlib, OpenSSL 3.5, Boost 1.92, libtorrent 2.1.3 + librats
 tools/configure-linux.sh build/my-linux && ninja -C build/my-linux -j8      # native Linux build
 tools/configure-win.sh   build/my-win   && ninja -C build/my-win   -j8      # Windows cross build
 ctest --test-dir build/my-linux                                           # unit tests (offline)

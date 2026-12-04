@@ -21,7 +21,7 @@ mx_stream_test(tst_stream_api)      # the API: calls, errors, token, Host, metho
 mx_stream_test(tst_stream_play)     # streams over every store and network mix, read like a player
 if(TARGET mxnet_bt)
     mx_stream_test(tst_stream_bt ${CMAKE_SOURCE_DIR}/tests/engine/bt_node.h)   # a local libtorrent swarm
-    find_package(LibtorrentRasterbar 2.0 CONFIG REQUIRED)
+    find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
     target_link_libraries(tst_stream_bt PRIVATE mxnet_bt LibtorrentRasterbar::torrent-rasterbar)
     target_include_directories(tst_stream_bt PRIVATE ${CMAKE_SOURCE_DIR}/src/net/bt)
 endif()

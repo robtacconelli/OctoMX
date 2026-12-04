@@ -20,7 +20,7 @@
 // lost). The destructor stops if needed and tears the session down (bounded by a 1 s tracker timeout).
 //
 // ---------------------------------------------------------------------------------------------
-// TorrentBackend semantics (verified by tests/bt against libtorrent 2.0.15):
+// TorrentBackend semantics (verified by tests/bt against libtorrent 2.1.3):
 //
 // * ids are the v1 info-hash in 40 lower-case hex chars; for v2-only torrents the truncated v2
 //   hash (what libtorrent uses on the wire): such torrents have no v1 piece hashes.
@@ -64,7 +64,7 @@
 //   the file priorities (0 for pieces only in unwanted files) and the normal picker takes them
 //   again. VERIFIED: a torrent that was "finished except reserved pieces" goes back to
 //   downloading, reconnects to its peers and completes from BitTorrent. This needs a workaround
-//   for a libtorrent 2.0.15 quirk: after leaving the finished state its peer list never
+//   for a libtorrent quirk (2.0.15 and 2.1.3): after leaving the finished state its peer list never
 //   re-counts connect candidates when all known peers are seeds, so it would never reconnect.
 //   The plugin then adds one unroutable RFC 5737 peer (192.0.2.x) to force the recount, and
 //   re-announces (see Worker::wakeTorrent). Side effect of libtorrent itself: the torrent moves to

@@ -502,6 +502,9 @@ public:
     // memory is written to the files; TorrentEvents::torrentFlushed follows (also for a torrent that
     // is gone meanwhile). false = unsupported, or the torrent is not known: nothing to wait for.
     virtual bool flushTorrent(const QString &id) { Q_UNUSED(id) return false; }
+    // [lt-1] the engine tells every second whether a download (of any network) receives data or is being
+    // checked: what the backend reads in the background (shared files to seed as torrents) waits meanwhile
+    virtual void setDownloadsRunning(bool on) { Q_UNUSED(on) }
 };
 // The QObject returned by TorrentBackend::torrentEvents() has these signals:
 class TorrentEvents : public QObject {

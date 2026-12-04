@@ -88,6 +88,8 @@ public:
     // requests of this step are still outstanding
     void beginOffline();
     bool quitSaving() const { return m_quitSaving.load(); }
+    // [lt-1] a torrent's files are being checked: whoever reads whole files in the background waits
+    std::shared_ptr<std::atomic<bool>> checkingFlag() const { return m_checking; }   // any thread
     void armQuitSaving() { m_quitSaving = true; }   // any thread: beginOffline() was posted
     void teardown(int timeoutMs);                  // save everything + destroy the session
     void applyConfig(const Config &cfg);
@@ -157,6 +159,16 @@ private:
         std::vector<lt::tcp::endpoint> pendingPeers;   // addPeer() before the torrent was in the session
         std::vector<std::function<void()>> pendingOps; // commands issued before add_torrent_alert
         std::set<int> reserved;
+        // [lt-1] libtorrent 2.1 verifies a piece in its memory and writes it afterwards: a verified piece is
+        // told (finished, have, the download is finished) only once the files hold it, whoever is told reads them
+        std::set<int> unwritten;
+        std::set<int> fenced;            // of them: written when flush number fenceAt is done
+        int flushesAsked = 0, flushesDone = 0, fenceAt = 0;
+        qint64 fenceMs = 0;
+        bool wroteAll = false;           // the last verified piece was written: maybe the torrent is finished
+        bool saveAfterFlush = false;     // [lt-1] quit: everything is written first, then the resume data
+        std::set<int> unsynced;          // [lt-1] finished since the files holding them were last synced
+        bool syncAll = true;             // ... or not known: every file is synced with the next resume data
         std::vector<bool> replayed;      // restored from resume data: libtorrent re-posts piece_finished for these at load
         std::map<int, Inject> injected;  // waiting for piece_finished / hash_failed
         std::map<int, QByteArray> held;  // injected while checking files
@@ -173,8 +185,11 @@ private:
         QList<TransferSource> sources;
         QList<TransferSource> channels;  // [engine-4] DHT / trackers / PEX / web seeds (TorrentSnapshot::channels)
         QList<TransferSource> trackerRows;
+        QStringList webSeeds;   // refreshed with the tracker rows
         qint64 lastTrackersMs = 0;
         qint64 lastResumeMs = 0;
+        qint64 nextDhtAskMs = 0;         // [lt-1] findPeersNow()
+        int dhtAsks = 0;
         bool resumeDirty = false;
         QList<int> pieceDone, pieceFail; // batched for the sink
         // [diag-1] connection test counters
@@ -222,6 +237,17 @@ private:
     void persistRecord(const Torrent &t);
     void deletePersisted(const QString &id);
     void requestResume(Torrent &t, bool infoDict = true);
+    // [lt-1] a library file seeded as a torrent: nothing of it needs to survive a crash (its record, its
+    // .torrent and "it is a seed" say all; the library hashes it again when they are lost). There can be
+    // thousands: they cost no disk sync and no resume data
+    static bool librarySeed(const Torrent &t) { return !t.rec.seededPath.isEmpty(); }
+    void askFlush(Torrent &t);                     // [lt-1] flush_cache(), counted
+    void fence(Torrent &t);                        // [lt-1] ... which tells when everything verified until now is written
+    void onFlushed(Torrent &t);                    // [lt-1]
+    void checkWritten();                           // [lt-1] which verified pieces are in the files now
+    void saveForQuit(Torrent &t);                  // [lt-1]
+    void findPeersNow(Torrent &t, qint64 nowMs);   // [lt-1] a download without peers asks the DHT itself
+    void checkListening(qint64 nowMs);             // [lt-1] nothing listens: another port
     void writeResume(const lt::add_torrent_params &p);
     void onMetadata(Torrent &t);
     void applyWanted(Torrent &t, const QList<int> &indexes);
@@ -261,7 +287,11 @@ private:
     Config m_cfg;
     bool m_online = false;
     std::atomic<bool> m_quitSaving{false};   // [safe-1]
+    std::shared_ptr<std::atomic<bool>> m_checking = std::make_shared<std::atomic<bool>>(false);   // [lt-1]
     int m_port = 0;              // configured/derived port for listen_interfaces
+    int listenPortFor(const Config &cfg);   // [lt-1] the configured port, or a random one that works
+    bool m_listenFailed = false;
+    qint64 m_listenSinceMs = 0;  // [lt-1] listening since / last try of another port
     int m_downBps = 0, m_upBps = 0;
     QStringList m_userNodes, m_userTrackers;
     std::map<QString, Torrent> m_t;
@@ -275,6 +305,7 @@ private:
     QTimer *m_statsTimer = nullptr;   // [bw-2] session stats every 100 ms
     QTimer *m_saveTimer = nullptr;
     QTimer *m_stateTimer = nullptr;
+    QTimer *m_writtenTimer = nullptr;   // [lt-1]
     QElapsedTimer m_clock;
     // network status
     QSet<QString> m_listen;      // "ip:port" tcp listen sockets

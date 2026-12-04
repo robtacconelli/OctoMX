@@ -69,7 +69,8 @@ public:
     bool confirmPiecesOnDisk(const QString &id, const QList<int> &pieces) override;   // [str-1]
     bool flushTorrent(const QString &id) override;   // [safe-1]
     void injectPiece(const QString &id, int piece, const QByteArray &data) override;
-    bool seedLocalFile(const QString &path, QString *error) override;
+    bool seedLocalFile(const QString &path, QString *error) override { return startSeed(path, error, false); }
+    void setDownloadsRunning(bool on) override { m_downloadsRunning->store(on); }   // [lt-1]
     QObject *torrentEvents() override { return m_events; }
 
     // BitTorrentControl
@@ -149,7 +150,11 @@ private:
     PluginDiagnostics m_sessionDiag;
     QHash<QString, TorrentDiag> m_torrentDiag;
     int m_announcePort = 0;
-    QThreadPool m_hashPool;
+    // [lt-1] background: a file of the library: lowest priority, one at a time, and it waits (the file is
+    // closed meanwhile) while a download runs or a torrent is checked
+    bool startSeed(const QString &path, QString *error, bool background);
+    std::shared_ptr<std::atomic<bool>> m_downloadsRunning = std::make_shared<std::atomic<bool>>(false);
+    QThreadPool m_hashPool, m_libraryPool;
     std::shared_ptr<std::atomic<bool>> m_cancelHashing = std::make_shared<std::atomic<bool>>(false);
 };
 

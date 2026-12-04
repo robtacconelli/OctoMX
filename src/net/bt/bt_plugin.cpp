@@ -17,6 +17,7 @@
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/create_torrent.hpp>
 #include <libtorrent/hasher.hpp>
+#include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/torrent_info.hpp>
 
@@ -51,6 +52,8 @@ BtPlugin::BtPlugin(QObject *parent) : NetworkPlugin(parent)
     m_status.statusText = QStringLiteral("Offline");
     m_clock.start();
     m_hashPool.setMaxThreadCount(1);
+    m_libraryPool.setMaxThreadCount(1);
+    m_libraryPool.setThreadPriority(QThread::IdlePriority);
     m_changedTimer.setInterval(250);
     connect(&m_changedTimer, &QTimer::timeout, this, &BtPlugin::flushChanged);
     m_cfgTimer.setSingleShot(true);
@@ -64,6 +67,7 @@ BtPlugin::~BtPlugin()
 {
     m_cancelHashing->store(true);
     m_hashPool.waitForDone();
+    m_libraryPool.waitForDone();
     if (m_worker) {
         Worker *w = m_worker;
         m_worker = nullptr;
@@ -410,7 +414,7 @@ void BtPlugin::setSharedFiles(const QList<SharedFile> &files)
         if (m_seedPathToId.contains(c) || m_hashing.contains(c) || m_libraryDupes.contains(c))
             continue;
         QString err;
-        seedLocalFile(f.path, &err);
+        startSeed(f.path, &err, true);
     }
 }
 
@@ -470,10 +474,9 @@ QString BtPlugin::addTorrent(const QString &uri, const QByteArray &torrentFile, 
     }
     if (!bytes.isEmpty()) {
         lt::error_code ec;
-        auto ti = std::make_shared<lt::torrent_info>(lt::span<char const>(bytes.constData(), bytes.size()), ec, lt::from_span);
-        if (ec)
+        *atp = lt::load_torrent_buffer(lt::span<char const>(bytes.constData(), bytes.size()), ec, lt::load_torrent_limits{});
+        if (ec || !atp->ti)
             return fail(QStringLiteral("Invalid .torrent: %1").arg(QString::fromStdString(ec.message())));
-        atp->ti = ti;
     } else if (u.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive)) {
         lt::error_code ec;
         lt::parse_magnet_uri(u.toStdString(), *atp, ec);
@@ -514,10 +517,7 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
     const QString id = hexId(ih);
     if (m_snap.contains(id)) {
         // duplicate: merge trackers, keep everything else
-        std::vector<std::string> tr = atp->trackers;
-        if (atp->ti)
-            for (const lt::announce_entry &ae : atp->ti->trackers())
-                tr.push_back(ae.url);
+        const std::vector<std::string> tr = atp->trackers;
         if (!tr.empty()) {
             Worker *w = m_worker;
             toWorker([w, id, tr] { w->mergeTrackers(id, tr); });
@@ -549,7 +549,7 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
                 n = qMax(n, i + 1);
         atp->file_priorities.assign(std::size_t(n), lt::dont_download);
         for (int i : wanted)
-            if (i >= 0 && i < n && !(atp->ti && atp->ti->files().pad_file_at(lt::file_index_t(i))))
+            if (i >= 0 && i < n && !(atp->ti && atp->ti->layout().pad_file_at(lt::file_index_t(i))))
                 atp->file_priorities[std::size_t(i)] = lt::default_priority;
         atp->flags |= lt::torrent_flags::default_dont_download;
     }
@@ -790,7 +790,7 @@ void BtPlugin::addPeer(const QString &id, const QString &endpoint)
 }
 
 // ------------------------------------------------------------------------------------------------ seeding local files
-bool BtPlugin::seedLocalFile(const QString &path, QString *error)
+bool BtPlugin::startSeed(const QString &path, QString *error, bool background)
 {
     const QFileInfo fi(path);
     auto fail = [&](const QString &e) {
@@ -825,23 +825,35 @@ bool BtPlugin::seedLocalFile(const QString &path, QString *error)
     const QString name = fi.fileName();
     const qint64 size = fi.size();
     auto cancel = m_cancelHashing;
+    const auto checking = m_worker->checkingFlag();
+    const auto running = m_downloadsRunning;
     const QString creator = QStringLiteral("%1 %2").arg(m_cfg.clientName, m_cfg.clientVersion);
-    m_hashPool.start([this, c, name, size, cancel, creator] {
+    (background ? m_libraryPool : m_hashPool).start([this, c, name, size, cancel, checking, running, background, creator] {
         QString err;
         QByteArray out;
         try {
             QFile f(c);
             if (!f.open(QIODevice::ReadOnly))
                 throw std::runtime_error(f.errorString().toStdString());
-            lt::file_storage fs;
-            fs.add_file(name.toStdString(), size);
-            lt::create_torrent ct(fs, 0, lt::create_torrent::v1_only);
+            const QDateTime modified = QFileInfo(c).lastModified();
+            std::vector<lt::create_file_entry> files;
+            files.emplace_back(name.toStdString(), size);
+            lt::create_torrent ct(std::move(files), 0, lt::create_torrent::v1_only);
             const int n = ct.num_pieces();
             QByteArray buf;
             QElapsedTimer report;
             report.start();
             qint64 hashed = 0;
             for (int i = 0; i < n; ++i) {
+                // [lt-1] a download or a torrent check needs the disk: two readers slow both down (much, on a hard disk)
+                if (background && (checking->load() || running->load())) {
+                    f.close();
+                    while ((checking->load() || running->load()) && !cancel->load())
+                        QThread::msleep(100);
+                    const QFileInfo now(c);
+                    if (!cancel->load() && (now.size() != size || now.lastModified() != modified || !f.open(QIODevice::ReadOnly) || !f.seek(hashed)))
+                        throw std::runtime_error("the file changed while it was hashed");
+                }
                 if (cancel->load())
                     return;
                 const int len = ct.piece_size(lt::piece_index_t(i));
@@ -884,11 +896,12 @@ void BtPlugin::onSeedHashed(const QString &path, const QByteArray &torrent, cons
     if (err.isEmpty()) {
         auto atp = std::make_shared<lt::add_torrent_params>();
         lt::error_code ec;
-        atp->ti = std::make_shared<lt::torrent_info>(lt::span<char const>(torrent.constData(), torrent.size()), ec, lt::from_span);
+        *atp = lt::load_torrent_buffer(lt::span<char const>(torrent.constData(), torrent.size()), ec, lt::load_torrent_limits{});
         if (ec) {
             err = QString::fromStdString(ec.message());
         } else {
-            atp->flags = (lt::torrent_flags::default_flags | lt::torrent_flags::auto_managed | lt::torrent_flags::seed_mode)
+            atp->flags = (lt::torrent_flags::default_flags | lt::torrent_flags::auto_managed | lt::torrent_flags::seed_mode
+                          | lt::torrent_flags::upload_mode)   // [lt-1] never written to
                          & ~lt::torrent_flags::paused;
             Record rec;
             rec.savePath = QFileInfo(path).absolutePath();
@@ -1027,6 +1040,8 @@ void BtPlugin::wTorrentFinished(const TorrentSnapshot &snap)
 
 void BtPlugin::wTorrentRemoved(const QString &id)
 {
+    for (auto it = m_seedPathToId.begin(); it != m_seedPathToId.end();)   // [lt-1] removed by the worker
+        it = it.value() == id ? m_seedPathToId.erase(it) : std::next(it);
     m_snap.remove(id);
     m_order.removeAll(id);
     m_pieceHashes.remove(id);

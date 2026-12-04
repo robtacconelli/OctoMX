@@ -158,14 +158,14 @@ do_libtorrent() {
     [ -f "$P/lib/libtorrent-rasterbar.a" ] && { say "libtorrent already built"; return; }
     fetch "https://github.com/arvidn/libtorrent/releases/download/v$LIBTORRENT_VER/libtorrent-rasterbar-$LIBTORRENT_VER.tar.gz" "libtorrent-rasterbar-$LIBTORRENT_VER.tar.gz"
     unpack "libtorrent-rasterbar-$LIBTORRENT_VER.tar.gz" "libtorrent-rasterbar-$LIBTORRENT_VER"
-    local bd=$BLD/libtorrent; rm -rf "$bd"
+    local bd=$BLD/libtorrent; rm -rf "$bd" "$P/include/libtorrent"
     say "libtorrent $LIBTORRENT_VER"
     # shellcheck disable=SC2046
     cmake -S "$SRC/libtorrent-rasterbar-$LIBTORRENT_VER" -B "$bd" $(cmake_common) "-DCMAKE_OSX_ARCHITECTURES=$MX_MAC_ARCHS" \
           -DCMAKE_CXX_STANDARD=17 -DCMAKE_POLICY_DEFAULT_CMP0167=NEW \
           -DOPENSSL_ROOT_DIR=$P -DOPENSSL_USE_STATIC_LIBS=ON -DBoost_ROOT=$P \
           -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF \
-          -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF > "$bd.log" 2>&1 || { tail -n 40 "$bd.log"; exit 1; }
+          -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=OFF > "$bd.log" 2>&1 || { tail -n 40 "$bd.log"; exit 1; }
     cmake --build "$bd" -j"$JOBS" >> "$bd.log" 2>&1 && cmake --install "$bd" >> "$bd.log" 2>&1 || { grep -m5 -E 'error' "$bd.log"; tail -n 20 "$bd.log"; exit 1; }
     # the same edit as tools/build-third-party.sh: no TORRENT_USE_ASSERTS for consumer Debug builds
     sed -i '' 's/\\\$<\\\$<CONFIG:Debug>:TORRENT_USE_ASSERTS>;//' "$P/lib/cmake/LibtorrentRasterbar/LibtorrentRasterbarTargets.cmake"

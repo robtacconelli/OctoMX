@@ -159,10 +159,12 @@ void TstBtTransfer::multiFileWantedPauseResumeRemove()
     const QString dl = root + QStringLiteral("/b-dl");
     // resolve file indexes by name (add_files order is OS dependent)
     lt::error_code ec;
-    lt::torrent_info ti(lt::span<char const>(tor.constData(), tor.size()), ec, lt::from_span);
+    const lt::add_torrent_params parsed = lt::load_torrent_buffer(lt::span<char const>(tor.constData(), tor.size()), ec, lt::load_torrent_limits{});
+    QVERIFY(parsed.ti);
+    const lt::torrent_info &ti = *parsed.ti;
     int iOne = -1, iTwo = -1, iThree = -1;
     for (int i = 0; i < ti.num_files(); ++i) {
-        const QString p = QString::fromStdString(ti.files().file_path(lt::file_index_t(i)));
+        const QString p = QString::fromStdString(ti.layout().file_path(lt::file_index_t(i)));
         if (p.endsWith(QLatin1String("one.bin")))
             iOne = i;
         else if (p.endsWith(QLatin1String("two.bin")))

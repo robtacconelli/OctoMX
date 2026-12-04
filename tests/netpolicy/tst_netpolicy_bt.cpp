@@ -14,6 +14,7 @@
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/settings_pack.hpp>
+#include <libtorrent/load_torrent.hpp>
 #include <libtorrent/torrent_info.hpp>
 
 #include <QtNetwork/QUdpSocket>
@@ -59,7 +60,7 @@ struct Seed {
         ses = std::make_unique<lt::session>(p);
         lt::add_torrent_params atp;
         lt::error_code ec;
-        atp.ti = std::make_shared<lt::torrent_info>(lt::span<char const>(torrent.constData(), torrent.size()), ec, lt::from_span);
+        atp = lt::load_torrent_buffer(lt::span<char const>(torrent.constData(), torrent.size()), ec, lt::load_torrent_limits{});
         atp.save_path = QDir::toNativeSeparators(dir).toStdString();
         atp.flags |= lt::torrent_flags::seed_mode;
         ses->add_torrent(atp, ec);

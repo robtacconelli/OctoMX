@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mxnet_bt: BitTorrent network plugin on libtorrent-rasterbar 2.0. Owner: bt task.
+# mxnet_bt: BitTorrent network plugin on libtorrent-rasterbar 2.1. Owner: bt task.
 # Public header: bt_plugin.h (mx::createBitTorrentPlugin). Everything else is private.
 find_package(Qt6 REQUIRED COMPONENTS Core Network)
-find_package(LibtorrentRasterbar 2.0 CONFIG REQUIRED)
+find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
 
 add_library(mxnet_bt STATIC
     bt_plugin.h

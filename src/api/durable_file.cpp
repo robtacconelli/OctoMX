@@ -26,6 +26,8 @@ namespace {
 bool syncFd(int fd)
 {
     if (fd < 0) return false;
+    static const int slowMs = qEnvironmentVariableIntValue("MX_TEST_SLOW_SYNC_MS");   // test seam: a hard disk
+    if (slowMs > 0) QThread::msleep(ulong(slowMs));
 #ifdef Q_OS_WIN
     const HANDLE h = HANDLE(_get_osfhandle(fd));
     return h != INVALID_HANDLE_VALUE && FlushFileBuffers(h);

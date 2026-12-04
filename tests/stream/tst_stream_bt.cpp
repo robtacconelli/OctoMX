@@ -26,11 +26,11 @@ constexpr qint64 MiB = 1024 * 1024;
 // lists them in, which is not the same on every system (and the test names a file by its index)
 QByteArray makeTorrent(const QString &root, int pieceSize, const QStringList &names)
 {
-    lt::file_storage fs;
+    std::vector<lt::create_file_entry> files;
     const QString top = QFileInfo(root).fileName();
     for (const QString &n : names)
-        fs.add_file(QDir::toNativeSeparators(top + QLatin1Char('/') + n).toStdString(), QFileInfo(root + QLatin1Char('/') + n).size());
-    lt::create_torrent ct(fs, pieceSize, lt::create_torrent::v1_only);
+        files.emplace_back(QDir::toNativeSeparators(top + QLatin1Char('/') + n).toStdString(), QFileInfo(root + QLatin1Char('/') + n).size());
+    lt::create_torrent ct(std::move(files), pieceSize, lt::create_torrent::v1_only);
     lt::set_piece_hashes(ct, QDir::toNativeSeparators(QFileInfo(root).absolutePath()).toStdString());
     std::vector<char> out;
     lt::bencode(std::back_inserter(out), ct.generate());

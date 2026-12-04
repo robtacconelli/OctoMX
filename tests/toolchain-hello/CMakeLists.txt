@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Network Sql Concurrent Test Svg Multimedia)
-find_package(LibtorrentRasterbar 2.0 CONFIG REQUIRED)
+find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
 find_package(OpenSSL 3 REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(Boost 1.80 CONFIG REQUIRED)

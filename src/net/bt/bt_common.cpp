@@ -11,6 +11,8 @@
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSaveFile>
 #include <QtNetwork/QHostAddress>
+#include <QtNetwork/QTcpServer>
+#include <QtNetwork/QUdpSocket>
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
@@ -224,13 +226,13 @@ lt::settings_pack makeSettingsPack(const Config &c, bool online, int port, const
     p.set_str(sp::handshake_client_version, ua.toStdString());
     p.set_bool(sp::anonymous_mode, c.anonymousMode);
 
-    p.set_int(sp::alert_mask, int(lt::alert_category::status | lt::alert_category::error
+    p.set_int(sp::alert_mask, int(std::uint32_t(lt::alert_category::status | lt::alert_category::error
                                   | lt::alert_category::storage | lt::alert_category::piece_progress
                                   | lt::alert_category::port_mapping | lt::alert_category::tracker
                                   | lt::alert_category::performance_warning
                                   | lt::alert_category::file_progress
                                   // [diag-1] connection test counters (peer connects / failures, DHT replies)
-                                  | lt::alert_category::connect | lt::alert_category::peer | lt::alert_category::dht));
+                                  | lt::alert_category::connect | lt::alert_category::peer | lt::alert_category::dht)));
     p.set_int(sp::alert_queue_size, 20000);
 
     // listening
@@ -345,13 +347,39 @@ lt::settings_pack makeSettingsPack(const Config &c, bool online, int port, const
     p.set_bool(sp::proxy_hostnames, c.proxyHostnames);
 
     // disk
+    // [lt-1] hash checks: one thread reads a piece in one go, the next one after it. Two threads read two
+    // places of the file in turns, on a hard disk the head then moves for every read (34 instead of
+    // 130 MB/s, less with a library being hashed); one thread hashes as fast as a SATA SSD reads
     p.set_int(sp::aio_threads, 4);
-    p.set_int(sp::hashing_threads, 2);
+    p.set_int(sp::hashing_threads, 1);
     p.set_int(sp::file_pool_size, 200);
-    p.set_int(sp::max_queued_disk_bytes, 8 * 1024 * 1024);
+    // [lt-1] libtorrent 2.1 keeps a piece in memory until it is hashed and written: room for a few large ones
+    p.set_int(sp::max_queued_disk_bytes, 64 * 1024 * 1024);
     p.set_int(sp::send_buffer_watermark, 1024);   // KiB
-    p.set_int(sp::checking_mem_usage, 256);       // 16 KiB blocks = 4 MiB
+    p.set_int(sp::checking_mem_usage, 1024);      // 16 KiB blocks = 16 MiB read ahead by a hash check
     return p;
+}
+
+int pickListenPort(const QStringList &addresses, bool ipv6)
+{
+    QList<QHostAddress> on;
+    for (const QString &a : addresses)
+        on << QHostAddress(a);
+    if (on.isEmpty())
+        on << (ipv6 ? QHostAddress(QHostAddress::Any) : QHostAddress(QHostAddress::AnyIPv4));
+    for (int i = 0; i < 100; ++i) {
+        // below the range Windows hands out (and reserves) ports from
+        const int port = int(QRandomGenerator::global()->bounded(20000, 49152));
+        bool ok = true;
+        for (const QHostAddress &a : std::as_const(on)) {
+            QTcpServer tcp;
+            QUdpSocket udp;
+            ok = ok && tcp.listen(a, quint16(port)) && udp.bind(a, quint16(port), QAbstractSocket::DontShareAddress);
+        }
+        if (ok)
+            return port;
+    }
+    return 0;
 }
 
 QString setupCaBundle()
@@ -381,9 +409,17 @@ QString setupCaBundle()
 #endif
 }
 
-bool writeFileAtomic(const QString &path, const QByteArray &data, QString *error)
+bool writeFileAtomic(const QString &path, const QByteArray &data, QString *error, bool synced)
 {
     QDir().mkpath(QFileInfo(path).absolutePath());
+    if (!synced) {   // QSaveFile syncs the file itself in commit()
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.flush())
+            return true;
+        if (error)
+            *error = f.errorString();
+        return false;
+    }
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
         if (error)
@@ -411,14 +447,8 @@ QByteArray readFile(const QString &path, qint64 maxSize)
 
 void stripWebSeeds(lt::add_torrent_params &atp, bool webSeedsOn)
 {
-    if (webSeedsOn)
-        return;
-    atp.url_seeds.clear();
-    if (atp.ti && !atp.ti->web_seeds().empty()) {
-        auto copy = std::make_shared<lt::torrent_info>(*atp.ti);
-        copy->set_web_seeds({});
-        atp.ti = copy;
-    }
+    if (!webSeedsOn)
+        atp.url_seeds.clear();
 }
 
 } // namespace bt

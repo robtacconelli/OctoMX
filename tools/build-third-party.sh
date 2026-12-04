@@ -21,14 +21,14 @@ JOBS=${JOBS:-8}
 ZLIB_VER=1.3.2
 OPENSSL_VER=3.5.9          # 3.5 = current OpenSSL LTS line
 BOOST_VER=1.92.0
-LIBTORRENT_VER=2.0.15
+LIBTORRENT_VER=2.1.3
 LIBRATS_URL=https://github.com/librats/librats.git
 LIBRATS_COMMIT=9eefd0a9d9b7b0ccc3c692d6e8f80224723aed49   # = MX_LIBRATS_PIN in src/net/overlay/CMakeLists.txt
 declare -A SHA256=(
   [zlib-1.3.2.tar.xz]=d7a0654783a4da529d1bb793b7ad9c3318020af77667bcae35f95d0e42a792f3
   [openssl-3.5.9.tar.gz]=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
   [boost-1.92.0-b2-nodocs.tar.xz]=ea7b982002cc9dfbe59b0b217b206f470dc75f3de0bb2973d844118934d82411
-  [libtorrent-rasterbar-2.0.15.tar.gz]=5e2e79129823b7ea48721164c32b5aaf83d3fd733b5502100f6705b29f27bb02
+  [libtorrent-rasterbar-2.1.3.tar.gz]=de05681acc564651211b4351af7d633a7a225587f0604611d657729dec299ae6
 )
 
 SRC=$R/third_party/src
@@ -138,7 +138,7 @@ build_openssl() {
 }
 
 build_boost() {
-  # Header-only Boost is enough for libtorrent 2.0 (Boost.System is header-only
+  # Header-only Boost is enough for libtorrent (Boost.System is header-only
   # since 1.69). b2 install also generates BoostConfig.cmake + boost_headers config.
   local bd=$B/boost; rm -rf "$bd"; mkdir -p "$bd"
   local s=$SRC/boost-$BOOST_VER
@@ -153,7 +153,8 @@ build_libtorrent() {
         -DCMAKE_CXX_STANDARD=17 \
         -DOPENSSL_ROOT_DIR=$P -DOPENSSL_USE_STATIC_LIBS=ON -DBoost_ROOT=$P \
         -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF \
-        -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF
+        -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=OFF
+  rm -rf "$P/include/libtorrent"   # headers another version does not have any more must not stay
   cmake --build "$bd" -j"$JOBS"
   cmake --install "$bd"
   # The exported target adds TORRENT_USE_ASSERTS for *consumer* Debug builds, which would
