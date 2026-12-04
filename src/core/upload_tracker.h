@@ -2,12 +2,16 @@
 // OctoMX core: tracks uploads reported by every plugin (NetworkPlugin::uploadChanged /
 // uploadFinished) for the lower Transfers pane. Final implementation (not part of the engine stub).
 // Ids are made globally unique: "up:<net short name>:<plugin upload id>".
-// Updates are coalesced to ≤ 2 per second per upload. Finished uploads become Completed (or keep
-// Error/Cancelled) and are removed after transfers/clearCompleteUploadsSec when transfers/autoClearUploads is on.
+// Updates are coalesced to ≤ 2 per second per upload. Ended uploads become Completed (or keep
+// Error / Cancelled / TimedOut: "Disconnected", "Cancelled by remote" ...) and leave the list by themselves:
+// complete ones after transfers/clearCompleteUploadsSec with transfers/autoClearUploads, [ui-k] incomplete
+// ones after transfers/clearIncompleteUploadsSec with transfers/clearIncompleteUploads. Both follow the
+// settings live, also for the rows that ended before the change.
 // [up-1] Their text is "Complete" only when the whole file was sent; any other normal end reads
 // "Finished" or the plugin's own last word ("Cancelled by remote ...", "Stopped by the other side: ...").
 #pragma once
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
@@ -39,6 +43,11 @@ public:
     int activeCount() const;
     // [up-1] the status of an upload that ended normally without sending the whole file
     static QString finishedUploadText() { return QStringLiteral("Finished"); }
+    // [ui-k] an upload that ended before the other side had what it wanted: the rows of "Clear Incomplete"
+    static bool isIncompleteEnd(TransferState s)
+    {
+        return s == TransferState::Cancelled || s == TransferState::TimedOut || s == TransferState::Error;
+    }
 
 signals:
     void uploadAdded(const mx::TransferInfo &t);
@@ -52,10 +61,14 @@ private:
         QString pluginId;
         bool finished = false;
         bool dirty = false;
+        qint64 endedMs = 0;   // m_clock when it ended
     };
     void onChanged(NetworkPlugin *p, const TransferInfo &t);
     void onFinished(NetworkPlugin *p, const QString &pluginId);
     void remove(const QString &id);
+    qint64 clearDueMs(const Item &item) const;   // [ui-k] m_clock time this ended row leaves, -1 = it stays
+    void scheduleClear();
+    void clearDue();
     static QString makeId(NetworkPlugin *p, const QString &pluginId);
 
     Settings *m_settings;
@@ -63,6 +76,8 @@ private:
     QHash<QString, Item> m_items;
     QStringList m_order;
     QTimer m_flush;
+    QTimer m_clear;          // [ui-k] the next ended row to leave the list
+    QElapsedTimer m_clock;
 };
 
 } // namespace mx

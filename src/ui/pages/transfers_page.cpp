@@ -3,18 +3,22 @@
 #include "ui/dialogs/connection_test.h"
 
 #include <functional>
+#include <memory>
 
 #include <QtCore/QDir>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFileInfo>
 #include <QtCore/QLocale>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtGui/QClipboard>
+#include <QtGui/QCursor>
 #include <QtGui/QDesktopServices>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QPainter>
 #include <QtGui/QActionGroup>
+#include <QtWidgets/QApplication>
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QHeaderView>
 #include <QtWidgets/QLabel>
@@ -97,6 +101,31 @@ public:
 protected:
     QSplitterHandle *createHandle() override { return new EtchedHandle(orientation(), this); }
 };
+
+// [ui-k] the two lists sort themselves while transfers run (TransferModel). Rows never move away from a
+// mouse that is about to click one: while a button is pressed, a menu is open or the mouse is over the
+// rows the order is held. A mouse that has not moved for 30 s holds nothing (the user only watches).
+void sortLikeOtherLists(MxListView *view, TransferModel *model)
+{
+    // a third click on a header takes the arrow away: the order in which the transfers were added
+    view->header()->setSortIndicatorClearable(true);
+    auto last = std::make_shared<QPoint>();
+    auto still = std::make_shared<QElapsedTimer>();
+    model->setSortHold([view, last, still] {
+        if (!view->isVisible())
+            return false;
+        if (QApplication::mouseButtons() != Qt::NoButton || QApplication::activePopupWidget())
+            return true;
+        if (!view->viewport()->underMouse())
+            return false;
+        const QPoint pos = QCursor::pos();
+        if (!still->isValid() || pos != *last) {
+            *last = pos;
+            still->start();
+        }
+        return still->elapsed() < 30000;
+    });
+}
 
 // lay out push buttons centred with the original WinMX's gaps (0 between "joined" buttons, 6 between groups)
 void centreRow(const QList<PushButton *> &btns, const QList<int> &widths, const QList<int> &gapsBefore, int width, int y, int h)
@@ -281,6 +310,7 @@ QWidget *TransfersPage::buildDownloadHalf()
     m_down->setObjectName(QStringLiteral("downloadList"));
     m_down->setRowHeight(14);
     m_down->setTreeMode(true);
+    sortLikeOtherLists(m_down, m_downModel);
     m_down->setModel(m_downModel);
     // [qa-1] Bytes / Status / K/s / Time Left and the File:User growth (5:1) as measured on
     // transfers_downloads_header_354b4.png at 1024 px (438 / 200 / 46 / 136 / 79 / 51 / 64)
@@ -365,6 +395,7 @@ QWidget *TransfersPage::buildUploadHalf()
     m_up = new MxListView(w);
     m_up->setObjectName(QStringLiteral("uploadList"));
     m_up->setRowHeight(14);
+    sortLikeOtherLists(m_up, m_upModel);
     m_up->setModel(m_upModel);
     m_up->setDefaultColumnWidths({230, 110, 96, 104, 130, 62, 60});
     m_up->setStateKey(core()->settings(), QStringLiteral("uploads"));

@@ -527,8 +527,8 @@ QList<SettingDef> buildSchema()
     B.b(transfers::ClearIncompleteDownloads, false, "Clear incomplete downloads"); B.hide();   // [ui-h] nothing reads it: off the UI
     B.i(transfers::ClearIncompleteDownloadsSec, 600, 5, 864000, "Clear incomplete downloads after (seconds)"); B.hide();   // [ui-h] nothing reads it: off the UI
     B.i(transfers::ClearCompleteDownloadsSec, 300, 0, 864000, "Clear complete downloads after (seconds)");
-    B.b(transfers::ClearIncompleteUploads, false, "Clear incomplete uploads"); B.hide();   // [ui-h] nothing reads it: off the UI
-    B.i(transfers::ClearIncompleteUploadsSec, 300, 0, 864000, "Clear incomplete uploads after (seconds)"); B.hide();   // [ui-h] nothing reads it: off the UI
+    B.b(transfers::ClearIncompleteUploads, true, "Clear incomplete uploads");   // [ui-k] UploadTracker
+    B.i(transfers::ClearIncompleteUploadsSec, 300, 0, 864000, "Clear incomplete uploads after (seconds)");
     B.i(transfers::ClearCompleteUploadsSec, 300, 0, 864000, "Clear complete uploads after (seconds)");
     B.i(transfers::PendingDownloadTimeoutSec, 300, 10, 86400, "Pending downloads timeout after (seconds)");
     B.i(transfers::RunningDownloadTimeoutSec, 300, 10, 86400, "Running downloads timeout after (seconds)"); B.hide();   // [ui-h] nothing reads it: off the UI

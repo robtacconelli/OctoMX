@@ -22,6 +22,15 @@ UploadTracker::UploadTracker(Settings *settings, QObject *parent)
         }
         if (!any) m_flush.stop();
     });
+    m_clock.start();
+    m_clear.setSingleShot(true);
+    connect(&m_clear, &QTimer::timeout, this, &UploadTracker::clearDue);
+    if (m_settings)
+        connect(m_settings, &Settings::changed, this, [this](const QString &key, const QVariant &) {
+            if (key == keys::transfers::AutoClearUploads || key == keys::transfers::ClearCompleteUploadsSec
+                || key == keys::transfers::ClearIncompleteUploads || key == keys::transfers::ClearIncompleteUploadsSec)
+                scheduleClear();
+        });
 }
 
 QString UploadTracker::makeId(NetworkPlugin *p, const QString &pluginId)
@@ -78,6 +87,7 @@ void UploadTracker::onFinished(NetworkPlugin *p, const QString &pluginId)
     }
     it->finished = true;
     it->dirty = false;
+    it->endedMs = m_clock.elapsed();
     TransferInfo &info = it->info;
     info.rateUpBps = 0;
     info.rateDownBps = 0;
@@ -98,13 +108,40 @@ void UploadTracker::onFinished(NetworkPlugin *p, const QString &pluginId)
     info.completed = QDateTime::currentDateTime();
     if (m_library && info.done > 0) m_library->recordUpload(info.hashes, info.done);
     emit uploadChanged(info);
-    if (m_settings && m_settings->b(keys::transfers::AutoClearUploads)) {
-        const int delayMs = qMax(0, m_settings->i(keys::transfers::ClearCompleteUploadsSec)) * 1000;
-        QTimer::singleShot(delayMs, this, [this, id] {
-            auto i = m_items.constFind(id);
-            if (i != m_items.constEnd() && i->finished) remove(id);
-        });
+    scheduleClear();
+}
+
+qint64 UploadTracker::clearDueMs(const Item &item) const
+{
+    if (!item.finished || !m_settings) return -1;
+    const bool incomplete = isIncompleteEnd(item.info.state);
+    if (!m_settings->b(incomplete ? keys::transfers::ClearIncompleteUploads : keys::transfers::AutoClearUploads)) return -1;
+    const int sec = m_settings->i(incomplete ? keys::transfers::ClearIncompleteUploadsSec : keys::transfers::ClearCompleteUploadsSec);
+    return item.endedMs + qint64(qMax(0, sec)) * 1000;
+}
+
+void UploadTracker::scheduleClear()
+{
+    qint64 next = -1;
+    for (const Item &item : std::as_const(m_items)) {
+        const qint64 due = clearDueMs(item);
+        if (due >= 0 && (next < 0 || due < next)) next = due;
     }
+    if (next < 0) m_clear.stop();
+    else m_clear.start(int(qBound(qint64(0), next - m_clock.elapsed(), qint64(3600 * 1000))));
+}
+
+void UploadTracker::clearDue()
+{
+    const qint64 now = m_clock.elapsed();
+    const QStringList ids = m_order;
+    for (const QString &id : ids) {
+        const auto it = m_items.constFind(id);
+        if (it == m_items.constEnd()) continue;
+        const qint64 due = clearDueMs(*it);
+        if (due >= 0 && due <= now) remove(id);
+    }
+    scheduleClear();
 }
 
 void UploadTracker::remove(const QString &id)

@@ -75,6 +75,13 @@ public:
     // downloads that hold data are checked before they are trusted (Download::checkFirst)
     bool uncleanStart() const;
     static QString runningMarkPath(const QString &profileDir);
+    // [ui-k] the running mark of the profile covers the whole session, not only the engine's part of it:
+    // the core makes it before the networks start (beginSession) and takes it away when the program is
+    // about to end (Core::sessionOver); in between, sessionSaved() notes that everything is saved and only the
+    // rest of the closing is left. An engine used alone (tests) does all three in start() / shutdown().
+    void beginSession();
+    void sessionSaved();
+    bool endedWhileClosing() const;   // the last session saved everything, then ended unexpectedly
     int knownSourceCount() const; // sum of known sources of all unfinished downloads
     int connectedSourceCount() const; // [engine-4] sources we exchange data / queue slots with (S=)
     // [engine-4] downloads without their source rows (cheap: search-hit flags, chat checks)

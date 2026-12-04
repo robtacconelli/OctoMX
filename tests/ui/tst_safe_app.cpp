@@ -173,6 +173,17 @@ void TstSafeApp::scenario(const QString &how)
     ::kill(pid_t(b.processId()), SIGTERM);
     QVERIFY(b.waitForFinished(60000));
     QCOMPARE(QCryptographicHash::hash(readAll(incoming), QCryptographicHash::Sha1).toHex(), m_want.toHex());
+    // [ui-k] issue 19: "Download complete" was said when it finished, and not again at the next start
+    const QString said = QStringLiteral("download complete, said once");
+    auto announced = [&] { return QString::fromUtf8(readAll(log) + readAll(profile + QStringLiteral("/stdout.txt"))).count(said); };
+    const auto before = announced();
+    QVERIFY(before > 0);
+    QProcess c;
+    QVERIFY(startApp(c, profile, {QStringLiteral("wait 2500"), QStringLiteral("expect-rows downloadList 1"), QStringLiteral("quit")}, {}));
+    QVERIFY(c.waitForFinished(60000));
+    QCOMPARE(c.exitCode(), 0);
+    QCOMPARE(announced(), before);
+    QVERIFY(!QFileInfo::exists(profile + QStringLiteral("/octomx.running")));
     QCOMPARE(QDir(profile + QStringLiteral("/incoming")).entryList(QDir::Files | QDir::Hidden), QStringList{QStringLiteral("safe-app.bin")});
 }
 

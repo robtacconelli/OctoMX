@@ -233,6 +233,8 @@ inline const Proof kProofs[] = {
     {"transfers/uploadsToHotlistOnly", "test", "tests/overlay/tst_overlay_net.cpp", "uploadsToHotlistOnly", ""},
     {"transfers/clearCompleteDownloadsSec", "test", "tests/engine/tst_set1_engine.cpp", "clearedWhenComplete", ""},
     {"transfers/clearCompleteUploadsSec", "test", "tests/core/tst_set1_core.cpp", "finishedUploadsCleared", ""},
+    {"transfers/clearIncompleteUploads", "test", "tests/core/tst_set1_core.cpp", "incompleteUploadsCleared", ""},   // [ui-k]
+    {"transfers/clearIncompleteUploadsSec", "test", "tests/core/tst_set1_core.cpp", "incompleteUploadsCleared", ""},   // [ui-k]
     {"transfers/pendingDownloadTimeoutSec", "test", "tests/engine/tst_set1_engine.cpp", "pendingTimeout", ""},
     {"transfers/switchToTransfers", "test", "tests/ui/tst_uih.cpp", "newDownloadsExpandedAndSwitch", ""},
     {"transfers/newDownloadsExpanded", "test", "tests/ui/tst_uih.cpp", "newDownloadsExpandedAndSwitch", ""},

@@ -482,6 +482,11 @@ public:
     virtual void closeNow() {}
     // [safe-1] the last session ended without the safe quit (a crash, a kill, a power cut)
     virtual bool lastStopWasUnclean() const { return false; }
+    // [ui-k] ... but only after everything had been saved (a crash while closing): nothing is checked
+    virtual bool lastStopLostNothing() const { return false; }
+    // [ui-k] after shutdown(): the process may be ended by the system at any moment from here on (the
+    // session ends, the console closes); that is no unclean stop. Else the core's destructor says so.
+    virtual void sessionOver() {}
     virtual bool isMock() const { return false; }
     // [added by diag-1] the Connection Test service; nullptr = not available (old cores)
     virtual DiagnosticsService *diagnostics() { return nullptr; }

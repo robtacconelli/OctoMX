@@ -177,8 +177,11 @@ void TstEngineSafe::interruptedMoveFileArrived()
     QCOMPARE(readFile(target), data);
     QCOMPARE(QDir(env.root + QStringLiteral("/incoming")).entryList(QDir::Files | QDir::Hidden), QStringList{QStringLiteral("moved.bin")});
     QVERIFY(!QFileInfo::exists(engine::PartStore::moveMarkerPath(part)) || env.info(id).state == TransferState::Completed);
+    QVERIFY(!env.info(id).finishedBefore);   // [ui-k] it finished during this start: news
     env.engineDown(true);
     env.engineUp();   // the marker of a finished download goes at the next start
+    QCOMPARE(env.info(id).state, TransferState::Completed);
+    QVERIFY(env.info(id).finishedBefore);    // [ui-k] restored finished: not news
     QVERIFY(!QFileInfo::exists(engine::PartStore::moveMarkerPath(part)));
 }
 

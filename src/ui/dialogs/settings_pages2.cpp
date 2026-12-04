@@ -636,21 +636,24 @@ void buildTransferPages(SettingsDialog *d)
         dir->setToolTip(QObject::tr("Where finished downloads are saved (and shared, with \"Share completed downloads\"). Change... picks another folder."));
         dir->setButtonGeometry(QRect(0, 5, 230, 13), QRect(235, 0, 54, 22));
         k.b->bind(dir, transfers::IncomingDir);
-        // [ui-h] six of the nine WinMX 3.53 rows are gone (purge inactive sources, clear incomplete downloads /
-        // uploads, the running / pending upload and running download time outs): the download engine
-        // has its own source and stall handling and read none of them (UI_SPEC 8.11)
+        // [ui-h] five of the nine WinMX 3.53 rows are gone (purge inactive sources, clear incomplete downloads,
+        // the running / pending upload and running download time outs): the download engine has its own
+        // source and stall handling and read none of them (UI_SPEC 8.11). [ui-k] Clear incomplete uploads is back
         const struct { const char *check; const char *text; const char *spin; const char *tip; } rows[] = {
             {"transfers/autoClearCompleted", QT_TR_NOOP("Clear complete downloads after"), "transfers/clearCompleteDownloadsSec",
              QT_TR_NOOP("Ticked: a finished download leaves the Transfers list this many seconds after it completed. "
                         "The file stays on disk. Off by default.")},
             {"transfers/autoClearUploads", QT_TR_NOOP("Clear complete uploads after"), "transfers/clearCompleteUploadsSec",
-             QT_TR_NOOP("Ticked: a finished upload leaves the upload list this many seconds after it ended. Off by default.")},
+             QT_TR_NOOP("Ticked: an upload that went through leaves the upload list this many seconds after it ended. Off by default.")},
+            {"transfers/clearIncompleteUploads", QT_TR_NOOP("Clear incomplete uploads after"), "transfers/clearIncompleteUploadsSec",
+             QT_TR_NOOP("Ticked: an upload that ended early (the other user disconnected, cancelled or timed out, or it failed) "
+                        "leaves the upload list this many seconds after it ended. On by default, after 300 seconds.")},
             {nullptr, QT_TR_NOOP("Pending downloads timeout after"), "transfers/pendingDownloadTimeoutSec",
              QT_TR_NOOP("A download that finds no source that answers within this time is marked as timed out and "
                         "tried again later (default 300 seconds).")},
         };
-        const int ys[] = {61, 82, 103};
-        for (int i = 0; i < 3; ++i) {
+        const int ys[] = {61, 82, 103, 124};
+        for (int i = 0; i < 4; ++i) {
             const auto &r = rows[i];
             if (r.check) {
                 QCheckBox *c = k.check(QString(), QString::fromLatin1(r.check), 215, ys[i] + 2, 14);
@@ -660,11 +663,11 @@ void buildTransferPages(SettingsDialog *d)
             k.spin(QString::fromLatin1(r.spin), 397, ys[i], 59, 20)->setToolTip(QObject::tr(r.tip));
             k.label(QObject::tr("seconds"), 462, ys[i] + 4, 55);
         }
-        k.check(QObject::tr("Switch to Transfers window when starting downloads"), transfers::SwitchToTransfers, 215, 136, 300);
-        k.check(QObject::tr("New downloads expanded by default"), transfers::NewDownloadsExpanded, 215, 153, 300);
+        k.check(QObject::tr("Switch to Transfers window when starting downloads"), transfers::SwitchToTransfers, 215, 152, 300);
+        k.check(QObject::tr("New downloads expanded by default"), transfers::NewDownloadsExpanded, 215, 169, 300);
         // "this session only": an in-memory switch (ui::Session), never written to the settings
         {
-            auto *c = k.place(new QCheckBox(QObject::tr("Suppress dangerous filetype warning (this session only)")), 215, 170, 300, 16);
+            auto *c = k.place(new QCheckBox(QObject::tr("Suppress dangerous filetype warning (this session only)")), 215, 186, 300, 16);
             c->setObjectName(QStringLiteral("sessionSuppressDangerWarning"));
             c->setToolTip(QObject::tr("Do not ask before opening programs, scripts and archives until OctoMX is closed. Off at every start."));
             c->setChecked(Session::instance()->suppressDangerousWarning());
@@ -672,10 +675,10 @@ void buildTransferPages(SettingsDialog *d)
             QObject::connect(Session::instance(), &Session::changed, c,
                              [c] { c->setChecked(Session::instance()->suppressDangerousWarning()); });
         }
-        k.check(QObject::tr("Suppress dangerous filetype warning (permanent)"), transfers::SuppressDangerousWarning, 215, 186, 300);
+        k.check(QObject::tr("Suppress dangerous filetype warning (permanent)"), transfers::SuppressDangerousWarning, 215, 202, 300);
         // [ui-j] what happens to the file when a download leaves the list (the Remove question's "Do not ask again")
-        k.label(QObject::tr("Removing a download:"), 215, 214, 128);
-        k.combo(QString(transfers::RemoveAction), 345, 210, 175);
+        k.label(QObject::tr("Removing a download:"), 215, 230, 128);
+        k.combo(QString(transfers::RemoveAction), 345, 226, 175);
         resetButton(d, k, 215, 316, 305, "transfersResetDefaults");
     }
     // ---- Queuing [obs: settings_queuing.png]

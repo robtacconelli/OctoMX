@@ -280,6 +280,9 @@ struct TransferInfo {
     bool      sequential = false;
     bool      firstLastFirst = false;
     QList<Net> orderFollowedBy;
+    // [ui-k] downloads: finished in an earlier session of OctoMX (not news: nothing announces it again).
+    // Also while such a file is verified; false again once it was downloaded anew.
+    bool      finishedBefore = false;
 };
 
 // [dl-1] Preview of a partly downloaded audio / video file (TransferService::previewInfo).

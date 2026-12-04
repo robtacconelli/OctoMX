@@ -133,12 +133,17 @@ int fontPx(int designPx)
 
 QFont fitFont(const QFont &f, const QString &text, int width)
 {
-    if (g_scale == 1.0 || text.isEmpty() || width <= 0 || f.pixelSize() <= 0)
+    if (text.isEmpty() || width <= 0 || f.pixelSize() <= 0)
+        return f;
+    const int standard = fontPx(11);
+    const bool larger = f.pixelSize() > standard;
+    if (g_scale == 1.0 && !larger)
         return f;
     if (QFontMetrics(f).horizontalAdvance(text) <= width)
         return f;
     QFont g = f;
-    const int px = f.pixelSize(), floorPx = qMax(1, int(std::ceil(px * 0.85)));
+    const int px = f.pixelSize(), small = g_scale == 1.0 ? px : qMax(1, int(std::ceil(px * 0.85)));
+    const int floorPx = larger ? qMin(small, standard) : small;
     for (int n = px - 1; n >= floorPx; --n) {
         g.setPixelSize(n);
         if (QFontMetrics(g).horizontalAdvance(text) <= width)

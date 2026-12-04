@@ -3700,6 +3700,7 @@ TransferInfo Download::info() const
     t.priority = m_rec.priority;
     t.added = m_rec.added;
     t.completed = m_rec.completed;
+    t.finishedBefore = m_finishedBefore && isFinished() && m_rec.completed == m_completedBefore;   // [ui-k]
     // [engine-4] every known source is a row (truthful state, original WinMX wording), not only open sessions
     QSet<int> nets;
     const bool showRows = !isFinished();

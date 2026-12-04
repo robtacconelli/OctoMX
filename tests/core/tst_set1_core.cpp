@@ -101,6 +101,20 @@ QString readAll(const QString &path)
     return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
 }
 
+// [ui-k] notes whether the running mark exists when the network starts
+class MarkPlugin : public FakePlugin {
+public:
+    explicit MarkPlugin(const QString &mark) : FakePlugin(Net::ED2K, NetworkPlugin::CanSearch), m_mark(mark) {}
+    void start() override
+    {
+        sawMark = QFile::exists(m_mark);
+        FakePlugin::start();
+    }
+    static inline bool sawMark = false;
+private:
+    QString m_mark;
+};
+
 } // namespace
 
 class TstSet1Core : public QObject {
@@ -718,6 +732,108 @@ private slots:
         QTest::qWait(2500);
         QVERIFY(listed(QStringLiteral("u2")));
         delete p;
+    }
+
+    // [ui-k] transfers/clearIncompleteUploads, transfers/clearIncompleteUploadsSec: an upload that ended early
+    // ("Disconnected") leaves by itself, 5 minutes after its end by default; "Clear complete uploads"
+    // no longer takes it, and each setting only its own rows; a change applies to the rows already there
+    void incompleteUploadsCleared()
+    {
+        SimpleSettings settings;
+        QCOMPARE(settings.b(keys::transfers::ClearIncompleteUploads), true);
+        QCOMPARE(settings.i(keys::transfers::ClearIncompleteUploadsSec), 300);
+        UploadTracker up(&settings);
+        auto *p = new FakePlugin(Net::BitTorrent, NetworkPlugin::CanServe);
+        up.attach(p);
+        auto upload = [&](const QString &id, TransferState end, const QString &text) {
+            TransferInfo t;
+            t.id = id;
+            t.name = QStringLiteral("Big Buck Bunny.mkv");
+            t.isUpload = true;
+            t.size = 1000;
+            t.done = end == TransferState::Completed ? 1000 : 500;
+            t.state = TransferState::Transferring;
+            p->emitUpload(t);
+            t.state = end;
+            t.statusText = text;
+            p->emitUpload(t);
+            p->emitUploadFinished(id);
+        };
+        auto listed = [&] {
+            QStringList out;
+            for (const TransferInfo &t : up.uploads()) out << t.id.section(QLatin1Char(':'), -1);
+            return out.join(QLatin1Char(' '));
+        };
+        // complete rows clear at once, the incomplete ones keep their 5 minutes
+        settings.setValue(keys::transfers::AutoClearUploads, true);
+        settings.setValue(keys::transfers::ClearCompleteUploadsSec, 0);
+        upload(QStringLiteral("whole"), TransferState::Completed, QString());
+        upload(QStringLiteral("gone"), TransferState::Cancelled, QStringLiteral("Disconnected"));
+        upload(QStringLiteral("late"), TransferState::TimedOut, QStringLiteral("Timed out"));
+        upload(QStringLiteral("bad"), TransferState::Error, QStringLiteral("Connection closed"));
+        QTRY_COMPARE_WITH_TIMEOUT(listed(), QStringLiteral("gone late bad"), 3000);
+        QTest::qWait(1200);
+        QCOMPARE(listed(), QStringLiteral("gone late bad"));
+        // a shorter time applies to the rows that are there already; a complete row stays now
+        settings.setValue(keys::transfers::AutoClearUploads, false);
+        upload(QStringLiteral("whole2"), TransferState::Completed, QString());
+        settings.setValue(keys::transfers::ClearIncompleteUploadsSec, 1);
+        QTRY_COMPARE_WITH_TIMEOUT(listed(), QStringLiteral("whole2"), 4000);
+        // off: they stay until they are cleared by hand
+        settings.setValue(keys::transfers::ClearIncompleteUploads, false);
+        upload(QStringLiteral("gone2"), TransferState::Cancelled, QStringLiteral("Disconnected"));
+        QTest::qWait(2000);
+        QCOMPARE(listed(), QStringLiteral("whole2 gone2"));
+        settings.setValue(keys::transfers::ClearIncompleteUploads, true);
+        QTRY_COMPARE_WITH_TIMEOUT(listed(), QStringLiteral("whole2"), 4000);
+        delete p;
+    }
+
+    // [ui-k] issue 9: a crash is told at the next start whenever it happens: while the networks start, and
+    // while the program closes (then everything was saved and nothing is checked)
+    void crashesAtTheEdgesAreTold()
+    {
+        const QString profile = m_tmp.filePath(QStringLiteral("mark"));
+        const QString mark = profile + QStringLiteral("/octomx.running"), kept = profile + QStringLiteral("/kept");
+        auto run = [&](bool *unclean, bool *lostNothing, bool systemEnds) {
+            MarkPlugin::sawMark = false;
+            Core *core = createRealCore(profile, {new MarkPlugin(mark)});
+            core->settings()->setValue(keys::connection::Upnp, false);
+            core->settings()->setValue(keys::connection::NatPmp, false);
+            core->start();
+            QVERIFY(MarkPlugin::sawMark);
+            *unclean = core->lastStopWasUnclean();
+            *lostNothing = core->lastStopLostNothing();
+            core->sessionOver();   // too early: nothing is saved yet
+            QVERIFY(QFile::exists(mark));
+            core->shutdown();
+            QVERIFY(QFile::exists(mark));   // what a crash from here on leaves
+            QFile::remove(kept);
+            QVERIFY(QFile::copy(mark, kept));
+            if (systemEnds) {
+                core->sessionOver();
+                QVERIFY(!QFile::exists(mark));
+            }
+            delete core;
+            QVERIFY(!QFile::exists(mark));
+        };
+        bool unclean = true, lostNothing = true;
+        run(&unclean, &lostNothing, false);
+        QVERIFY(!unclean && !lostNothing);
+        run(&unclean, &lostNothing, true);
+        QVERIFY(!unclean && !lostNothing);
+        QVERIFY(QFile::rename(kept, mark));   // the program crashed after its core had closed
+        run(&unclean, &lostNothing, false);
+        QVERIFY(unclean && lostNothing);
+        {   // it crashed while it ran
+            QFile f(mark);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("OctoMX is running (pid 1) since 2026-12-01T10:00:00\n");
+        }
+        run(&unclean, &lostNothing, false);
+        QVERIFY(unclean && !lostNothing);
+        run(&unclean, &lostNothing, false);
+        QVERIFY(!unclean);
     }
 
     // ------------------------------------------------------------------ the settings file

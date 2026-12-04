@@ -124,6 +124,13 @@ public:
     // recheck through the backend, the whole-file check at completion (and Verify File, step D)
     bool checkFirst() const { return m_checkFirst; }
     void setCheckFirst(bool on);
+    // [ui-k] called once when the download is restored: one that is finished now is not news in this
+    // session (TransferInfo::finishedBefore), until it is downloaded again and finishes again
+    void noteFinishedBefore()
+    {
+        m_finishedBefore = isFinished();
+        m_completedBefore = m_rec.completed;
+    }
     // [safe-1] step D: start that check (Verify File, without a notice of its own; the engine runs one or
     // two at a time). false = not started: later (busy now) or nothing to check (the flag is cleared and
     // the current rules apply: the whole-file check at completion)
@@ -461,6 +468,8 @@ private:
     qint64 m_verifyNoteUntilMs = 0;            // ... of a running download: shown this long
     QString m_repairPath;                      // a finished file being repaired in place (persisted)
     bool m_damaged = false;                    // finished, known damaged, could not be repaired (persisted): not shared
+    bool m_finishedBefore = false;             // [ui-k] finished in an earlier session ...
+    QDateTime m_completedBefore;               // ... at this time
     bool m_noChecksum = false;                 // completed without any checksum known before (persisted)
     bool m_repairWhole = false;                // ... the repair of damage only the whole-file checksum shows (persisted)
     qint64 m_awaitSetsUntil = 0;               // ... it waits for block hashes from the networks until then

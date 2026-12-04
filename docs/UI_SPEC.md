@@ -1673,8 +1673,9 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
     Defaults; a short text says why. `Connect automatically on startup` stays.
   - Other Networks: the default password, the login time out, the connection attempt limit and the raw
     IP import switch (no network logs in with a password). Default Login stays (eD2k nick).
-  - File Transfers: six of the nine rows (purge inactive sources, clear incomplete downloads / uploads,
+  - File Transfers: five of the nine rows (purge inactive sources, clear incomplete downloads,
     running download, pending / running upload time outs); the check boxes below move up.
+    (`Clear incomplete uploads after` was gone too and came back with [ui-k].)
     Queuing: `Max downloads per user`. Bandwidth Throttle: `Throttle Process Interval` (the limiter
     measures time continuously). Miscellaneous: `WinMX Main Thread Priority`.
   - Library: the editable `Available Filetypes` list becomes a read-only list of the type table with a
@@ -1837,3 +1838,24 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
     a mixed set of associations shows partly checked and is left as it is.
   * The Browse window asks before downloading a program, script or archive, like Search (one list of
     risky types for Search, Browse and opening a file).
+* **Transfers** [ui-k]:
+  * A click on a header sorts the download and the upload list by that column, by value (size, rate and time
+    left as numbers, Status: complete, running by progress, waiting, paused, failed); a second click turns it
+    round, a third takes the arrow away: the order in which the transfers were added. Rows with nothing in
+    the column are last both ways. Sources stay under their download, in the core's order. The choice is
+    remembered. Running transfers keep the list sorted (rows move at most once a second); while a button is
+    pressed, a menu is open or the mouse is over the rows nothing moves below it (a mouse that has not moved
+    for 30 s does not count), selection, open rows and the scroll position stay.
+  * Settings, File Transfers: `Clear incomplete uploads after [300] seconds` (`transfers/clearIncompleteUploads`,
+    ticked by default): uploads that ended early (disconnected, cancelled, timed out, failed: the rows of
+    `Clear Incomplete`) leave the list by themselves. `Clear complete uploads after` (off by default) takes
+    only the others. Both apply at once, also to rows that ended before the change.
+  * `Download complete` (status bar, tray, sound, taskbar) is said once, when a download finishes; the finished
+    downloads restored at a start say nothing.
+* **Fonts** [ui-k]: a normal font larger than Tahoma 8 (Settings, Appearance, `Change Normal Font...`) makes the
+  texts larger, not the windows: captions that do not fit their button or box shrink, at most to the
+  standard size, instead of being cut off. The log names every font that was changed.
+* **After a crash** [ui-k]: the next start says `OctoMX was not closed properly the last time; the downloads are
+  being checked.`, also when it crashed while the networks started or stopped; after a crash at the very
+  end of closing: `OctoMX stopped unexpectedly while it was closing the last time. Everything had been
+  saved, nothing is lost.`

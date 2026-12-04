@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/models/transfer_model.h"
 
+#include <algorithm>
+#include <numeric>
+
+#include <QtCore/QTimer>
+
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 #include "ui/kit/colors.h"
@@ -151,8 +156,16 @@ bool showsBar(const TransferInfo &t)
 using namespace transfers;
 
 TransferModel::TransferModel(TransferService *svc, bool uploads, Settings *settings, QObject *parent)
-    : QAbstractItemModel(parent), m_svc(svc), m_settings(settings), m_uploads(uploads)
+    : QAbstractItemModel(parent), m_svc(svc), m_settings(settings), m_uploads(uploads), m_sortTimer(new QTimer(this))
 {
+    m_sortTimer->setSingleShot(true);
+    m_sortTimer->setInterval(1000);
+    connect(m_sortTimer, &QTimer::timeout, this, [this] {
+        if (m_sortHold && m_sortHold())
+            m_sortTimer->start();   // the list is in use: later
+        else
+            resort();
+    });
     if (svc) {
         connect(svc, &TransferService::transferAdded, this, [this](const TransferInfo &t) {
             if (t.isUpload == m_uploads)
@@ -172,8 +185,10 @@ TransferModel::TransferModel(TransferService *svc, bool uploads, Settings *setti
             // [ui-e] the global AFS / AEQ (shown where a download has no own value) and the size format
             if (!m_rows.isEmpty() && ((!m_uploads && (k == QLatin1String(keys::search::AutoFindSourcesMin) ||
                                                        k == QLatin1String(keys::search::AutoEnterQueue))) ||
-                                      k == QLatin1String(keys::ui::ExactSizes)))
+                                      k == QLatin1String(keys::ui::ExactSizes))) {
                 emit dataChanged(index(0, 0), index(int(m_rows.size()) - 1, columnCount() - 1));
+                scheduleSort();   // [ui-k] the User and Network columns show something else now
+            }
         });
     connect(Colors::instance(), &Colors::changed, this, [this] {
         if (!m_rows.isEmpty())
@@ -186,28 +201,47 @@ void TransferModel::reload()
 {
     beginResetModel();
     m_rows = m_svc ? (m_uploads ? m_svc->uploads() : m_svc->downloads()) : QList<TransferInfo>();
-    m_rowOfId.clear();
-    for (int i = 0; i < m_rows.size(); ++i)
-        m_rowOfId.insert(m_rows[i].id, i);
+    m_uids.clear();
+    m_uidOfId.clear();
+    m_rowOfUid.clear();
+    for (int i = 0; i < m_rows.size(); ++i) {
+        m_uids << m_nextUid;
+        m_uidOfId.insert(m_rows[i].id, m_nextUid++);
+    }
+    renumber(0);
     endResetModel();
+    resort();
+}
+
+// the rows from `from` on have moved
+void TransferModel::renumber(int from)
+{
+    for (int i = from; i < m_uids.size(); ++i)
+        m_rowOfUid.insert(m_uids.at(i), i);
 }
 
 void TransferModel::addTransfer(const TransferInfo &t)
 {
-    if (m_rowOfId.contains(t.id)) {
+    if (rowOfId(t.id) >= 0) {
         updateTransfer(t);
         return;
     }
-    const int row = int(m_rows.size());
+    // [ui-k] at its place in a sorted list; at the end while the list is in use (it moves later)
+    const bool held = m_sortColumn >= 0 && m_sortHold && m_sortHold();
+    const int row = held ? int(m_rows.size()) : placeFor(t);
     beginInsertRows(QModelIndex(), row, row);
-    m_rows << t;
-    m_rowOfId.insert(t.id, row);
+    m_rows.insert(row, t);
+    m_uids.insert(row, m_nextUid);
+    m_uidOfId.insert(t.id, m_nextUid++);
+    renumber(row);
     endInsertRows();
+    if (!inPlace(row))
+        scheduleSort();
 }
 
 void TransferModel::updateTransfer(const TransferInfo &t)
 {
-    const int row = m_rowOfId.value(t.id, -1);
+    const int row = rowOfId(t.id);
     if (row < 0) {
         addTransfer(t);
         return;
@@ -229,20 +263,205 @@ void TransferModel::updateTransfer(const TransferInfo &t)
     emit dataChanged(index(row, 0), index(row, columnCount() - 1));
     if (newKids > 0)
         emit dataChanged(index(0, 0, pi), index(newKids - 1, columnCount() - 1, pi));
+    if (!inPlace(row))
+        scheduleSort();
 }
 
 void TransferModel::removeTransfer(const QString &id)
 {
-    const int row = m_rowOfId.value(id, -1);
+    const int row = rowOfId(id);
     if (row < 0)
         return;
     beginRemoveRows(QModelIndex(), row, row);
     m_rows.removeAt(row);
-    m_rowOfId.clear();
-    for (int i = 0; i < m_rows.size(); ++i)
-        m_rowOfId.insert(m_rows[i].id, i);
+    m_rowOfUid.remove(m_uids.takeAt(row));
+    m_uidOfId.remove(id);
+    renumber(row);
     endRemoveRows();
 }
+
+// ------------------------------------------------------------------------------------ [ui-k] sorting
+
+// the known sources of a download, also those the core does not list as rows (not connected yet); [ui-e]
+// network / channel / "+ N more peers" rows are not users: sourcesTotal when the core has it
+int TransferModel::userCount(const TransferInfo &t) const
+{
+    if (t.sourcesTotal > 0)
+        return t.sourcesTotal;
+    int listed = 0;
+    for (const TransferSource &src : t.sources)
+        if (!src.id.isEmpty() || src.user.isValid())
+            ++listed;
+    return listed;
+}
+
+QString TransferModel::networkText(const TransferInfo &t) const
+{
+    if (!m_uploads)
+        return fmt::exactSizes() ? QString() : networksText(t.networks);
+    const TransferSource s = t.sources.value(0);
+    if (!fmt::exactSizes()) {
+        const QString net = search::netLabel(t.peer.net != Net::Unknown ? t.peer.net : s.net);
+        if (isConnectionType(s.connection) && s.connection != QLatin1String("Unknown"))
+            return net.isEmpty() ? s.connection : net + QStringLiteral(", ") + s.connection;
+        if (!net.isEmpty())
+            return net;
+    }
+    return s.connection.isEmpty() ? tr("Unknown") : s.connection;
+}
+
+SortValue TransferModel::sortValue(const TransferInfo &t, int column) const
+{
+    auto text = [](const QString &s) { return SortValue{!s.isEmpty(), s, 0, 0}; };
+    auto number = [](bool known, qint64 a, qint64 b = 0) { return SortValue{known, QString(), a, b}; };
+    const bool running = t.state == TransferState::Transferring;
+    // the two models use the same column numbers (DFile = UFile ...)
+    switch (column) {
+    case DFile:
+        return text(t.name);
+    case DUser: {
+        if (m_uploads)
+            return text(t.peer.name.isEmpty() ? t.sources.value(0).user.name : t.peer.name);
+        // what the cell says, in its order: the users, then AFS and AEQ (Never = the largest interval)
+        const int afs = t.autoFindSourcesMin >= 0 || !m_settings ? t.autoFindSourcesMin : m_settings->i(keys::search::AutoFindSourcesMin);
+        const int aeq = t.autoEnterQueue >= 0 || !m_settings ? t.autoEnterQueue : m_settings->i(keys::search::AutoEnterQueue);
+        return number(true, userCount(t), qint64(afs > 0 ? afs : 1000000) * 1000000 + qMax(0, aeq));
+    }
+    case DSpeed: {
+        const QString s = networkText(t);
+        if (m_uploads && fmt::exactSizes())   // "Speed": slow lines first
+            return number(search::connectionRank(s) >= 0, search::connectionRank(s));
+        return text(s);
+    }
+    case DBytes:
+        return number(t.size > 0, t.size, t.done);
+    case DStatus: {
+        // finished, then what runs (by its progress), what waits, what stands still, what failed
+        int rank = 9;
+        switch (t.state) {
+        case TransferState::Completed:
+        case TransferState::Seeding: rank = 0; break;
+        case TransferState::Verifying: rank = 1; break;
+        case TransferState::Transferring: rank = 2; break;
+        case TransferState::Connecting: rank = 3; break;
+        case TransferState::FindingSources: rank = 4; break;
+        case TransferState::RemotelyQueued: rank = 5; break;
+        case TransferState::Queued: rank = 6; break;
+        case TransferState::Paused: rank = 7; break;
+        case TransferState::TimedOut: rank = 8; break;
+        case TransferState::Error: rank = 9; break;
+        case TransferState::Cancelled: rank = 10; break;
+        }
+        return number(true, rank, t.size > 0 ? -qint64(1000.0 * double(t.done) / double(t.size)) : 0);
+    }
+    case DRate:
+        return number(running, m_uploads ? t.rateUpBps : t.rateDownBps);
+    case DTimeLeft:
+        return number(running && t.etaSec >= 0, t.etaSec);
+    default:
+        return {};
+    }
+}
+
+int TransferModel::compare(const SortValue &a, const SortValue &b, Qt::SortOrder order)
+{
+    if (a.known != b.known)
+        return a.known ? -1 : 1;   // nothing to compare: last in both directions (as in Search)
+    int c = QString::compare(a.text, b.text, Qt::CaseInsensitive);
+    if (c == 0)
+        c = a.a < b.a ? -1 : a.a > b.a ? 1 : a.b < b.b ? -1 : a.b > b.b ? 1 : 0;
+    return order == Qt::AscendingOrder ? c : -c;
+}
+
+bool TransferModel::rowLess(int a, int b) const
+{
+    if (m_sortColumn >= 0) {
+        const int c = compare(sortValue(m_rows.at(a), m_sortColumn), sortValue(m_rows.at(b), m_sortColumn), m_sortOrder);
+        if (c != 0)
+            return c < 0;
+    }
+    return m_uids.at(a) < m_uids.at(b);
+}
+
+bool TransferModel::inPlace(int row) const
+{
+    if (m_sortColumn < 0)
+        return true;
+    return (row == 0 || rowLess(row - 1, row)) && (row + 1 >= m_rows.size() || rowLess(row, row + 1));
+}
+
+// where a new row goes (it is the youngest: after the rows that compare equal)
+int TransferModel::placeFor(const TransferInfo &t) const
+{
+    if (m_sortColumn < 0)
+        return int(m_rows.size());
+    const SortValue v = sortValue(t, m_sortColumn);
+    const auto it = std::upper_bound(m_rows.cbegin(), m_rows.cend(), v, [this](const SortValue &x, const TransferInfo &row) {
+        return compare(x, sortValue(row, m_sortColumn), m_sortOrder) < 0;
+    });
+    return int(it - m_rows.cbegin());
+}
+
+void TransferModel::setSortInterval(int ms)
+{
+    m_sortTimer->setInterval(ms);
+}
+
+void TransferModel::scheduleSort()
+{
+    if (m_sortColumn >= 0 && !m_sortTimer->isActive())
+        m_sortTimer->start();
+}
+
+void TransferModel::sort(int column, Qt::SortOrder order)
+{
+    m_sortColumn = column >= 0 && column < columnCount() ? column : -1;
+    m_sortOrder = order;
+    resort();
+}
+
+void TransferModel::resort()
+{
+    m_sortTimer->stop();
+    const int n = int(m_rows.size());
+    QList<SortValue> values;
+    values.reserve(n);
+    for (const TransferInfo &t : std::as_const(m_rows))
+        values << (m_sortColumn >= 0 ? sortValue(t, m_sortColumn) : SortValue());
+    QList<int> from(n);   // from[new row] = old row
+    std::iota(from.begin(), from.end(), 0);
+    std::sort(from.begin(), from.end(), [&](int a, int b) {
+        const int c = compare(values.at(a), values.at(b), m_sortOrder);
+        return c != 0 ? c < 0 : m_uids.at(a) < m_uids.at(b);
+    });
+    if (std::is_sorted(from.cbegin(), from.cend()))
+        return;   // nothing moves: the view need not lay itself out again
+    emit layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
+    QList<TransferInfo> rows;
+    QList<quintptr> uids;
+    QList<int> to(n);
+    rows.reserve(n);
+    uids.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        rows << m_rows.at(from.at(i));
+        uids << m_uids.at(from.at(i));
+        to[from.at(i)] = i;
+    }
+    m_rows = rows;
+    m_uids = uids;
+    renumber(0);
+    // only the file rows have new indexes: a source is addressed by its row and its parent's uid
+    QModelIndexList before, after;
+    for (const QModelIndex &i : persistentIndexList())
+        if (i.internalId() == 0 && i.row() < n) {
+            before << i;
+            after << createIndex(to.at(i.row()), i.column(), quintptr(0));
+        }
+    changePersistentIndexList(before, after);
+    emit layoutChanged({}, QAbstractItemModel::VerticalSortHint);
+}
+
+// ----------------------------------------------------------------------------------------- indexes
 
 QModelIndex TransferModel::index(int row, int column, const QModelIndex &parent) const
 {
@@ -252,14 +471,15 @@ QModelIndex TransferModel::index(int row, int column, const QModelIndex &parent)
         return row < m_rows.size() ? createIndex(row, column, quintptr(0)) : QModelIndex();
     if (parent.internalId() != 0 || parent.row() >= m_rows.size() || row >= childCount(m_rows.at(parent.row())))
         return {};
-    return createIndex(row, column, quintptr(parent.row() + 1));
+    return createIndex(row, column, m_uids.at(parent.row()));
 }
 
 QModelIndex TransferModel::parent(const QModelIndex &child) const
 {
     if (!child.isValid() || child.internalId() == 0)
         return {};
-    return createIndex(int(child.internalId()) - 1, 0, quintptr(0));
+    const int row = m_rowOfUid.value(child.internalId(), -1);
+    return row < 0 ? QModelIndex() : createIndex(row, 0, quintptr(0));
 }
 
 int TransferModel::rowCount(const QModelIndex &parent) const
@@ -307,8 +527,8 @@ TransferInfo TransferModel::transferFor(const QModelIndex &i) const
 {
     if (!i.isValid())
         return {};
-    const int row = i.internalId() == 0 ? i.row() : int(i.internalId()) - 1;
-    return row < m_rows.size() ? m_rows.at(row) : TransferInfo();
+    const int row = i.internalId() == 0 ? i.row() : m_rowOfUid.value(i.internalId(), -1);
+    return m_rows.value(row);
 }
 
 TransferSource TransferModel::sourceFor(const QModelIndex &i) const
@@ -441,20 +661,14 @@ QVariant TransferModel::fileData(const TransferInfo &t, int col, int role) const
         switch (col) {
         case DFile: return t.name + orderMarks(t);   // [dl-1] [Seq] / [F+L] / [Seq F+L]
         case DUser: {
-            // the known sources, also those the core does not list as rows (not connected yet); [ui-e]
-            // network / channel / "+ N more peers" rows are not users: sourcesTotal when the core has it
-            int listed = 0;
-            for (const TransferSource &src : t.sources)
-                if (!src.id.isEmpty() || src.user.isValid())
-                    ++listed;
-            const int n = t.sourcesTotal > 0 ? t.sourcesTotal : listed;
+            const int n = userCount(t);
             if (n > 1)
                 return tr("%1 users - %2").arg(n).arg(afsAeq(t));
             if (n == 1 && t.sources.isEmpty())
                 return tr("1 user - %1").arg(afsAeq(t));
             return afsAeq(t);
         }
-        case DSpeed: return fmt::exactSizes() ? QString() : networksText(t.networks);
+        case DSpeed: return networkText(t);
         case DBytes: return fmt::sizeOf(t.done, t.size);
         case DStatus: return displayStatus(t);
         case DRate:
@@ -504,15 +718,6 @@ QVariant TransferModel::fileData(const TransferInfo &t, int col, int role) const
             return tip;
         }
         return {};
-    case SortRole:
-        switch (col) {
-        case DFile: return t.name.toLower();
-        case DBytes: return t.size;
-        case DStatus: return int(t.state);
-        case DRate: return t.rateDownBps;
-        case DTimeLeft: return t.etaSec;
-        default: return {};
-        }
     default:
         return {};
     }
@@ -554,13 +759,6 @@ QVariant TransferModel::sourceData(const TransferInfo &t, const TransferSource &
         if (col == DBytes && s.bytes > 0)
             return fmt::exactBytes(s.bytes);
         return {};
-    case SortRole:
-        switch (col) {
-        case DUser: return s.user.name.toLower();
-        case DBytes: return s.bytes;
-        case DRate: return s.rateBps;
-        default: return {};
-        }
     default:
         return {};
     }
@@ -576,16 +774,7 @@ QVariant TransferModel::uploadData(const TransferInfo &t, int col, int role) con
         switch (col) {
         case UFile: return t.name;
         case UUser: return t.peer.name.isEmpty() ? s.user.name : t.peer.name;
-        case USpeed:
-            if (!fmt::exactSizes()) {
-                const Net n = t.peer.net != Net::Unknown ? t.peer.net : s.net;
-                const QString net = search::netLabel(n);
-                if (isConnectionType(conn) && conn != QLatin1String("Unknown"))
-                    return net.isEmpty() ? conn : net + QStringLiteral(", ") + conn;
-                if (!net.isEmpty())
-                    return net;
-            }
-            return conn.isEmpty() ? tr("Unknown") : conn;
+        case USpeed: return networkText(t);
         case UBytes: return fmt::sizeOf(t.done, t.size);
         case UStatus: return displayStatus(t);
         case URate: return t.state == TransferState::Transferring ? fmt::rate(t.rateUpBps) : QString();
@@ -608,16 +797,6 @@ QVariant TransferModel::uploadData(const TransferInfo &t, int col, int role) con
         if (col == UStatus)
             return displayStatus(t);
         return {};
-    case SortRole:
-        switch (col) {
-        case UFile: return t.name.toLower();
-        case UUser: return t.peer.name.toLower();
-        case UBytes: return t.size;
-        case UStatus: return int(t.state);
-        case URate: return t.rateUpBps;
-        case UTimeLeft: return t.etaSec;
-        default: return {};
-        }
     default:
         return {};
     }

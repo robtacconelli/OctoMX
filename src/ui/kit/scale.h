@@ -52,7 +52,9 @@ int fontPx(int designPx);
 
 // [qa-2] above 100 % a caption whose text is wider than its box (fixed classic geometry, but the
 // font grew a little faster than the box) gets a font up to 15 % smaller instead of being cut off;
-// at 100 % (and when the text fits) the font is returned unchanged
+// at 100 % (and when the text fits) the font is returned unchanged.
+// [ui-k] At every scale: a font larger than the standard one (Settings > Appearance, Change Normal Font)
+// shrinks down to the standard size, which the boxes are made for, before anything is cut off
 QFont fitFont(const QFont &f, const QString &text, int width);
 
 // antialiased text (ui/smoothFonts: Auto = on above 100 %)

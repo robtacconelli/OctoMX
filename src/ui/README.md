@@ -304,3 +304,14 @@ Object names: `removeDownloadDialog` (`removeKeep`, `removeDelete`, `removeCance
 Settings `set_transfers_removeAction`. Test hooks: `RemoveDownloadDialog::s_execHook`, `DeleteFilesDialog::s_execHook`,
 `SharedPage::s_messageHook`. Tests: `tests/ui/tst_uij.cpp`, `tests/engine/tst_engine_remove.cpp`,
 `tst_engine_bt` `removeKeepResumeAndDelete`. Screenshots: `tools/shots-ui-j.sh <out> [build]`.
+
+### [ui-k] Transfers lists, fonts, notices
+| what | where |
+|---|---|
+| sorting of the download and upload list, live | `models/transfer_model.*`: `sort()`, `sortValue()`; no proxy, the rows of the view are those of the model; `setSortHold()` (the page: mouse over the rows, a menu open) |
+| ended uploads leaving by themselves | `core/upload_tracker.*` (`clearDueMs`), settings `transfers/autoClearUploads`, `transfers/clearIncompleteUploads` and their seconds |
+| "Download complete" once | `TransferInfo::finishedBefore` (engine: `Download::noteFinishedBefore`), `MainWindow::notifyDownloadDone` |
+| the notice after a crash | `<profile>/octomx.running`: `DownloadEngine::beginSession` / `sessionSaved`, `Core::sessionOver`, `lastStopWasUnclean`, `lastStopLostNothing`; the box is in `app/main.cpp` |
+| a larger normal font cuts nothing off | `fitFont()` (`kit/scale.*`); the desktop's fonts stay out: `tests/ui/desktop_theme_fonts.sh` |
+
+Tests: `tests/ui/tst_uik.cpp`, `tst_set1_core` `incompleteUploadsCleared` / `crashesAtTheEdgesAreTold`, `tst_safe_app`.

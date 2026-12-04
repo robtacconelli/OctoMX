@@ -644,6 +644,7 @@ int main(int argc, char **argv)
     QObject::connect(quitSignals, &mx::QuitSignals::requested, &app, [&](const QString &why) {
         qInfo("octomx: %s: closing safely", qPrintable(why));
         shutdown(0);
+        core->sessionOver();   // [ui-k] the system may end the process now: not a crash
         quitSignals->finished();
     });
     // [safe-1] the session ends (logout, system shutdown): the desktop asks first (commitDataRequest:
@@ -666,6 +667,7 @@ int main(int argc, char **argv)
         qInfo("octomx: quitting without the quit command (session end): saving downloads first");
         mw->saveState();
         core->shutdown();
+        core->sessionOver();   // [ui-k]
     });
     QObject::disconnect(earlyConn);
     QObject::disconnect(earlyOpenConn);
@@ -699,7 +701,9 @@ int main(int argc, char **argv)
         mw->show();
     // [safe-1] the last session was not closed properly (a crash, a kill, a power cut): said once
     if (core->lastStopWasUnclean()) {
-        const QString text = QObject::tr("OctoMX was not closed properly the last time; the downloads are being checked.");
+        const QString text = core->lastStopLostNothing()
+            ? QObject::tr("OctoMX stopped unexpectedly while it was closing the last time. Everything had been saved, nothing is lost.")
+            : QObject::tr("OctoMX was not closed properly the last time; the downloads are being checked.");
         qInfo("octomx: %s", qPrintable(text));
         if (!automation || qEnvironmentVariableIsSet("MX_SCRIPT_UNCLEAN_NOTICE")) {
             auto *box = new QMessageBox(QMessageBox::Information, QObject::tr("OctoMX"), text, QMessageBox::Ok, mw);
@@ -708,7 +712,8 @@ int main(int argc, char **argv)
             box->setAttribute(Qt::WA_DeleteOnClose);
             if (QAbstractButton *ok = box->button(QMessageBox::Ok)) {
                 ok->setObjectName(QStringLiteral("uncleanStopOk"));
-                ok->setToolTip(QObject::tr("Close this notice. The check runs on its own."));
+                ok->setToolTip(core->lastStopLostNothing() ? QObject::tr("Close this notice.")
+                                                           : QObject::tr("Close this notice. The check runs on its own."));
             }
             box->open();
         }

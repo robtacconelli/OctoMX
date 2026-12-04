@@ -261,7 +261,8 @@ void buildAppearancePages(SettingsDialog *d)
         });
         const struct { const char *t; QLatin1StringView key; int y; const char *what; } fonts[] = {
             {QT_TR_NOOP("Change Normal Font..."), keys::ui::FontNormal, 178,
-             QT_TR_NOOP("The font of buttons, labels, menus and list headers.")},
+             QT_TR_NOOP("The font of buttons, labels, menus and list headers. The windows are made for Tahoma 8; to make "
+                        "everything larger, texts and buttons, change \"Interface size\" on the Interface page instead.")},
             {QT_TR_NOOP("Change Dynamic Font..."), keys::ui::FontDynamic, 205,
              QT_TR_NOOP("The font of the rows in every list (search results, transfers, shared files, users).")},
             {QT_TR_NOOP("Change Large Font..."), keys::ui::FontLarge, 233,

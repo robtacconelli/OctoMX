@@ -185,7 +185,10 @@ MainWindow::MainWindow(mx::Core *core, QWidget *parent) : QWidget(parent), m_cor
         if (t.state == TransferState::Verifying || m_completedIds.contains(t.id))
             return;
         m_completedIds.insert(t.id);
-        notifyDownloadDone(t);
+        // [ui-k] the window exists before the core starts: the finished downloads of earlier sessions
+        // arrive here one by one. Only what finished in this session is news.
+        if (!t.finishedBefore)
+            notifyDownloadDone(t);
     };
     connect(core->transfers(), &TransferService::transferChanged, this, onTransfer);
     connect(core->transfers(), &TransferService::transferAdded, this, onTransfer);
@@ -768,6 +771,7 @@ void MainWindow::startSearch(const QString &text, const QString &text2)
 void MainWindow::notifyDownloadDone(const TransferInfo &t)
 {
     showNotice(tr("Download complete: %1").arg(t.name));
+    qInfo("octomx: download complete, said once: %s", qPrintable(t.name));   // [ui-k] tst_safe_app counts these
     // [ui-h] Settings > Interface and Logs: "Play a sound when a download completes", "Flash the
     // taskbar button on events"; Appearance > Interface "Notify me ...", "Show notifications in the tray"
     sound::alert(m_core->settings(), sound::Event::DownloadDone);

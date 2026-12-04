@@ -68,9 +68,10 @@ void ThinButton::paintEvent(QPaintEvent *)
         p.drawPixmap(x, (r.height() - pm.height()) / 2 + shift, pm);
         x += pm.width() + S(3);
     }
-    p.setFont(font());
     const QRect tr(x, shift, r.width() - x - lw, r.height() - lw);
-    const QFontMetrics fm(font());
+    const QFont f = fitFont(font(), text(), tr.width());   // [ui-k] a larger font chosen in Settings
+    p.setFont(f);
+    const QFontMetrics fm(f);
     const QString t = fmt::elide(text(), fm, tr.width());
     const QRect cr = m_centered ? QRect(shift, shift, r.width(), r.height() - lw) : tr;
     const int ha = m_centered ? Qt::AlignHCenter : Qt::AlignLeft;

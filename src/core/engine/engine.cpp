@@ -150,6 +150,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
     bool closing = false;      // [safe-1] beginShutdown() ran
     bool closeNow = false;     // [safe-1] "Close now": shutdown() waits for nothing
     bool uncleanStart = false; // [safe-1] the last session was not shut down
+    bool endedWhileClosing = false;   // [ui-k] it was, but the program did not get to its end
+    bool sessionBegun = false, ownSession = false;   // [ui-k] beginSession() ran; from start()
     QTimer tickTimer;
     QTimer flushTimer;
     QSet<QString> dirty;
@@ -1038,17 +1040,9 @@ void DownloadEngine::start()
         connect(d->ctx.search, &SearchService::hitsChanged, this, [this](quint32 id, const QList<SearchHit> &h) { d->onSearchHits(id, h); });
         connect(d->ctx.search, &SearchService::searchFinished, this, [this](quint32 id) { d->onSearchFinished(id); });
     }
-    // [safe-1] the running mark: still there = the last session ended without shutdown()
-    const QString mark = runningMarkPath(d->ctx.profileDir);
-    if (!mark.isEmpty()) {
-        d->uncleanStart = QFileInfo::exists(mark);
-        QFile f(mark);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            f.write(QStringLiteral("OctoMX is running (pid %1) since %2\n").arg(QCoreApplication::applicationPid())
-                        .arg(QDateTime::currentDateTime().toString(Qt::ISODate)).toUtf8());
-            durable::syncFile(f);
-        }
-        if (d->uncleanStart) qCWarning(lcEngine) << "the last session was not closed properly: downloads with data are checked first";
+    if (!d->sessionBegun) {   // [ui-k] no core did it
+        beginSession();
+        d->ownSession = true;
     }
     if (d->daoPtr) {
         const QList<DownloadRecord> recs = d->daoPtr->all();
@@ -1056,6 +1050,7 @@ void DownloadEngine::start()
             if (r.id.isEmpty()) continue;
             Download *x = d->adopt(r);
             x->restoreState(r.engineState);
+            x->noteFinishedBefore();   // [ui-k] before anything finishes in this session
             x->resolveInterruptedMove();   // [safe-1]
             if (d->uncleanStart && !x->isFinished()) x->setCheckFirst(true);   // one with nothing to check is cleared at once
             QList<SearchSource> srcs;
@@ -1138,6 +1133,44 @@ void DownloadEngine::closeNow()
 }
 
 bool DownloadEngine::uncleanStart() const { return d->uncleanStart; }
+bool DownloadEngine::endedWhileClosing() const { return d->endedWhileClosing; }
+
+namespace {
+const char kMarkClosing[] = "OctoMX is closing";
+
+void writeMark(const QString &path, const QString &text)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    f.write(text.toUtf8());
+    durable::syncFile(f);
+}
+} // namespace
+
+void DownloadEngine::beginSession()
+{
+    if (d->sessionBegun) return;
+    d->sessionBegun = true;
+    // [safe-1] the running mark: still there = the last session ended without shutdown()
+    const QString mark = runningMarkPath(d->ctx.profileDir);
+    if (mark.isEmpty()) return;
+    QFile old(mark);
+    if (old.exists()) {
+        d->endedWhileClosing = old.open(QIODevice::ReadOnly) && old.read(200).startsWith(kMarkClosing);
+        d->uncleanStart = !d->endedWhileClosing;
+        old.close();
+    }
+    writeMark(mark, QStringLiteral("OctoMX is running (pid %1) since %2\n").arg(QCoreApplication::applicationPid())
+                        .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+    if (d->uncleanStart) qCWarning(lcEngine) << "the last session was not closed properly: downloads with data are checked first";
+    if (d->endedWhileClosing) qCWarning(lcEngine) << "the last session ended unexpectedly while closing: everything was saved";
+}
+
+void DownloadEngine::sessionSaved()
+{
+    if (const QString mark = runningMarkPath(d->ctx.profileDir); !mark.isEmpty())
+        writeMark(mark, QStringLiteral("%1: everything is saved\n").arg(QLatin1String(kMarkClosing)));
+}
 
 QString DownloadEngine::runningMarkPath(const QString &profileDir)
 {
@@ -1161,9 +1194,10 @@ void DownloadEngine::shutdown()
         d->ctx.library->setPartialDetails({});
     }
     if (d->ctx.db) d->ctx.db->flush();
-    // the records are stored: this session ended properly (torrents: their resume data is saved and
-    // synced by the plugin's stop(), which runs after this)
-    if (const QString mark = runningMarkPath(d->ctx.profileDir); !mark.isEmpty()) QFile::remove(mark);
+    // the records are stored. The mark stays until the networks have stopped too (the torrents' resume
+    // data is saved by the plugin's stop(), which runs after this) and the program ends: the core's part
+    if (d->ownSession)
+        if (const QString mark = runningMarkPath(d->ctx.profileDir); !mark.isEmpty()) QFile::remove(mark);
     qCInfo(lcEngine) << "engine shut down in" << t.elapsed() << "ms:"
                      << (saved ? "every download is saved" : "not everything was saved in time, it is downloaded again");
 }

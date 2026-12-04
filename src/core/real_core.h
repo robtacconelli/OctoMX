@@ -62,6 +62,8 @@ public:
     qint64 shutdownBytesLeft() const override;
     void closeNow() override;
     bool lastStopWasUnclean() const override;
+    bool lastStopLostNothing() const override;   // [ui-k]
+    void sessionOver() override;
     StreamApiState streamApiState() const override;   // [str-1]
 
     // internals for the app / tests
@@ -94,6 +96,7 @@ private:
     DiagnosticsManager *m_diag = nullptr;   // [diag-1]
     stream::StreamService *m_streams = nullptr;   // [str-1] the local streaming API
     bool m_started = false;
+    bool m_saved = false;      // [ui-k] started, shut down, the running mark still there
     bool m_shutDown = false;
     bool m_closing = false;    // [safe-1] beginShutdown() ran
 };

@@ -27,6 +27,7 @@
 #include <QtCore/QFileInfo>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QFile>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
@@ -188,6 +189,7 @@ RealCore::~RealCore()
         m_bandwidth->shutdown();
         m_settings->sync();
         m_db->close();
+        m_saved = true;
     }
     // explicit reverse-order teardown: plugins and services may use settings/db in their destructors
     delete m_streams;   // [str-1]
@@ -204,6 +206,7 @@ RealCore::~RealCore()
     delete m_userDao;
     delete m_db;
     delete m_settings;
+    sessionOver();
 }
 
 Settings *RealCore::settings() { return m_settings; }
@@ -224,6 +227,7 @@ void RealCore::start()
     t.start();
     qCInfo(lcCore) << "OctoMX" << MX_VERSION_STRING << "starting, profile" << m_profile << "database" << QFileInfo(m_dbFile).fileName() << "with"
                    << m_network->plugins().size() << "network plugins";
+    m_engine->beginSession();   // [ui-k] first: a crash while the networks start is an unclean stop too
     if (!m_db->isOpen()) m_db->open(m_dbFile);
     m_network->initPlugins(m_profile, m_library, m_limiter);
     m_users->start();
@@ -271,7 +275,15 @@ void RealCore::closeNow()
     for (NetworkPlugin *p : m_network->plugins()) p->prepareStop(true);
 }
 
-bool RealCore::lastStopWasUnclean() const { return m_engine->uncleanStart(); }
+bool RealCore::lastStopWasUnclean() const { return m_engine->uncleanStart() || m_engine->endedWhileClosing(); }
+bool RealCore::lastStopLostNothing() const { return m_engine->endedWhileClosing(); }
+
+void RealCore::sessionOver()
+{
+    if (!m_saved) return;   // not started, or not everything is saved yet
+    m_saved = false;
+    QFile::remove(DownloadEngine::runningMarkPath(m_profile));
+}
 
 StreamApiState RealCore::streamApiState() const { return m_streams->state(); }
 
@@ -294,6 +306,10 @@ void RealCore::shutdown()
     }
     m_settings->sync();
     m_db->close();
+    if (m_started) {
+        m_engine->sessionSaved();   // [ui-k] the mark goes when the program ends (sessionOver)
+        m_saved = true;
+    }
     qCInfo(lcCore) << "core shut down in" << t.elapsed() << "ms";
     QTimer::singleShot(0, this, &Core::shutdownFinished);
 }

@@ -349,6 +349,12 @@ void Fonts::attach(mx::Settings *s)
                 reload();
         });
     reload();
+    // [ui-k] said in the log: a font chosen in Settings explains texts of another size than usual
+    if (m_settings)
+        for (const char *key : {"ui/fontNormal", "ui/fontDynamic", "ui/fontLarge"})
+            if (const QString v = m_settings->value(QLatin1String(key)).toString();
+                v != m_settings->defaultValue(QLatin1String(key)).toString())
+                qInfo("octomx: %s is %s (chosen in Settings, Appearance)", key, qPrintable(v));
 }
 
 void Fonts::reload()
