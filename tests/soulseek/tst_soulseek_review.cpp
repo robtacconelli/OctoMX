@@ -54,6 +54,22 @@ struct Stranger {
 };
 #define STRANGER_OR_SKIP(x) if (!(x).ok) QSKIP("this system has no second loopback address")
 
+// A test of many users has each of them at an address of his own, n of them from `first` on: Linux has all of 127/8,
+// macOS only the addresses added to lo0 (the macOS workflows add them). A socket that cannot be bound to its address
+// would connect from 127.0.0.1, and all of them would be one host.
+bool haveAddresses(quint32 first, int n)
+{
+    for (int i = 0; i < n; ++i) {
+        QTcpSocket s;
+        if (!s.bind(QHostAddress(first + quint32(i)), 0)) return false;
+    }
+    return true;
+}
+#define ADDRESSES_OR_SKIP(first, n)                                                                                           \
+    if (!haveAddresses(first, n))                                                                                              \
+    QSKIP(qPrintable(QStringLiteral("needs the loopback addresses %1 to %2 (macOS: sudo ifconfig lo0 alias 127.x.y.z up)")      \
+                         .arg(ipText(first), ipText(first + quint32(n) - 1))))
+
 // The longest time the event loop was held up
 struct Stall {
     QTimer t;
@@ -991,10 +1007,7 @@ private slots:
         QFETCH(bool, reachable);
         QFETCH(int, ms);
         QFETCH(int, total);
-        {
-            Stranger s(1);
-            if (!s.s.localPort()) QSKIP("this system has no second loopback address");
-        }
+        ADDRESSES_OR_SKIP(0x7f010001, total);   // each user answers from his own address, also when we connect to him
         FakeServer srv;
         QVERIFY(srv.start());
         Node a(QStringLiteral("alice"), srv);
@@ -1075,10 +1088,7 @@ private slots:
         QFETCH(int, how);
         QFETCH(int, per);
         QFETCH(int, waitMs);
-        {
-            Stranger s(1);
-            if (!s.s.localPort()) QSKIP("this system has no second loopback address");
-        }
+        ADDRESSES_OR_SKIP(0x7f020001, hosts);
         FakeServer srv;
         QVERIFY(srv.start());
         Node a(QStringLiteral("alice"), srv), b(QStringLiteral("bob"), srv);

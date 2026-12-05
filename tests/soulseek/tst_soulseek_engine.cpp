@@ -248,12 +248,20 @@ private slots:
         Engine e(same ? QStringLiteral("help") : QStringLiteral("other"));
         e.up({&a.plugin, &ed2k});
         const QString id = e.engine->download(request(size, {ed, source(QStringLiteral("bob"), true)}, h));
+        QElapsedTimer took;
+        took.start();
+        qint64 firstMs = -1;   // when Soulseek sent its first byte
+        QTimer probe;
+        connect(&probe, &QTimer::timeout, this, [&] { if (firstMs < 0 && b.library.bytesRead() > 0) firstMs = took.elapsed(); });
+        probe.start(20);
         QVERIFY(QTest::qWaitFor([&] { return e.engine->transfer(id).state == TransferState::Completed; }, 60000));
         QVERIFY(e.result(id) == data);
-        qInfo() << "from Soulseek:" << b.library.bytesRead() << "from eD2k:" << ed2k.served(QStringLiteral("test-ed2k://x"));
-        QVERIFY(b.library.bytesRead() > 0);
-        if (same) QVERIFY(ed2k.served(QStringLiteral("test-ed2k://x")) < size * 9 / 10);
-        else QVERIFY(b.library.bytesRead() < size / 2 + 12000000);   // the waste of one wrong copy
+        const QString told = QStringLiteral("from Soulseek %1, from eD2k %2, Soulseek's first byte after %3 ms, done after %4 ms")
+                                 .arg(b.library.bytesRead()).arg(ed2k.served(QStringLiteral("test-ed2k://x"))).arg(firstMs).arg(took.elapsed());
+        qInfo().noquote() << told;
+        QVERIFY2(b.library.bytesRead() > 0, qPrintable(told));
+        if (same) QVERIFY2(ed2k.served(QStringLiteral("test-ed2k://x")) < size * 9 / 10, qPrintable(told));
+        else QVERIFY2(b.library.bytesRead() < size / 2 + 12000000, qPrintable(told));   // the waste of one wrong copy
     }
 
     // A torrent nobody seeds is filled by a Soulseek user, in one go and checked piece by piece; while the
