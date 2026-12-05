@@ -203,6 +203,10 @@ private slots:
         d.show();
         QVERIFY(QTest::qWaitForWindowExposed(&d));
         d.activateWindow();
+        // Ctrl+F is a window shortcut: it works only in the window that has the keyboard.
+        // A macOS test machine without a user at it sometimes keeps another program in front.
+        if (!QTest::qWaitForWindowActive(&d))
+            QSKIP("the system did not give the window the keyboard");
         d.showPage(QStringLiteral("appearance"));
         const QStringList open = openItems(d);
         const QStringList all = shownPages(d);
