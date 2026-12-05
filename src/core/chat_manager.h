@@ -70,7 +70,8 @@ private:
     QHash<QString, ChatRoomInfo> m_joined;
     QStringList m_joinOrder;
     QHash<QString, QList<ChatMessage>> m_backlog;
-    QStringList m_favourites;
+    QStringList m_favourites;            // [i2p-1] those of the hidden identity marked "i2p:"
+    bool hiddenIdentity() const;
     QHash<QString, QList<qint64>> m_flood;          // user key → recent message times (ms)
     QHash<QString, qint64> m_autoReplied;           // user key → last auto-reply (ms)
     QHash<QString, QString> m_pendingWhois;         // user key → room that asked

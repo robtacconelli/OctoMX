@@ -111,6 +111,13 @@ if [ -f "$SUMDIR/SHA256SUMS.sig" ]; then
               || bad "wine octomx.exe --verify-update rc=$rc: $(grep FAIL "$W/verify-update.out" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
 else warn "no SHA256SUMS.sig next to $ZIP: the release is not signed and is never installed automatically"; fi
 
+# 2c. [i2p-1] the I2P router starts and ends with its stdin
+mkdir -p "$W/i2p"
+(cd "$W/i2p" && { printf 'datadir=.\nreseed.file=none.su3\nnotransit\n\n'; sleep 8; } | timeout 60 "${WENV[@]}" WINEDEBUG=-all wine "$P/octomx-i2p.exe" > "$W/i2p.out" 2>/dev/null)
+rc=$?
+if [ $rc = 0 ] && grep -aq '^sam [0-9]' "$W/i2p.out"; then ok "wine octomx-i2p.exe: starts and ends with OctoMX"
+else bad "wine octomx-i2p.exe rc=$rc: $(tail -n 2 "$W/i2p.out" | tr -d '\r' | tr '\n' ' ')"; fi
+
 # 3. demo screenshot
 (cd "$W/cwd" && timeout 120 "${WENV[@]}" WINEDEBUG=+loaddll wine "$EXE" --demo --profile "$(winp "$W/p-demo")" \
    --size 1024x714 --screenshot "$(winp "$W/demo.png")" > "$W/demo.out" 2> "$W/demo.trace")

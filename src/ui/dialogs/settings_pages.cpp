@@ -555,6 +555,40 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.check(bt::AnonymousMode);
         f.check(bt::Preallocate, QObject::tr("Pre-allocate disk space for torrents"));
     }
+    // ---- [i2p-1] I2P
+    {
+        PageKit k(d, d->addPage(QStringLiteral("i2p"), QObject::tr("I2P"), parent));
+        Form f(k);
+        f.check(i2p::Enabled);
+        f.text(QObject::tr("I2P hides your address from the users you exchange data with. Torrents work fully over I2P; OctoMX over I2P "
+                           "is chat only. It is slow, and it hides nothing else: not your searches, not the other networks, and your provider "
+                           "sees that you use I2P."), 4);
+        f.group(QObject::tr("Torrents"));
+        f.combo(i2p::TorrentMode, QObject::tr("New torrents"), 90);
+        f.edit(i2p::Trackers, QObject::tr("Trackers inside I2P (separated by ;)"));
+        f.endGroup();
+        f.group(QObject::tr("I2P Router"));
+        f.check(i2p::PassTraffic);
+        f.spin(i2p::PassKBps, QObject::tr("At most"), QObject::tr("KB/s"), 90);
+        f.editRow(i2p::OwnRouter, QObject::tr("Your own router"), 90);
+        f.endGroup();
+    }
+    {
+        PageKit k(d, d->addPage(QStringLiteral("i2p/overlay"), QObject::tr("OctoMX over I2P"), QStringLiteral("i2p")));
+        Form f(k);
+        f.group(QObject::tr("OctoMX Peer Network"));
+        f.combo(i2p::OverlayMode, QObject::tr("Connect"), 90);
+        f.text(QObject::tr("OctoMX over I2P is chat only. \"Only over I2P\" is another identity: others see a new user. You are not on their Hotlists. Each identity has rooms "
+                           "of its own: its favourites and the rooms open when you quit are joined again only by it. Going back gives you the old one. There are rooms and private messages, "
+                           "no searches, no shared files, no downloads, no browsing. The change waits 15 to 60 minutes, since the moment one user leaves "
+                           "and another comes could tell that both are you; what you say and when you are there can still tell it."), 7);
+        f.editRow(i2p::HiddenName, QObject::tr("Name there"), 90);
+        f.check(i2p::OverlayTrackers);
+        f.text(QObject::tr("On: OctoMX tells the trackers inside I2P (the I2P page) that an OctoMX user is at your I2P address, and asks them "
+                           "for others. Whoever runs those trackers sees your I2P address and when you are online, not your internet address. "
+                           "Off: you meet only users whose I2P address you add on the Networks page, and those you met before."), 5);
+        f.endGroup();
+    }
     // ---- eD2k
     {
         PageKit k(d, d->addPage(QStringLiteral("ed2k"), QObject::tr("eD2k Servers"), parent));

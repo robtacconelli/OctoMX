@@ -65,6 +65,7 @@ BtPlugin::BtPlugin(QObject *parent) : NetworkPlugin(parent)
 
 BtPlugin::~BtPlugin()
 {
+    delete m_hidden;   // [i2p-1] while the rest is still there
     m_cancelHashing->store(true);
     if (m_gate)
         m_gate->cancel(*m_gateJob);
@@ -83,12 +84,6 @@ BtPlugin::~BtPlugin()
         m_thread->wait();
         delete m_thread;
     }
-}
-
-template <typename F> void BtPlugin::toWorker(F &&fn)
-{
-    if (m_worker)
-        QMetaObject::invokeMethod(m_worker, std::forward<F>(fn), Qt::QueuedConnection);
 }
 
 template <typename F> void BtPlugin::toWorkerBlocking(F &&fn)
@@ -121,6 +116,16 @@ void BtPlugin::init(const PluginContext &ctx)
     const Config cfg = m_cfg;
     const QStringList nodes = m_userNodes, trackers = m_userTrackers;
     m_inited = true;
+    if (ctx.i2p)   // [i2p-1]
+        connect(ctx.i2p, &I2p::changed, this, [this] {
+            if (m_isHidden || !m_also.isEmpty())
+                m_cfgTimer.start();
+            if (m_isHidden)
+                for (auto it = m_snap.begin(); it != m_snap.end(); ++it) {
+                    showI2pWait(*it);
+                    noteChanged(it.key());
+                }
+        });
     toWorkerBlocking([w, cfg, nodes, trackers] { w->init(cfg, nodes, trackers); });
     // deliver the restored torrents now, so torrents()/snapshot() are valid when init() returns
     m_restoring = true;
@@ -139,6 +144,8 @@ void BtPlugin::init(const PluginContext &ctx)
     m_changedTimer.start();
     m_rateTimer.start();
     pollRates();
+    if (!QDir(Worker::torrentsDir(m_dataDir + QStringLiteral("/i2p"))).isEmpty())   // [i2p-1]
+        makeHiddenSide();
 }
 
 void BtPlugin::start()
@@ -154,10 +161,14 @@ void BtPlugin::start()
     m_status.state = ConnState::Connecting;
     m_status.statusText = QStringLiteral("Starting...");
     emit statusChanged(m_status);
+    if (m_hidden)
+        m_hidden->start();
 }
 
 void BtPlugin::stop()
 {
+    if (m_hidden)
+        m_hidden->stop();
     if (!m_started)
         return;
     m_started = false;
@@ -171,6 +182,7 @@ void BtPlugin::stop()
 
 void BtPlugin::prepareStop(bool closeNow)
 {
+    if (m_hidden) m_hidden->prepareStop(closeNow);
     if (closeNow) m_quitHurry = true;
     if (!m_started || m_quitPrepared || closeNow) return;
     m_quitPrepared = true;
@@ -181,7 +193,7 @@ void BtPlugin::prepareStop(bool closeNow)
 
 bool BtPlugin::savePending() const
 {
-    return m_worker && m_quitPrepared && m_worker->quitSaving();
+    return (m_hidden && m_hidden->savePending()) || (m_worker && m_quitPrepared && m_worker->quitSaving());
 }
 
 void BtPlugin::applyCtxToConfig()
@@ -192,6 +204,7 @@ void BtPlugin::applyCtxToConfig()
         m_cfg.clientVersion = m_ctx.clientVersion;
     m_cfg.coreMapsPorts = m_ctx.coreMapsPorts;
     m_cfg.announcePort = m_announcePort;
+    applyI2pConfig();   // [i2p-1]
 }
 
 // [diag-1] the core's port mapper forwarded (or lost) one of our ports: trackers and the DHT must
@@ -241,12 +254,31 @@ void BtPlugin::pollRates()
         d = m_ctx.limiter->budgetBps(RateLimiter::Down, Net::BitTorrent);
         u = m_ctx.limiter->budgetBps(RateLimiter::Up, Net::BitTorrent);
     }   // without a limiter (tests, tools): unlimited unless setRateLimits() is used
+    if (m_isHidden)   // [i2p-1] the other side divides the budget
+        return;
+    if (m_hidden) {
+        m_hidden->setRateLimits(splitBudget(d, 0), splitBudget(u, 1));
+        d = d > 0 ? qMax(1024, d - m_hidden->m_appliedDown) : 0;
+        u = u > 0 ? qMax(1024, u - m_hidden->m_appliedUp) : 0;
+    }
     if (d == m_appliedDown && u == m_appliedUp)
         return;
     m_appliedDown = d;
     m_appliedUp = u;
     Worker *w = m_worker;
     toWorker([w, d, u] { w->setRateLimits(d, u); });
+}
+
+// [i2p-1] the part of the BitTorrent budget the I2P session gets: what it uses and a bit more, at most
+// half while the normal session wants more than its part too
+int BtPlugin::splitBudget(int budget, int dir) const
+{
+    if (budget <= 0)
+        return 0;
+    auto rate = [dir](const BtPlugin *p) { return dir ? p->m_status.rateUpBps : p->m_status.rateDownBps; };
+    const int other = dir ? m_appliedUp : m_appliedDown;
+    const bool otherWants = other > 0 && rate(this) > other * 0.9;
+    return qBound(budget / 16, int(qMin<qint64>(qint64(rate(m_hidden)) * 5 / 4 + 4096, budget)), otherWants ? budget / 2 : budget * 15 / 16);
 }
 
 void BtPlugin::setRateLimits(int downBps, int upBps)
@@ -508,6 +540,11 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
         return QString();
     }
     const QString id = hexId(ih);
+    if (hiddenSide(id)) {   // [i2p-1] it is there over I2P only and stays so: nothing of it is announced openly
+        if (error)
+            error->clear();
+        return id;
+    }
     if (m_snap.contains(id)) {
         // duplicate: merge trackers, keep everything else
         const std::vector<std::string> tr = atp->trackers;
@@ -519,7 +556,13 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
         return id;
     }
     rec.id = id;
-    rec.trackers = m_trackerEdits.take(id);   // [trk-1]
+    if (m_trackerEdits.contains(id))   // [trk-1] ([i2p-1] a torrent moved here brings its own in rec)
+        rec.trackers = m_trackerEdits.take(id);
+    else if (auto *open = m_isHidden ? qobject_cast<BtPlugin *>(parent()) : nullptr; open && open->m_trackerEdits.contains(id))
+        rec.trackers = open->m_trackerEdits.take(id);   // [i2p-1] changed before it was added, then added "only over I2P"
+    rec.i2p = m_addAlso ? 1 : 0;   // [i2p-1]
+    if (m_addAlso)
+        noteAlso(id, true);
     rec.added = QDateTime::currentDateTime();
     if (rec.name.isEmpty() && atp->ti)
         rec.name = QString::fromStdString(atp->ti->name());
@@ -548,11 +591,17 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
                 atp->file_priorities[std::size_t(i)] = lt::default_priority;
         atp->flags |= lt::torrent_flags::default_dont_download;
     }
+    if (!m_isHidden && (m_addHeld || (atp->flags & lt::torrent_flags::paused)))   // [i2p-1] see Record::notRun
+        rec.notRun = true;
+    if (m_isHidden && !m_addHeld && !atp->ti)   // [i2p-1] a new magnet link, not one moved here: see Record::takeNothing
+        rec.takeNothing = true;
     TorrentSnapshot snap = snapshotFromParams(*atp, rec);
-    if (m_started && !(atp->flags & lt::torrent_flags::paused)) {
+    if (m_isHidden) snap.ranOpenly = false;
+    if (m_started && !(atp->flags & lt::torrent_flags::paused) && rec.startAfter <= QDateTime::currentMSecsSinceEpoch()) {   // [i2p-1] see snapshotFromParams()
         snap.state = atp->ti ? TransferState::FindingSources : TransferState::FindingSources;
         snap.statusText = atp->ti ? QStringLiteral("Starting") : QStringLiteral("Fetching metadata");
     }
+    showI2pWait(snap);
     m_snap.insert(id, snap);
     m_order.append(id);
     if (atp->ti)
@@ -565,6 +614,7 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
     req.rec = rec;
     req.torrentFile = torrentBytes;
     req.wantedFiles = wanted;
+    req.held = m_addHeld;
     Worker *w = m_worker;
     toWorker([w, req] { w->addTorrent(req); });
     if (error)
@@ -610,6 +660,8 @@ void BtPlugin::fetchUrl(const QString &url, const QString &saveDir, bool paused,
 // ------------------------------------------------------------------------------------------------ commands
 void BtPlugin::removeTorrent(const QString &id, bool deleteFiles)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->removeTorrent(id, deleteFiles);
     if (!m_snap.contains(id))
         return;
     m_snap.remove(id);
@@ -620,11 +672,14 @@ void BtPlugin::removeTorrent(const QString &id, bool deleteFiles)
     for (auto it = m_seedPathToId.begin(); it != m_seedPathToId.end();)
         it = it.value() == id ? m_seedPathToId.erase(it) : std::next(it);
     Worker *w = m_worker;
-    toWorker([w, id, deleteFiles] { w->removeTorrent(id, deleteFiles); });
+    const bool quiet = m_moving.contains(id);   // [i2p-1] to the other session: nobody is told that it stopped
+    toWorker([w, id, deleteFiles, quiet] { w->removeTorrent(id, deleteFiles, quiet); });
 }
 
 void BtPlugin::pauseTorrent(const QString &id)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->pauseTorrent(id);
     auto it = m_snap.find(id);
     if (it == m_snap.end())
         return;
@@ -641,10 +696,13 @@ void BtPlugin::pauseTorrent(const QString &id)
 
 void BtPlugin::resumeTorrent(const QString &id)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->resumeTorrent(id);
     auto it = m_snap.find(id);
     if (it == m_snap.end())
         return;
     it->paused = false;
+    if (!m_isHidden) it->ranOpenly = true;   // [i2p-1] it announces as soon as it runs: from now on it cannot become "only"
     if (it->state == TransferState::Paused || it->state == TransferState::Error) {
         it->state = TransferState::FindingSources;
         it->statusText = QStringLiteral("Resuming");
@@ -656,6 +714,8 @@ void BtPlugin::resumeTorrent(const QString &id)
 
 void BtPlugin::setWantedFiles(const QString &id, const QList<int> &indexes)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->setWantedFiles(id, indexes);
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
@@ -664,6 +724,8 @@ void BtPlugin::setWantedFiles(const QString &id, const QList<int> &indexes)
 
 void BtPlugin::setTorrentPriority(const QString &id, int priority)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->setTorrentPriority(id, priority);
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
@@ -672,6 +734,8 @@ void BtPlugin::setTorrentPriority(const QString &id, int priority)
 
 void BtPlugin::recheck(const QString &id)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->recheck(id);
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
@@ -681,6 +745,8 @@ void BtPlugin::recheck(const QString &id)
 // [engine-3] libtorrent move_storage (never overwrites: fail_if_exist) → torrentStorageMoved
 bool BtPlugin::moveStorage(const QString &id, const QString &newSaveDir)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->moveStorage(id, newSaveDir);
     if (!m_snap.contains(id) || newSaveDir.trimmed().isEmpty())
         return false;
     const QString dir = QDir::cleanPath(QDir(newSaveDir).absolutePath());
@@ -702,6 +768,8 @@ void BtPlugin::wStorageMoved(const QString &id, const QString &path, bool ok, co
 
 void BtPlugin::reannounce(const QString &id)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->reannounce(id);
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
@@ -711,6 +779,8 @@ void BtPlugin::reannounce(const QString &id)
 // [trk-1] the rest is in bt_trackers.cpp
 bool BtPlugin::requestTrackers(const QString &id)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->requestTrackers(id);
     if (!m_snap.contains(id))
         return false;
     Worker *w = m_worker;
@@ -720,6 +790,8 @@ bool BtPlugin::requestTrackers(const QString &id)
 
 bool BtPlugin::editTrackers(const QString &id, const TrackerEdit &edit)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1] there the worker keeps only trackers inside I2P
+        return h->editTrackers(id, edit);
     if (!m_snap.contains(id)) {
         m_trackerEdits.insert(id, edit);
         return true;
@@ -731,6 +803,8 @@ bool BtPlugin::editTrackers(const QString &id, const TrackerEdit &edit)
 
 QByteArray BtPlugin::pieceHash(const QString &id, int piece) const
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->pieceHash(id, piece);
     const QByteArray &h = m_pieceHashes.value(id);
     if (piece < 0 || qint64(piece) * 20 + 20 > h.size())
         return QByteArray();
@@ -739,6 +813,8 @@ QByteArray BtPlugin::pieceHash(const QString &id, int piece) const
 
 void BtPlugin::reservePieces(const QString &id, const QList<int> &pieces, bool reserve)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->reservePieces(id, pieces, reserve);
     if (!m_snap.contains(id) || pieces.isEmpty())
         return;
     Worker *w = m_worker;
@@ -748,6 +824,8 @@ void BtPlugin::reservePieces(const QString &id, const QList<int> &pieces, bool r
 // [dl-1] libtorrent's sequential_download flag + top priority for the first / last band pieces
 bool BtPlugin::setDownloadOrder(const QString &id, bool sequential, bool firstLast)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->setDownloadOrder(id, sequential, firstLast);
     if (!m_snap.contains(id))
         return false;
     Worker *w = m_worker;
@@ -758,6 +836,8 @@ bool BtPlugin::setDownloadOrder(const QString &id, bool sequential, bool firstLa
 // [str-1] streaming: libtorrent's piece deadlines (time-critical pieces) and piece priorities
 bool BtPlugin::setStreamPieces(const QString &id, const QList<QPair<int, int>> &pieceDeadlines, bool restrict, int mode)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->setStreamPieces(id, pieceDeadlines, restrict, mode);
     if (!m_snap.contains(id))
         return false;
     Worker *w = m_worker;
@@ -767,6 +847,8 @@ bool BtPlugin::setStreamPieces(const QString &id, const QList<QPair<int, int>> &
 
 bool BtPlugin::confirmPiecesOnDisk(const QString &id, const QList<int> &pieces)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->confirmPiecesOnDisk(id, pieces);
     // true also for a torrent that is not known at this moment (the session restarts): the caller
     // asks again, and must not take "unsupported" from it
     if (!m_worker)
@@ -778,6 +860,8 @@ bool BtPlugin::confirmPiecesOnDisk(const QString &id, const QList<int> &pieces)
 
 bool BtPlugin::flushTorrent(const QString &id)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->flushTorrent(id);
     if (!m_worker || !m_snap.contains(id))
         return false;
     Worker *w = m_worker;
@@ -787,6 +871,8 @@ bool BtPlugin::flushTorrent(const QString &id)
 
 void BtPlugin::setStreamCacheDir(const QString &dir)
 {
+    if (m_hidden)
+        m_hidden->setStreamCacheDir(dir);
     m_streamDir = QDir::cleanPath(dir);
     Worker *w = m_worker;
     const QString d = m_streamDir;
@@ -795,12 +881,16 @@ void BtPlugin::setStreamCacheDir(const QString &dir)
 
 void BtPlugin::injectPiece(const QString &id, int piece, const QByteArray &data)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->injectPiece(id, piece, data);
     Worker *w = m_worker;
     toWorker([w, id, piece, data] { w->inject(id, piece, data); });
 }
 
 void BtPlugin::addPeer(const QString &id, const QString &endpoint)
 {
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->addPeer(id, endpoint);
     Worker *w = m_worker;
     toWorker([w, id, endpoint] { w->addPeer(id, endpoint); });
 }
@@ -1011,6 +1101,8 @@ void BtPlugin::flushChanged()
 
 void BtPlugin::wTorrentAdded(const TorrentSnapshot &snap, const QString &seededPath)
 {
+    if (snap.i2pMode == 1 && m_restoring)   // [i2p-1]
+        noteAlso(snap.id, true);
     if (!m_snap.contains(snap.id)) {
         if (!m_restoring)
             return;   // removed in the meantime
@@ -1018,6 +1110,7 @@ void BtPlugin::wTorrentAdded(const TorrentSnapshot &snap, const QString &seededP
     }
     TorrentSnapshot &s = m_snap[snap.id];
     s = snap;
+    showI2pWait(s);
     if (!seededPath.isEmpty())
         m_seedPathToId.insert(seededPath, snap.id);
     if (!m_confirmed.contains(snap.id)) {
@@ -1033,7 +1126,7 @@ void BtPlugin::wTorrentMetadata(const QString &id, const QByteArray &pieceHashes
     if (!m_snap.contains(id))
         return;
     m_pieceHashes.insert(id, pieceHashes);
-    m_snap.insert(id, snap);
+    showI2pWait(*m_snap.insert(id, snap));
     if (!m_metaEmitted.contains(id)) {
         m_metaEmitted.insert(id);
         emit m_events->torrentMetadata(id);
@@ -1048,6 +1141,7 @@ void BtPlugin::wSnapshots(const QList<TorrentSnapshot> &snaps)
         if (it == m_snap.end())
             continue;
         *it = s;
+        showI2pWait(*it);
         noteChanged(s.id);
     }
 }
@@ -1082,12 +1176,21 @@ void BtPlugin::wTorrentFinished(const TorrentSnapshot &snap)
     if (it == m_snap.end())
         return;
     *it = snap;
+    showI2pWait(*it);
     it->finished = true;
     emit m_events->torrentFinished(snap.id);
 }
 
 void BtPlugin::wTorrentRemoved(const QString &id)
 {
+    if (m_moving.remove(id)) {   // [i2p-1] its files are closed: the other session takes them
+        BtPlugin *to = m_isHidden ? qobject_cast<BtPlugin *>(parent()) : m_hidden;
+        Worker *w = to ? to->m_worker : nullptr;
+        if (w)
+            to->toWorker([w, id] { w->releaseTorrent(id); });
+        return;
+    }
+    noteAlso(id, false);
     for (auto it = m_seedPathToId.begin(); it != m_seedPathToId.end();)   // [lt-1] removed by the worker
         it = it.value() == id ? m_seedPathToId.erase(it) : std::next(it);
     m_snap.remove(id);

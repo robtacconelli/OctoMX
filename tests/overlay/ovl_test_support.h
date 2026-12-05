@@ -146,7 +146,8 @@ struct Instance {
     mx::ChatBackend *chat = nullptr;
     mx::ChatEvents *events = nullptr;
 
-    explicit Instance(const QString &name, const QString &profileDir = QString(), int port = 0)
+    using Prepare = std::function<void(mx::PluginContext &, mx::SimpleSettings &)>;   // [i2p-1] before init()
+    explicit Instance(const QString &name, const QString &profileDir = QString(), int port = 0, const Prepare &prepare = {})
     {
         ownProfile = profileDir.isEmpty();
         profile = ownProfile ? freshDir(name) : profileDir;
@@ -178,6 +179,7 @@ struct Instance {
         t.sourcesRepeatMs = 3000;
         t.dialWaitMs = 2500;
         plugin->setTimings(t);
+        if (prepare) prepare(ctx, settings);
         plugin->init(ctx);
         chat = dynamic_cast<mx::ChatBackend *>(plugin);
         events = qobject_cast<mx::ChatEvents *>(chat->chatEvents());

@@ -65,6 +65,12 @@ QJsonObject OverlayPlugin::fileToJson(const SharedFile &f, bool withPath) const
 
 void OverlayPlugin::setSharedFiles(const QList<SharedFile> &files)
 {
+    m_allShared = files;
+    applyShared();   // [i2p-1]
+}
+
+void OverlayPlugin::useShared(const QList<SharedFile> &files)
+{
     const int before = m_shared.size();
     m_shared = files.mid(0, kMaxShared);
     m_sharedLower.clear();
@@ -93,7 +99,7 @@ void OverlayPlugin::search(const SearchQuery &q)
 {
     const QString text = (q.text + QLatin1Char(' ') + q.text2).simplified();
     const QStringList words = queryWords(text);
-    if (!m_running || words.isEmpty()) {
+    if (!m_running || words.isEmpty() || hiddenMode()) {   // [i2p-1] chat only
         const quint32 id = q.id;
         QTimer::singleShot(0, this, [this, id] { Q_EMIT searchDone(id); });
         return;
@@ -300,7 +306,7 @@ void OverlayPlugin::onHits(const QString &nodeId, const QJsonObject &o)
 // ------------------------------------------------------------------------------------ sources
 void OverlayPlugin::findSources(const QString &downloadId, const FileHashes &h, qint64 size, const QString &name)
 {
-    if (h.isEmpty()) return;
+    if (h.isEmpty() || hiddenMode()) return;
     FindReq r;
     r.downloadId = downloadId;
     r.h = h;
@@ -420,7 +426,7 @@ void OverlayPlugin::cacheHashLink(const FileHashes &h, qint64 size, const QStrin
 
 void OverlayPlugin::lookupHashLinks(const FileHashes &known, qint64 size)
 {
-    if (known.isEmpty()) return;
+    if (known.isEmpty() || hiddenMode()) return;
     FileHashes all;
     qint64 sz = 0;
     QString name;
@@ -459,7 +465,7 @@ void OverlayPlugin::onHashLinkAnswer(const QString &, const QJsonObject &o)
 
 void OverlayPlugin::publishHashLinks(const FileHashes &all, qint64 size, const QString &name)
 {
-    if (hashKinds(all) < 2) return;
+    if (hashKinds(all) < 2 || hiddenMode()) return;
     cacheHashLink(all, size, name);
     if (!m_running || !setting(QString(keys::overlay::ShareHashLinks), true).toBool()) return;
     QJsonObject b = newBody("hl_pub");

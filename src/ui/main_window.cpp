@@ -872,7 +872,7 @@ void MainWindow::notifyHotlistOnline(const QString &name)
                 icon->showMessage(tr("Hotlist"), tr("%1 is online").arg(name), appIcon(), 6000);
 }
 
-void MainWindow::addLinks(const QStringList &uris, const QString &saveDir)
+void MainWindow::addLinks(const QStringList &uris, const QString &saveDir, int i2pMode)
 {
     QStringList ids, accepted, skipped;
     for (const QString &raw : uris) {
@@ -887,7 +887,16 @@ void MainWindow::addLinks(const QStringList &uris, const QString &saveDir)
             skipped << QFileInfo(u).fileName().left(60);
             continue;
         }
-        const QString id = m_core->transfers()->downloadUri(u, saveDir);
+        QString id;
+        if (i2pMode < 0) {
+            id = m_core->transfers()->downloadUri(u, saveDir);
+        } else {
+            DownloadRequest req;
+            req.uri = u;
+            req.saveDir = saveDir;
+            req.i2pMode = i2pMode;
+            id = m_core->transfers()->download(req);
+        }
         if (!id.isEmpty()) {
             ids << id;
             accepted << u;

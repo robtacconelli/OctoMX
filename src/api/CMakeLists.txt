@@ -67,6 +67,9 @@ add_library(mxapi STATIC
     # [trk-1] the trackers of a torrent as the user edits them
     mx/trackers.h
     trackers.cpp
+    # [i2p-1] the I2P router (a program of its own), off by default
+    mx/i2p.h
+    i2p_router.cpp
 )
 target_include_directories(mxapi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mxapi PUBLIC Qt6::Core Qt6::Network)

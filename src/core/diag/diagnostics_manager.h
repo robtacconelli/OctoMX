@@ -59,6 +59,7 @@ public:
     void updateVerdicts();
     void setTestTimings(int passiveWaitMs, int stepTimeoutMs) { m_passiveWaitMs = passiveWaitMs; m_stepTimeoutMs = stepTimeoutMs; }
     QString startupBlock() const;   // the text logged at start
+    QStringList hostsToLookUp(NetworkPlugin *p) const { NetFacts n; n.plugin = p; return hostsFor(n); }   // [i2p-1]
 
 private:
     struct NetFacts {

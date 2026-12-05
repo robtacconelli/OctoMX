@@ -13,6 +13,7 @@
 #include "ovl_util.h"
 #include "rats_node.h"
 
+#include "mx/i2p.h"
 #include "mx/upload_slots.h"
 
 #include <QtCore/QElapsedTimer>
@@ -67,6 +68,8 @@ struct OverlayTimings {
     int dialWaitMs = 15000;        // connect-on-demand wait (dial, connect-back, relay circuit) before failing
     int requestTimeoutMs = 60000;  // range request without progress
     int uploadIdleMs = 60000;      // active upload slot without requests
+    int identityGapMinMs = 15 * 60000;   // [i2p-1] between one identity leaving and the other coming: a random
+    int identityGapMaxMs = 60 * 60000;   // time between these
     int aloneAfterMs = 15000;      // "Connecting..." → "Connected (no other OctoMX users found yet)"
 };
 
@@ -100,6 +103,7 @@ public:
     void browse(quint32 requestId, const UserRef &u) override;
     void whois(const UserRef &u) override;
     void cancelUpload(const QString &uploadId) override;
+    bool ping(quint32 token, const SearchSource &src) override;            // [i2p-1]
     bool startUploadNow(const QString &uploadId) override;                 // [glue-2]
     bool setUploadPriority(const QString &uploadId, int priority) override; // [glue-2]
     // [diag-1] Connection Test (overlay_probe.cpp)
@@ -122,6 +126,7 @@ public:
 
     // ---- OverlayApi
     UserRef localUser() const override;
+    UserRef openUser() const override { return m_openUser; }   // [i2p-1]
     bool isUserOnline(const UserRef &u) const override;
     void setHotlist(const QList<UserRef> &users) override;
     void setIgnored(const QList<UserRef> &users) override;   // [net-3]
@@ -137,9 +142,10 @@ public:
         bool firewalled = false;          // [ovl-2] refuse direct inbound links (as behind a NAT without a
                                           // forwarded port); relayed circuits are still accepted
         QString protocol;                 // empty = kOverlayProtocol
+        qint64 clockSkewMs = 0;           // [i2p-1] this computer's clock is off by this much (localNow())
     };
     void setTestOptions(const TestOptions &o) { m_testOpts = o; }
-    void setTimings(const OverlayTimings &t) { m_t = t; }
+    void setTimings(const OverlayTimings &t) { m_t = m_baseT = t; }
     RatsNode *node() const { return m_node; }
     QString nodeId() const { return m_node ? m_node->nodeId() : QString(); }
     quint16 listenPort() const { return m_node ? m_node->listenPort() : 0; }
@@ -213,6 +219,27 @@ private:
     // overlay_plugin.cpp
     QVariant setting(const QString &key, const QVariant &def = QVariant()) const;
     void updateDisplayName();
+    // [i2p-1] how this network uses I2P (i2p/overlayMode). "Only": an identity of its own in another
+    // folder, its own name, no librats node, and chat only. The rule is that the hidden identity uses
+    // nothing of the open side; speaks() is where it is enforced, for everything sent and received
+    void takeIdentity();               // of the mode the settings ask for; not while running
+    void changeMode();
+    bool hiddenMode() const { return m_mode == I2pMode::Only; }
+    bool speaks(const QString &what) const;   // a message type or a topic
+    qint64 wireNow() const;            // the time put into what is sent
+    qint64 localNow() const { return nowMs() + m_testOpts.clockSkewMs; }   // this computer's clock
+    void applyShared();
+    void useShared(const QList<SharedFile> &files);
+    void noteIdentityUsed();           // when each identity was last online: see identityGapMinMs
+    qint64 m_notBeforeMs = 0, m_usedNotedMs = 0;
+    QTimer m_gapTimer;
+    void makeNode();
+    I2pMode m_mode = I2pMode::Off;
+    UserRef m_openUser;
+    QString m_openDir;
+    LibraryAccess *m_library = nullptr;
+    QList<SharedFile> m_allShared;
+    OverlayTimings m_baseT;
     void onPeerConnected(const RatsPeer &p);
     void onPeerDisconnected(const QString &nodeId, const QString &reason);
     void onBytes(const QString &nodeId, const QString &channel, const QByteArray &bytes);
@@ -396,6 +423,11 @@ private:
     bool m_running = false;
     QElapsedTimer m_startedAt;
     qint64 m_onlineSinceMs = 0;
+    // [i2p-1] hidden: how far the others' clocks are from ours (user -> their time minus ours); what is sent
+    // follows their median, not this computer's clock. Links wait for the other's hello while none is known
+    QHash<QString, qint64> m_peerClock;
+    QSet<QString> m_helloWait;
+    void notePeerClock(const QString &user, qint64 ts);
     bool m_sawInbound = false;
     NetworkStatus m_status;
     QTimer m_tick;

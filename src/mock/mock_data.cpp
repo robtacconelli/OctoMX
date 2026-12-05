@@ -813,6 +813,7 @@ QList<TransferInfo> downloads()
         const qint64 sizes[] = {440401920, 853934080, 314572800, 1703936, 2000};
         for (int i = 0; i < 5; ++i)
             t.files << BundleFile{QString::fromLatin1(files[i]), sizes[i], i};
+        t.i2pMode = 0;   // [i2p-1] a torrent that never ran: it can become "only"
         l << t;
     }
     {
@@ -846,6 +847,8 @@ QList<TransferInfo> downloads()
         t.networks = {Net::BitTorrent};
         t.sourcesTotal = 112;
         t.sourcesActive = 9;
+        t.i2pMode = 0;   // [i2p-1] it runs on the normal network: it cannot become "only"
+        t.i2pOnlyClosed = true;
         l << t;
     }
     for (TransferInfo &t : l) {

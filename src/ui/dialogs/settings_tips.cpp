@@ -62,6 +62,16 @@ const QHash<QString, const char *> &tipTable()
         {"bt/allowMultipleConnectionsPerIp", QT_TR_NOOP("Allow several peers behind the same address, for example several computers at one home or a shared network.")},
         {"bt/preallocate", QT_TR_NOOP("Reserve the whole size of a torrent on disk as soon as its first data is written. Avoids fragmented files, takes the space at once.")},
         {"bt/anonymousMode", nullptr}, {"bt/superSeeding", nullptr}, {"bt/lsd", nullptr}, {"bt/pex", nullptr}, {"bt/webSeeds", nullptr},
+        // ---- [i2p-1] I2P
+        {"i2p/enabled", QT_TR_NOOP("Start the I2P router and use it for the torrents and the network you choose on these two pages. Off: nothing of it runs, and what is \"only over I2P\" waits. The first start contacts a public I2P server for a list of routers.")},
+        {"i2p/ownRouter", QT_TR_NOOP("The SAM bridge of an I2P router you run yourself, for example 127.0.0.1:7656. Empty: OctoMX runs one. Its own connections do not follow the proxy and adapter settings of OctoMX.")},
+        {"i2p/passTraffic", QT_TR_NOOP("Every I2P user passes on encrypted traffic of others, that is what hides who talks to whom. Off: nothing is passed on, but then the little traffic there is belongs to you.")},
+        {"i2p/passKBps", QT_TR_NOOP("How much traffic of other I2P users this computer passes on at most. The limit for file transfers does not include it.")},
+        {"i2p/torrentMode", QT_TR_NOOP("Only over I2P hides your address from the other users of a torrent; nothing else is used for the file. Also over I2P finds more sources and hides nothing. Each torrent can be changed in Transfers (it then waits 10 to 30 minutes): to Only over I2P as long as it has not run on the normal network; back to normal, its users see your internet address and can tie it to your other torrents that are only over I2P.")},
+        {"i2p/trackers", QT_TR_NOOP("Open trackers inside I2P. They tell users of a torrent that is used over I2P of each other. The OctoMX network uses them only when you allow it on the page OctoMX over I2P.")},
+        {"i2p/overlayTrackers", QT_TR_NOOP("On: the trackers inside I2P learn that an OctoMX user is at your I2P address and when, and tell you of others, so you find people without knowing an address. Off: nobody is asked; you meet only users whose I2P address you add and those you met before.")},
+        {"i2p/overlayMode", QT_TR_NOOP("Only over I2P hides your address from the other OctoMX users, under another identity; it has no contact with the open network and only chat works there. Also over I2P connects to them too and hides nothing. A change to or from \"only\" waits 15 to 60 minutes.")},
+        {"i2p/hiddenName", QT_TR_NOOP("The name others see while you are only there over I2P. Do not use your usual one. Empty: Guest.")},
         // ---- eD2k / Kad
         {"ed2k/enabled", QT_TR_NOOP("Search and download on eD2k servers (the eDonkey / eMule network).")},
         {"ed2k/tcpPort", QT_TR_NOOP("The eD2k TCP port other clients connect to. Forward it in the router for a high ID. After a restart.")},

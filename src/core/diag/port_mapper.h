@@ -152,6 +152,8 @@ private:
     };
     void startDiscovery();
     void onSsdpReady(QUdpSocket *sock);
+    void goQuiet();                     // [i2p-1]
+    void closeSockets();
     void sendSearches(int round);
     void ensureSearchSockets();
     void ensureNotifySocket();

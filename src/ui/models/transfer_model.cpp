@@ -729,7 +729,7 @@ QVariant TransferModel::fileData(const TransferInfo &t, int col, int role) const
     switch (role) {
     case Qt::DisplayRole:
         switch (col) {
-        case DFile: return t.name + orderMarks(t);   // [dl-1] [Seq] / [F+L] / [Seq F+L]
+        case DFile: return t.name + (t.i2pMode == 2 ? QStringLiteral("  [I2P]") : t.i2pMode == 1 ? QStringLiteral("  [+I2P]") : QString()) + orderMarks(t);   // [dl-1] [Seq] / [F+L] / [Seq F+L]
         case DUser: {
             const int n = userCount(t);
             if (n > 1)

@@ -68,6 +68,7 @@ private:
     void layoutWpn();
     void layoutOther();
     void refreshStatus();
+    void refreshI2p();
     void changeScreenName();
     void addServer();
     void editServer();
@@ -89,6 +90,7 @@ private:
     StatusIndicator *m_lamp;
     QLabel *m_headline;
     StaticText *m_detail;
+    StaticText *m_i2p;                   // [i2p-1]
     QGroupBox *m_identityBox;
     StaticText *m_nameLabel;
     StaticText *m_name;

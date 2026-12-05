@@ -241,6 +241,28 @@ the internet: either leave **UPnP / NAT-PMP** on (the default; your router must 
 or forward the ports on your router yourself and allow them in your firewall (Windows Firewall,
 ufw, firewalld). The Gnutella module does not map its port itself.
 
+### I2P (optional, off by default)
+
+I2P hides your address from the people you exchange data with. Switch it on in Settings > I2P; OctoMX
+then runs an I2P router (i2pd) beside itself, or uses one you run. In short: **torrents work fully over
+I2P; OctoMX over I2P is chat only.**
+
+* **Torrents.** Downloading and sharing work fully. Each torrent is *Normal*, *Also over I2P* (more sources, hides nothing) or *Only over
+  I2P*: the metadata, the trackers and every peer are reached through I2P, nothing else is used for the
+  file and nobody else hears of it. When I2P is not there the torrent waits. Only a torrent that has
+  not run normally can be changed to *Only* (else start it again as I2P only); changed back, its users see
+  your address and can tie it to your other *Only* torrents. A change waits 10 to 30 minutes. A new *Only*
+  download whose files are in its folder already stops and says so: they did not come over I2P.
+* **The OctoMX peer network: chat only.** *Only over I2P* is another identity with a name of its own, so
+  others see a new user; it has rooms and private messages, and no searches, no shared files, no
+  downloads, no browsing (each identity rejoins only its own rooms). *Also over I2P* keeps your
+  usual identity, reachable over I2P too, and hides nothing. A change to or from *Only* waits 15 to 60 minutes, so the two users are not seen to follow each
+  other. Finding others through public trackers inside I2P is a separate choice, off by default.
+
+What it does not do: it is slow. It does not hide your searches or the other networks, which work as
+always. Your internet provider sees that you use I2P, and the first start fetches a list of routers from a
+public I2P server.
+
 ### Proxy and VPN adapter
 
 Settings > Internet Connection applies to the whole program, and it fails closed:
@@ -330,6 +352,7 @@ toolchain, cache and temporary file stays inside it:
 source toolchain/env.sh                       # in every shell
 tools/install-toolchain.sh                    # Qt 6.12.1 (Linux + win64_llvm_mingw), llvm-mingw, wine prefix
 tools/build-third-party.sh                    # static zlib, OpenSSL 3.5, Boost 1.92, libtorrent 2.1.3 + librats
+tools/build-i2pd.sh                           # the I2P router (i2pd 3.0.0), needed for a release only
 tools/configure-linux.sh build/my-linux && ninja -C build/my-linux -j8      # native Linux build
 tools/configure-win.sh   build/my-win   && ninja -C build/my-win   -j8      # Windows cross build
 ctest --test-dir build/my-linux                                           # unit tests (offline)

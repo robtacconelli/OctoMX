@@ -54,6 +54,8 @@ add_library(mxnet_overlay STATIC
     overlay_plugin.h
     rats_node.h
     rats_node.cpp
+    i2p_node.h
+    i2p_node.cpp
     ovl_util.h
     ovl_util.cpp
     ovl_crypto.h

@@ -1370,6 +1370,15 @@ public:
         }
     }
     // [dl-1] download order flags and preview (demo: the bytes received count as the file's head)
+    bool setI2pMode(const QString &id, int mode) override   // [i2p-1] as the engine: a torrent that ran openly is not made "only"
+    {
+        TransferInfo *t = find(id);
+        if (!t || t->i2pMode < 0 || mode < 0 || mode > 2 || (mode == 2 && t->i2pMode != 2 && t->i2pOnlyClosed))
+            return false;
+        t->i2pMode = mode;
+        emit transferChanged(*t);
+        return true;
+    }
     void setSequentialDownload(const QString &id, bool on) override
     {
         if (TransferInfo *t = find(id)) {

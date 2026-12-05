@@ -1685,7 +1685,9 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   line, a blank line starts the next tier. A removed tracker is not added again by OctoMX (extra trackers, searches,
   trackers added to all torrents); after `Replace the whole list` it adds none at all. Kept over a restart, an update
   and Restart Download. A private torrent: a line in the window, and a question (default `Cancel`) before trackers of
-  other servers are added.
+  other servers are added. A torrent only over I2P [i2p-1] keeps only trackers inside I2P (`.i2p` addresses): others
+  the user adds are not used by it (also not after a restart or a move there); its planned list shows those inside I2P
+  and those of `Trackers inside I2P`.
 * **[ui-h] No control that does nothing.** Every visible setting either works (proven by a test or
   a reader the settings registry `tests/ui/settings_registry.h` names) or is off the UI; its key stays
   readable (hidden in the schema) so old profiles load. Removed from the original pages, because
@@ -1919,3 +1921,25 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   `Log In` or the Networks page's Connect. The row on the Networks page says `Needs a user name and a password
   (Settings, Soulseek)` instead of `Disabled`. Search: `Soulseek` in the network menu and column; source rows show the
   user's speed and free slots. Private messages, Whois, Browse, Hotlist and Ignore work for its users; no rooms.
+* **I2P** [i2p-1] (issue #21; off by default, nothing below is shown in the menus while it is off):
+  * Networks page, Connection Status box: a third line `I2P: Off` / `Starting` / `Connecting to the I2P network` / `Ready`
+    / the reason of an error.
+  * Settings, `I2P` (under Other Networks): `Use I2P` (`i2p/enabled`), what it hides and what
+    not; Torrents: `New torrents` (`i2p/torrentMode`: Normal (no I2P) / Also over I2P (hides nothing) / Only over I2P),
+    `Trackers inside I2P` (`i2p/trackers`); its sub page `OctoMX over I2P`: `Connect` (`i2p/overlayMode`, the same three), what
+    another identity means, `Name there` (`i2p/hiddenName`), `Find OctoMX users through the trackers inside I2P` (`i2p/overlayTrackers`, off, with
+    a text of what the trackers then see); "only" is chat only (rooms, private messages) and a change to or from it waits
+    15 to 60 minutes; each identity has rooms of its own (favourites, rooms open at exit: joined when it is connected, also
+    after a change while running; the one that goes keeps those open at the change);
+    I2P Router: `Pass on traffic of other I2P users` (`i2p/passTraffic`, on), `At most [32] KB/s` (`i2p/passKBps`),
+    `Your own router` (`i2p/ownRouter`, its SAM bridge).
+  * Transfers, download menu of a torrent: `I2P >` with the same three; a change to or from "only" is quiet (no tracker
+    is told that it stopped), the torrent shows `Starts at HH:mm...` and runs 10 to 30 minutes later. `Only Over I2P` is
+    disabled, with a tip that says why (start it again as I2P only), for a torrent that ran on the normal network or found
+    its files on the disk. Leaving
+    "only" asks first (`Leave I2P`): its users then see the internet address and can tie it to the other "only" torrents,
+    which share one I2P address. A mark after the name: `[I2P]` (only), `[+I2P]`
+    (also). A torrent that is only there over I2P says `Waiting for I2P` while there is none. A new "only" torrent whose
+    files are in its folder already (they did not come over I2P) stops before it takes them up:
+    `Paused (its files were in its folder already, and they did not come over I2P...)`, with what to do.
+  * Add Link: a box `Torrents:` with the same three for the links added now.

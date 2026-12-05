@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// [i2p-1] I2P, off by default: the router OctoMX starts (octomx-i2p, a program of its own beside
+// octomx) or the SAM bridge of a router the user runs. Everything that speaks I2P (the BitTorrent
+// plugin, the OctoMX network) connects to samHost():samPort() while ready().
+// While i2p/enabled is off nothing is started, listened on or connected to.
+#pragma once
+
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QObject>
+#include <QtCore/QString>
+#include <QtCore/QStringList>
+#include <QtCore/QTimer>
+
+class QNetworkAccessManager;
+class QProcess;
+class QTcpSocket;
+
+namespace mx {
+
+class Settings;
+
+// How one torrent / the OctoMX network uses I2P.
+enum class I2pMode : int { Off = 0, Also = 1, Only = 2 };
+I2pMode i2pModeFrom(const QString &text);   // "off" / "normal", "also", "only"
+
+struct I2pStatus {
+    enum State { Off = 0, Starting, Ready, Error };
+    State state = Off;
+    QString text = QStringLiteral("Off");
+};
+
+class I2p : public QObject {
+    Q_OBJECT
+public:
+    I2p(Settings *settings, const QString &profileDir, QObject *parent = nullptr);
+    ~I2p() override;
+
+    void setActive(bool on);           // the networks are connected: I2P runs when it is switched on
+    I2pStatus status() const { return m_status; }
+    bool ready() const { return m_status.state == I2pStatus::Ready; }
+    QString samHost() const { return m_host; }
+    quint16 samPort() const { return m_port; }
+    // What a torrent or network that uses nothing else shows while it waits
+    QString waitingText() const;
+
+    static QString programPath();      // octomx-i2p beside this program (it need not be there)
+    void setProgram(const QString &path, const QStringList &args = {}) { m_program = path; m_args = args; }   // tests
+    qint64 routerPid() const;          // 0: none runs
+    QStringList routerOptions() const; // what the router is started with (i2pd's options)
+
+signals:
+    void changed();                    // the state or the address of the bridge
+
+private:
+    void update();                     // start / stop / restart what the settings and the policy ask for
+    void startRouter();
+    void launch();
+    void stopRouter();
+    void readRouter();
+    void fetchRouterList(QStringList servers);
+    void probeOwnRouter();
+    void setStatus(I2pStatus::State s, const QString &text);
+    void sendPassLimits();
+    QString dataDir() const { return m_profile + QStringLiteral("/i2p"); }
+
+    Settings *m_settings;
+    QString m_profile, m_program;
+    QStringList m_args;
+    bool m_active = false;
+    I2pStatus m_status;
+    QString m_host;
+    quint16 m_port = 0;
+    QString m_running;                 // the configuration the router runs with / that is probed
+    QProcess *m_process = nullptr;
+    QTcpSocket *m_probe = nullptr;
+    QNetworkAccessManager *m_nam = nullptr;
+    QTimer m_soon, m_retry;
+    QElapsedTimer m_noTunnels;
+    int m_failures = 0;
+};
+
+} // namespace mx

@@ -64,39 +64,44 @@ struct RatsPeer {
     QString agent;
 };
 
+// [i2p-1] virtual: I2pNode and BothNode (i2p_node.h) are used in its place.
 class RatsNode : public QObject {
     Q_OBJECT
 public:
     explicit RatsNode(QObject *parent = nullptr);
     ~RatsNode() override;     // stops (async) if running; never blocks for long
 
-    bool start(const RatsNodeConfig &cfg, QString *error = nullptr);
-    void stop();              // async teardown; signals stop immediately
-    bool waitStopped(int timeoutMs = 3000);   // join this node's teardown
+    virtual bool start(const RatsNodeConfig &cfg, QString *error = nullptr);
+    virtual void stop();              // async teardown; signals stop immediately
+    virtual bool waitStopped(int timeoutMs = 3000);   // join this node's teardown
     static bool waitAllStopped(int timeoutMs = 5000);  // join every node's teardown (app exit)
-    bool isRunning() const;
+    virtual bool isRunning() const;
 
-    QString nodeId() const;                 // 64 hex
+    virtual QString nodeId() const;                 // 64 hex
+    // [i2p-1] our id as this peer sees it (a link over I2P has another one), and our address inside I2P
+    virtual QString nodeIdFor(const QString &peerId) const { Q_UNUSED(peerId) return nodeId(); }
+    virtual QString i2pAddress() const { return QString(); }
+    virtual void learnAddress(const QString &address) { Q_UNUSED(address) }   // an I2P address another user told
     QString protocol() const;
-    quint16 listenPort() const;
-    quint16 dhtPort() const;
-    int     peerCount() const;
-    QList<RatsPeer> peers() const;          // snapshot
-    bool    isConnected(const QString &peerId) const;
-    QStringList observedAddresses() const;  // our address as peers see it ("ip:port")
-    QString externalAddress() const;        // STUN / DHT reflexive IP if known
+    virtual quint16 listenPort() const;
+    virtual quint16 dhtPort() const;
+    virtual int     peerCount() const;
+    virtual QList<RatsPeer> peers() const;          // snapshot
+    virtual bool    isConnected(const QString &peerId) const;
+    virtual QStringList observedAddresses() const;  // our address as peers see it ("ip:port")
+    virtual QString externalAddress() const;        // STUN / DHT reflexive IP if known
     QString natType() const;                // librats NAT classification ("endpoint-independent", ...)
-    int     dhtNodes() const;               // DHT routing-table size (0 when no DHT)
+    virtual int     dhtNodes() const;               // DHT routing-table size (0 when no DHT)
     QStringList knownPeerAddresses(int max = 64) const; // from the reconnection peer book
 
     void connectTo(const QString &host, quint16 port);
-    bool connectTo(const QString &hostPort);         // "host:port" / "[v6]:port"
-    void disconnectPeer(const QString &peerId);
+    virtual bool connectTo(const QString &hostPort);         // "host:port" / "[v6]:port"
+    virtual void disconnectPeer(const QString &peerId);
     // [ovl-2] reach a peer we know by id but cannot dial (firewalled / NAT): ask librats to punch a
     // hole through a shared peer and to open a relayed circuit through a shared peer that serves
     // relays. Non-blocking; success shows up as peerConnected (transport "relay" for a circuit).
     // Returns whether at least one attempt started.
-    bool reachPeer(const QString &peerId);
+    virtual bool reachPeer(const QString &peerId);
     QString peerTransport(const QString &peerId) const;   // "tcp" / "udp" / "relay", empty: not connected
 
     // typed JSON (librats MessageJson; the rats-search wire format)
@@ -106,15 +111,15 @@ public:
 
     // raw bytes on a named channel. Returns false when the peer's send queue is past its low-water
     // mark ("stop": wait for peerWritable) or the peer is not connected.
-    bool sendBytes(const QString &peerId, const QString &channel, const QByteArray &bytes);
-    bool sendBytesUrgent(const QString &peerId, const QString &channel, const QByteArray &bytes);   // [up-1] ahead of queued data
+    virtual bool sendBytes(const QString &peerId, const QString &channel, const QByteArray &bytes);
+    virtual bool sendBytesUrgent(const QString &peerId, const QString &channel, const QByteArray &bytes);   // [up-1] ahead of queued data
     bool broadcastBytes(const QString &channel, const QByteArray &bytes);
-    bool isWritable(const QString &peerId) const;
+    virtual bool isWritable(const QString &peerId) const;
     // [glue-3] account every message (JSON, channel bytes, pubsub) for the bandwidth graph as
     // protocol traffic of `net` (librats has no byte counters; DHT/handshakes are not included)
     // [bw-2] only the bytes of `transferChannel` (file data) count against the transfer limits; JSON,
     // pub-sub and other channels (search, chat, presence, control) are counted, never charged
-    void setMeter(mx::RateLimiter *limiter, mx::Net net, const QString &transferChannel = QString())
+    virtual void setMeter(mx::RateLimiter *limiter, mx::Net net, const QString &transferChannel = QString())
     { m_meter = limiter; m_meterNet = net; m_meterTransfer = transferChannel; }
     void meter(bool up, qint64 bytes, const QString &channel = QString())
     {
@@ -127,10 +132,10 @@ public:
     // pub-sub (GossipSub). The validator runs on a librats thread (must be thread-safe, fast);
     // rejected messages are neither delivered nor relayed. Our own publications are not delivered.
     using Validator = std::function<bool(const QString &topic, const QByteArray &data)>;
-    void subscribe(const QString &topic, Validator validator = {});
-    void unsubscribe(const QString &topic);
-    void publish(const QString &topic, const QByteArray &data);
-    QStringList topicPeers(const QString &topic) const;   // known subscribers
+    virtual void subscribe(const QString &topic, Validator validator = {});
+    virtual void unsubscribe(const QString &topic);
+    virtual void publish(const QString &topic, const QByteArray &data);
+    virtual QStringList topicPeers(const QString &topic) const;   // known subscribers
 
     static void setLibratsLogLevel(int level);   // 0 debug, 1 info, 2 warn (default), 3 error
 

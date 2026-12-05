@@ -187,6 +187,7 @@ private slots:
     // [diag-1 follow-up] discovery
     void searchAnswerOnSecondAdapter();
     void passiveAnnouncement();
+    void quietWhenNoPortIsWanted();
     void cacheShortcut();
     void nothingAnsweredText();
     void summaryReasons();
@@ -785,6 +786,36 @@ void TstDiag::passiveAnnouncement()
                      + igd.descriptionUrl().toString().toLatin1() + "\r\n\r\n", QHostAddress::LocalHost, notifyPort);
     QTRY_COMPARE_WITH_TIMEOUT(int(mappingOf(m, QStringLiteral("UDP"), 6346).result), int(PortMapping::Mapped), 8000);
     QCOMPARE(m.router().foundBy, QStringLiteral("announcement"));
+}
+
+// [i2p-1] the last port goes at runtime (a network changed to "only over I2P"): the socket on the announcement port
+// closes and an announcement then starts no search
+void TstDiag::quietWhenNoPortIsWanted()
+{
+    FakeIgd igd;
+    const quint16 notifyPort = deadUdpPort();
+    PortMapper m;
+    m.setTestSsdp({{QStringLiteral("WiFi"), QHostAddress::LocalHost}}, QHostAddress::LocalHost, deadUdpPort());
+    m.setTestNotifyPort(notifyPort);
+    m.setTestNatPmp(QHostAddress::LocalHost, deadUdpPort());
+    m.setTestInternalClient(QStringLiteral("192.168.1.20"));
+    m.setTestRetryScale(0.1);
+    m.setEnabled(true, true);
+    m.setWanted({want(QStringLiteral("UDP"), 6346)});
+    QTRY_COMPARE_WITH_TIMEOUT(int(mappingOf(m, QStringLiteral("UDP"), 6346).result), int(PortMapping::Failed), 8000);
+    QVERIFY(m.router().notifyListening);
+    m.setWanted({});
+    QTest::qWait(300);
+    QUdpSocket probe;
+    QVERIFY2(probe.bind(QHostAddress::LocalHost, notifyPort, QUdpSocket::DontShareAddress), "the announcement port is still open");
+    probe.close();
+    QUdpSocket tx;
+    tx.writeDatagram("NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nNT: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
+                     "NTS: ssdp:alive\r\nUSN: uuid:fake::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: "
+                     + igd.descriptionUrl().toString().toLatin1() + "\r\n\r\n", QHostAddress::LocalHost, notifyPort);
+    QTest::qWait(1500);
+    QVERIFY(!m.router().searching);
+    QVERIFY(m.router().foundBy != QLatin1String("announcement"));
 }
 
 // the description remembered from the last start is tried first and ends the search early

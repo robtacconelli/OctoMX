@@ -64,6 +64,11 @@ struct Config {
     // not (yet) in the settings schema: fixed defaults until keys for them are added
     bool allowMultipleConnectionsPerIp = false;
     bool validateHttpsTrackers = true;
+    // [i2p-1] bt_i2p.h
+    bool i2pOnly = false;           // this is the session of the "Only over I2P" torrents
+    QString i2pHost;                // the SAM bridge (empty: none now)
+    int i2pPort = 0;
+    QStringList i2pTrackers;
     // identity
     QString clientName = QStringLiteral("OctoMX");
     QString clientVersion = QStringLiteral(MX_VERSION_STRING);
@@ -88,6 +93,13 @@ struct Record {
     QStringList sharedFiles;
     bool notShared = false;
     TrackerEdit trackers;   // [trk-1] the user changed the tracker list
+    int i2p = 0;                    // [i2p-1] 1: also over I2P
+    qint64 startAfter = 0;          // [i2p-1] moved to or from "only": not in the session before (ms since 1970)
+    bool notRun = false;            // [i2p-1] never ran in the normal session (only such a torrent can become "only");
+                                    // records without it count as having run
+    bool takeNothing = false;       // [i2p-1] a new magnet link in the hidden session, its metadata not seen yet: what lies on the
+                                    // disk did not come over I2P, so libtorrent does not check the files when the metadata comes
+                                    // (it would take them up while running; the engine stops such a download, Download::foreignDataStops)
     QVariantMap toVariant() const;
     static Record fromVariant(const QVariantMap &m);
 };

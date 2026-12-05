@@ -73,6 +73,6 @@ Other credits
 * The user-interface font "OctoMX Tahoma" is derived from Wine's Tahoma (LGPL-2.1-or-later);
   see src/ui/res/fonts/ and third_party/fonts/.
 
-Third-party libraries (Qt, libtorrent-rasterbar, OpenSSL, Boost, zlib, librats, ...) keep their
+Third-party libraries (Qt, libtorrent-rasterbar, OpenSSL, Boost, zlib, librats, i2pd, ...) keep their
 own licences. They are not part of this source tree (the build scripts download them), and the
 binary packages list them in THIRD-PARTY-NOTICES.txt with their licence texts.

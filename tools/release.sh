@@ -89,7 +89,10 @@ COMMON_ARGS=(-DCMAKE_BUILD_TYPE=Release
              "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -g -DNDEBUG" "-DCMAKE_C_FLAGS_RELEASE=-O2 -g -DNDEBUG"
              -DMX_BUILD_TESTS=OFF -DMX_TEST_HOOKS=$HOOKS -DMX_UI_ONLY=OFF "-DMX_SKIP_MODULES=" "${VERSION_ARGS[@]}")
 # a source copy has no third_party/src (not published): librats from the checkout
-[ "$SRC" != "$ROOT" ] && COMMON_ARGS+=("-DMX_LIBRATS_DIR=$ROOT/third_party/src/librats")
+[ "$SRC" != "$ROOT" ] && COMMON_ARGS+=("-DMX_LIBRATS_DIR=$ROOT/third_party/src/librats" "-DMX_I2P_DIR=$ROOT/third_party/i2pd")
+# [i2p-1] every package has the I2P router (tools/build-i2pd.sh)
+[ $DO_LINUX = 0 ] || [ -x "$ROOT/third_party/i2pd/linux/octomx-i2p" ] || fail "no I2P router for Linux: tools/build-i2pd.sh linux"
+[ $DO_WIN = 0 ] || [ -f "$ROOT/third_party/i2pd/win/octomx-i2p.exe" ] || fail "no I2P router for Windows: tools/build-i2pd.sh win"
 
 build_tree() { # <configure script> <dir> <tag> [extra cmake args]
   local conf=$1 dir=$2 tag=$3; shift 3

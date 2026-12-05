@@ -47,6 +47,11 @@ PluginDiagnostics OverlayPlugin::diagnostics() const
     PluginDiagnostics d;
     d.valid = true;
     if (!m_running || !m_node) return d;
+    if (hiddenMode()) {   // [i2p-1] no port, nothing to test or to forward
+        d.items << DiagItem{QStringLiteral("octomx.users"), QStringLiteral("OctoMX users connected"), m_peers.isEmpty() ? DiagLevel::Unknown : DiagLevel::Ok,
+                            QString::number(m_peers.size()), QStringLiteral("only over I2P"), QString()};
+        return d;
+    }
     const int port = m_node->listenPort();
     for (const char *proto : {"TCP", "UDP"}) {
         PortBinding b;
@@ -100,10 +105,10 @@ PluginDiagnostics OverlayPlugin::diagnostics() const
 
 bool OverlayPlugin::probePorts(quint32 token, const QList<PortProbe> &ports)
 {
-    if (!m_running || !m_node || ports.isEmpty()) return false;
+    if (!m_running || !m_node || ports.isEmpty() || hiddenMode()) return false;
     QStringList helpers;
     for (auto it = m_peers.cbegin(); it != m_peers.cend() && helpers.size() < 2; ++it)
-        if (it->hello && it->transport != QLatin1String("relay") && !it->address.isEmpty()) helpers << it.key();
+        if (it->hello && it->transport != QLatin1String("relay") && it->transport != QLatin1String("i2p") && !it->address.isEmpty()) helpers << it.key();
     if (helpers.isEmpty()) return false;
     ProbeReq req;
     req.ports = ports.mid(0, kMaxProbePorts);
@@ -152,6 +157,7 @@ static bool bindProbeUdp(QUdpSocket *u, const QHostAddress &to, const mx::Settin
 
 void OverlayPlugin::onProbeRequest(const QString &nodeId, const QJsonObject &o)
 {
+    if (m_peers.value(nodeId).transport == QLatin1String("i2p")) return;   // [i2p-1] it connects openly
     const QString rid = jStr(o, "rid", 24);
     const QString nonce = jStr(o, "nonce", 32);
     const QString uid = m_nodeUser.value(nodeId);

@@ -815,10 +815,13 @@ ChatPage::ChatPage(mx::Core *core, MainWindow *mw, QWidget *parent) : Page(QStri
         for (ChatRoomView *v : std::as_const(m_rooms))
             v->scheduleUserReload();
     });
+    m_identityHidden = core->settings()->s(keys::i2p::OverlayMode) == QLatin1String("only");
     connect(core->settings(), &Settings::changed, this, [this](const QString &k) {
         if (k == QLatin1String(keys::chat::ShowTimestamps) || k == QLatin1String(keys::chat::TimestampFormat))
             for (ChatRoomView *v : std::as_const(m_rooms))
                 v->loadBacklog();
+        if (k == QLatin1String(keys::i2p::OverlayMode))
+            identityChanged();
     });
     connect(mw, &MainWindow::quitRequested, this, [this] {
         persistOpenRooms();
@@ -830,8 +833,16 @@ ChatPage::ChatPage(mx::Core *core, MainWindow *mw, QWidget *parent) : Page(QStri
     });
     // rejoin the rooms that were open at the last exit once the OctoMX network is up
     connect(core->network(), &NetworkService::networkChanged, this, [this](const NetworkStatus &st) {
-        if (st.net == Net::Overlay && st.state == ConnState::Connected)
+        if (st.net != Net::Overlay)
+            return;
+        if (st.state != ConnState::Connected) {
+            if (m_awaitDown) {   // [i2p-1] the identity that went is gone: the next one takes up its own rooms
+                m_awaitDown = false;
+                m_rejoined = false;
+            }
+        } else if (!m_awaitDown) {
             rejoinSaved();
+        }
     });
 
     // private messages are routed to their windows from the start of the session
@@ -852,8 +863,11 @@ void ChatPage::rejoinSaved()
 {
     if (m_rejoined)
         return;
-    m_rejoined = true;
-    const QStringList saved = core()->settings()->value(chatkeys::OpenRooms).toStringList();
+    m_rejoined = m_listTaken = true;
+    const QStringList saved = openRoomsOfThisIdentity();
+    for (ChatRoomView *v : std::as_const(m_rooms))   // [i2p-1] joined now: by the identity that is there now
+        if (v->isJoined())
+            v->setProperty("mxEpoch", m_epoch);
     const QList<ChatRoomInfo> joined = core()->chat()->joinedRooms();
     for (const QString &name : saved) {
         bool have = false;
@@ -865,15 +879,58 @@ void ChatPage::rejoinSaved()
     }
 }
 
+// [i2p-1] The rooms of the identity that is only there over I2P are kept in the same list under the mark "i2p:":
+// rejoined by the other identity, they would tell that both are one user
+static const QLatin1String kHiddenRoom("i2p:");
+
+static bool hiddenIdentity(Core *c) { return c->settings()->s(keys::i2p::OverlayMode) == QLatin1String("only"); }
+
+QStringList ChatPage::openRoomsOfThisIdentity() const
+{
+    const bool hidden = hiddenIdentity(core());
+    QStringList out;
+    for (const QString &n : core()->settings()->value(chatkeys::OpenRooms).toStringList())
+        if (n.startsWith(kHiddenRoom) == hidden) out << (hidden ? n.mid(kHiddenRoom.size()) : n);
+    return out;
+}
+
 void ChatPage::persistOpenRooms()
+{
+    persistOpenRooms(m_identityHidden, m_epoch, m_listTaken);
+}
+
+// The list of one identity is made of the rooms joined in its time (epoch). It is left as it is while that identity
+// has neither taken up its saved rooms in this run nor joined one: after a change at runtime the rooms of the one
+// that went are still being left, and those of the one that comes are not joined yet.
+void ChatPage::persistOpenRooms(bool hidden, int epoch, bool taken)
 {
     if (m_quitting)
         return;   // the core drops every room while shutting down: keep the list for the restart
-    QStringList names;
+    QStringList mine;
     for (ChatRoomView *v : std::as_const(m_rooms))
-        if (v->isJoined())
-            names << v->room().name;
-    core()->settings()->setValue(chatkeys::OpenRooms, names);
+        if (v->isJoined() && v->property("mxEpoch").toInt() == epoch)
+            mine << (hidden ? kHiddenRoom + v->room().name : v->room().name);
+    if (!taken && mine.isEmpty())
+        return;
+    QStringList names;
+    for (const QString &n : core()->settings()->value(chatkeys::OpenRooms).toStringList())
+        if (n.startsWith(kHiddenRoom) != hidden) names << n;   // the other identity's
+    core()->settings()->setValue(chatkeys::OpenRooms, names + mine);
+}
+
+// [i2p-1] Connect (OctoMX over I2P) changed while running: the network leaves every room of the identity that goes
+// (OverlayPlugin::changeMode). Its list keeps the rooms open now; the identity that comes joins its own once it is
+// connected, as at a start.
+void ChatPage::identityChanged()
+{
+    persistOpenRooms(m_identityHidden, m_epoch, m_listTaken);
+    ++m_epoch;
+    m_identityHidden = hiddenIdentity(core());
+    m_listTaken = false;
+    if (core()->network()->status(Net::Overlay).state == ConnState::Connected)
+        m_awaitDown = true;
+    else
+        m_rejoined = false;
 }
 
 ChatRoomView *ChatPage::room(const QString &roomId) const
@@ -1030,6 +1087,7 @@ void ChatPage::onJoined(const ChatRoomInfo &r)
         v->setRoomInfo(r);
     }
     v->setJoined(true);
+    v->setProperty("mxEpoch", m_epoch);   // [i2p-1] joined by the identity that is there now
     v->loadBacklog();
     v->reloadUsers();
     m_transient.clear();

@@ -12,6 +12,9 @@
 #include <QtWidgets/QPlainTextEdit>
 #include <QtWidgets/QTreeWidget>
 
+#include "mx/i2p.h"
+#include "mx/services.h"
+#include "mx/settings_keys.h"
 #include "ui/dialogs/save_folder.h"
 #include "ui/kit/format.h"
 #include "ui/kit/icons.h"
@@ -233,8 +236,34 @@ AddLinkDialog::AddLinkDialog(QWidget *parent, Settings *settings) : QDialog(pare
     in->setGeometry(SR(12, 200, 50, 14));
     m_folder = new SaveFolderBox(settings, this);
     m_folder->setGeometry(SR(64, 197, 344, 21));
-    okButton(this, 252, 228);
-    cancelButton(this, 333, 228);
+    int y = 228;
+    if (settings && settings->b(keys::i2p::Enabled)) {   // [i2p-1] how the torrents among the links use I2P
+        auto *t = new QLabel(tr("Torrents:"), this);
+        t->setGeometry(SR(12, 227, 50, 14));
+        m_i2p = new QComboBox(this);
+        m_i2p->setObjectName(QStringLiteral("linkI2p"));
+        m_i2p->setGeometry(SR(64, 224, 344, 21));
+        m_i2p->addItems({tr("Normal (no I2P)"), tr("Also over I2P (hides nothing)"), tr("Only over I2P")});
+        m_i2p->setCurrentIndex(int(i2pModeFrom(settings->s(keys::i2p::TorrentMode))));
+        m_i2p->setToolTip(i2pTorrentTip());
+        y = 254;
+        browse->move(SP(12, y));
+        setFixedSize(SS(420, 290));
+    }
+    okButton(this, 252, y);
+    cancelButton(this, 333, y);
+}
+
+int AddLinkDialog::i2pMode() const
+{
+    return m_i2p ? m_i2p->currentIndex() : -1;
+}
+
+QString i2pTorrentTip()
+{
+    return QObject::tr("Only over I2P: your address is hidden from the other users of this torrent. Slower, sometimes much. "
+                       "Nothing else is used for the file; without I2P it waits. Also over I2P: more sources, but your address "
+                       "is seen as always. Searches and the other networks are not hidden, and your provider sees that you use I2P.");
 }
 
 void AddLinkDialog::setOrder(bool sequential, bool firstLast)

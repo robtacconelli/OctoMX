@@ -173,6 +173,19 @@ inline constexpr K AllowMultipleConnectionsPerIp{"bt/allowMultipleConnectionsPer
 inline constexpr K ValidateHttpsTrackers{"bt/validateHttpsTrackers"};
 }
 
+// [i2p-1] I2P, off by default (mx/i2p.h)
+namespace i2p {
+inline constexpr K Enabled{"i2p/enabled"};
+inline constexpr K OwnRouter{"i2p/ownRouter"};              // SAM bridge of the user's own router, "host:port"; empty = the one OctoMX brings
+inline constexpr K PassTraffic{"i2p/passTraffic"};          // pass on traffic of other I2P users
+inline constexpr K PassKBps{"i2p/passKBps"};
+inline constexpr K TorrentMode{"i2p/torrentMode"};          // Enum: normal | also | only (new torrents)
+inline constexpr K Trackers{"i2p/trackers"};                // open trackers inside I2P, for torrents and to find OctoMX users
+inline constexpr K OverlayTrackers{"i2p/overlayTrackers"};  // the OctoMX network announces itself at those trackers (first contact)
+inline constexpr K OverlayMode{"i2p/overlayMode"};          // Enum: off | also | only
+inline constexpr K HiddenName{"i2p/hiddenName"};            // the name in the OctoMX network while overlayMode is "only"
+}
+
 namespace ed2k {
 inline constexpr K Enabled{"ed2k/enabled"};
 inline constexpr K TcpPort{"ed2k/tcpPort"};

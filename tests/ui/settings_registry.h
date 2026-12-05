@@ -67,6 +67,15 @@ inline const Proof kProofs[] = {
     {"bt/webSeeds", "test", "tests/netpolicy/tst_netsettings_bt.cpp", "webSeedsUsedOrNot", ""},   // [net-3]
     {"bt/allowMultipleConnectionsPerIp", "test", "tests/netpolicy/tst_netsettings.cpp", "btSessionSettingsReachLibtorrent", ""},   // [net-2]
     {"bt/validateHttpsTrackers", "test", "tests/netpolicy/tst_netsettings.cpp", "btSessionSettingsReachLibtorrent", ""},   // [net-2]
+    {"i2p/enabled", "test", "tests/i2p/tst_i2p_router.cpp", "startsStopsAndRestarts", ""},   // [i2p-1]
+    {"i2p/ownRouter", "test", "tests/i2p/tst_i2p_router.cpp", "ownRouter", ""},
+    {"i2p/passTraffic", "test", "tests/i2p/tst_i2p_router.cpp", "optionsAndLimits", ""},
+    {"i2p/passKBps", "test", "tests/i2p/tst_i2p_router.cpp", "optionsAndLimits", ""},
+    {"i2p/torrentMode", "test", "tests/engine/tst_engine_i2p.cpp", "defaultModeAndNoOtherNetwork", ""},
+    {"i2p/trackers", "test", "tests/i2p/tst_i2p_bt.cpp", "onlyTouchesNothingElse", ""},
+    {"i2p/overlayTrackers", "test", "tests/i2p/tst_i2p_overlay.cpp", "onlyOverI2p", ""},
+    {"i2p/overlayMode", "test", "tests/i2p/tst_i2p_overlay.cpp", "changingTheMode", ""},
+    {"i2p/hiddenName", "test", "tests/i2p/tst_i2p_overlay.cpp", "onlyOverI2p", ""},
     {"ed2k/enabled", "test", "tests/core/tst_network.cpp", "lifecycle", ""},
     {"ed2k/tcpPort", "test", "tests/netpolicy/tst_netsettings.cpp", "ed2kPortsAndServerChoices", ""},   // [net-2]
     {"ed2k/udpPort", "test", "tests/netpolicy/tst_netsettings.cpp", "ed2kPortsAndServerChoices", ""},   // [net-2]

@@ -34,6 +34,7 @@
 #include <QtCore/QStorageInfo>
 #include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
+#include <QtCore/QUrl>
 
 #include <algorithm>
 
@@ -541,6 +542,11 @@ struct DownloadEngine::Private : public engine::EngineHost {
         for (int i = 0; i < run.size() && i < maxActive; ++i)
             if (!run.at(i)->isActive()) run.at(i)->activate();
         for (int i = maxActive; i < run.size(); ++i) run.at(i)->deactivate();   // status "Locally Queued"
+    }
+    // [i2p-1] as asked for, else the default of new torrents
+    I2pMode i2pModeOf(const DownloadRequest &req) const
+    {
+        return req.i2pMode >= 0 ? I2pMode(qMin(req.i2pMode, 2)) : i2pModeFrom(ctx.settings ? ctx.settings->s(keys::i2p::TorrentMode) : QString());
     }
     Download *adopt(const DownloadRecord &rec)
     {
@@ -1438,6 +1444,14 @@ bool DownloadEngine::editTrackers(const QString &id, const TrackerEdit &edit)
     return x && x->editTrackers(edit);
 }
 
+bool DownloadEngine::setI2pMode(const QString &id, int mode)
+{
+    Download *x = d->byId.value(id);
+    if (!x || mode < 0 || mode > 2 || !x->setI2pMode(I2pMode(mode))) return false;
+    d->emitNow(x, true);
+    return true;
+}
+
 void DownloadEngine::setAutoEnterQueue(const QString &id, int n)
 {
     if (Download *x = d->byId.value(id)) {
@@ -1461,6 +1475,28 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         emit downloadNotStarted(what, why);
         return QString();
     }
+    // [i2p-1] how the torrents of this download use I2P. The mode stays with it, whatever the link turns out to be
+    const I2pMode i2p = d->i2pModeOf(req);
+    const QString link = req.uri.trimmed();
+    const bool web = link.startsWith(QLatin1String("http"), Qt::CaseInsensitive) || link.startsWith(QLatin1String("ftp"), Qt::CaseInsensitive);
+    const bool torrentFile = (web ? QUrl(link).path() : link).endsWith(QLatin1String(".torrent"), Qt::CaseInsensitive);
+    const bool torrent = !req.hashes.btih.isEmpty() || torrentFile;
+    if (i2p == I2pMode::Only && web) {
+        // a link of the web can lead to a torrent: nothing is fetched to find out. With the hash of the
+        // file itself it is a file (and stays one, see HostView::addTorrent)
+        const FileHashes &h = req.hashes;
+        const bool file = !torrentFile && !(h.ed2k + h.sha1 + h.tth + h.sha256 + h.md5 + h.aich).isEmpty();
+        if (h.btih.isEmpty() && !file) {
+            emit downloadNotStarted(link, QStringLiteral("Torrents are only used over I2P, and this link may be one: fetching it would show your address. "
+                                                         "Use a magnet link or a .torrent file, or choose \"Normal\" in Add Link."));
+            return QString();
+        }
+        if (!h.btih.isEmpty()) req.uri.clear();   // a magnet link is made from the hash
+    }
+    const auto openAlready = [&](const QString &id, const QString &name) {
+        if (i2p == I2pMode::Only && torrent)
+            emit downloadNotice(id, QStringLiteral("\"%1\" is here already and is not limited to I2P.").arg(name));
+    };
     // [ui-l] asked for with a folder of its own, but it is in the list already: an unfinished one is saved
     // there now (as "Change Destination" does); what cannot move says where it stays
     const auto place = [&req, this](Download *x) {
@@ -1475,17 +1511,22 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         if (!sameHash && !sameUri) continue;
         if (x->isFinished()) {
             qCInfo(lcEngine) << "download of" << req.name << "already complete:" << x->id();
+            if (!x->hidden()) openAlready(x->id(), x->record().name);
             place(x);
             return x->id();
         }
         qCInfo(lcEngine) << "joining" << req.name << "into running download" << x->id();
+        if (i2p == I2pMode::Only && torrent && !x->hidden()) {   // [i2p-1] nothing of a hidden torrent joins an open download
+            openAlready(x->id(), x->record().name);
+            return x->id();
+        }
         x->mergeRequest(req);
         place(x);
         d->requestRebalance();
         return x->id();
     }
     // [ui-j] removed earlier with "keep the file": it continues from its data
-    if (const int k = d->keptForRequest(req); k >= 0) {
+    if (const int k = i2p == I2pMode::Only ? -1 : d->keptForRequest(req); k >= 0) {
         Download *x = d->resurrect(k, &req);
         // a torrent's partial data lies in its folder and is continued there
         if (x->torrentId().isEmpty()) place(x);
@@ -1513,6 +1554,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
             x->persist(true);
             emit transferAdded(x->info());
             place(x);
+            openAlready(r.id, r.name);
             qCInfo(lcEngine) << req.name << "is already in the library:" << f.path;
             return r.id;
         }
@@ -1535,6 +1577,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
     r.state = int(paused ? TransferState::Paused : TransferState::Queued);
     r.statusText = transferStateText(TransferState(r.state));
     Download *x = d->adopt(r);
+    x->initI2pMode(i2p, torrent);
     if (stream) {
         QDir().mkpath(streamDir);
         x->setStream(true, true, d->nextStreamFile, QDir(streamDir).filePath(r.id + QStringLiteral(".part")));
@@ -1905,6 +1948,7 @@ QString DownloadEngine::resumeDownload(const DownloadRequest &reqIn, const QStri
     r.engineState = engine::Download::stateForExistingFile(path, held);
     Download *x = d->adopt(r);
     x->restoreState(r.engineState);
+    x->initI2pMode(d->i2pModeOf(req), false);   // [i2p-1] a file: it never becomes an open torrent when those are hidden
     if (d->ctx.settings)   // [dl-1]
         x->setOrder(d->ctx.settings->b(keys::transfers::SequentialDefault), d->ctx.settings->b(keys::transfers::FirstLastDefault), false);
     x->persist(true);

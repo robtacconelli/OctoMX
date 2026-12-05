@@ -176,6 +176,9 @@ private:
     void rebuildTabs();
     void setCurrentWidget(QWidget *w);
     void persistOpenRooms();
+    void persistOpenRooms(bool hidden, int epoch, bool taken);   // [i2p-1]
+    QStringList openRoomsOfThisIdentity() const;   // [i2p-1]
+    void identityChanged();   // [i2p-1]
     void rejoinSaved();
     void maybeWarn();
     void setTransientStatus(const QString &s);
@@ -192,6 +195,12 @@ private:
     bool m_listFetched = false;
     bool m_rejoined = false;
     bool m_quitting = false;
+    // [i2p-1] the identity on the OctoMX network whose rooms are open now (changed at runtime: see identityChanged()),
+    // a count of its changes (each view notes the one it was joined in), its list of rooms taken up in this run
+    bool m_identityHidden = false;
+    int m_epoch = 0;
+    bool m_listTaken = false;
+    bool m_awaitDown = false;   // changed while connected: the next "connected" is the old identity's until it went down
 };
 
 } // namespace mx::ui

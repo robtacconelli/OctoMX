@@ -15,6 +15,8 @@
 
 namespace mx {
 
+class I2p;
+
 // ---------------------------------------------------------------- settings
 // Typed key/value store with defaults, persisted in <profile>/settings.json (or ini).
 // Keys are slash-separated paths, e.g. "transfers/maxDownloads". The catalogue of keys, types,
@@ -88,6 +90,8 @@ public:
     // Measure the round trip to a user (TCP connect time to its address, or the network's own ping).
     // Answer: userPinged(u, ms) with ms = -1 when unreachable / not pingable.
     virtual void pingUser(const UserRef &u) { Q_UNUSED(u) }
+    // [i2p-1] the I2P router (mx/i2p.h); null: this core has none. Its changed() tells when the state changed
+    virtual I2p *i2p() const { return nullptr; }
 signals:
     void networkChanged(const mx::NetworkStatus &st);
     void overallChanged();
@@ -275,6 +279,9 @@ public:
         return false;
     }
     virtual bool restartDownload(const QString &id) { Q_UNUSED(id) return false; }
+    // ---- [added by i2p-1] how a torrent uses I2P (mode: int(mx::I2pMode), see TransferInfo::i2pMode).
+    // false: not a torrent, or not supported.
+    virtual bool setI2pMode(const QString &id, int mode) { Q_UNUSED(id) Q_UNUSED(mode) return false; }
 
     // ---- [added by trk-1] "Edit Trackers..." of a download that is a torrent or has one among its
     // sources. requestTrackers answers with downloadTrackers; editTrackers is kept with the download

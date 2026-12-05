@@ -24,6 +24,8 @@ class RangeSource;
 class RateLimiter;
 class UploadSlots;
 class HashGate;
+class I2p;
+enum class I2pMode : int;
 
 // ---------------------------------------------------------------- what the core gives a plugin
 class LibraryAccess {                       // read access to shared (and partially downloaded) files
@@ -67,6 +69,8 @@ struct PluginContext {
     // [net-3] the shared upload slots (transfers/maxUploads as one total over the OctoMX network, eD2k
     // and Gnutella; mx/upload_slots.h). null (tests, old cores): each network counts its own.
     UploadSlots   *uploadSlots = nullptr;
+    // [i2p-1] the I2P router (mx/i2p.h). null (tests, old cores): no I2P
+    I2p           *i2p = nullptr;
 };
 
 // ---------------------------------------------------------------- diagnostics [added by diag-1]
@@ -297,6 +301,9 @@ public:
     // user key, name = "<screen name>_<5 digits from the key>"), invalid when the network has no own
     // user identity. The core takes the one screen name from it and recognises own rows by id.
     virtual UserRef localUser() const { return UserRef(); }
+    // [i2p-1] the identity the user is known by openly. Differs from localUser() only while the OctoMX
+    // network runs hidden (i2p/overlayMode "only"); the screen name other networks show comes from this one.
+    virtual UserRef openUser() const { return localUser(); }
     // Lazily fetch the file list of a torrent bundle found by search (h.btih set). Plugins that can
     // answer emit bundleFiles(h, files) (possibly much later, or never); others ignore the call.
     virtual void requestBundleFiles(const FileHashes &h) { Q_UNUSED(h) }
@@ -404,6 +411,8 @@ struct TorrentSnapshot {
     bool      paused = false;
     bool      finished = false;
     QDateTime added;
+    int       i2pMode = 0;                   // [i2p-1] int(mx::I2pMode)
+    bool      ranOpenly = true;              // [i2p-1] it ran in the normal session once: it cannot become "only"
     // [ver-1] the checks TorrentBackend::recheck() asked for that have ended in this session (not the
     // check when the torrent was added), and the progress of the check running now (state Verifying),
     // 0 ... 1000000 (-1 = not reported)
@@ -456,6 +465,21 @@ public:
     // (info-hash hex) or an empty string + *error. Adding an existing torrent returns its id.
     virtual QString addTorrent(const QString &uri, const QByteArray &torrentFile, const QString &saveDir,
                                bool paused, const QList<int> &wantedFiles, QString *error) = 0;
+    // [i2p-1] How a torrent uses I2P (I2pMode). addTorrentI2p() is addTorrent() with the mode known from
+    // the start: an "Only" torrent never touches the open internet, also not for its metadata, and a link
+    // to a .torrent on the web is refused for it. A backend without I2P refuses "Only".
+    virtual QString addTorrentI2p(const QString &uri, const QByteArray &torrentFile, const QString &saveDir, bool paused,
+                                  const QList<int> &wantedFiles, I2pMode mode, QString *error)
+    {
+        if (int(mode) == 2) {
+            if (error) *error = QStringLiteral("I2P is not supported");
+            return QString();
+        }
+        return addTorrent(uri, torrentFile, saveDir, paused, wantedFiles, error);
+    }
+    virtual I2pMode torrentI2pMode(const QString &id) const { Q_UNUSED(id) return I2pMode{}; }
+    // Changes the mode of a torrent that is there (its data stays). false = unsupported.
+    virtual bool setTorrentI2pMode(const QString &id, I2pMode mode) { Q_UNUSED(id) Q_UNUSED(mode) return false; }
     virtual void removeTorrent(const QString &id, bool deleteFiles) = 0;
     virtual void pauseTorrent(const QString &id) = 0;
     virtual void resumeTorrent(const QString &id) = 0;

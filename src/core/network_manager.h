@@ -22,6 +22,7 @@ namespace mx {
 
 class Pinger;
 namespace netpolicy { class Monitor; }
+class I2p;
 
 class NetworkManager : public NetworkService {
     Q_OBJECT
@@ -80,6 +81,7 @@ public:
     int importServerData(Net n, const QByteArray &data);     // the same from memory (tests)
     QList<ServerMessage> serverMessages(Net n = Net::Unknown) const override;
     void pingUser(const UserRef &u) override;
+    I2p *i2p() const override { return m_i2p; }   // [i2p-1]
     void setPinger(Pinger *p) { m_pinger = p; }
     void noteOwnSearch();                                    // SearchManager started a search (SPM)
     void checkSummary();                                     // emits summaryChanged if it changed
@@ -118,6 +120,7 @@ private:
     QString m_lastSummary;
     // [net-2]
     netpolicy::Monitor *m_policy = nullptr;
+    I2p *m_i2p = nullptr;                // [i2p-1]
     QHash<NetworkPlugin *, QString> m_blocked;   // not running because of the policy: why
     QString m_policyPrint;
     QTimer m_policyTimer;

@@ -119,6 +119,42 @@ private slots:
         QVERIFY(whois.at(0).at(1).toMap().contains(QStringLiteral("error")));
     }
 
+    // [i2p-1] each identity has its own favourite rooms: what is favourited while only over I2P is not
+    // joined by the open identity, and the other way round
+    void favouritesPerIdentity()
+    {
+        QTemporaryDir dir;
+        Database db;
+        QVERIFY(db.open(dir.filePath(QStringLiteral("octomx.db"))));
+        UserListsDao dao(&db);
+        SimpleSettings settings;
+        settings.setValue(keys::chat::DefaultRoom, QStringLiteral("Open Lobby"));
+        auto *ov = new FakeChatPlugin;
+        NetworkManager net(&settings, {ov});
+        UserManager users(&settings, &net, &dao);
+        ChatManager chat(&settings, &net, &users, &dao);
+        net.initPlugins(dir.path(), nullptr, nullptr);
+        chat.start();
+        chat.setFavouriteRoom(QStringLiteral("Open Room"), true);
+        settings.setValue(keys::i2p::OverlayMode, QStringLiteral("only"));
+        QCOMPARE(chat.favouriteRooms(), QStringList());
+        chat.setFavouriteRoom(QStringLiteral("Quiet Room"), true);
+        QCOMPARE(chat.favouriteRooms(), QStringList{QStringLiteral("Quiet Room")});
+        net.connectAll();
+        QTRY_COMPARE(ov->joinCalls, QStringList{QStringLiteral("Quiet Room")});   // not the open identity's, not the default room
+        net.disconnectAll();
+        ov->joinCalls.clear();
+        settings.setValue(keys::i2p::OverlayMode, QStringLiteral("off"));
+        QCOMPARE(chat.favouriteRooms(), QStringList{QStringLiteral("Open Room")});
+        net.connectAll();
+        QTRY_COMPARE(ov->joinCalls.size(), 2);
+        QVERIFY(!ov->joinCalls.contains(QStringLiteral("Quiet Room")));
+        // and over a restart (kept in the database)
+        ChatManager again(&settings, nullptr, nullptr, &dao);
+        again.start();
+        QCOMPARE(again.favouriteRooms(), QStringList{QStringLiteral("Open Room")});
+    }
+
     void withBackend()
     {
         QTemporaryDir dir;

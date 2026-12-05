@@ -44,6 +44,7 @@ mkdir -p "$DEST"
 echo "== package $NAME (archs: $ARCHS, minimum macOS $MACOS_MIN)"
 
 # 1. the bundle and its Qt (macdeployqt copies the frameworks and the plugins of the linked modules)
+[ -x "$APP_SRC/Contents/MacOS/octomx-i2p" ] || { echo "package: no I2P router in $APP_SRC (tools/mac/deps.sh i2pd)" >&2; exit 1; }   # [i2p-1]
 ditto "$APP_SRC" "$APP"
 dsymutil "$APP/Contents/MacOS/octomx" -o "$OUT/octomx.dSYM" > /dev/null 2>&1 || true
 strip -S -x "$APP/Contents/MacOS/octomx"

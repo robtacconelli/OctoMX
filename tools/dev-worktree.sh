@@ -29,7 +29,7 @@ for e in "$ROOT"/toolchain/*; do
     case "$b" in env.sh|tmp) ;; *) link "toolchain/$b" ;; esac
 done
 mkdir -p "$WT/toolchain/tmp"
-for d in src linux win; do link "third_party/$d"; done
+for d in src linux win i2pd; do link "third_party/$d"; done
 # local, unpublished material the tests or the people working here use
 for e in "$ROOT"/reference/*; do
     b=$(basename "$e")

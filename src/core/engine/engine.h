@@ -147,6 +147,7 @@ public:
     bool canEditTrackers(const QString &id, QString *why = nullptr) const override;
     void requestTrackers(const QString &id) override;
     bool editTrackers(const QString &id, const TrackerEdit &edit) override;
+    bool setI2pMode(const QString &id, int mode) override;   // [i2p-1]
 
     // ---- engine extras (tests, mxcli)
     void setTuning(const engine::Tuning &t);       // before start()

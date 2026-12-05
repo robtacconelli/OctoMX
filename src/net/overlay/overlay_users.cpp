@@ -33,6 +33,7 @@ bool OverlayPlugin::allowedBy(const QString &key, const QString &userId) const
 // reported "not delivered" and sent again when the user comes back (or every pmRetryMs while online).
 QString OverlayPlugin::pmRefusal(const QString &userId) const
 {
+    if (hiddenMode()) return QString();   // [i2p-1] who is refused would tell whose Hotlist and settings these are
     const QString v = setting(QString(keys::messages::AllowPrivateMessages), QStringLiteral("everyone")).toString();
     if (v == QLatin1String("nobody")) return QStringLiteral("nobody");
     const bool hot = m_hotlist.contains(userId);
@@ -83,7 +84,7 @@ bool OverlayPlugin::sendPrivateMessageWithId(const UserRef &to, const QString &t
     msg[QStringLiteral("t")] = QStringLiteral("pm");
     msg[QStringLiteral("v")] = kWireVersion;
     msg[QStringLiteral("id")] = id;
-    msg[QStringLiteral("ts")] = static_cast<double>(nowMs());
+    msg[QStringLiteral("ts")] = static_cast<double>(wireNow());
     msg[QStringLiteral("name")] = m_displayName;
     msg[QStringLiteral("text")] = t;
     m_pmPartners.insert(uid);
@@ -300,7 +301,7 @@ void OverlayPlugin::answerPm(const QString &fromUser, const QString &id, const Q
 
 void OverlayPlugin::refusePrivateMessage(const ChatMessage &msg, const QString &reason)
 {
-    if (!msg.msgId.isEmpty() && msg.msgId == m_pmInFlight)
+    if (!hiddenMode() && !msg.msgId.isEmpty() && msg.msgId == m_pmInFlight)
         m_pmInFlightRefusal = reason.isEmpty() ? QStringLiteral("refused") : reason.left(16);
 }
 
@@ -435,6 +436,10 @@ void OverlayPlugin::browse(quint32 requestId, const UserRef &u)
             if (!e.path.isEmpty()) entries << e;
         }
         QTimer::singleShot(0, this, [this, requestId, u, entries] { Q_EMIT browseResults(requestId, u, entries, true); });
+        return;
+    }
+    if (hiddenMode()) {   // [i2p-1]
+        QTimer::singleShot(0, this, [this, requestId, u] { Q_EMIT browseFailed(requestId, u, tr("Only chat works while you are only there over I2P")); });
         return;
     }
     const UserInfo *info = user(uid);
@@ -577,14 +582,14 @@ void OverlayPlugin::whois(const UserRef &u)
         m.insert(QStringLiteral("files"), m_shared.size());
         m.insert(QStringLiteral("bytes"), bytes);
         m.insert(QStringLiteral("connection"), connectionLabel());
-        m.insert(QStringLiteral("onlineSec"), m_running ? (nowMs() - m_onlineSinceMs) / 1000 : 0);
+        m.insert(QStringLiteral("onlineSec"), m_running && m_onlineSinceMs ? (nowMs() - m_onlineSinceMs) / 1000 : 0);
         m.insert(QStringLiteral("freeSlots"), freeSlots());
         m.insert(QStringLiteral("totalSlots"), totalSlots());
         m.insert(QStringLiteral("rooms"), rooms);
         QTimer::singleShot(0, this, [this, u, m] { Q_EMIT whoisResult(u, m); });
         return;
     }
-    if (!m_running || !user(uid)) {
+    if (!m_running || !user(uid) || hiddenMode()) {   // [i2p-1] hidden: what is known, nobody is asked
         QTimer::singleShot(0, this, [partial] { partial(false); });
         return;
     }

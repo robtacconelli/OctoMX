@@ -4,6 +4,7 @@
 #include "core/pinger.h"
 #include "core/server_list.h"
 
+#include "mx/i2p.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -118,8 +119,10 @@ void NetworkManager::initPlugins(const QString &profileDir, LibraryAccess *libra
 {
     if (m_inited) return;
     m_inited = true;
+    m_i2p = new I2p(m_settings, profileDir, this);   // [i2p-1] off by default
     for (NetworkPlugin *p : std::as_const(m_plugins)) {
         PluginContext ctx;
+        ctx.i2p = m_i2p;
         ctx.settings = m_settings;
         ctx.library = library;
         ctx.limiter = limiter;
@@ -148,7 +151,7 @@ void NetworkManager::initPlugins(const QString &profileDir, LibraryAccess *libra
 QString NetworkManager::identitySuffix() const
 {
     for (NetworkPlugin *p : m_plugins) {
-        const QString n = p->localUser().name;
+        const QString n = p->openUser().name;   // [i2p-1] never the hidden identity's
         const int us = n.lastIndexOf(QLatin1Char('_'));
         if (us > 0 && n.size() - us == 6) return n.mid(us + 1);
     }
@@ -184,6 +187,7 @@ void NetworkManager::startNetworks(bool force)
 void NetworkManager::stopAll()
 {
     for (NetworkPlugin *p : std::as_const(m_plugins)) stopPlugin(p);
+    if (m_i2p) m_i2p->setActive(false);
     m_online = false;
 }
 
@@ -392,6 +396,7 @@ QString NetworkManager::overallDetail() const
 void NetworkManager::connectAll()
 {
     m_online = true;
+    if (m_i2p) m_i2p->setActive(true);   // [i2p-1]
     for (NetworkPlugin *p : std::as_const(m_plugins)) startPlugin(p);
     emitOverallIfChanged();
 }
@@ -399,6 +404,7 @@ void NetworkManager::connectAll()
 void NetworkManager::disconnectAll()
 {
     for (NetworkPlugin *p : std::as_const(m_plugins)) stopPlugin(p);
+    if (m_i2p) m_i2p->setActive(false);
     m_online = false;
     m_blocked.clear();   // [net-2] offline by choice now
     emitOverallIfChanged();

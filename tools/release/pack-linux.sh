@@ -27,6 +27,7 @@ rm -rf "$DEST"; mkdir -p "$DEST/bin" "$DEST/lib" "$DEST/plugins" "$SYM"
 objcopy --only-keep-debug "$BIN" "$SYM/octomx.debug"
 strip --strip-all -o "$DEST/bin/octomx" "$BIN"
 (cd "$SYM" && objcopy --add-gnu-debuglink=octomx.debug "$DEST/bin/octomx")
+install -m 0755 "$BD/bin/octomx-i2p" "$DEST/bin/octomx-i2p"   # [i2p-1] the I2P router, a program of its own
 
 QP=$QT_LINUX_DIR/plugins
 PLUGINS=(platforms/libqxcb.so platforms/libqoffscreen.so

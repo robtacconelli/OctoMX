@@ -111,10 +111,11 @@ void ChatManager::start()
 void ChatManager::autoJoin()
 {
     if (!m_backend) return;
+    // [i2p-1] each identity has favourites of its own; the default room is the open one's
     QStringList rooms;
-    if (m_settings->b(keys::chat::AutoJoinFavourites)) rooms = m_favourites;
+    if (m_settings->b(keys::chat::AutoJoinFavourites)) rooms = favouriteRooms();
     const QString def = m_settings->s(keys::chat::DefaultRoom).trimmed();
-    if (!def.isEmpty() && !rooms.contains(def)) rooms << def;
+    if (!hiddenIdentity() && !def.isEmpty() && !rooms.contains(def)) rooms << def;
     for (const QString &r : std::as_const(rooms)) {
         bool joined = false;
         for (const ChatRoomInfo &j : std::as_const(m_joined))
@@ -232,7 +233,10 @@ void ChatManager::onIncoming(const ChatMessage &in)
         if (m.kind == ChatKind::Message) m.kind = ChatKind::Private;
         append(pmKey(m.from), m);
         emit messageReceived(m);
-        if (fromUser && m_settings->b(keys::messages::AutoReply) && (m_backend || privateBackend(m.from.net))) {
+        // [i2p-1] the hidden identity never answers by itself (the same text would tie it to the open one); a network
+        // of its own for private messages ([slsk-1]) is not that identity
+        const NetworkPlugin *own = privateBackend(m.from.net);
+        if (fromUser && m_settings->b(keys::messages::AutoReply) && (m_backend || own) && (own || !hiddenIdentity())) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
             const qint64 last = m_autoReplied.value(m.from.key(), 0);
             if (now - last > 10 * 60 * 1000) {
@@ -516,15 +520,28 @@ void ChatManager::setTopic(const QString &roomId, const QString &topic)
     m_backend->setTopic(roomId, topic);
 }
 
+// [i2p-1] the favourites of the identity that is only there over I2P are kept apart, under this mark: a room
+// favourited there and joined by the open identity at its next start would tell that both are one user
+static const QLatin1String kHiddenFavourite("i2p:");
+
+bool ChatManager::hiddenIdentity() const { return m_settings->s(keys::i2p::OverlayMode) == QLatin1String("only"); }
+
 QStringList ChatManager::favouriteRooms() const
 {
-    return m_favourites;
+    QStringList out;
+    const bool hidden = hiddenIdentity();
+    for (const QString &r : m_favourites)
+        if (r.startsWith(kHiddenFavourite) == hidden) out << (hidden ? r.mid(kHiddenFavourite.size()) : r);
+    return out;
 }
+
 
 void ChatManager::setFavouriteRoom(const QString &roomIdOrName, bool fav)
 {
-    const QString r = roomIdOrName.trimmed();
-    if (r.isEmpty() || fav == m_favourites.contains(r)) return;
+    const QString name = roomIdOrName.trimmed();
+    if (name.isEmpty()) return;
+    const QString r = hiddenIdentity() ? kHiddenFavourite + name : name;   // [i2p-1]
+    if (fav == m_favourites.contains(r)) return;
     if (fav) m_favourites << r;
     else m_favourites.removeAll(r);
     if (m_dao) m_dao->setFavouriteRoom(r, fav);

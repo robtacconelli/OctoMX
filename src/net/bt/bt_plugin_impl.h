@@ -16,6 +16,8 @@
 #include "bt_plugin.h"
 #include "bt_worker.h"
 #include "mx/hash_gate.h"
+#include "mx/i2p.h"
+#include "mx/settings_keys.h"
 
 class QNetworkAccessManager;
 
@@ -27,6 +29,13 @@ class BtPlugin : public NetworkPlugin, public TorrentBackend, public BitTorrentC
 public:
     explicit BtPlugin(QObject *parent = nullptr);
     ~BtPlugin() override;
+    // [i2p-1] how long a torrent moved to or from "only over I2P" waits before the other session starts it
+    void setI2pSwitchDelay(int minMs, int maxMs)
+    {
+        m_switchMinMs = minMs;
+        m_switchMaxMs = qMax(minMs, maxMs);
+        if (m_hidden) m_hidden->setI2pSwitchDelay(minMs, maxMs);
+    }
 
     // NetworkPlugin
     Net net() const override { return Net::BitTorrent; }
@@ -47,7 +56,7 @@ public:
     PluginDiagnostics diagnostics() const override { return m_sessionDiag; }
     void recheckConnectivity() override;
     void portMappingChanged(const PortMapping &m) override;
-    TorrentDiag torrentDiagnostics(const QString &id) const override { return m_torrentDiag.value(id); }
+    TorrentDiag torrentDiagnostics(const QString &id) const override { return (hiddenSide(id) ? m_hidden : this)->m_torrentDiag.value(id); }
 
     // TorrentBackend
     QString addTorrent(const QString &uri, const QByteArray &torrentFile, const QString &saveDir, bool paused,
@@ -60,8 +69,14 @@ public:
     void recheck(const QString &id) override;
     bool moveStorage(const QString &id, const QString &newSaveDir) override;   // [engine-3]
     void reannounce(const QString &id) override;
-    QStringList torrents() const override { return m_order; }
-    TorrentSnapshot snapshot(const QString &id) const override { return m_snap.value(id); }
+    QStringList torrents() const override;
+    TorrentSnapshot snapshot(const QString &id) const override { return (hiddenSide(id) ? m_hidden : this)->m_snap.value(id); }
+    // [i2p-1] bt_i2p.cpp
+    QString addTorrentI2p(const QString &uri, const QByteArray &torrentFile, const QString &saveDir, bool paused,
+                          const QList<int> &wantedFiles, I2pMode mode, QString *error) override;
+    I2pMode torrentI2pMode(const QString &id) const override;
+    bool setTorrentI2pMode(const QString &id, I2pMode mode) override;
+    BtPlugin *hiddenPlugin() const { return m_hidden; }   // tests
     QByteArray pieceHash(const QString &id, int piece) const override;
     void reservePieces(const QString &id, const QList<int> &pieces, bool reserve) override;
     bool setDownloadOrder(const QString &id, bool sequential, bool firstLast) override;   // [dl-1]
@@ -103,7 +118,11 @@ public:
     void wDiag(const QHash<QString, TorrentDiag> &torrents, const PluginDiagnostics &session) override;
 
 private:
-    template <typename F> void toWorker(F &&fn);
+    template <typename F> void toWorker(F &&fn)
+    {
+        if (m_worker)
+            QMetaObject::invokeMethod(m_worker, std::forward<F>(fn), Qt::QueuedConnection);
+    }
     template <typename F> void toWorkerBlocking(F &&fn);
     QString addParams(std::shared_ptr<lt::add_torrent_params> atp, Record rec, const QByteArray &torrentBytes,
                       const QList<int> &wanted, QString *error);
@@ -117,6 +136,20 @@ private:
     void pollRates();
     void noteChanged(const QString &id);
     void flushChanged();
+
+    // [i2p-1] the torrents that are only there over I2P: a plugin of its own with a session of its own.
+    // Every call for a torrent goes to the side that has it (hiddenSide() is null for the normal one)
+    BtPlugin *hiddenSide(const QString &id) const;
+    void makeHiddenSide();
+    void applyI2pConfig();
+    void noteAlso(const QString &id, bool also);
+    void showI2pWait(TorrentSnapshot &s) const;
+    int splitBudget(int budget, int dir) const;
+    BtPlugin *m_hidden = nullptr;
+    bool m_isHidden = false;
+    bool m_addAlso = false, m_addHeld = false;   // for the torrent being added now
+    int m_switchMinMs = 10 * 60000, m_switchMaxMs = 30 * 60000;   // [i2p-1] a torrent moved to or from "only" starts this much later
+    QSet<QString> m_also, m_moving;
 
     PluginContext m_ctx;
     QString m_dataDir;

@@ -8,6 +8,7 @@
 #include "core/network_manager.h"
 
 #include "mx/bandwidth_limits.h"
+#include "mx/i2p.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -352,8 +353,10 @@ QStringList DiagnosticsManager::hostsFor(const NetFacts &n) const
         for (const QString &s : m_settings->sl(keys::bt::DhtBootstrapNodes)) addUrl(s);
         for (const QString &s : m_settings->sl(keys::bt::ExtraTrackers)) addUrl(s);
         if (m_torrents)
-            for (const QString &id : m_torrents->torrents())
+            for (const QString &id : m_torrents->torrents()) {
+                if (m_torrents->torrentI2pMode(id) == I2pMode::Only) continue;   // [i2p-1] nothing of a hidden torrent is looked up
                 for (const TrackerDiag &t : m_torrents->torrentDiagnostics(id).trackers) addUrl(t.url);
+            }
         break;
     case Net::ED2K: addUrl(m_settings->s(keys::ed2k::ServerListUrl)); break;
     case Net::Kad: addUrl(m_settings->s(keys::kad::NodesDatUrl)); break;
@@ -363,8 +366,8 @@ QStringList DiagnosticsManager::hostsFor(const NetFacts &n) const
     default: break;
     }
     QStringList clean;
-    for (const QString &h : hosts)
-        if (!h.isEmpty() && !isIpLiteral(h) && !clean.contains(h)) clean << h;
+    for (const QString &h : hosts)   // [i2p-1] names inside I2P are never asked of the system's DNS
+        if (!h.isEmpty() && !isIpLiteral(h) && !clean.contains(h) && !h.endsWith(QLatin1String(".i2p"), Qt::CaseInsensitive)) clean << h;
     return clean.mid(0, 24);
 }
 

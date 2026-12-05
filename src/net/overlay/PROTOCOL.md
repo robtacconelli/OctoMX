@@ -451,3 +451,28 @@ Read by the plugin at start, for running several real program instances on one h
 meets only its bootstrap peers, never real users) and `MX_OVERLAY_FIREWALLED=1` (behave like a node
 behind a NAT without a forwarded port: direct inbound links are refused, no address is announced, no
 hole punch; connect-back and relayed circuits still work). `tests/overlay/net_instances.sh` uses both.
+
+## 14. Over I2P (i2p/overlayMode)
+
+The same messages over another transport (`i2p_node.h`): streams of a SAM bridge instead of librats links.
+* Frames `[u32 length][u8 type][payload]`, big endian, at most 4 MiB. 0 hello `octomx-i2p/1 <protocol>` (first frame both
+  ways), 1 channel (`[u8 n][name][bytes]`: `mx`, `mxd`), 2 topic message (`[u8 n][topic][envelope]`), 3 subscribe and
+  4 unsubscribe (the topic).
+* A peer's node id is the SHA-256 of its I2P destination, as the bridge names it; `hello` is signed over it as always.
+* Addresses (`addrs` of hello, presence, reach) may hold one `<52 characters>.b32.i2p`. Nodes without I2P cannot parse
+  it and skip it. A node that is only there over I2P sends nothing else and dials nothing else.
+* Two links between the same users (both dialled): the one opened by the smaller node id stays.
+* First contact: addresses heard of before, bootstrap peers, and, only when `i2p/overlayTrackers` is on (off by
+  default), the open trackers in `i2p/trackers`, announced to as a torrent with the info-hash SHA-1(`octomx-i2p <protocol>`).
+* A node that is only there over I2P ("hidden") speaks only `hello`, `ping` / `pong`, `pm`, `pm_ack`, `pm_err`, `hist_req`
+  / `hist` and the topics presence, rooms, relay and the rooms; anything else is neither sent nor answered. It acknowledges
+  every private message (never `pm_err`), its whois of itself and presence carry no `since` and the connection
+  `Unknown`, its `caps` are only `pm_ack` and `ping`, and it shares no files. The `ts` it sends (hello, signed
+  bodies, `pm`, `ping`) is not its own clock: its clock plus the median of how far the others' clocks are from it (from
+  their hello and signed bodies), rounded down to 30 s; the checks allow 10 minutes of difference, so others take it. On a
+  link while it knows no other time yet it waits up to 5 s for the other's hello before sending its own (after that, the
+  own clock, rounded).
+* OctoMX over I2P is chat only, for "also" too: on its I2P links a node that is there both ways sends and takes only the
+  types and topics listed above (no `mxd` data, no searches, sources, whois, browse or port tests).
+* A user who is there both ways ("also") passes topic messages of those topics on between the two sides, unchanged (they
+  are signed); towards librats after a random delay and only when no other one did it meanwhile.

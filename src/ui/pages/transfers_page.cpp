@@ -800,11 +800,11 @@ void TransfersPage::pasteLinks()
     dlg.setOrder(st && st->b(keys::transfers::SequentialDefault), st && st->b(keys::transfers::FirstLastDefault));
     if (s_addLinkHook ? !s_addLinkHook(&dlg) : dlg.exec() != QDialog::Accepted)
         return;
-    addLinksTo(dlg.links(), dlg.folderBox()->folder(), dlg.sequential(), dlg.firstLast());
+    addLinksTo(dlg.links(), dlg.folderBox()->folder(), dlg.sequential(), dlg.firstLast(), dlg.i2pMode());
 }
 
 // [ui-l] folder: for these downloads only (empty = the incoming folder)
-void TransfersPage::addLinksTo(const QStringList &links, const QString &folder, bool seq, bool fl)
+void TransfersPage::addLinksTo(const QStringList &links, const QString &folder, bool seq, bool fl, int i2pMode)
 {
     qint64 bytes = 0;
     for (const QString &l : links)
@@ -816,7 +816,7 @@ void TransfersPage::addLinksTo(const QStringList &links, const QString &folder, 
                 core()->transfers()->setFirstLastPiecesFirst(id, fl);
             }
         });
-        mainWindow()->addLinks(links, folder);
+        mainWindow()->addLinks(links, folder, i2pMode);
         disconnect(c);
     });
 }
@@ -1169,6 +1169,7 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     }
     addTrackersEntry(menu, t);   // [trk-1] Edit Trackers...
     addOrderEntries(menu, t, finished);   // [dl-1] Download In Sequential Order / First And Last Pieces First
+    addI2pMenu(menu, t);
     if (t.isBundle)
         menu->addAction(tr("Select Files..."), this, [this, t] { selectBundleFiles(t); })->setEnabled(!t.files.isEmpty());
     menu->addAction(tr("Change Destination..."), this, [this, t] { changeDestination(t); })->setEnabled(!finished);
@@ -1266,6 +1267,51 @@ void TransfersPage::addOrderEntries(QMenu *menu, const TransferInfo &t, bool fin
     fl->setEnabled(!ids.isEmpty());
     fl->setToolTip(tr("Fetch the beginning and the end of the file first (1 %, at least 4 MB each), where players and video "
                       "containers keep what they need to start, so the file can be previewed early."));
+}
+
+// [i2p-1] how the selected torrents use I2P (only while I2P is on, or for a torrent that uses it)
+void TransfersPage::addI2pMenu(QMenu *menu, const TransferInfo &t)
+{
+    if (t.i2pMode < 0 || (t.i2pMode == 0 && !core()->settings()->b(keys::i2p::Enabled)))
+        return;
+    QMenu *m = menu->addMenu(tr("I2P"));
+    m->setObjectName(QStringLiteral("i2pMenu"));
+    m->setToolTipsVisible(true);
+    auto *g = new QActionGroup(m);
+    const QString texts[] = {tr("Normal (no I2P)"), tr("Also Over I2P (hides nothing)"), tr("Only Over I2P")};
+    // [i2p-1] leaving "only": the swarm sees the address, and the torrents that stay share the I2P address it had
+    const QString leaving = tr("The other users of this torrent then see your internet address. They, and whoever runs its trackers, "
+                               "can also tie it to your other torrents that are only over I2P, since those use the same I2P address. "
+                               "It runs again 10 to 30 minutes after the change.");
+    for (int mode = 0; mode < 3; ++mode) {
+        QAction *a = m->addAction(texts[mode], this, [this, mode, leaving] {
+            const QList<TransferInfo> sel = selectedDownloads();
+            bool leaves = false;
+            for (const TransferInfo &x : sel)
+                leaves = leaves || (x.i2pMode == 2 && mode != 2);
+            if (leaves && ask(tr("Leave I2P"), leaving + QStringLiteral("\n\n") + tr("Change it all the same?"), int(QMessageBox::Warning)) != QMessageBox::Yes)
+                return;
+            for (const TransferInfo &x : sel)
+                if (mode != 2 || !x.i2pOnlyClosed || x.i2pMode == 2)
+                    core()->transfers()->setI2pMode(x.id, mode);
+        });
+        a->setCheckable(true);
+        a->setChecked(mode == t.i2pMode);
+        if (mode == 2 && t.i2pMode != 2 && t.i2pOnlyClosed) {
+            // it ran openly: what it showed there could tie it to the I2P address and to the other "only" torrents
+            a->setEnabled(false);
+            a->setToolTip(tr("This torrent already ran on the normal network, or its files were on the disk before it, so it cannot be "
+                             "changed to I2P only: its pieces and how much it had left could tie it to your I2P address and to your other torrents there. "
+                             "To have it only over I2P, start it again as I2P only: remove it, keeping nothing, and add the "
+                             "link again with Only over I2P."));
+        } else if (mode == 2) {
+            a->setToolTip(i2pTorrentTip() + QLatin1Char(' ') + tr("Possible only while it has not run on the normal network. "
+                                                                  "It runs 10 to 30 minutes after the change."));
+        } else {
+            a->setToolTip(t.i2pMode == 2 ? leaving : i2pTorrentTip());
+        }
+        g->addAction(a);
+    }
 }
 
 void TransfersPage::addPreviewEntry(QMenu *menu, const TransferInfo &t)

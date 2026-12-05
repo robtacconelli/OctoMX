@@ -63,6 +63,8 @@ private:
 };
 
 // "Add Link": paste magnet: / ed2k:// / http(s):// links (one per line) or browse for .torrent files.
+QString i2pTorrentTip();   // [i2p-1] what the choices for a torrent mean
+
 class AddLinkDialog : public QDialog {
     Q_OBJECT
 public:
@@ -75,12 +77,15 @@ public:
     bool sequential() const;
     bool firstLast() const;
     SaveFolderBox *folderBox() const { return m_folder; }   // [ui-l] where the new downloads are saved
+    QComboBox *i2pBox() const { return m_i2p; }             // [i2p-1] null while I2P is off
+    int i2pMode() const;                                    // of the torrents (-1 = the default)
 
 private:
     QPlainTextEdit *m_edit;
     QCheckBox *m_seq = nullptr;
     QCheckBox *m_firstLast = nullptr;
     SaveFolderBox *m_folder = nullptr;
+    QComboBox *m_i2p = nullptr;
 };
 
 // Choose which files of a bundle (multi-file torrent) to download. Classic white tree with check

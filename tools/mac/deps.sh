@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # tools/mac/deps.sh: install Qt and build the static third-party libraries on a Mac (CI or by hand).
 #
-#   tools/mac/deps.sh [qt] [zlib] [openssl] [boost] [libtorrent] [librats]    (default: all of them)
+#   tools/mac/deps.sh [qt] [zlib] [openssl] [boost] [libtorrent] [librats] [i2pd]    (default: all of them)
 #
 # The same versions and SHA-256 pins as the Linux and Windows builds: they are read from
 # tools/build-third-party.sh (the one place that names them). Qt: the same version as the other
@@ -185,12 +185,22 @@ do_librats() {
     [ "$(git -C "$d" rev-parse HEAD)" = "$LIBRATS_COMMIT" ] || { echo "librats is not at the pinned commit" >&2; exit 1; }
 }
 
-PARTS=("$@"); [ ${#PARTS[@]} -gt 0 ] || PARTS=(qt zlib openssl boost libtorrent librats)
+# [i2p-1] the I2P router beside the program (needs the libraries above and the Boost sources)
+do_i2pd() {
+    [ -x "$R/third_party/i2pd/mac/octomx-i2p" ] && { say "I2P router already built"; return; }
+    fetch "https://github.com/boostorg/boost/releases/download/boost-$BOOST_VER/boost-$BOOST_VER-b2-nodocs.tar.xz" "boost-$BOOST_VER-b2-nodocs.tar.xz"
+    unpack "boost-$BOOST_VER-b2-nodocs.tar.xz" "boost-$BOOST_VER"
+    bash "$R/tools/build-i2pd.sh" mac
+    lipo -archs "$R/third_party/i2pd/mac/octomx-i2p"
+    rm -rf "$R/third_party/i2pd/src" "$R/third_party/i2pd/build"
+}
+
+PARTS=("$@"); [ ${#PARTS[@]} -gt 0 ] || PARTS=(qt zlib openssl boost libtorrent librats i2pd)
 say "macOS $(sw_vers -productVersion) $(uname -m), deployment target $MACOSX_DEPLOYMENT_TARGET, archs $ARCHS, $(xcrun clang --version | head -n1)"
 for p in "${PARTS[@]}"; do
     "do_$p"
     # the libraries are built for the deployment target that Qt (just installed) states
     if [ "$p" = qt ]; then unset MACOSX_DEPLOYMENT_TARGET; source "$R/tools/mac/env.sh"; say "deployment target $MACOSX_DEPLOYMENT_TARGET"; fi
 done
-[ "${MX_KEEP_SOURCES:-0}" = 1 ] || [ ${#PARTS[@]} -lt 6 ] || prune_sources
+[ "${MX_KEEP_SOURCES:-0}" = 1 ] || [ ${#PARTS[@]} -lt 7 ] || prune_sources
 say "done: $(ls "$P/lib" | tr '\n' ' ')"

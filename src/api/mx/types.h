@@ -289,6 +289,9 @@ struct TransferInfo {
     // [ui-k] downloads: finished in an earlier session of OctoMX (not news: nothing announces it again).
     // Also while such a file is verified; false again once it was downloaded anew.
     bool      finishedBefore = false;
+    // [i2p-1] torrents: int(mx::I2pMode), 0 = normal; -1 = not a torrent (it cannot use I2P)
+    int       i2pMode = -1;
+    bool      i2pOnlyClosed = false;   // [i2p-1] it ran openly, or its files were on the disk before it: it cannot become "only"
 };
 
 // [ui-l] What moves for the file of a transfer row now and what was uploaded of it, over every network
@@ -327,6 +330,7 @@ struct DownloadRequest {           // "download this", from a search hit or a pa
     QString   saveDir;             // empty = default incoming dir
     QList<int> wantedFiles;        // bundle: indexes to fetch (empty = all)
     bool      startPaused = false;
+    int       i2pMode = -1;        // [i2p-1] a torrent: int(mx::I2pMode); -1 = i2p/torrentMode
 };
 
 // ---------------------------------------------------------------- library (shared files)

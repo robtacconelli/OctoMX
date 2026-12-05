@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // OctoMX: BitTorrent plugin internals: settings mapping, small helpers.
 #include "bt_common.h"
+#include "bt_i2p.h"
 #include "bt_pacing.h"
 #include "mx/durable_file.h"   // [safe-1]
 
@@ -127,6 +128,14 @@ QVariantMap Record::toVariant() const
         m.insert(QStringLiteral("notShared"), true);
     if (!trackers.isEmpty())
         m.insert(QStringLiteral("trackers"), trackers.toVariant());   // [trk-1]
+    if (i2p)
+        m.insert(QStringLiteral("i2p"), i2p);
+    if (startAfter > 0)
+        m.insert(QStringLiteral("startAfter"), startAfter);
+    if (notRun)
+        m.insert(QStringLiteral("notRun"), true);
+    if (takeNothing)
+        m.insert(QStringLiteral("takeNothing"), true);
     return m;
 }
 
@@ -144,6 +153,10 @@ Record Record::fromVariant(const QVariantMap &m)
     r.sharedFiles = m.value(QStringLiteral("sharedFiles")).toStringList();
     r.notShared = m.value(QStringLiteral("notShared")).toBool();
     r.trackers = TrackerEdit::fromVariant(m.value(QStringLiteral("trackers")).toMap());   // [trk-1]
+    r.i2p = m.value(QStringLiteral("i2p")).toInt();
+    r.startAfter = m.value(QStringLiteral("startAfter")).toLongLong();
+    r.notRun = m.value(QStringLiteral("notRun")).toBool();
+    r.takeNothing = m.value(QStringLiteral("takeNothing")).toBool();
     return r;
 }
 
@@ -360,6 +373,7 @@ lt::settings_pack makeSettingsPack(const Config &c, bool online, int port, const
     p.set_int(sp::max_queued_disk_bytes, 64 * 1024 * 1024);
     p.set_int(sp::send_buffer_watermark, 1024);   // KiB
     p.set_int(sp::checking_mem_usage, 1024);      // 16 KiB blocks = 16 MiB read ahead by a hash check
+    applyI2pSettings(p, c);   // [i2p-1]
     return p;
 }
 

@@ -88,6 +88,14 @@ if [ -f "$SUMDIR/SHA256SUMS.sig" ]; then
               || bad "octomx --verify-update rc=$rc: $(grep FAIL "$W/verify-update.out" | tr '\n' ' ' | cut -c1-300)"
 else warn "no SHA256SUMS.sig next to $ARCHIVE: the release is not signed and is never installed automatically"; fi
 
+# ---- 2c. [i2p-1] the I2P router starts, offers its bridge on this computer only and ends with its stdin
+mkdir -p "$W/i2p"
+V=$("${CLEAN_ENV[@]}" "$P/bin/octomx-i2p" --version 2>&1)
+(cd "$W/i2p" && { printf 'datadir=.\nreseed.file=none.su3\nnotransit\n\n'; sleep 4; } | timeout 30 "${CLEAN_ENV[@]}" "$P/bin/octomx-i2p" > "$W/i2p.out" 2>&1)
+rc=$?
+if [ $rc = 0 ] && grep -q '^sam [0-9]' "$W/i2p.out"; then ok "octomx-i2p: $V, starts and ends with OctoMX"
+else bad "octomx-i2p rc=$rc: $(tail -n 2 "$W/i2p.out" | tr '\n' ' ')"; fi
+
 # ---- 3. demo screenshot under env -i ------------------------------------------------------------
 cat > "$W/offscreen.json" <<'JSON'
 { "synchronousWindowSystemEvents": false, "windowFrameMargins": false,

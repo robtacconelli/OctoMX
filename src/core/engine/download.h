@@ -17,6 +17,7 @@
 #include "core/engine/part_store.h"
 #include "core/engine/torrent_store.h"
 #include "core/engine/verify_job.h"
+#include "mx/i2p.h"
 
 namespace mx {
 class Settings;
@@ -55,6 +56,8 @@ public:
     virtual void sharingChanged() = 0;                             // [ver-1] busy paths / partial sharing: now
 };
 
+class HostView;
+
 class Download : public QObject {
     Q_OBJECT
 public:
@@ -80,6 +83,16 @@ public:
     void removeStaleParts() const;   // [slsk-1] at the start
     QByteArray saveState() const;
     void persist(bool full);          // full = upsert record + blob; else progress + blob (deferred)
+
+    // ---- [i2p-1] how it uses I2P. What "only over I2P" may touch is decided in one place: i2p_view.h
+    I2pMode i2pMode() const;
+    bool hidden() const;              // a torrent "only over I2P"
+    bool canSetI2pMode() const;       // a torrent, also one that finished in an earlier session
+    bool onlyAllowed() const;         // it may become "only" (it never ran openly)
+    bool setI2pMode(I2pMode mode);    // false: not a torrent
+    // a new download, before it is stored: the mode asked for, and whether it is a torrent (only a torrent is hidden)
+    void initI2pMode(I2pMode mode, bool torrent);
+    void followSession();             // the torrent session says "only": so does the download, before it does anything
 
     // ---- control (called by the engine)
     void activate();
@@ -315,6 +328,7 @@ signals:
     void needsSchedule();
 
 private:
+    void unshareHidden();             // [i2p-1]
     // [str-1]
     RangeSet streamTarget(const RangeSet &target) const;
     DownloadsDao *recordDao() const;      // the database, or none for a stream (never stored)
@@ -449,7 +463,8 @@ private:
     void setError(const QString &text, bool pauseIt);
     void markDirty(bool important = false);
 
-    EngineHost *m_host;
+    std::unique_ptr<HostView> m_view;   // [i2p-1] before everything that uses it
+    EngineHost *m_host;                 // the view
     DownloadRecord m_rec;
     FileHashes m_hinted;                       // unconfirmed hash-link hints (not trusted)
     // [core-5] a TTH tree that arrived for a hinted (not trusted) TTH root: kept until the root is
@@ -630,6 +645,7 @@ private:
     bool m_topExisted = false;
     bool m_notOwned = false;                  // finished row of a file that was already in the library
     void noteOwnership(const TorrentSnapshot &sn);
+    bool foreignDataStops();   // [i2p-1]
     bool m_orderBackendOk = false;            // the torrent backend follows the flags
     QString m_previewPath;                    // link / copy handed to a player (part files)
     int m_moveRetries = 0;                    // completion waits for a preview player to let go (Windows)

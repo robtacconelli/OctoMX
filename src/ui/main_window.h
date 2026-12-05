@@ -89,7 +89,7 @@ public:
     // ---- actions used by pages (stubs where another worker will plug in a window)
     void startSearch(const QString &text, const QString &text2 = QString());
     // magnet:/ed2k:/http(s):/.torrent -> downloads; [ui-l] saveDir: the folder for them (empty = incoming)
-    void addLinks(const QStringList &uris, const QString &saveDir = QString());
+    void addLinks(const QStringList &uris, const QString &saveDir = QString(), int i2pMode = -1);   // [i2p-1] DownloadRequest::i2pMode
     void openHelp();                           // About / help window
     void openProblemReport();                  // [crash-1] Help, Problem Report...
     // [post-1] the Help button's menu (About OctoMX... / Check for Updates...), the Settings button's

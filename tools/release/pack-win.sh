@@ -24,6 +24,7 @@ rm -rf "$DEST"; mkdir -p "$DEST" "$SYM"
 llvm-objcopy --only-keep-debug "$EXE" "$SYM/octomx.exe.debug"
 llvm-strip --strip-all -o "$DEST/octomx.exe" "$EXE"
 (cd "$SYM" && llvm-objcopy --add-gnu-debuglink=octomx.exe.debug "$DEST/octomx.exe")
+cp "$BD/bin/octomx-i2p.exe" "$DEST/octomx-i2p.exe"   # [i2p-1] the I2P router, a program of its own
 
 QP=$QT_WIN_DIR/plugins
 PLUGINS=(platforms/qwindows.dll tls/qschannelbackend.dll sqldrivers/qsqlite.dll imageformats/qico.dll)
@@ -39,7 +40,7 @@ find_dll() { local d; for d in "${SEARCH[@]}"; do
   local f; f=$(find "$d" -maxdepth 1 -iname "$1" | head -n1); [ -n "$f" ] && { echo "$f"; return 0; }; done; return 1; }
 
 declare -A SEEN SYSTEM
-QUEUE=("$DEST/octomx.exe")
+QUEUE=("$DEST/octomx.exe" "$DEST/octomx-i2p.exe")
 for p in "${PLUGINS[@]}"; do QUEUE+=("$DEST/$p"); done
 i=0; FAILED=0
 : > "$SYM/../win-imports.txt"

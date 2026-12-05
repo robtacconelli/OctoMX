@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [trk-1] The trackers of a torrent: what the user sees and changes (Transfers, Edit Trackers...).
 #include "bt_plugin_impl.h"
+#include "bt_i2p.h"
 
 #include <QtCore/QFileInfo>
 #include <QtCore/QUrl>
@@ -121,7 +122,9 @@ void Worker::editTrackers(const QString &id, const TrackerEdit &edit)
     QList<Tracker> now;
     for (const lt::announce_entry &ae : before)
         now << Tracker{QString::fromStdString(ae.url), ae.tier};
-    const QList<Tracker> list = edit.apply(now);
+    QList<Tracker> list = edit.apply(now);
+    if (m_cfg.i2pOnly)   // [i2p-1] the hidden session knows only trackers inside I2P, also those the user adds
+        list.erase(std::remove_if(list.begin(), list.end(), [](const Tracker &x) { return !isI2pTracker(x.url.toStdString()); }), list.end());
     std::vector<lt::announce_entry> entries, added;
     std::size_t kept = 0;
     for (const Tracker &x : list) {

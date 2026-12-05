@@ -174,7 +174,7 @@ step is a script in `tools/mac/` that also runs by hand on a Mac:
 
 | step | script | what |
 |---|---|---|
-| Qt + static libraries | `tools/mac/deps.sh` | Qt 6.12.1 (the version of the other platforms) for macOS with aqtinstall (the pinned commit of `install-toolchain.sh`), zlib / OpenSSL / Boost headers / libtorrent with the versions and SHA-256 pins of `tools/build-third-party.sh`, universal; cached by the workflow |
+| Qt + static libraries | `tools/mac/deps.sh` | Qt 6.12.1 (the version of the other platforms) for macOS with aqtinstall (the pinned commit of `install-toolchain.sh`), zlib / OpenSSL / Boost headers / libtorrent with the versions and SHA-256 pins of `tools/build-third-party.sh`, universal; cached by the workflow; the I2P router with `tools/build-i2pd.sh mac` |
 | test build | `tools/mac/build.sh build/mac` | RelWithDebInfo with tests, universal, ccache |
 | release build | `tools/mac/build.sh build/mac-release --release` | Release `-O2 -g`, `MX_BUILD_TESTS=OFF`, `MX_TEST_HOOKS=OFF` |
 | package | `tools/mac/package.sh build/mac-release out/package` | `OctoMX.app` (macdeployqt, only the plugins we use, fonts and notices in `Contents/Resources`, `notices.sh mac`), ad-hoc signature, `MANIFEST.txt` beside the app (`tools/mac/manifest.sh`), `OctoMX-<X.Y>-macos-universal.zip` (ditto), `octomx.dSYM.zip` (keep it, not shipped) |

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/engine/download.h"
+#include "core/engine/i2p_view.h"
 
 #include "core/dao.h"
 #include "core/library.h"
@@ -111,7 +112,7 @@ QString addressKey(const SearchSource &s)
 // ============================================================================ construction
 
 Download::Download(EngineHost *host, const DownloadRecord &rec, QObject *parent)
-    : QObject(parent), m_host(host), m_rec(rec)
+    : QObject(parent), m_view(std::make_unique<HostView>(host)), m_host(m_view.get()), m_rec(rec)
 {
     m_rec.hashes = sanitized(m_rec.hashes);
     const TransferState st = TransferState(m_rec.state);
@@ -233,6 +234,8 @@ void Download::restoreState(const QByteArray &blob)
         m_topExisted = own.value(QStringLiteral("topExisted")).toBool();
     }
     m_notOwned = m.value(QStringLiteral("notOwned")).toBool();
+    initI2pMode(I2pMode(qBound(0, m.value(QStringLiteral("i2p")).toInt(), 2)), !m.value(QStringLiteral("i2pFile")).toBool());   // [i2p-1]
+    followSession();
     // [ver-1] a finished file repaired in place, a damaged one, one without any checksum, a restart
     m_repairPath = m.value(QStringLiteral("repairPath")).toString();
     m_damaged = m.value(QStringLiteral("damaged")).toBool();
@@ -350,6 +353,8 @@ QByteArray Download::saveState() const
         m.insert(QStringLiteral("own"), own);
     }
     if (m_notOwned) m.insert(QStringLiteral("notOwned"), true);
+    if (m_view->mode != I2pMode::Off) m.insert(QStringLiteral("i2p"), int(m_view->mode));   // [i2p-1]
+    if (m_view->mode == I2pMode::Only && !m_view->hidden) m.insert(QStringLiteral("i2pFile"), true);
     if (!m_repairPath.isEmpty()) m.insert(QStringLiteral("repairPath"), m_repairPath);   // [ver-1]
     if (m_damaged) m.insert(QStringLiteral("damaged"), true);
     if (m_noChecksum) m.insert(QStringLiteral("noSum"), true);
@@ -442,7 +447,12 @@ Store *Download::store() const
 
 void Download::ensureStore()
 {
-    if (store() || !m_pendingTorrentUrl.isEmpty()) return;
+    if (store() || (!m_pendingTorrentUrl.isEmpty() && !hidden())) return;
+    if (hidden()) {   // [i2p-1] the torrent over I2P or nothing
+        QString err;
+        if (!startTorrent(&err)) setError(err.isEmpty() ? QStringLiteral("Only over I2P needs a torrent") : err, false);
+        return;
+    }
     if (!m_repairPath.isEmpty()) {   // [ver-1] a finished file repaired in place: its own file is the part file
         createPartStore();
         return;
@@ -539,7 +549,7 @@ bool Download::startTorrent(QString *error)
         if (!m_pendingTorrentUrl.isEmpty()) uri = m_pendingTorrentUrl;
         // the index offered the .torrent itself: metadata without needing peers (Internet Archive
         // items are often seeded only by web seeds, which cannot serve metadata for a magnet)
-        if (!m_torrentUrlHint.isEmpty() && !m_triedTorrentUrl && m_pendingTorrentUrl.isEmpty()
+        if (!hidden() && !m_torrentUrlHint.isEmpty() && !m_triedTorrentUrl && m_pendingTorrentUrl.isEmpty()
             && (uri.isEmpty() || uri.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive) || !uri.endsWith(QLatin1String(".torrent")))) {
             m_triedTorrentUrl = true;
             uri = m_torrentUrlHint;
@@ -581,6 +591,7 @@ bool Download::startTorrent(QString *error)
     m_torrent = std::make_unique<TorrentStore>(be, id, m_host->pool(), &m_host->tuning());
     attachStore(m_torrent.get());
     applyTorrentOrder();   // [dl-1] before resuming (the backend does not persist the order flags)
+    foreignDataStops();   // [i2p-1] before it runs
     if (m_active) be->resumeTorrent(id);
     else be->pauseTorrent(id);
     if (m_rec.priority) be->setTorrentPriority(id, m_rec.priority);
@@ -625,6 +636,7 @@ void Download::activate()
     m_seenSourceSinceActivation = false;
     m_metaStalled = false;
     ensureStore();
+    if (!m_active) return;   // stopped while its store was made (an error, or [i2p-1] Download::foreignDataStops)
     // [ver-1] damage only the whole-file checksum shows: the networks are asked for block hashes
     if (m_repairWhole && !m_awaitSetsUntil) m_awaitSetsUntil = m_activatedMs + m_host->tuning().verifyHashSetWaitMs;
     if (m_torrent) m_host->backend()->resumeTorrent(m_torrentId);
@@ -766,6 +778,23 @@ bool holdsOnly(const QString &dir, const QSet<QString> &own)
     return true;
 }
 } // namespace
+
+// [i2p-1] A new "only" torrent whose files were in its folder already, at the first look at its metadata: they did not
+// come over I2P (removed earlier keeping them, or left by a download on the normal network), and a swarm that saw them
+// there at once could tie it to where they came from. It stops with a word why: added with its metadata it has not run
+// yet; a magnet link got its metadata while running, and the hidden session did not check its files then
+// (bt::Record::takeNothing). True when it stopped.
+bool Download::foreignDataStops()
+{
+    if (!m_torrent || m_ownKnown) return false;
+    m_torrent->refresh();
+    noteOwnership(m_torrent->snap());
+    if (!hidden() || m_preexisting.isEmpty() || isFinished()) return false;
+    qCWarning(lcEngine) << m_rec.id << "only over I2P, and its files were on the disk before it: stopped";
+    setError(QStringLiteral("its files were in its folder already, and they did not come over I2P: started, it may take them up, and the "
+                            "others in the torrent would see them at once. Move them away, or remove it and add it again into another folder"), true);
+    return true;
+}
 
 void Download::noteOwnership(const TorrentSnapshot &sn)
 {
@@ -1426,7 +1455,7 @@ bool Download::matchesLink(const FileHashes &known, qint64 size) const
 
 void Download::hashLinksFound(const FileHashes &all, qint64 size)
 {
-    if (size > 0 && m_rec.size > 0 && !m_rec.isBundle && size != m_rec.size) return;
+    if (hidden() || (size > 0 && m_rec.size > 0 && !m_rec.isBundle && size != m_rec.size)) return;
     learnHashes(all, false, QStringLiteral("hash link"));
 }
 
@@ -1436,6 +1465,7 @@ SourceSlot *Download::slotFor(const QString &key) const { return m_byKey.value(k
 
 void Download::addSources(const QList<SearchSource> &sources, NetworkPlugin *from, bool fromRequest)
 {
+    if (hidden()) return;   // [i2p-1]
     QList<SearchSource> toStore;
     bool hintsGrew = false;
     int n = 0;
@@ -3132,7 +3162,9 @@ void Download::completeTorrentSynced()
     qCInfo(lcEngine) << m_rec.id << "torrent complete:" << m_rec.savePath << "injected" << m_torrent->injectedCount()
                      << "pieces /" << m_torrent->injectedBytes() << "bytes from other networks";
     logShares();
-    if (Library *lib = m_host->library()) {
+    if (hidden()) {
+        unshareHidden();   // [i2p-1] before the library may look at them
+    } else if (Library *lib = m_host->library()) {
         for (const QString &p : std::as_const(paths)) {
             m_awaitHashPaths.insert(QFileInfo(p).absoluteFilePath());
             lib->requestHash(p);
@@ -3142,6 +3174,109 @@ void Download::completeTorrentSynced()
     persist(true);
     m_host->finished(this);
     m_host->completedFile(this);
+}
+
+// ============================================================================ I2P
+
+I2pMode Download::i2pMode() const { return m_view->hidden || m_view->mode != I2pMode::Only ? m_view->mode : I2pMode::Off; }
+bool Download::hidden() const { return m_view->hidden; }
+bool Download::canSetI2pMode() const
+{
+    if (m_torrent || hidden()) return true;
+    TorrentBackend *be = m_view->realBackend();
+    if (!be || m_torrentId.isEmpty()) return false;
+    const TorrentSnapshot sn = be->snapshot(m_torrentId);
+    return !sn.id.isEmpty() && sn.seededPath.isEmpty();   // (not a shared file that is seeded as a torrent)
+}
+
+// [i2p-1] Only a torrent that never ran openly can become "only": what it showed there (its pieces, what it had
+// left) could tie it to the I2P address, and through that to every other torrent that is only there over I2P
+bool Download::onlyAllowed() const
+{
+    if (hidden()) return true;
+    TorrentBackend *be = m_view->realBackend();
+    if (!be || m_torrentId.isEmpty()) return false;
+    const TorrentSnapshot sn = be->snapshot(m_torrentId);
+    if (sn.id.isEmpty() || sn.ranOpenly) return false;
+    if (!m_preexisting.isEmpty()) return false;   // its files were on the disk before it: they did not come over I2P
+    return !(m_part && m_part->heldBytes() > 0);   // nothing came from the other networks either
+}
+
+void Download::initI2pMode(I2pMode mode, bool torrent)
+{
+    m_view->mode = mode;
+    m_view->hidden = mode == I2pMode::Only && torrent;
+}
+
+// The stricter side wins: a crash between two steps of a change may leave the engine's database and the
+// torrent session of different opinions.
+void Download::followSession()
+{
+    TorrentBackend *be = m_view->realBackend();
+    if (!be || m_torrentId.isEmpty() || !be->torrents().contains(m_torrentId)) return;
+    const bool only = be->torrentI2pMode(m_torrentId) == I2pMode::Only;
+    if (only == hidden()) return;
+    if (!only && !be->setTorrentI2pMode(m_torrentId, I2pMode::Only)) {
+        // the session refuses: the torrent ran on the normal network there. The download follows it (as "only" it
+        // could not reach that torrent, and would show "only" for one that runs openly)
+        qCWarning(lcEngine) << m_rec.id << "its torrent ran on the normal network: not only over I2P";
+        initI2pMode(be->torrentI2pMode(m_torrentId), true);
+        QTimer::singleShot(0, this, [this] {   // not while the rest of the state is read
+            persist(true);
+            m_host->notice(this, QStringLiteral("\"%1\" ran on the normal network, so it is no longer limited to I2P.").arg(m_rec.name));
+        });
+        return;
+    }
+    qCInfo(lcEngine) << m_rec.id << "only over I2P, as" << (only ? "its torrent session says" : "the download says");
+    initI2pMode(I2pMode::Only, true);
+}
+
+// The files of a torrent that is only there over I2P are taken out of the shared files, as with "Unshare"
+// on the Shared Files page: offered openly, they would show who has them.
+void Download::unshareHidden()
+{
+    Library *lib = m_view->real()->library();
+    TorrentBackend *be = m_view->realBackend();
+    if (!lib || !be || m_torrentId.isEmpty()) return;
+    const TorrentSnapshot sn = be->snapshot(m_torrentId);
+    QSet<QString> tops;   // the torrent's folder, or its file: where it is and where it is moved to
+    for (const QString &dir : {sn.savePath, m_movingTo})
+        for (const TorrentFile &f : sn.files)
+            if (!dir.isEmpty()) tops.insert(QDir::cleanPath(QDir(dir).filePath(f.path.section(QLatin1Char('/'), 0, 0))));
+    for (const QString &t : std::as_const(tops))
+        if (!lib->excludedPaths().contains(QDir::cleanPath(t))) lib->unshareFile(t);
+}
+
+bool Download::setI2pMode(I2pMode mode)
+{
+    if (mode == i2pMode()) return true;
+    TorrentBackend *be = m_view->realBackend();
+    if (!canSetI2pMode() || !be || (mode == I2pMode::Only && !onlyAllowed())) return false;
+    const I2pMode before = m_view->mode;
+    if (mode == I2pMode::Only) {   // first what leaves the open side, then the session
+        closeAllSources();
+        stopFindSources();
+        unshareHidden();
+        initI2pMode(mode, true);
+        persist(true);
+    }
+    if (be->torrents().contains(m_torrentId) && !be->setTorrentI2pMode(m_torrentId, mode)) {
+        initI2pMode(before, true);
+        persist(true);
+        return false;
+    }
+    if (mode != I2pMode::Only) {
+        initI2pMode(mode, true);
+        if (m_active) {
+            m_lastFindMs = 0;
+            findSources(true);
+            openMoreSources();
+        }
+    }
+    m_host->sharingChanged();
+    persist(true);
+    markDirty(true);
+    return true;
 }
 
 void Download::onFileHashed(const SharedFile &f)
@@ -3205,7 +3340,7 @@ void Download::onFileHashed(const SharedFile &f)
 
 bool Download::canFallBackToPart() const
 {
-    if (m_rec.isBundle || !m_torrent) return false;
+    if (m_rec.isBundle || !m_torrent || hidden()) return false;
     if (m_rec.size <= 0) {
         // [engine-3] size unknown (magnet without xl): an HTTP(S) source tells it (Content-Length /
         // EOF): the part store handles an unknown size; promotion matches the file by that size
@@ -3506,7 +3641,9 @@ void Download::onTorrentMetadata()
     m_torrent->refresh();
     const TorrentSnapshot &sn = m_torrent->snap();
     if (!sn.hasMetadata) return;
+    foreignDataStops();   // [i2p-1]
     noteOwnership(sn);   // [ui-j] before libtorrent writes: which of its files were there already
+    if (hidden()) unshareHidden();   // [i2p-1]
     int real = 0;
     QList<BundleFile> files;
     for (int i = 0; i < sn.files.size(); ++i) {
@@ -4075,6 +4212,8 @@ TransferInfo Download::info() const
     t.autoFindSourcesMin = effectiveAfs();   // [engine-4]
     t.autoEnterQueue = effectiveAeq();
     t.sequential = m_seq;                // [dl-1]
+    t.i2pMode = canSetI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
+    t.i2pOnlyClosed = t.i2pMode >= 0 && !onlyAllowed();
     t.firstLastFirst = m_firstLast;
     t.orderFollowedBy = orderFollowers();
     // [core-5] the Network column of the parent row: the networks feeding the download now plus
@@ -4225,6 +4364,8 @@ TransferInfo Download::briefInfo() const
     t.savePath = m_rec.savePath;
     t.rateDownBps = (m_active && !isFinished() && !m_verify.running) ? int(m_rateEma) : 0;   // [ui-l]
     t.sequential = m_seq;                // [dl-1]
+    t.i2pMode = canSetI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
+    t.i2pOnlyClosed = t.i2pMode >= 0 && !onlyAllowed();
     t.firstLastFirst = m_firstLast;
     if (m_verify.running) {              // [ver-1]
         t.state = TransferState::Verifying;
@@ -4505,6 +4646,7 @@ bool Download::setTarget(const QString &dir, const QString &name)
         TorrentBackend *be = m_host->backend();
         if (!be || !be->moveStorage(m_torrentId, d)) return false;
         m_movingTo = d;
+        if (hidden()) unshareHidden();   // [i2p-1] also in the new place, before the library sees it there
         m_moveError.clear();
         qCInfo(lcEngine) << m_rec.id << "moving torrent storage to" << d;
         setState(TransferState(m_rec.state), QStringLiteral("Moving..."));
@@ -5073,7 +5215,7 @@ void Download::creditWholeFile()
 
 void Download::addHitSources(const SearchHit &hit)
 {
-    if (isFinished()) return;
+    if (isFinished() || hidden()) return;
     if (!hit.hashes.isEmpty() && !m_rec.hashes.conflicts(hit.hashes)) learnHashes(hit.hashes, true, QStringLiteral("search hit"));
     if (m_rec.size <= 0 && hit.size > 0 && !hit.isBundle) {
         m_rec.size = hit.size;
@@ -5150,7 +5292,7 @@ bool Download::lacksSources(qint64 now) const
 
 bool Download::wantsNameSearch(qint64 now) const
 {
-    if (!m_active || isFinished() || m_completing || m_promoting || m_nameSearchRunning) return false;
+    if (!m_active || isFinished() || m_completing || m_promoting || m_nameSearchRunning || hidden()) return false;
     if (m_nameSearches >= qMax(1, m_host->tuning().nameSearchMax) || now - m_activatedMs < m_host->tuning().nameSearchDelayMs) return false;
     if (nameSubjects().isEmpty()) return false;
     if (m_nextNameSearchMs != 0 && now < m_nextNameSearchMs) return false;
@@ -5809,7 +5951,7 @@ QString Download::discoveryText(qint64 now) const
 Download::ServeView Download::serveView() const
 {
     ServeView v;
-    if (isFinished() || m_completing || m_promoting || m_rec.isBundle || m_rec.size <= 0 || m_rec.hashes.isEmpty()) return v;
+    if (hidden() || isFinished() || m_completing || m_promoting || m_rec.isBundle || m_rec.size <= 0 || m_rec.hashes.isEmpty()) return v;
     if (m_checkFirst) return v;   // [safe-1] nothing of it is served before its check after an unclean stop
     if (m_part) {
         // only units checked against trusted hashes: a provisional eD2k set (from a source nobody
@@ -6703,6 +6845,8 @@ QByteArray Download::restartBlob(bool keepTorrent) const
     QVariantList removed;
     for (const QString &k : m_userRemoved) removed << k;
     if (!removed.isEmpty()) m.insert(QStringLiteral("removed"), removed);
+    if (m_view->mode != I2pMode::Off) m.insert(QStringLiteral("i2p"), int(m_view->mode));   // [i2p-1]
+    if (m_view->mode == I2pMode::Only && !m_view->hidden) m.insert(QStringLiteral("i2pFile"), true);
     if (m_afs >= 0) m.insert(QStringLiteral("afs"), m_afs);
     if (m_aeq >= 0) m.insert(QStringLiteral("aeq"), m_aeq);
     if (m_seq) m.insert(QStringLiteral("seq"), true);

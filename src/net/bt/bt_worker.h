@@ -73,6 +73,7 @@ struct AddRequest {
     Record rec;
     QByteArray torrentFile;                         // raw .torrent to persist (may be empty)
     QList<int> wantedFiles;
+    bool held = false;                              // [i2p-1] added when releaseTorrent() says so
 };
 
 class Worker : public QObject {
@@ -98,10 +99,12 @@ public:
     void addDhtNode(const QString &host, int port);
 
     void addTorrent(const AddRequest &req);
+    void releaseTorrent(const QString &id);        // [i2p-1]
+    void setI2pAlso(const QString &id, bool also); // [i2p-1]
     void mergeTrackers(const QString &id, const std::vector<std::string> &trackers, bool link);
     void requestTrackers(const QString &id);   // [trk-1] -> wTrackers
     void editTrackers(const QString &id, const TrackerEdit &edit);
-    void removeTorrent(const QString &id, bool deleteFiles);
+    void removeTorrent(const QString &id, bool deleteFiles, bool quiet = false);   // [i2p-1] quiet: its trackers are not told
     // [net-3] the upload rows of a torrent end now with this reason (it stops being offered)
     void endUploads(const QString &id, const QString &why);
     // [net-3] the Library's shared files (canonical paths): a finished torrent whose shared file left
@@ -154,6 +157,7 @@ private:
         QString id;
         lt::torrent_handle h;
         bool inSession = false;
+        std::shared_ptr<lt::add_torrent_params> later;   // [i2p-1]
         Record rec;
         std::shared_ptr<const lt::torrent_info> ti;
         std::vector<lt::download_priority_t> filePrio;
@@ -181,6 +185,7 @@ private:
         bool metadataReported = false;
         bool torrentFileWritten = false;
         bool removing = false;
+        bool quiet = false;         // [i2p-1]
         bool deleteFiles = false;
         bool sharingChecked = false;     // [net-3] compared with the last shared list
         qint64 lastSeedLookMs = 0;       // [net-3] status refreshed for the seeding time limit
@@ -238,6 +243,8 @@ private:
     Torrent *find(const lt::torrent_handle &h);
     void loadPersisted();
     void persistRecord(const Torrent &t);
+    // [i2p-1] about to run in the normal session (libtorrent announces at once): no longer "never run", on the disk first
+    void noteRunsOpenly(Torrent &t, const lt::add_torrent_params *atp = nullptr);
     void deletePersisted(const QString &id);
     void requestResume(Torrent &t, bool infoDict = true);
     // [lt-1] a library file seeded as a torrent: nothing of it needs to survive a crash (its record, its

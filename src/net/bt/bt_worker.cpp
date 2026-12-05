@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // OctoMX: libtorrent session worker (runs in its own thread).
 #include "bt_worker.h"
+#include "bt_i2p.h"
 #include "bt_pacing.h"
 #include "mx/download_order.h"   // [dl-1]
 #include "mx/durable_file.h"     // [safe-1]
@@ -15,6 +16,7 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QThread>
+#include <QtCore/QTimer>
 #include <QtCore/QUrl>
 
 #include <libtorrent/alert_types.hpp>
@@ -103,6 +105,8 @@ TorrentSnapshot snapshotFromParams(const lt::add_torrent_params &atp, const Reco
     s.added = rec.added;
     s.uploadedBytes = atp.total_uploaded;   // [ui-l]
     s.seededPath = rec.seededPath;
+    s.i2pMode = rec.i2p;   // [i2p-1]
+    s.ranOpenly = !rec.notRun;
     const auto ti = atp.ti;
     s.name = ti && ti->is_valid() ? qs(ti->name()) : (!atp.name.empty() ? qs(atp.name) : rec.name);
     if (s.name.isEmpty())
@@ -111,6 +115,9 @@ TorrentSnapshot snapshotFromParams(const lt::add_torrent_params &atp, const Reco
     s.paused = userPaused;
     s.state = userPaused ? TransferState::Paused : TransferState::Queued;
     s.statusText = transferStateText(s.state);
+    if (rec.startAfter > QDateTime::currentMSecsSinceEpoch())   // [i2p-1]
+        s.statusText = QStringLiteral("Starts at %1: a change to or from I2P waits, so that it is not seen")
+                           .arg(QDateTime::fromMSecsSinceEpoch(rec.startAfter + 59999).toString(QStringLiteral("HH:mm")));
     if (ti && ti->is_valid()) {
         s.hasMetadata = true;
         s.pieceLength = ti->piece_length();
@@ -285,6 +292,8 @@ void Worker::init(const Config &cfg, const QStringList &userNodes, const QString
     connect(m_writtenTimer, &QTimer::timeout, this, &Worker::checkWritten);
 
     applyPeerClassFilter();
+    if (m_cfg.i2pOnly)
+        applyIpFilter();
     loadPersisted();
 }
 
@@ -302,6 +311,12 @@ void Worker::loadPersisted()
         Record rec = Record::fromVariant(doc.object().toVariantMap());
         if (rec.id.isEmpty())
             rec.id = QFileInfo(fn).completeBaseName();
+        // [i2p-1] a change to "only over I2P" that a crash or a locked file left half done: the hidden side has it
+        if (!m_cfg.i2pOnly && QFile::exists(recordFile(m_dataDir + QStringLiteral("/i2p"), rec.id))) {
+            qCInfo(lcBt) << "torrent" << rec.id.left(8) << "is only used over I2P: its open record is removed";
+            deletePersisted(rec.id);
+            continue;
+        }
         lt::add_torrent_params atp;
         bool haveResume = false;
         const QByteArray fr = readFile(resumeFile(m_dataDir, rec.id));
@@ -402,10 +417,17 @@ void Worker::loadPersisted()
         if (librarySeed(t))   // [lt-1]
             atp.total_uploaded = qMax<std::int64_t>(atp.total_uploaded, m_seedUploads.value(id));
         t.uploadedAtStart = atp.total_uploaded;   // [ui-l]
+        prepareI2p(atp, m_cfg, rec);
         snaps.append(snapshotFromParams(atp, rec));
         if (atp.ti)
             t.ti = atp.ti;
-        m_ses->async_add_torrent(std::move(atp));
+        if (const qint64 wait = rec.startAfter - QDateTime::currentMSecsSinceEpoch(); wait > 0) {   // [i2p-1] see releaseTorrent()
+            t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
+            QTimer::singleShot(int(qMin<qint64>(wait, 24 * 3600000LL)), this, [this, id] { releaseTorrent(id); });
+        } else {
+            noteRunsOpenly(t, &atp);
+            m_ses->async_add_torrent(std::move(atp));
+        }
         ++loaded;
     }
     for (auto it = m_seedUploads.begin(); it != m_seedUploads.end();)   // [lt-1] removed since
@@ -428,6 +450,17 @@ void Worker::loadPersisted()
 bool Worker::inStreamCache(const QString &savePath) const
 {
     return !m_streamDir.isEmpty() && QDir::cleanPath(savePath).startsWith(m_streamDir + QLatin1Char('/'));
+}
+
+void Worker::noteRunsOpenly(Torrent &t, const lt::add_torrent_params *atp)
+{
+    if (m_cfg.i2pOnly || !t.rec.notRun)
+        return;
+    // added: it runs unless it is paused by hand (paused and auto-managed is queued: libtorrent starts it by itself)
+    if (atp && (atp->flags & lt::torrent_flags::paused) && !(atp->flags & lt::torrent_flags::auto_managed))
+        return;
+    t.rec.notRun = false;
+    persistRecord(t);
 }
 
 void Worker::persistRecord(const Torrent &t)
@@ -895,12 +928,68 @@ void Worker::addTorrent(const AddRequest &req)
                 atp.trackers.push_back(u.toStdString());
     }
     applyTrackerEdit(atp, req.rec.trackers);   // [trk-1]
+    prepareI2p(atp, m_cfg, t.rec);   // [i2p-1] after the edit: the hidden session keeps only trackers inside I2P
     try {
         writeFileAtomic(resumeFile(m_dataDir, req.id), toBytes(lt::write_resume_data_buf(atp)), nullptr, !librarySeed(t));
     } catch (const std::exception &e) {
         qCWarning(lcBt) << "cannot write initial resume data" << e.what();
     }
-    m_ses->async_add_torrent(std::move(atp));
+    if (req.held) {
+        t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
+    } else {
+        noteRunsOpenly(t, &atp);
+        m_ses->async_add_torrent(std::move(atp));
+    }
+}
+
+void Worker::releaseTorrent(const QString &id)
+{
+    Torrent *t = find(id);
+    if (!m_ses || !t || !t->later)
+        return;
+    // [i2p-1] moved to or from "only": the new session starts a random time later, so that the moment the
+    // address leaves one side and the moment it comes to the other cannot be put together
+    if (const qint64 wait = t->rec.startAfter - QDateTime::currentMSecsSinceEpoch(); wait > 0 && !t->removing) {
+        QTimer::singleShot(int(qMin<qint64>(wait, 24 * 3600000LL)), this, [this, id] { releaseTorrent(id); });
+        return;
+    }
+    if (t->rec.startAfter) {
+        t->rec.startAfter = 0;
+        persistRecord(*t);
+    }
+    const auto atp = std::exchange(t->later, nullptr);
+    if (t->removing) {   // removed meanwhile
+        m_t.erase(id);
+        post([sink = m_sink, id] { sink->wTorrentRemoved(id); });
+    } else {
+        noteRunsOpenly(*t, atp.get());
+        m_ses->async_add_torrent(std::move(*atp));
+    }
+}
+
+void Worker::setI2pAlso(const QString &id, bool also)
+{
+    Torrent *t = find(id);
+    if (defer(t, [this, id, also] { setI2pAlso(id, also); }))
+        return;
+    if (!t || !t->inSession)
+        return;
+    t->rec.i2p = also ? 1 : 0;
+    persistRecord(*t);
+    lt::add_torrent_params p;   // what prepareI2p() adds
+    p.ti = std::const_pointer_cast<lt::torrent_info>(t->ti);
+    prepareI2p(p, m_cfg, t->rec);
+    std::vector<lt::announce_entry> tr = t->h.trackers();
+    if (also)
+        t->h.unset_flags(lt::torrent_flags::i2p_torrent);
+    else
+        for (const QString &u : m_cfg.i2pTrackers)
+            tr.erase(std::remove_if(tr.begin(), tr.end(), [&](const lt::announce_entry &e) { return qs(e.url) == u; }), tr.end());
+    for (const std::string &u : p.trackers)
+        if (std::none_of(tr.begin(), tr.end(), [&](const lt::announce_entry &e) { return e.url == u; }))
+            tr.emplace_back(u);
+    t->h.replace_trackers(tr);
+    t->resumeDirty = true;
 }
 
 // link: from a magnet link (an index), not from a .torrent file
@@ -912,7 +1001,8 @@ void Worker::mergeTrackers(const QString &id, const std::vector<std::string> &tr
     if (!t || !t->inSession || (link && t->ti && t->ti->priv()))   // [trk-1] never public trackers for a private torrent
         return;
     for (const std::string &u : trackers)
-        if (t->rec.trackers.allows(qs(u)))   // [trk-1] a tracker the user removed stays removed
+        if (t->rec.trackers.allows(qs(u))   // [trk-1] a tracker the user removed stays removed
+            && (!m_cfg.i2pOnly || isI2pTracker(u)))   // [i2p-1] the hidden session knows only trackers inside I2P
             t->h.add_tracker(lt::announce_entry(u));
     t->resumeDirty = true;
 }
@@ -1016,12 +1106,13 @@ void Worker::checkSharing(Torrent &t)
         persistRecord(t);
 }
 
-void Worker::removeTorrent(const QString &id, bool deleteFiles)
+void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet)
 {
     Torrent *t = find(id);
     if (!t)
         return;
     t->removing = true;
+    t->quiet = quiet;
     t->deleteFiles = deleteFiles;
     if (m_seedUploads.remove(id))   // [lt-1] whoever is told of the removal keeps the count
         m_seedUploadsDirty = true;
@@ -1037,6 +1128,23 @@ void Worker::removeTorrent(const QString &id, bool deleteFiles)
             ++it;
         }
     }
+    if (t->later) {   // [i2p-1] waiting to start (see releaseTorrent()): it never was in this session
+        const auto atp = std::exchange(t->later, nullptr);
+        if (deleteFiles && m_ses) {   // its files go when its add alert comes; it never runs meanwhile
+            atp->flags = (atp->flags | lt::torrent_flags::paused) & ~lt::torrent_flags::auto_managed;
+            atp->trackers.clear();
+            atp->url_seeds.clear();
+            atp->dht_nodes.clear();
+            atp->peers.clear();
+            m_ses->async_add_torrent(std::move(*atp));
+        } else {
+            m_t.erase(id);
+            post([sink = m_sink, id] { sink->wTorrentRemoved(id); });
+        }
+        return;
+    }
+    if (t->inSession && quiet)
+        t->h.replace_trackers({});   // [i2p-1] nobody is told that it stopped
     if (t->inSession)
         m_ses->remove_torrent(t->h, deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
     // else: removed when its add_torrent_alert arrives
@@ -1085,6 +1193,7 @@ void Worker::resumeTorrent(const QString &id)
         return;
     t->h.clear_error();
     t->pauseAfterCheck = false;   // [ver-1] wanted to run now: not paused again after a check
+    noteRunsOpenly(*t);
     t->h.set_flags(lt::torrent_flags::auto_managed);
     t->h.resume();
     t->resumeDirty = true;
@@ -1650,6 +1759,10 @@ void Worker::applyIpFilter()
         return;
     lt::ip_filter f;
     lt::error_code ec;
+    if (m_cfg.i2pOnly) {   // [i2p-1] I2P peers have no IP address: nobody who has one is a peer here
+        f.add_rule(lt::make_address("0.0.0.1"), lt::make_address("255.255.255.255"), lt::ip_filter::blocked);   // an incoming I2P stream has 0.0.0.0
+        f.add_rule(lt::make_address("::"), lt::make_address("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), lt::ip_filter::blocked);
+    }
     for (const QString &b : std::as_const(m_banned)) {
         const lt::address a = lt::make_address(b.toStdString(), ec);
         if (!ec)
@@ -1811,6 +1924,10 @@ void Worker::onMetadata(Torrent &t)
         return;
     t.ti = ti;
     t.metadataReported = true;
+    if (t.rec.takeNothing) {   // [i2p-1] libtorrent has started it without a check of the files: from now on as any other
+        t.rec.takeNothing = false;
+        persistRecord(t);
+    }
     t.filePrio = t.h.get_file_priorities();
     if (!t.pendingWanted.isEmpty()) {
         applyWanted(t, t.pendingWanted);
@@ -1911,9 +2028,13 @@ void Worker::handleAlert(lt::alert *a)
         t->inSession = true;
         m_byHandle[aa->handle] = id;
         if (t->removing) {
+            if (t->quiet)
+                t->h.replace_trackers({});
             m_ses->remove_torrent(t->h, t->deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
             break;
         }
+        if (t->rec.i2p == 1)   // [i2p-1] "also": the .torrent or the resume data may have set it
+            t->h.unset_flags(lt::torrent_flags::i2p_torrent);
         t->st = t->h.status(kStatusFlags);
         t->haveStatus = true;
         if (t->rec.priority > 0)
@@ -2589,7 +2710,9 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         return;
     const QByteArray btih = QByteArray::fromHex(t.id.toLatin1());
     for (const lt::peer_info &pi : peers) {
-        const QString addr = endpointString(qs(pi.remote_endpoint().address().to_string()), pi.remote_endpoint().port());
+        const bool overI2p = bool(pi.flags & lt::peer_info::i2p_socket);   // [i2p-1] no IP address: the hash of its I2P address
+        const QString addr = overI2p ? QString::fromLatin1(QByteArray(pi.i2p_destination().data(), 8).toHex()) + QStringLiteral(".i2p:0")
+                                     : endpointString(qs(pi.remote_endpoint().address().to_string()), pi.remote_endpoint().port());
         TransferSource src;
         src.net = Net::BitTorrent;
         src.user.net = Net::BitTorrent;
@@ -2604,7 +2727,7 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         }
         src.bytes = pi.total_download;
         src.rateBps = pi.down_speed;
-        QString conn = (pi.flags & lt::peer_info::utp_socket) ? QStringLiteral("uTP") : QStringLiteral("TCP");
+        QString conn = overI2p ? QStringLiteral("I2P") : (pi.flags & lt::peer_info::utp_socket) ? QStringLiteral("uTP") : QStringLiteral("TCP");
         if (pi.flags & (lt::peer_info::rc4_encrypted | lt::peer_info::plaintext_encrypted))
             conn += QStringLiteral(" (encrypted)");
         src.connection = conn;
@@ -2752,6 +2875,13 @@ TorrentSnapshot Worker::makeSnapshot(Torrent &t, bool withFiles)
 {
     TorrentSnapshot s;
     const lt::torrent_status &st = t.st;
+    // [i2p-1] running in the normal session (announced, peers may have seen its pieces): it can no longer
+    // become "only"; noted on the disk at once
+    if (!m_cfg.i2pOnly && t.rec.notRun && t.haveStatus && t.inSession && !(st.flags & lt::torrent_flags::paused)) {
+        t.rec.notRun = false;
+        persistRecord(t);
+    }
+    s.ranOpenly = !m_cfg.i2pOnly && !t.rec.notRun;
     s.id = t.id;
     s.added = t.rec.added;
     s.checksDone = t.checksDone;   // [ver-1]

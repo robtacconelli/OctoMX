@@ -88,8 +88,9 @@ ChatRoomInfo OverlayPlugin::roomInfo(const Room &r) const
 
 bool OverlayPlugin::floodOk(const QString &userId)
 {
-    if (!setting(QString(keys::messages::BlockFloods), true).toBool()) return true;
-    const int limit = qBound(2, setting(QString(keys::messages::FloodLimit), 6).toInt(), 100);
+    // [i2p-1] hidden: the same for everybody, the sender can count what is acknowledged
+    if (!hiddenMode() && !setting(QString(keys::messages::BlockFloods), true).toBool()) return true;
+    const int limit = hiddenMode() ? 6 : qBound(2, setting(QString(keys::messages::FloodLimit), 6).toInt(), 100);
     m_floodGate.configure(limit / 10.0, limit);
     if (m_floodGate.allow(userId)) {
         m_floodNotified.remove(userId);

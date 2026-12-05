@@ -107,7 +107,7 @@ public:
     mx::LibraryAccess *library = nullptr;
     ~Node() { destroy(); }
 
-    void create()
+    void create(mx::I2p *i2p = nullptr)
     {
         namespace k = mx::keys;
         settings.setValue(QString(k::bt::Dht), false);
@@ -140,6 +140,7 @@ public:
         ctx.clientName = QStringLiteral("OctoMX");
         ctx.clientVersion = QStringLiteral(MX_VERSION_STRING);
         ctx.library = library;
+        ctx.i2p = i2p;   // [i2p-1]
         ctx.limiter = limiter;   // [bw-1] optional shared limiter (tst_bt_limits)
         plugin->init(ctx);
     }

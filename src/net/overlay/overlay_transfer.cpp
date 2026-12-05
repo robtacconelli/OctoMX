@@ -504,7 +504,7 @@ void OverlaySource::check()
 RangeSource *OverlayPlugin::openSource(const QString &downloadId, const FileHashes &h, qint64 size,
                                        const SearchSource &src)
 {
-    if (src.net != Net::Overlay || size <= 0 || h.isEmpty()) return nullptr;
+    if (src.net != Net::Overlay || size <= 0 || h.isEmpty() || hiddenMode()) return nullptr;   // [i2p-1]
     const QString uid = src.user.id.toLower();
     if (!isHex(uid, 64) || uid == m_userId) return nullptr;
     QString node = nodeForUser(uid);

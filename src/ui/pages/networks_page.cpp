@@ -17,6 +17,7 @@
 #include <QtWidgets/QRadioButton>
 #include <QtWidgets/QStackedWidget>
 
+#include "mx/i2p.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 #include "ui/dialogs/server_messages.h"
@@ -123,6 +124,14 @@ NetworksPage::NetworksPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     refreshStatus();
 }
 
+void NetworksPage::refreshI2p()
+{
+    I2p *i2p = core()->network()->i2p();   // the core makes it when it starts
+    if (i2p)
+        connect(i2p, &I2p::changed, this, &NetworksPage::refreshI2p, Qt::UniqueConnection);
+    m_i2p->setText(tr("I2P: %1").arg(i2p ? i2p->status().text : tr("Off")));
+}
+
 void NetworksPage::buildWpn()
 {
     m_connect = new PushButton(tr("Connect"), m_wpn);
@@ -148,6 +157,9 @@ void NetworksPage::buildWpn()
     connect(Fonts::instance(), &Fonts::changed, m_headline, [this] { m_headline->setFont(largeFont()); });
     m_detail = new StaticText(QString(), m_statusBox);
     m_detail->setObjectName(QStringLiteral("statusDetail"));
+    m_i2p = new StaticText(QString(), m_statusBox);
+    m_i2p->setObjectName(QStringLiteral("statusI2p"));
+    m_i2p->setToolTip(tr("I2P hides your address from the other users of a torrent or of the OctoMX network, if you switch it on in Settings > I2P"));
 
     m_identityBox = new QGroupBox(tr("Network Identity"), m_wpn);
     m_identityBox->setObjectName(QStringLiteral("groupNetworkIdentity"));
@@ -302,6 +314,7 @@ void NetworksPage::layoutWpn()
     m_lamp->move(SP(18, 21));
     m_headline->setGeometry(SR(66, 25, 380, 16));
     m_detail->setGeometry(SR(66, 46, 380, 14));
+    m_i2p->setGeometry(SR(66, 64, 268, 14));
     m_connTest->setGeometry(SR(1 + 340, 42 + 62, 126, 21).translated(x, 0));
     m_connTest->raise();
 
@@ -342,6 +355,7 @@ void NetworksPage::saveState()
 
 void NetworksPage::refreshStatus()
 {
+    refreshI2p();
     NetworkService *net = core()->network();
     const ConnState s = net->overallState();
     m_lamp->setState(s == ConnState::Connected ? 2 : s == ConnState::Connecting ? 1 : 0);

@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Net::Overlay: lifecycle, peers, hello, control dispatch, signed envelopes, presence, status.
 #include "overlay_plugin_impl.h"
+#include "i2p_node.h"
 
 #include "overlay_transfer.h"
 
 #include <QtCore/QDir>
+#include <algorithm>
+#include <QtCore/QFile>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
+#include <QtCore/QRandomGenerator>
 #include <QtCore/QRegularExpression>
+#include <QtCore/QSaveFile>
 #include <QtCore/QSet>
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QNetworkInterface>
@@ -82,6 +87,8 @@ OverlayPlugin::OverlayPlugin(QObject *parent) : OverlayApi(parent)
     m_status.statusText = tr("Not connected");
     m_tick.setInterval(250);
     connect(&m_tick, &QTimer::timeout, this, &OverlayPlugin::tick);
+    m_gapTimer.setSingleShot(true);   // [i2p-1]
+    connect(&m_gapTimer, &QTimer::timeout, this, &OverlayPlugin::start);
     m_readPool = new QThreadPool(this);
     m_readPool->setMaxThreadCount(2);
     chatInit();
@@ -98,6 +105,7 @@ OverlayPlugin::~OverlayPlugin()
 
 int OverlayPlugin::capabilities() const
 {
+    if (hiddenMode()) return CanChat;   // [i2p-1]
     return CanSearch | CanFindSources | CanFetchRanges | CanServe | CanBrowse | CanChat | CanHashLinks;
 }
 
@@ -110,6 +118,7 @@ QVariant OverlayPlugin::setting(const QString &key, const QVariant &def) const
 
 QString OverlayPlugin::connectionLabel() const
 {
+    if (hiddenMode()) return QStringLiteral("Unknown");   // [i2p-1]
     QString c = setting(QString(keys::identity::Connection), QStringLiteral("DSL")).toString();
     // [ui-h] Settings > Queuing: report another connection type while this many uploads run here
     int active = 0;
@@ -121,13 +130,161 @@ QString OverlayPlugin::connectionLabel() const
     return cleanText(c, 24);
 }
 
-void OverlayPlugin::updateDisplayName()
+static QString shownName(const QString &screenName, const QString &userId)
 {
-    QString base = cleanName(m_screenName);
+    QString base = cleanName(screenName);
     static const QRegularExpression suffix(QStringLiteral("_\\d{5}$"));
     base.remove(suffix);
     if (base.isEmpty()) base = QStringLiteral("Guest");
-    m_displayName = base + QLatin1Char('_') + idSuffix(m_userId);
+    return base + QLatin1Char('_') + idSuffix(userId);
+}
+
+void OverlayPlugin::updateDisplayName()
+{
+    QString name = m_screenName;
+    if (hiddenMode()) {   // never the open one
+        name = setting(QString(keys::i2p::HiddenName), QString()).toString();
+        if (shownName(name, m_userId).compare(shownName(m_screenName, m_userId), Qt::CaseInsensitive) == 0) name.clear();
+    }
+    m_displayName = shownName(name, m_userId);
+}
+
+// ------------------------------------------------------------------------------------- [i2p-1] I2P
+static QJsonObject identitiesUsed(const QString &dir)
+{
+    QFile f(dir + QStringLiteral("/identities.json"));
+    return f.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(f.read(4096)).object() : QJsonObject();
+}
+
+void OverlayPlugin::takeIdentity()
+{
+    m_mode = i2pModeFrom(setting(QString(keys::i2p::OverlayMode), QString()).toString());
+    m_dataDir = hiddenMode() && !m_openDir.isEmpty() ? m_openDir + QStringLiteral("-i2p") : m_openDir;
+    m_id = Identity();
+    QString err;
+    if (!m_dataDir.isEmpty() && !m_id.loadOrCreate(m_dataDir, &err)) {
+        qCWarning(lcOverlay) << "identity:" << err;
+        Q_EMIT logMessage(QStringLiteral("OctoMX overlay: cannot create identity: %1").arg(err));
+    }
+    m_userId = m_id.userId();
+    updateDisplayName();
+    m_t = m_baseT;
+    if (hiddenMode()) {   // a round trip takes seconds
+        for (int *t : {&m_t.dialWaitMs, &m_t.pmAckMs, &m_t.pmRelayAckMs, &m_t.pingWaitMs}) *t *= 4;
+        m_t.requestTimeoutMs *= 3;
+    }
+    m_ctx.library = hiddenMode() ? nullptr : m_library;
+    // one identity does not go as the other comes: the moment would connect them
+    const QJsonObject used = identitiesUsed(m_openDir);
+    const qint64 other = static_cast<qint64>(used.value(hiddenMode() ? QStringLiteral("open") : QStringLiteral("hidden")).toDouble());
+    m_notBeforeMs = 0;
+    if (other > 0 && m_t.identityGapMaxMs > 0) {
+        const int gap = m_t.identityGapMinMs + int(QRandomGenerator::system()->bounded(qMax(1, m_t.identityGapMaxMs - m_t.identityGapMinMs)));
+        m_notBeforeMs = qMin(other, nowMs()) + gap;
+    }
+}
+
+void OverlayPlugin::noteIdentityUsed()
+{
+    if (m_openDir.isEmpty()) return;
+    m_usedNotedMs = nowMs();
+    QJsonObject used = identitiesUsed(m_openDir);
+    used.insert(hiddenMode() ? QStringLiteral("hidden") : QStringLiteral("open"), static_cast<double>(m_usedNotedMs));
+    QSaveFile f(m_openDir + QStringLiteral("/identities.json"));
+    if (f.open(QIODevice::WriteOnly) && f.write(QJsonDocument(used).toJson(QJsonDocument::Compact)) > 0) f.commit();
+}
+
+// [i2p-1] the time in what is sent: hidden, in steps of 30 s, so a clock that is off by some seconds does
+// not show the same offset under both identities (the checks allow minutes)
+// [i2p-1] Hidden, the time in what is sent is not this computer's: its offset would match the open identity's (a
+// clock that is off by a few seconds, or by hours). It follows the median of the others' clocks (see
+// notePeerClock()), in steps of 30 s. Only before any other time was heard (the first link, after waiting 5 s for
+// the other's hello) is the own clock used.
+qint64 OverlayPlugin::wireNow() const
+{
+    qint64 n = localNow();
+    if (!hiddenMode()) return n;
+    if (!m_peerClock.isEmpty()) {
+        QList<qint64> v = m_peerClock.values();
+        std::sort(v.begin(), v.end());
+        n += v.at(v.size() / 2);
+    }
+    return n - n % 30000;
+}
+
+void OverlayPlugin::notePeerClock(const QString &user, qint64 ts)
+{
+    if (!hiddenMode() || ts <= 0 || user == m_userId) return;
+    const qint64 off = ts - localNow();
+    if (qAbs(off) > kMaxClockSkewMs) return;   // a time the checks would refuse anyway
+    if (m_peerClock.size() >= 64 && !m_peerClock.contains(user)) m_peerClock.erase(m_peerClock.begin());
+    m_peerClock.insert(user, off);
+}
+
+// What the hidden identity says and hears: being there, rooms and private messages. Everything else
+// (searches, sources, files, hash links, whois, browse, port tests) is about the open side and does not
+// exist for it, so it has no answer that could differ from another hidden user's.
+bool OverlayPlugin::speaks(const QString &what) const
+{
+    return !hiddenMode() || overI2p(what);   // the list is in i2p_node.cpp: the I2P side of "also" uses it too
+}
+
+void OverlayPlugin::changeMode()
+{
+    if (i2pModeFrom(setting(QString(keys::i2p::OverlayMode), QString()).toString()) == m_mode) return;
+    const bool was = m_running || m_gapTimer.isActive();
+    const QList<Room> rooms = m_rooms.values();   // nothing of one identity is carried over to the other
+    for (const Room &r : rooms) leaveRoom(r.id);
+    stop();
+    if (m_node) {
+        m_node->waitStopped(3000);
+        delete m_node;
+    }
+    for (auto it = m_outPms.begin(); it != m_outPms.end(); ++it) pmStatus(*it, PmDelivery::NotDelivered, tr("the connection mode changed"));
+    m_outPms.clear();
+    m_pmPartners.clear();
+    m_pmVerdicts.clear();
+    m_pmVerdictOrder.clear();
+    m_users.clear();
+    m_rooms.clear();
+    m_find.clear();
+    m_directory.clear();
+    chatInit();
+    takeIdentity();
+    loadHashLinks();
+    if (!hiddenMode() && !m_haveSharedList && m_library) m_allShared = m_library->sharedFiles();   // the core gives none to a hidden network
+    if (m_haveSharedList || !m_allShared.isEmpty()) applyShared();
+    qCInfo(lcOverlay) << "OctoMX network mode:" << (hiddenMode() ? "only over I2P" : m_mode == I2pMode::Also ? "also over I2P" : "normal");
+    Q_EMIT events(m_events)->roomListChanged();
+    if (was) start();
+}
+
+void OverlayPlugin::applyShared()
+{
+    useShared(hiddenMode() ? QList<SharedFile>() : m_allShared);
+}
+
+// The core pings a user by connecting to the address he announced. Not from the hidden identity.
+bool OverlayPlugin::ping(quint32 token, const SearchSource &)
+{
+    if (!hiddenMode()) return false;
+    QTimer::singleShot(0, this, [this, token] { Q_EMIT pingResult(token, -1); });
+    return true;
+}
+
+void OverlayPlugin::makeNode()
+{
+    // [i2p-1] first contact through the trackers only when the user allows it: they see the I2P address
+    const QStringList trackers = setting(QString(keys::i2p::OverlayTrackers), false).toBool() ? setting(QString(keys::i2p::Trackers), QStringList()).toStringList() : QStringList();
+    if (hiddenMode()) {
+        auto *n = new I2pNode(m_ctx.i2p, this);
+        n->setTrackers(trackers);
+        m_node = n;
+    } else if (m_mode == I2pMode::Also && m_ctx.i2p) {
+        m_node = new BothNode(m_ctx.i2p, trackers, this);
+    } else {
+        m_node = new RatsNode(this);
+    }
 }
 
 void OverlayPlugin::init(const PluginContext &ctx)
@@ -153,16 +310,31 @@ void OverlayPlugin::init(const PluginContext &ctx)
                 announcePresence();
                 for (Room &r : m_rooms) if (r.joined) roomHeartbeat(r);   // [set-1] the room lists too
                 m_announcedConn = connectionLabel();
+            } else if (key == keys::i2p::OverlayMode) {   // [i2p-1]
+                QTimer::singleShot(0, this, &OverlayPlugin::changeMode);
+            } else if (key == keys::i2p::HiddenName && hiddenMode()) {
+                updateDisplayName();
+                if (m_running) {
+                    announcePresence();
+                    for (Room &r : m_rooms) if (r.joined) roomHeartbeat(r);
+                }
             }
         });
     }
-    QString err;
-    if (!m_dataDir.isEmpty() && !m_id.loadOrCreate(m_dataDir, &err)) {
-        qCWarning(lcOverlay) << "identity:" << err;
-        Q_EMIT logMessage(QStringLiteral("OctoMX overlay: cannot create identity: %1").arg(err));
+    m_openDir = m_dataDir;
+    m_library = ctx.library;
+    m_baseT = m_t;
+    takeIdentity();
+    if (!hiddenMode()) {
+        m_openUser = localUser();
+    } else {   // the open identity still names the user on the other networks
+        Identity open;
+        if (open.loadOrCreate(m_openDir)) {
+            m_openUser.net = Net::Overlay;
+            m_openUser.id = open.userId();
+            m_openUser.name = shownName(m_screenName, m_openUser.id);
+        }
     }
-    m_userId = m_id.userId();
-    updateDisplayName();
     loadHashLinks();
 }
 
@@ -177,13 +349,21 @@ void OverlayPlugin::start()
         Q_EMIT statusChanged(m_status);
         return;
     }
+    if (const qint64 wait = m_notBeforeMs - nowMs(); wait > 0) {   // [i2p-1]
+        m_gapTimer.start(int(wait));
+        m_status.state = ConnState::Connecting;
+        m_status.statusText = tr("Waiting until %1, so that your two identities are not seen to follow each other")
+                                  .arg(QDateTime::fromMSecsSinceEpoch(m_notBeforeMs + 59999).toString(QStringLiteral("HH:mm")));
+        Q_EMIT statusChanged(m_status);
+        return;
+    }
     RatsNodeConfig cfg;
     cfg.protocol = m_testOpts.protocol.isEmpty() ? QString::fromLatin1(kOverlayProtocol) : m_testOpts.protocol;
     const bool randomPorts = setting(QString(keys::connection::RandomizePorts), false).toBool();
     cfg.listenPort = m_testOpts.listenPort >= 0 ? static_cast<quint16>(m_testOpts.listenPort)
                      : randomPorts ? 0
                                    : static_cast<quint16>(setting(QString(keys::connection::TcpPort), 6699).toInt());
-    {   // [net-2] no OctoMX network through a proxy; with a chosen adapter every socket is bound to it
+    if (!hiddenMode()) {   // [net-2] no OctoMX network through a proxy; with a chosen adapter every socket is bound to it
         // (librats takes an address, not an interface name; IPv6 off: IPv4 only)
         const mx::netpolicy::Verdict v = mx::netpolicy::verdict(Net::Overlay, m_ctx.settings);
         bool ok = true;
@@ -245,7 +425,7 @@ void OverlayPlugin::start()
     cfg.pubsub = true;
     cfg.channels = {QString::fromLatin1(kCtlChannel), QString::fromLatin1(kDataChannel)};
     if (!m_node) {
-        m_node = new RatsNode(this);
+        makeNode();   // [i2p-1]
         m_node->setMeter(m_ctx.limiter, Net::Overlay, QString::fromLatin1(kDataChannel));   // [glue-3] [bw-2] only file data is charged
         connect(m_node, &RatsNode::peerConnected, this, &OverlayPlugin::onPeerConnected);
         connect(m_node, &RatsNode::peerDisconnected, this, &OverlayPlugin::onPeerDisconnected);
@@ -293,6 +473,8 @@ void OverlayPlugin::start()
     m_running = true;
     m_startedAt.start();
     m_onlineSinceMs = nowMs();
+    if (hiddenMode()) m_onlineSinceMs = 0;   // [i2p-1] not told: an open user came or left at that moment
+    noteIdentityUsed();
     m_sawInbound = false;
     m_lastPresenceMs = m_lastHeartbeatMs = m_lastDirectoryMs = 0;
     m_lastBootstrapMs = 0;
@@ -315,7 +497,14 @@ void OverlayPlugin::start()
 
 void OverlayPlugin::stop()
 {
+    m_peerClock.clear();   // [i2p-1] heard by this identity, in this run
+    m_helloWait.clear();
+    if (m_gapTimer.isActive()) {   // [i2p-1]
+        m_gapTimer.stop();
+        updateStatus(true);
+    }
     if (!m_running) return;
+    noteIdentityUsed();
     // tell rooms + presence we leave (best effort: the node is torn down right after)
     for (Room &r : m_rooms)
         if (r.joined) publishSigned(r.topicStr, newBody("part"));
@@ -375,11 +564,18 @@ void OverlayPlugin::onPeerConnected(const RatsPeer &p)
     st.lastPingMs = 0;
     st.hello = false;
     if (p.inbound) m_sawInbound = true;
-    if (p.inbound && p.transport != QLatin1String("relay")) {   // [diag-1]
+    if (p.inbound && p.transport != QLatin1String("relay") && p.transport != QLatin1String("i2p")) {   // [diag-1]
         if (p.transport == QLatin1String("udp")) m_inboundUdp = true;
         else m_inboundTcp = true;
     }
-    sendHello(p.id);
+    if (hiddenMode() && m_peerClock.isEmpty()) {   // [i2p-1] the time it sends comes from the other's hello (wireNow())
+        m_helloWait.insert(p.id);
+        QTimer::singleShot(5000, this, [this, id = p.id] {
+            if (m_helloWait.remove(id) && m_peers.contains(id)) sendHello(id);
+        });
+    } else {
+        sendHello(p.id);
+    }
     // [ovl-2] queued messages wait for the peer's verified hello (flushPending in onHello): a link that
     // drops right after it came up (a firewall, a lost duplicate) used to swallow them as "sent"
     Q_EMIT serversChanged();
@@ -431,6 +627,8 @@ QStringList OverlayPlugin::ourAddresses() const
 {
     QStringList out;
     if (!m_node || !m_testOpts.advertise) return out;
+    if (!m_node->i2pAddress().isEmpty()) out << m_node->i2pAddress();   // [i2p-1] first: an old node skips it
+    if (hiddenMode()) return out;
     const quint16 port = m_node->listenPort();
     if (!m_testOpts.publicFirst.isEmpty()) out << m_testOpts.publicFirst;
     for (const QString &a : m_node->observedAddresses())
@@ -457,13 +655,13 @@ void OverlayPlugin::rememberAnswer(const QString &nodeId, const QJsonObject &msg
 
 void OverlayPlugin::sendRaw(const QString &nodeId, const QJsonObject &msg)
 {
-    if (!m_node) return;
+    if (!m_node || !speaks(jStr(msg, "t", 32))) return;
     m_node->sendBytes(nodeId, QString::fromLatin1(kCtlChannel), encodeControl(msg));
 }
 
 void OverlayPlugin::sendUrgent(const QString &nodeId, const QJsonObject &msg)
 {
-    if (!m_node) return;
+    if (!m_node || !speaks(jStr(msg, "t", 32))) return;
     m_node->sendBytesUrgent(nodeId, QString::fromLatin1(kCtlChannel), encodeControl(msg));
 }
 
@@ -473,9 +671,9 @@ void OverlayPlugin::sendHello(const QString &nodeId)
     QJsonObject h;
     h[QStringLiteral("t")] = QStringLiteral("hello");
     h[QStringLiteral("v")] = kWireVersion;
-    const QString node = m_node->nodeId();
+    const QString node = m_node->nodeIdFor(nodeId);
     const QString x = QString::fromLatin1(m_id.boxPublicKey().toHex());
-    const qint64 ts = nowMs();
+    const qint64 ts = wireNow();
     h[QStringLiteral("user")] = m_userId;
     h[QStringLiteral("node")] = node;
     h[QStringLiteral("x")] = x;
@@ -520,12 +718,15 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
         m_node->disconnectPeer(nodeId);
         return;
     }
+    notePeerClock(user, ts);   // [i2p-1]
+    if (m_helloWait.remove(nodeId)) sendHello(nodeId);
     // another connection of the same user replaces the old mapping
     const QString old = m_nodeUser.value(nodeId);
     pit->hello = true;
     pit->userId = user;
     m_nodeUser[nodeId] = user;
     UserInfo &u = m_users[user];
+    const QString before = u.nodeId;   // [i2p-1] known by another id (its presence names the one of its open links)
     u.name = name;
     u.nodeId = nodeId;
     u.xpub = QByteArray::fromHex(x.toLatin1());
@@ -555,13 +756,15 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
     }
     flushPending(nodeId);
     flushPending(nodeId, QStringLiteral("u:") + user);   // [ovl-2] queued before its node was known
+    if (before != nodeId && !m_peers.contains(before)) flushPending(nodeId, before);
+    for (const QString &a : std::as_const(u.addrs)) m_node->learnAddress(a);
     Q_EMIT serversChanged();
 }
 
 bool OverlayPlugin::sendToNode(const QString &nodeId, const QJsonObject &msg, const QStringList &addrs,
                                std::function<void(bool)> done)
 {
-    if (!m_node || !m_running || !isHex(nodeId, 64)) {
+    if (!m_node || !m_running || !isHex(nodeId, 64) || !speaks(jStr(msg, "t", 32))) {
         if (done) done(false);
         return false;
     }
@@ -587,7 +790,7 @@ bool OverlayPlugin::sendToNode(const QString &nodeId, const QJsonObject &msg, co
 bool OverlayPlugin::sendToUser(const QString &userId, const QJsonObject &msg, std::function<void(bool)> done)
 {
     const UserInfo *u = user(userId);
-    if (!u || !m_running || !m_node) {
+    if (!u || !m_running || !m_node || !speaks(jStr(msg, "t", 32))) {
         if (done) done(false);
         return false;
     }
@@ -646,7 +849,7 @@ void OverlayPlugin::expirePending()
 
 bool OverlayPlugin::sendDataFrame(const QString &nodeId, const QByteArray &frame)
 {
-    return m_node && m_node->sendBytes(nodeId, QString::fromLatin1(kDataChannel), frame);
+    return m_node && !hiddenMode() && m_node->sendBytes(nodeId, QString::fromLatin1(kDataChannel), frame);
 }
 
 bool OverlayPlugin::isWritable(const QString &nodeId) const
@@ -673,7 +876,12 @@ UserRef OverlayPlugin::userRefFor(const QString &userId) const
     r.id = userId;
     const UserInfo *u = user(userId);
     r.name = u && !u->name.isEmpty() ? u->name : QStringLiteral("User_%1").arg(idSuffix(userId));
-    if (u && !u->addrs.isEmpty()) r.address = u->addrs.front();
+    if (u)
+        for (const QString &a : u->addrs)   // [i2p-1] an I2P address is nothing the core can connect to
+            if (!I2pNode::isI2pAddress(a)) {
+                r.address = a;
+                break;
+            }
     return r;
 }
 
@@ -698,7 +906,7 @@ void OverlayPlugin::onBytes(const QString &nodeId, const QString &channel, const
     }
     pit->lastRxMs = nowMs();
     if (channel == QLatin1String(kDataChannel)) {
-        onDataFrame(nodeId, bytes);
+        if (!hiddenMode()) onDataFrame(nodeId, bytes);
         return;
     }
     if (!m_peerGate.allow(nodeId)) {
@@ -727,7 +935,7 @@ void OverlayPlugin::onBytes(const QString &nodeId, const QString &channel, const
 void OverlayPlugin::handleControl(const QString &nodeId, const QJsonObject &o)
 {
     const QString t = jStr(o, "t", 32);
-    if (jInt(o, "v", kWireVersion) > 255) return;
+    if (jInt(o, "v", kWireVersion) > 255 || !speaks(t)) return;
     if (t == QLatin1String("hello")) return onHello(nodeId, o);
     const QString uid = m_nodeUser.value(nodeId);
     if (uid.isEmpty()) {
@@ -776,7 +984,7 @@ QJsonObject OverlayPlugin::newBody(const char *type) const
     b[QStringLiteral("t")] = QString::fromLatin1(type);
     b[QStringLiteral("v")] = kWireVersion;
     b[QStringLiteral("id")] = randomId();
-    b[QStringLiteral("ts")] = static_cast<double>(nowMs());
+    b[QStringLiteral("ts")] = static_cast<double>(wireNow());
     b[QStringLiteral("name")] = m_displayName;
     return b;
 }
@@ -796,7 +1004,7 @@ QByteArray OverlayPlugin::makeEnvelope(const QString &topic, const QJsonObject &
 
 void OverlayPlugin::publishSigned(const QString &topic, const QJsonObject &body)
 {
-    if (!m_node || !m_running) return;
+    if (!m_node || !m_running || !speaks(topic)) return;
     const QByteArray env = makeEnvelope(topic, body);
     if (env.size() > maxBytesForTopic(topic)) {
         qCWarning(lcOverlay) << "envelope too large for" << topic << env.size();
@@ -808,7 +1016,7 @@ void OverlayPlugin::publishSigned(const QString &topic, const QJsonObject &body)
 
 void OverlayPlugin::subscribeTopic(const QString &topic, int maxBytes)
 {
-    if (!m_node) return;
+    if (!m_node || !speaks(topic)) return;
     m_node->subscribe(topic, [maxBytes](const QString &tp, const QByteArray &data) {
         // runs on a librats thread: pure + thread-safe. Rejected messages are not relayed.
         return parseEnvelope(tp, data, maxBytes, true, nullptr, nullptr);
@@ -820,8 +1028,9 @@ void OverlayPlugin::onTopic(const QString &topic, const QString &, const QByteAr
     QString uid;
     QJsonObject body;
     if (!parseEnvelope(topic, data, maxBytesForTopic(topic), true, &uid, &body)) return;
-    if (uid == m_userId) return;
+    if (uid == m_userId || !speaks(topic)) return;
     if (!m_seen.insert(jStr(body, "id", 64))) return;
+    notePeerClock(uid, jInt(body, "ts", 0));   // [i2p-1]
     if (topic == QLatin1String(kTopicPresence)) {
         const QString t = jStr(body, "t", 16);
         if (t == QLatin1String("presence") || t == QLatin1String("bye")) onPresence(uid, body, t == QLatin1String("bye"));
@@ -901,6 +1110,7 @@ void OverlayPlugin::onPresence(const QString &userId, const QJsonObject &b, bool
         u.addrs.clear();
         for (const QJsonValue &v : jArr(b, "addrs", 8))
             if (v.isString()) u.addrs << cleanText(v.toString(), 64);
+        for (const QString &a : std::as_const(u.addrs)) m_node->learnAddress(a);   // [i2p-1]
     }
     if (!u.online || changed) {
         const bool cameBack = !u.online;
@@ -977,6 +1187,7 @@ QJsonArray OverlayPlugin::ourCaps() const
 {
     // [up-1] "part": serves files it is still downloading (slot "have" maps) and fetches from such
     // sources; get_close carries a reason
+    if (hiddenMode()) return QJsonArray{QStringLiteral("pm_ack"), QStringLiteral("ping")};   // [i2p-1] chat only
     return QJsonArray{QStringLiteral("pm_ack"), QStringLiteral("reach"), QStringLiteral("ping"), QStringLiteral("part")};
 }
 
@@ -988,7 +1199,7 @@ void OverlayPlugin::checkLinks()
     QStringList dead;
     for (auto it = m_peers.begin(); it != m_peers.end(); ++it) {
         if (!it->hello) continue;
-        const qint64 quiet = now - it->lastRxMs;
+        const qint64 quiet = (now - it->lastRxMs) / (it->transport == QLatin1String("i2p") ? 8 : 1);   // [i2p-1] slow links
         if (quiet > m_t.linkDeadMs) {
             dead << it.key();
         } else if (quiet > m_t.linkIdlePingMs && now - it->lastPingMs > m_t.linkIdlePingMs) {
@@ -996,7 +1207,7 @@ void OverlayPlugin::checkLinks()
             QJsonObject p;
             p[QStringLiteral("t")] = QStringLiteral("ping");
             p[QStringLiteral("v")] = kWireVersion;
-            p[QStringLiteral("ts")] = static_cast<double>(now);
+            p[QStringLiteral("ts")] = static_cast<double>(wireNow());
             sendRaw(it.key(), p);
         }
     }
@@ -1191,7 +1402,7 @@ void OverlayPlugin::removeServer(const QString &id)
 
 void OverlayPlugin::connectServer(const QString &id)
 {
-    if (m_node && m_running && id.contains(QLatin1Char(':'))) m_node->connectTo(id);
+    if (m_node && m_running && !isHex(id, 64)) m_node->connectTo(id);
 }
 
 void OverlayPlugin::disconnectServer(const QString &id)
@@ -1213,6 +1424,7 @@ void OverlayPlugin::tick()
     if (!m_running) return;
     ++m_tickCount;
     const qint64 now = nowMs();
+    if (now - m_usedNotedMs > 60000) noteIdentityUsed();   // [i2p-1] a crash must not lose it
     const bool havePeers = !m_peers.isEmpty();
     // presence: soon after the first peer, then every presenceMs
     if (havePeers && (m_lastPresenceMs == 0 ? m_startedAt.elapsed() > 1000 : now - m_lastPresenceMs >= m_t.presenceMs))
@@ -1304,7 +1516,10 @@ void OverlayPlugin::updateStatus(bool force)
         st.firewalled = fw == QLatin1String("firewalled") || noIncoming ? true
                         : fw == QLatin1String("open")     ? false
                                                           : (!m_sawInbound && m_startedAt.elapsed() > 120000);
-        if (peers == 0) {
+        if (peers == 0 && hiddenMode() && (!m_ctx.i2p || !m_ctx.i2p->ready())) {   // [i2p-1] no fallback
+            st.state = ConnState::Connecting;
+            st.statusText = m_ctx.i2p ? m_ctx.i2p->waitingText() : tr("Waiting for I2P");
+        } else if (peers == 0) {
             if (m_startedAt.elapsed() < m_t.aloneAfterMs) {
                 st.state = ConnState::Connecting;
                 st.statusText = tr("Connecting...");

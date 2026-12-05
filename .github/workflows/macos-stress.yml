@@ -68,7 +68,8 @@ jobs:
             toolchain/qt
             third_party/mac
             third_party/src
-          key: mac-deps-v1-${{ hashFiles('tools/mac/deps.sh', 'tools/mac/env.sh', 'tools/build-third-party.sh', 'tools/install-toolchain.sh', 'toolchain/env.sh') }}
+            third_party/i2pd
+          key: mac-deps-v2-${{ hashFiles('tools/mac/deps.sh', 'tools/build-i2pd.sh', 'src/i2p_router/*', 'tools/mac/env.sh', 'tools/build-third-party.sh', 'tools/install-toolchain.sh', 'toolchain/env.sh') }}
 
       - name: Install and build dependencies
         if: steps.deps.outputs.cache-hit != 'true'

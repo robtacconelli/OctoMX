@@ -50,3 +50,20 @@ if(APPLE)
     # App Nap opt-out through the Objective-C runtime (main.cpp keepRunningInBackground)
     target_link_libraries(octomx PRIVATE "-framework Foundation" objc)
 endif()
+
+# [i2p-1] the I2P router beside the program (tools/build-i2pd.sh builds it). Without it I2P needs a
+# router of the user's own.
+if(WIN32)
+    set(_mx_i2p win/octomx-i2p.exe)
+elseif(APPLE)
+    set(_mx_i2p mac/octomx-i2p)
+else()
+    set(_mx_i2p linux/octomx-i2p)
+endif()
+set(MX_I2P_DIR ${CMAKE_SOURCE_DIR}/third_party/i2pd CACHE PATH "where tools/build-i2pd.sh put the I2P router")
+if(EXISTS ${MX_I2P_DIR}/${_mx_i2p})
+    add_custom_command(TARGET octomx POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${MX_I2P_DIR}/${_mx_i2p} $<TARGET_FILE_DIR:octomx>)
+else()
+    message(STATUS "octomx: no I2P router in ${MX_I2P_DIR} (tools/build-i2pd.sh)")
+endif()

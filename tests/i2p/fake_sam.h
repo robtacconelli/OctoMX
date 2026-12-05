@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// [i2p-1] A SAM bridge for tests: sessions made here reach each other as if I2P lay between them, and
+// "http://<tracker>" is an open BitTorrent tracker inside it. Nothing leaves this computer.
+#pragma once
+
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QHash>
+#include <QtCore/QPointer>
+#include <QtCore/QRandomGenerator>
+#include <QtCore/QUrl>
+#include <QtNetwork/QTcpServer>
+#include <QtNetwork/QTcpSocket>
+
+namespace i2ptest {
+
+inline QByteArray newDestination()
+{
+    QByteArray d(384, Qt::Uninitialized);
+    for (char &c : d) c = char(QRandomGenerator::global()->generate());
+    return (d + QByteArray("\x05\x00\x04\x00\x07\x00\x00", 7)).toBase64().replace('+', '-').replace('/', '~');
+}
+inline QByteArray rawDestination(QByteArray b64) { return QByteArray::fromBase64(b64.replace('-', '+').replace('~', '/')); }
+inline QByteArray hashOf(const QByteArray &b64) { return QCryptographicHash::hash(rawDestination(b64), QCryptographicHash::Sha256); }
+inline QByteArray b32Of(const QByteArray &b64)
+{
+    static const char abc[] = "abcdefghijklmnopqrstuvwxyz234567";
+    const QByteArray h = hashOf(b64);
+    QByteArray out;
+    quint32 acc = 0;
+    int bits = 0;
+    for (const char c : h) {
+        acc = (acc << 8) | quint8(c);
+        for (bits += 8; bits >= 5; bits -= 5) out += abc[(acc >> (bits - 5)) & 31];
+    }
+    if (bits) out += abc[(acc << (5 - bits)) & 31];
+    return out + ".b32.i2p";
+}
+
+class FakeSam : public QObject {
+public:
+    FakeSam()
+    {
+        m_server.listen(QHostAddress::LocalHost);
+        QObject::connect(&m_server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *s = m_server.nextPendingConnection()) {
+                s->setParent(this);
+                QObject::connect(s, &QTcpSocket::readyRead, this, [this, s] { onData(s); });
+                QObject::connect(s, &QTcpSocket::disconnected, this, [this, s] { onGone(s); });
+            }
+        });
+    }
+    ~FakeSam() override
+    {
+        for (QTcpSocket *s : findChildren<QTcpSocket *>()) s->disconnect(this);
+    }
+    quint16 port() const { return m_server.serverPort(); }
+    QString address() const { return QStringLiteral("127.0.0.1:%1").arg(port()); }
+    QString tracker() const { return QStringLiteral("http://%1/a").arg(QString::fromLatin1(b32Of(m_tracker))); }
+
+    QStringList lookups, connects;       // names asked for, destinations connected to (b32)
+    QList<QUrl> announces;               // what reached the tracker
+    QHash<QByteArray, QSet<QByteArray>> swarm;   // info-hash -> destination hashes
+    QList<QByteArray> sessions() const { return m_sessions.keys(); }
+    QByteArray destinationOf(const QByteArray &session) const { return m_sessions.value(session).dest; }
+    int sessionCount() const { return int(m_sessions.size()); }
+    void dropAll() { for (QTcpSocket *s : findChildren<QTcpSocket *>()) s->abort(); }
+
+private:
+    struct Session { QByteArray dest; QPointer<QTcpSocket> control; QList<QPointer<QTcpSocket>> accepting; QList<QPointer<QTcpSocket>> waiting; };
+    QHash<QByteArray, Session> m_sessions;
+    QHash<QTcpSocket *, QPointer<QTcpSocket>> m_pipe;
+    QHash<QTcpSocket *, QByteArray> m_http;
+    QSet<QTcpSocket *> m_held;           // connected, the other side does not accept yet
+    QByteArray m_tracker = newDestination();
+    QTcpServer m_server;
+
+    static QByteArray field(const QByteArray &line, const QByteArray &name)
+    {
+        for (const QByteArray &w : line.split(' '))
+            if (w.startsWith(name + '=')) return w.mid(name.size() + 1);
+        return {};
+    }
+    QByteArray resolve(const QByteArray &name) const
+    {
+        if (name.endsWith(".b32.i2p")) {
+            if (b32Of(m_tracker) == name) return m_tracker;
+            for (const Session &s : m_sessions)
+                if (b32Of(s.dest) == name) return s.dest;
+            return {};
+        }
+        return rawDestination(name).size() >= 387 ? name : QByteArray();
+    }
+    void pair(QTcpSocket *from, const QByteArray &fromDest, QTcpSocket *to)
+    {
+        m_held.remove(from);
+        to->write(fromDest + (to->property("ports").toBool() ? " FROM_PORT=0 TO_PORT=0\n" : "\n"));   // since SAM 3.2
+        m_pipe.insert(from, to);
+        m_pipe.insert(to, from);
+        const QByteArray early = from->readAll();
+        if (!early.isEmpty()) to->write(early);
+    }
+    void onGone(QTcpSocket *s)
+    {
+        if (QTcpSocket *o = m_pipe.take(s)) {
+            m_pipe.remove(o);
+            o->disconnectFromHost();
+        }
+        for (auto it = m_sessions.begin(); it != m_sessions.end();) it = it->control == s ? m_sessions.erase(it) : std::next(it);
+        m_http.remove(s);
+        m_held.remove(s);
+        s->deleteLater();
+    }
+    void onData(QTcpSocket *s)
+    {
+        if (QTcpSocket *o = m_pipe.value(s)) { o->write(s->readAll()); return; }
+        if (m_http.contains(s)) { http(s); return; }
+        while (!m_held.contains(s) && s->canReadLine()) {
+            command(s, s->readLine().trimmed());
+            if (m_pipe.contains(s) || m_http.contains(s)) { onData(s); return; }
+        }
+    }
+    void command(QTcpSocket *s, const QByteArray &line)
+    {
+        if (qEnvironmentVariableIsSet("MX_SAM_LOG")) qInfo() << "SAM" << s->peerPort() << line.left(90);
+        if (line.startsWith("HELLO")) {
+            const QByteArray v = field(line, "MAX") == "3.1" ? "3.1" : "3.3";
+            s->setProperty("ports", v != "3.1");
+            s->write("HELLO REPLY RESULT=OK VERSION=" + v + "\n");
+        } else if (line.startsWith("DEST GENERATE")) {
+            const QByteArray d = newDestination();
+            s->write("DEST REPLY PUB=" + d + " PRIV=" + d + "\n");
+        } else if (line.startsWith("SESSION CREATE")) {
+            const QByteArray id = field(line, "ID");
+            QByteArray d = field(line, "DESTINATION");
+            if (d == "TRANSIENT") d = newDestination();
+            Session n;
+            n.dest = d;
+            n.control = s;
+            m_sessions.insert(id, n);
+            s->write("SESSION STATUS RESULT=OK DESTINATION=" + d + "\n");
+        } else if (line.startsWith("NAMING LOOKUP")) {
+            const QByteArray name = field(line, "NAME");
+            QByteArray v;
+            if (name == "ME") {
+                for (const Session &n : std::as_const(m_sessions)) if (n.control == s) v = n.dest;
+            } else {
+                lookups << QString::fromLatin1(name);
+                v = resolve(name);
+            }
+            s->write(v.isEmpty() ? "NAMING REPLY RESULT=KEY_NOT_FOUND NAME=" + name + "\n" : "NAMING REPLY RESULT=OK NAME=" + name + " VALUE=" + v + "\n");
+        } else if (line.startsWith("STREAM ACCEPT")) {
+            auto it = m_sessions.find(field(line, "ID"));
+            if (it == m_sessions.end()) { s->write("STREAM STATUS RESULT=INVALID_ID\n"); return; }
+            s->write("STREAM STATUS RESULT=OK\n");
+            while (!it->waiting.isEmpty()) {
+                if (QTcpSocket *from = it->waiting.takeFirst()) { pair(from, from->property("dest").toByteArray(), s); return; }
+            }
+            it->accepting << s;
+        } else if (line.startsWith("STREAM CONNECT")) {
+            const QByteArray dest = resolve(field(line, "DESTINATION")), own = m_sessions.value(field(line, "ID")).dest;
+            if (own.isEmpty()) { s->write("STREAM STATUS RESULT=INVALID_ID\n"); return; }
+            connects << QString::fromLatin1(b32Of(dest));
+            if (dest == m_tracker) {
+                s->write("STREAM STATUS RESULT=OK\n");
+                m_http.insert(s, {});
+                return;
+            }
+            for (Session &n : m_sessions) {
+                if (n.dest != dest) continue;
+                s->write("STREAM STATUS RESULT=OK\n");
+                while (!n.accepting.isEmpty())
+                    if (QTcpSocket *to = n.accepting.takeFirst()) { pair(s, own, to); return; }
+                s->setProperty("dest", own);
+                m_held.insert(s);
+                n.waiting << s;
+                return;
+            }
+            s->write("STREAM STATUS RESULT=CANT_REACH_PEER\n");
+        }
+    }
+    void http(QTcpSocket *s)
+    {
+        QByteArray &b = m_http[s];
+        b += s->readAll();
+        if (!b.contains("\r\n\r\n")) return;
+        const QByteArray target = b.mid(4, b.indexOf(' ', 4) - 4);
+        announces << QUrl(QStringLiteral("http://tracker") + QString::fromLatin1(target));
+        auto arg = [&](const QByteArray &name) {
+            for (const QByteArray &f : target.mid(target.indexOf('?') + 1).split('&'))
+                if (f.startsWith(name + '=')) return QByteArray::fromPercentEncoding(f.mid(name.size() + 1));
+            return QByteArray();
+        };
+        const QByteArray ih = arg("info_hash");
+        QByteArray own = arg("ip");
+        own.replace(".i2p", "");
+        const QByteArray ownHash = hashOf(own);
+        QByteArray peers;
+        for (const QByteArray &h : std::as_const(swarm[ih])) if (h != ownHash) peers += h;
+        if (arg("event") == "stopped") swarm[ih].remove(ownHash);
+        else swarm[ih].insert(ownHash);
+        const QByteArray body = "d8:completei0e10:incompletei0e8:intervali60e5:peers" + QByteArray::number(peers.size()) + ":" + peers + "e";
+        s->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        s->disconnectFromHost();
+    }
+};
+
+} // namespace i2ptest

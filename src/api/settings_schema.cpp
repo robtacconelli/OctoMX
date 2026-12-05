@@ -285,6 +285,20 @@ QList<SettingDef> buildSchema()
     B.b(bt::AllowMultipleConnectionsPerIp, false, "Allow several connections from the same IP");
     B.b(bt::ValidateHttpsTrackers, true, "Validate HTTPS tracker certificates");
 
+    // ---- [i2p-1] I2P
+    B.b(i2p::Enabled, false, "Use I2P");
+    B.s(i2p::OwnRouter, QString(), "Address of your own I2P router (SAM bridge, host:port; empty = built in)");
+    B.b(i2p::PassTraffic, true, "Pass on traffic of other I2P users");
+    B.i(i2p::PassKBps, 32, 12, 4096, "At most (KB/s)");
+    B.e(i2p::TorrentMode, QStringLiteral("normal"), L({"normal", "also", "only"}), "New torrents",
+        L({"Normal (no I2P)", "Also over I2P (hides nothing)", "Only over I2P"}));
+    B.sl(i2p::Trackers, L({"http://w7tpbzncbcocrqtwwm3nezhnnsw4ozadvi2hmvzdhrqzfxfum7wa.b32.i2p/a",
+                           "http://2rv2kch37xsn2fqdz6huyevq76njop4inumscnspklh3ufo7mkwa.b32.i2p/a"}), "Trackers inside I2P");
+    B.e(i2p::OverlayMode, QStringLiteral("off"), L({"off", "also", "only"}), "OctoMX network",
+        L({"Normal (no I2P)", "Also over I2P (hides nothing)", "Only over I2P (another identity)"}));
+    B.s(i2p::HiddenName, QString(), "Name used over I2P");
+    B.b(i2p::OverlayTrackers, false, "Find OctoMX users through the trackers inside I2P");
+
     // ---- eD2k
     B.b(ed2k::Enabled, true, "Enable eD2k (eDonkey servers)");
     B.port(ed2k::TcpPort, 4662, "eD2k TCP port");

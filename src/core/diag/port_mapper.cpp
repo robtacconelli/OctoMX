@@ -141,9 +141,12 @@ void PortMapper::setEnabled(bool upnp, bool natpmp, const QString &offReason)
         m_requestBusy = false;
         ++m_epoch;
         m_netTimer.stop();
+        closeSockets();   // [i2p-1] also the one on port 1900
         emit routerChanged();
         return;
     }
+    // [i2p-1] nothing to forward (only hidden networks run, or none): no socket, nothing sent on the local network
+    if (m_order.isEmpty()) return;
     if (!m_pump.isActive()) m_pump.start();
     if (!m_netTimer.isActive()) m_netTimer.start();
     if (changed || !m_router.searched) refresh();
@@ -178,7 +181,8 @@ void PortMapper::setWanted(const QList<Want> &wants)
     }
     for (const QString &k : m_order)
         if (!keep.contains(k)) m_entries[k].remove = true;
-    if (m_upnp || m_natpmp) {
+    if ((m_upnp || m_natpmp) && !m_order.isEmpty()) {
+        if (!m_netTimer.isActive()) m_netTimer.start();
         if (!m_pump.isActive()) m_pump.start();
         if (!m_router.searched && !m_router.searching) startDiscovery();
         QTimer::singleShot(0, this, &PortMapper::pump);
@@ -189,6 +193,7 @@ void PortMapper::setWanted(const QList<Want> &wants)
                 m_entries.remove(m_order.at(i));
                 m_order.removeAt(i);
             }
+        goQuiet();
     }
 }
 
@@ -206,7 +211,7 @@ bool PortMapper::busy() const { return m_router.searching || m_requestBusy; }
 
 void PortMapper::refresh()
 {
-    if (!m_upnp && !m_natpmp) return;
+    if ((!m_upnp && !m_natpmp) || m_order.isEmpty()) return;
     for (const QString &k : m_order) {
         Entry &e = m_entries[k];
         e.attempts = 0;
@@ -363,9 +368,38 @@ void PortMapper::ensureNotifySocket()
     qCInfo(lcDiag).noquote() << QStringLiteral("UPnP: listening for router announcements on %1 adapter(s)").arg(m_testNotifyPort ? 1 : joined);
 }
 
+// [i2p-1] Nothing to forward and nothing left to delete on the router: no socket stays open (the one on port
+// 1900 hears the router's announcements, which would start a search), nothing is sent on the local network.
+void PortMapper::goQuiet()
+{
+    if (!m_order.isEmpty()) return;
+    m_pump.stop();
+    m_netTimer.stop();
+    m_ssdpTimer.stop();
+    m_pmpTimer.stop();
+    m_pmpDiscovering = false;
+    m_router.searching = false;
+    m_router.searched = false;   // a port wanted later starts with a new search
+    m_requestBusy = false;
+    ++m_epoch;
+    closeSockets();
+}
+
+void PortMapper::closeSockets()
+{
+    for (SearchSocket &s : m_search) s.sock->deleteLater();
+    m_search.clear();
+    m_searchKey.clear();
+    for (QUdpSocket **u : {&m_notify, &m_pmp})
+        if (*u) {
+            (*u)->deleteLater();
+            *u = nullptr;
+        }
+}
+
 void PortMapper::startDiscovery()
 {
-    if (m_router.searching) return;
+    if (m_router.searching || m_order.isEmpty()) return;
     if (!m_router.controlUrl.isEmpty()) {   // mappings made there must stay removable while searching again
         m_lastControl = m_router.controlUrl;
         m_lastService = m_router.serviceType;
@@ -537,7 +571,7 @@ void PortMapper::onNotifyReady()
 
 void PortMapper::checkNetworkChange()
 {
-    if ((!m_upnp && !m_natpmp) || m_shuttingDown || !m_testAdapters.isEmpty()) return;
+    if ((!m_upnp && !m_natpmp) || m_shuttingDown || !m_testAdapters.isEmpty() || m_order.isEmpty()) return;
     const QString key = adapterKey(onAdapter(searchAdapters(), m_adapter));
     if (m_searchKey.isEmpty() || key == m_searchKey) return;
     qCInfo(lcDiag).noquote() << QStringLiteral("UPnP: the network adapters changed (%1), searching again").arg(key);
@@ -992,6 +1026,7 @@ void PortMapper::winRemove(const QString &proto, int external, std::function<voi
 void PortMapper::pump()
 {
     if (m_shuttingDown || m_router.searching || m_requestBusy) return;
+    if (m_order.isEmpty()) return goQuiet();
     if (!m_upnp && !m_natpmp) return;
     if (!m_router.searched) {
         startDiscovery();
@@ -1007,6 +1042,7 @@ void PortMapper::pump()
                 m_entries.remove(m_order.at(i));
                 m_order.removeAt(i);
             }
+        if (m_order.isEmpty()) return goQuiet();   // [i2p-1]
         if (due) startDiscovery();
         return;
     }

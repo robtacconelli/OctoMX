@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// [i2p-1] BitTorrent over I2P: a fake SAM bridge with a tracker inside, and a record of every address
+// the process connects or sends to.
+#include "bt_test_util.h"
+#include "fake_sam.h"
+#include "net_record.h"
+
+#include "bt_plugin_impl.h"
+#include "mx/i2p.h"
+
+using namespace bttest;
+using i2ptest::FakeSam;
+
+namespace {
+// a clearnet peer that counts who comes
+struct Canary {
+    QTcpServer server;
+    int hits = 0;
+    Canary()
+    {
+        server.listen(QHostAddress::LocalHost);
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [this] {
+            while (QTcpSocket *s = server.nextPendingConnection()) { ++hits; s->close(); s->deleteLater(); }
+        });
+    }
+    int port() const { return server.serverPort(); }
+    QString url(const QString &path) const { return QStringLiteral("http://127.0.0.1:%1/%2").arg(port()).arg(path); }
+};
+
+struct I2pNode : Node {
+    std::unique_ptr<mx::I2p> i2p;
+    I2pNode(const QString &profile, const QString &sam) : Node(profile)
+    {
+        settings.setValue(QString(mx::keys::i2p::Enabled), !sam.isEmpty());
+        settings.setValue(QString(mx::keys::i2p::OwnRouter), sam);
+        i2p = std::make_unique<mx::I2p>(&settings, profile);
+        i2p->setActive(true);
+    }
+    ~I2pNode() { destroy(); }
+    void up(const QStringList &trackers)
+    {
+        settings.setValue(QString(mx::keys::i2p::Trackers), trackers);
+        create(i2p.get());
+        static_cast<mx::bt::BtPlugin *>(plugin.get())->setI2pSwitchDelay(0, 0);   // [i2p-1] the switch is tested in tst_i2p_privacy
+        plugin->start();
+    }
+};
+} // namespace
+
+class TstI2pBt : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase() { qputenv("MX_PORT_MAPPING", "0"); }
+
+    // off: nothing is started, listened on or connected to
+    void offDoesNothing()
+    {
+        FakeSam sam;
+        I2pNode a(freshDir(QStringLiteral("i2p-off")), QString());
+        a.settings.setValue(QString(mx::keys::i2p::OwnRouter), sam.address());
+        a.up({sam.tracker()});
+        netrecord::clear();
+        QTest::qWait(1500);
+        QCOMPARE(a.i2p->status().state, mx::I2pStatus::Off);
+        QCOMPARE(a.i2p->routerPid(), qint64(0));
+        QCOMPARE(sam.sessionCount(), 0);
+        QVERIFY(!dynamic_cast<mx::bt::BtPlugin *>(a.plugin.get())->hiddenPlugin());
+#ifdef MX_NET_RECORD
+        QVERIFY2(!netrecord::all().contains(sam.address()), "connected to the bridge");
+#endif
+    }
+
+    // a magnet link "only over I2P": metadata and data come through the bridge, and every address the
+    // process talks to is the bridge. The link and the torrent name clearnet trackers, a web seed, a
+    // peer and DHT nodes: none of them is touched. The control run shows that the record sees them.
+    void onlyTouchesNothingElse()
+    {
+        FakeSam sam;
+        Canary tracker, webSeed, peer;
+        const QString dir = freshDir(QStringLiteral("i2p-only"));
+        const QString file = dir + QStringLiteral("/seed/big_buck_bunny.bin");
+        makeFile(file, 1200000, 7);
+        const QByteArray torrent = makeTorrent(file, 32768);
+        const QString id = infoHashOf(torrent);
+        const QString magnet = QStringLiteral("magnet:?xt=urn:btih:") + id + QStringLiteral("&tr=") + tracker.url(QStringLiteral("announce"))
+                               + QStringLiteral("&ws=") + webSeed.url(QStringLiteral("big_buck_bunny.bin")) + QStringLiteral("&x.pe=127.0.0.1:%1").arg(peer.port())
+                               + QStringLiteral("&tr=http://tracker.example.test:8080/announce&tr=udp://tracker2.example.test:6969/announce");
+
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), get(dir + QStringLiteral("/b"), sam.address());
+        get.settings.setValue(QString(mx::keys::bt::ExtraTrackers), QStringList{tracker.url(QStringLiteral("extra"))});
+        // the control: discovery of the normal session on, and the same link as a normal torrent
+        seed.up({sam.tracker()});
+        QString err;
+        netrecord::clear();
+        QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(seed.snap(id).finished, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces.isEmpty(), 20000);
+
+        get.up({sam.tracker()});
+        QTRY_VERIFY(get.i2p->ready());
+        QCOMPARE(get.be->addTorrentI2p(magnet, QByteArray(), dir + QStringLiteral("/got"), false, {}, mx::I2pMode::Only, &err), id);
+        QCOMPARE(get.be->torrentI2pMode(id), mx::I2pMode::Only);
+        QCOMPARE(get.snap(id).i2pMode, 2);
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).hasMetadata, 60000);
+        // what else the program does for torrents: a peer named by someone, asking again, the same link added normally
+        get.ctl->addPeer(id, QStringLiteral("127.0.0.1:%1").arg(peer.port()));
+        get.be->reannounce(id);
+        QCOMPARE(get.be->addTorrent(magnet, QByteArray(), dir + QStringLiteral("/other"), false, {}, &err), id);
+        QCOMPARE(get.be->torrentI2pMode(id), mx::I2pMode::Only);
+        QVERIFY(get.be->addTorrentI2p(tracker.url(QStringLiteral("x.torrent")), QByteArray(), dir, false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QVERIFY(!err.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
+        QTRY_COMPARE(sha1File(dir + QStringLiteral("/got/big_buck_bunny.bin")), sha1File(file));
+        QTest::qWait(2000);
+        QCOMPARE(tracker.hits + webSeed.hits + peer.hits, 0);
+        for (const QUrl &u : std::as_const(sam.announces)) {
+            QVERIFY(!u.toString().contains(QLatin1String("ipv4=")) && !u.toString().contains(QLatin1String("ipv6=")));
+            QVERIFY2(!u.toString().contains(QLatin1String("-OX")), "the peer id names OctoMX");
+        }
+#ifdef MX_NET_RECORD
+        const QStringList other = netrecord::except({sam.port()});
+        QVERIFY2(other.isEmpty(), qPrintable(QStringLiteral("also talked to: ") + other.join(QStringLiteral(", "))));
+        QVERIFY(netrecord::all().contains(sam.address()));
+#endif
+        // the control: the record and the canaries see a normal torrent
+        netrecord::clear();
+        Node open(dir + QStringLiteral("/c"));
+        open.create();
+        QVERIFY(open.start());
+        open.be->addTorrent(magnet, QByteArray(), dir + QStringLiteral("/open"), false, {}, &err);
+        QTRY_VERIFY_WITH_TIMEOUT(tracker.hits > 0 && peer.hits > 0, 20000);
+#ifdef MX_NET_RECORD
+        QVERIFY(netrecord::all().contains(QStringLiteral("127.0.0.1:%1").arg(tracker.port())));
+#endif
+    }
+
+    // fourth round, F2: a new magnet link "only over I2P" whose file lies in its folder already (it did not come over
+    // I2P) does not take it up when the metadata comes: everything comes from the swarm inside I2P, nothing is counted
+    // as there at once. Also after a restart before the metadata came
+    void magnetTakesNothingFromTheDisk()
+    {
+        FakeSam sam;
+        const QString dir = freshDir(QStringLiteral("i2p-kept"));
+        const QString file = dir + QStringLiteral("/seed/big_buck_bunny.bin");
+        makeFile(file, 600000, 9);
+        const QByteArray torrent = makeTorrent(file, 32768);
+        const QString id = infoHashOf(torrent);
+        QDir().mkpath(dir + QStringLiteral("/got"));
+        QVERIFY(QFile::copy(file, dir + QStringLiteral("/got/big_buck_bunny.bin")));   // kept from before
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), get(dir + QStringLiteral("/b"), sam.address());
+        QString err;
+        get.up({sam.tracker()});
+        QTRY_VERIFY(get.i2p->ready());
+        QCOMPARE(get.be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:") + id, QByteArray(), dir + QStringLiteral("/got"), false, {}, mx::I2pMode::Only, &err), id);
+        QTest::qWait(1500);
+        get.destroy();   // a restart before the metadata came
+        get.up({sam.tracker()});
+        QTRY_VERIFY(get.i2p->ready());
+        QTRY_VERIFY(get.be->torrents().contains(id));
+        seed.up({sam.tracker()});
+        QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(seed.snap(id).finished, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces.isEmpty(), 20000);
+        get.be->reannounce(id);
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).hasMetadata, 60000);
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
+        // all of it came over I2P (the seed's count follows a moment later)
+        QTRY_VERIFY2_WITH_TIMEOUT(seed.snap(id).uploadedBytes >= 600000, qPrintable(QString::number(seed.snap(id).uploadedBytes)), 15000);
+        QCOMPARE(sha1File(dir + QStringLiteral("/got/big_buck_bunny.bin")), sha1File(file));
+    }
+
+    // I2P is down: the torrent waits and says so, nothing falls back; it goes on when I2P is there
+    void onlyWaitsForI2p()
+    {
+        FakeSam sam;
+        Canary tracker;
+        const QString dir = freshDir(QStringLiteral("i2p-wait"));
+        makeFile(dir + QStringLiteral("/seed/f.bin"), 300000, 3);
+        const QByteArray torrent = makeTorrent(dir + QStringLiteral("/seed/f.bin"), 32768);
+        const QString id = infoHashOf(torrent);
+        QString err;
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), get(dir + QStringLiteral("/b"), QString());
+        seed.up({sam.tracker()});
+        seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err);
+        get.up({sam.tracker()});
+        netrecord::clear();
+        get.be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:%1&tr=%2").arg(id, tracker.url(QStringLiteral("announce"))), QByteArray(), dir + QStringLiteral("/got"), false, {},
+                              mx::I2pMode::Only, &err);
+        QTRY_VERIFY2(get.snap(id).statusText.startsWith(QLatin1String("Waiting for I2P")), qPrintable(get.snap(id).statusText));
+        QTest::qWait(4000);
+        QVERIFY(get.snap(id).statusText.startsWith(QLatin1String("Waiting for I2P")));
+        QCOMPARE(tracker.hits, 0);
+#ifdef MX_NET_RECORD
+        const QStringList other = netrecord::except({sam.port()});
+        QVERIFY2(other.isEmpty(), qPrintable(other.join(QStringLiteral(", "))));
+#endif
+        // a restart of OctoMX meanwhile: still only over I2P
+        get.destroy();
+        get.up({sam.tracker()});
+        QCOMPARE(get.be->torrentI2pMode(id), mx::I2pMode::Only);
+        QVERIFY(get.be->torrents().contains(id));
+        get.settings.setValue(QString(mx::keys::i2p::OwnRouter), sam.address());
+        get.settings.setValue(QString(mx::keys::i2p::Enabled), true);
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
+        QCOMPARE(tracker.hits, 0);
+    }
+
+    // by hand, over the real I2P: MX_I2P_LIVE = a SAM bridge, MX_I2P_LIVE_FILE = a freely licensed film.
+    // Two sessions, the trackers OctoMX brings; the download starts as a magnet link
+    void live()
+    {
+        const QString sam = qEnvironmentVariable("MX_I2P_LIVE"), file = qEnvironmentVariable("MX_I2P_LIVE_FILE");
+        if (sam.isEmpty() || !QFileInfo(file).isFile()) QSKIP("MX_I2P_LIVE is not set");
+        const QString dir = freshDir(QStringLiteral("i2p-live"));
+        const QStringList trackers = mx::findSetting(QString(mx::keys::i2p::Trackers))->defaultValue.toStringList();
+        const QByteArray torrent = makeTorrent(file, 65536);
+        const QString id = infoHashOf(torrent);
+        I2pNode seed(dir + QStringLiteral("/a"), sam), get(dir + QStringLiteral("/b"), sam);
+        QString err;
+        QElapsedTimer t;
+        netrecord::clear();
+        t.start();
+        seed.up(trackers);
+        seed.be->addTorrentI2p(QString(), torrent, QFileInfo(file).absolutePath(), false, {}, mx::I2pMode::Only, &err);
+        QTest::qWait(90000);
+        get.up(trackers);
+        get.be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:") + id, QByteArray(), dir + QStringLiteral("/got"), false, {}, mx::I2pMode::Only, &err);
+        QVERIFY(QTest::qWaitFor([&] { return get.snap(id).hasMetadata; }, 600000));
+        qInfo("metadata after %lld s", t.elapsed() / 1000);
+        QVERIFY(QTest::qWaitFor([&] { return get.snap(id).finished; }, 900000));
+        qInfo("complete after %lld s, %lld bytes", t.elapsed() / 1000, get.snap(id).totalSize);
+        QCOMPARE(sha1File(dir + QStringLiteral("/got/") + QFileInfo(file).fileName()), sha1File(file));
+        QCOMPARE(netrecord::except({sam.section(QLatin1Char(':'), 1).toInt()}), QStringList());
+    }
+
+    // "also over I2P": both; changing the mode moves the torrent between the sessions, its data stays
+    void alsoAndChangingTheMode()
+    {
+        FakeSam sam;
+        Canary tracker;
+        const QString dir = freshDir(QStringLiteral("i2p-also"));
+        makeFile(dir + QStringLiteral("/seed/g.bin"), 700000, 9);
+        const QByteArray torrent = makeTorrent(dir + QStringLiteral("/seed/g.bin"), 32768);
+        const QString id = infoHashOf(torrent);
+        QString err;
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), get(dir + QStringLiteral("/b"), sam.address());
+        seed.up({sam.tracker()});
+        seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err);
+        get.up({sam.tracker()});
+        get.be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:%1&tr=%2").arg(id, tracker.url(QStringLiteral("announce"))), QByteArray(), dir + QStringLiteral("/got"), false, {},
+                              mx::I2pMode::Also, &err);
+        QCOMPARE(get.be->torrentI2pMode(id), mx::I2pMode::Also);
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
+        QVERIFY(tracker.hits > 0);
+
+        // it ran openly: it does not become "only" (that is for torrents that never ran openly, tst_i2p_privacy)
+        QVERIFY(!get.be->setTorrentI2pMode(id, mx::I2pMode::Only));
+        QCOMPARE(get.be->torrentI2pMode(id), mx::I2pMode::Also);
+        QCOMPARE(get.removed.count(id), 0);
+        QVERIFY(get.be->setTorrentI2pMode(id, mx::I2pMode::Off));
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 20000);
+        QCOMPARE(get.be->torrentI2pMode(id), mx::I2pMode::Off);
+        QCOMPARE(get.be->torrents().count(id), 1);
+        QVERIFY(QFileInfo::exists(dir + QStringLiteral("/got/g.bin")));
+        get.be->removeTorrent(id, false);
+        QTRY_COMPARE(get.removed.count(id), 1);
+    }
+};
+
+QTEST_GUILESS_MAIN(TstI2pBt)
+#include "tst_i2p_bt.moc"

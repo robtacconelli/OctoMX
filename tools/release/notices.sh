@@ -31,6 +31,7 @@ cp "$TP/libtorrent-rasterbar-2.1.3/LICENSE" "$L/libtorrent-rasterbar-LICENSE.txt
 cp "$TP/boost-1.92.0/LICENSE_1_0.txt" "$L/Boost-BSL-1.0.txt"
 cp "$TP/openssl-3.5.9/LICENSE.txt" "$L/OpenSSL-Apache-2.0.txt"
 cp "$TP/zlib-1.3.2/LICENSE" "$L/zlib-LICENSE.txt"
+cp "$ROOT/third_party/i2pd/LICENSE" "$L/i2pd-BSD-3-Clause.txt"   # [i2p-1] (tools/build-i2pd.sh)
 mkdir -p "$L/librats"
 cp "$TP/librats/LICENSE" "$L/librats/LICENSE.txt"
 cp "$TP/librats/THIRD_PARTY_NOTICES.md" "$L/librats/THIRD_PARTY_NOTICES.md"
@@ -158,6 +159,13 @@ cat <<'EOF'
    https://gitlab.winehq.org/wine/wine/-/tree/wine-10.0/fonts .
 
 8. SQLite 3.54.1 (inside Qt's SQLite driver): public domain ("blessing").
+
+8a. i2pd 3.0.0  (Copyright (c) 2013-2026, The PurpleI2P Project)
+   Licence: BSD-3-Clause. licenses/i2pd-BSD-3-Clause.txt. It is in octomx-i2p, the I2P router, a program
+   of its own that only runs while I2P is switched on, together with OpenSSL, zlib and Boost
+   (Program_options is compiled into it). Source: https://github.com/PurpleI2P/i2pd/tree/3.0.0 and
+   src/i2p_router in the OctoMX source; tools/build-i2pd.sh builds it. One change to i2pd, made while building
+   (src/i2p_router/CMakeLists.txt): its SAM bridge lets in only the program that started octomx-i2p.
 
 Icons and logo: the program icons and the OctoMX logo are original artwork drawn for
 OctoMX by its contributors (pixel art in the style of the Windows 2000 era toolbars); no

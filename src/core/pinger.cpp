@@ -33,7 +33,7 @@ bool Pinger::addressOf(const SearchSource &src, QString *host, quint16 *port)
         const uint p = hp.mid(c + 1).toUInt(&ok);
         QString h = hp.left(c);
         if (h.startsWith(QLatin1Char('[')) && h.endsWith(QLatin1Char(']'))) h = h.mid(1, h.size() - 2);
-        if (!ok || p == 0 || p > 65535 || h.isEmpty() || h == QLatin1String("0.0.0.0")) return false;
+        if (!ok || p == 0 || p > 65535 || h.isEmpty() || h == QLatin1String("0.0.0.0") || h.endsWith(QLatin1String(".i2p"))) return false;
         *host = h;
         *port = quint16(p);
         return true;

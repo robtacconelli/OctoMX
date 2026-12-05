@@ -26,6 +26,16 @@ private:
     uib::App m_app;
     ChatPage *page() const { return qobject_cast<ChatPage *>(m_app.mw->page(QStringLiteral("chat"))); }
     QString profile() const { return m_dir.filePath(QStringLiteral("profile")); }
+    // what the OctoMX network says after a change of its identity at runtime: it stops, then the other one is connected
+    void overlayRestarts()
+    {
+        NetworkStatus st;
+        st.net = Net::Overlay;
+        st.state = ConnState::Disconnected;
+        emit m_app.core->network()->networkChanged(st);
+        st.state = ConnState::Connected;
+        emit m_app.core->network()->networkChanged(st);
+    }
 
 private slots:
     void initTestCase()
@@ -188,6 +198,60 @@ private slots:
         QTRY_COMPARE(p->rooms().size(), 1);
         QCOMPARE(p->tabs()->count(), 2);
         QCOMPARE(m_app.core->settings()->value(chatkeys::OpenRooms).toStringList(), QStringList{mock::helpRoomName()});
+    }
+
+    // [i2p-1] the rooms open at exit are kept for each identity: those of the one that is only there over I2P are
+    // marked, and the other's stay as they were
+    void openRoomsPerIdentity()
+    {
+        ChatPage *p = page();
+        Settings *st = m_app.core->settings();
+        st->setValue(QString(keys::i2p::OverlayMode), QStringLiteral("only"));
+        overlayRestarts();
+        p->join(QStringLiteral("Linux Users"));
+        QTRY_COMPARE(p->rooms().size(), 2);
+        const QString linuxName = p->currentRoom()->room().name;
+        QStringList saved = st->value(chatkeys::OpenRooms).toStringList();
+        QVERIFY2(saved.contains(mock::helpRoomName()) && saved.contains(QStringLiteral("i2p:") + linuxName) && !saved.contains(linuxName),
+                 qPrintable(saved.join(QLatin1Char('|'))));
+        p->currentRoom()->findChild<QPushButton *>(QStringLiteral("chatExit"))->click();
+        QTRY_COMPARE(p->rooms().size(), 1);
+        saved = st->value(chatkeys::OpenRooms).toStringList();
+        QVERIFY2(!saved.contains(QStringLiteral("i2p:") + linuxName) && saved.contains(mock::helpRoomName()), qPrintable(saved.join(QLatin1Char('|'))));
+        st->setValue(QString(keys::i2p::OverlayMode), QStringLiteral("off"));
+        overlayRestarts();
+        st->setValue(chatkeys::OpenRooms, QStringList{mock::helpRoomName()});
+    }
+
+    // fourth round, F4: changed while running, the identity that comes gets the rooms it had open at the last quit
+    // (joined once it is connected), and the one that goes keeps those it had open at the change
+    void openRoomsAtASwitch()
+    {
+        ChatPage *p = page();
+        Settings *st = m_app.core->settings();
+        QTRY_COMPARE(p->rooms().size(), 1);
+        const QString help = mock::helpRoomName(), hidden = QStringLiteral("i2p:Blues Bar");
+        QCOMPARE(p->rooms().first()->room().name, help);
+        st->setValue(chatkeys::OpenRooms, QStringList{help, hidden});
+        st->setValue(QString(keys::i2p::OverlayMode), QStringLiteral("only"));
+        m_app.core->chat()->leaveRoom(p->rooms().first()->roomId());   // the overlay leaves every room of the identity that goes
+        QTRY_COMPARE(p->rooms().size(), 0);
+        QStringList saved = st->value(chatkeys::OpenRooms).toStringList();
+        QVERIFY2(saved.contains(hidden) && saved.contains(help), qPrintable(saved.join(QLatin1Char('|'))));
+        overlayRestarts();
+        QTRY_COMPARE(p->rooms().size(), 1);
+        QVERIFY(p->rooms().first()->room().name.startsWith(QStringLiteral("Blues Bar")));
+        saved = st->value(chatkeys::OpenRooms).toStringList();
+        QVERIFY2(saved.contains(QStringLiteral("i2p:") + p->rooms().first()->room().name) && saved.contains(help) && saved.size() == 2,
+                 qPrintable(saved.join(QLatin1Char('|'))));
+        // and back
+        st->setValue(QString(keys::i2p::OverlayMode), QStringLiteral("off"));
+        m_app.core->chat()->leaveRoom(p->rooms().first()->roomId());
+        QTRY_COMPARE(p->rooms().size(), 0);
+        overlayRestarts();
+        QTRY_COMPARE(p->rooms().size(), 1);
+        QCOMPARE(p->rooms().first()->room().name, help);
+        st->setValue(chatkeys::OpenRooms, QStringList{help});
     }
 
     void holdOpenAfterPart()

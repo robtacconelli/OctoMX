@@ -100,7 +100,9 @@ private:
     void launchFailed(const QString &why);
     void searchAlternates(const mx::TransferInfo &t);
     void selectBundleFiles(const mx::TransferInfo &t);
-    void addLinksTo(const QStringList &links, const QString &folder, bool sequential, bool firstLast);   // [ui-l]
+    void addLinksTo(const QStringList &links, const QString &folder, bool sequential, bool firstLast, int i2pMode = -1);
+    void addI2pMenu(QMenu *menu, const mx::TransferInfo &t);   // [i2p-1]
+      // [ui-l]
     void updateSummary();
     void updateTraffic();                      // [ui-l] the speed / uploaded columns, while one is shown
     void updateButtons();

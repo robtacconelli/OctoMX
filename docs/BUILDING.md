@@ -27,6 +27,8 @@ tools/install-toolchain.sh       # toolchain/venv (aqtinstall, Pillow, fonttools
                                  # linux_gcc_64 + win64_llvm_mingw (~3 GB), llvm-mingw 20260602, wine prefix
 tools/build-third-party.sh       # static zlib 1.3.2, OpenSSL 3.5.9, Boost 1.92 (headers), libtorrent 2.1.3
                                  # for linux + win (~8 min with -j8); clones librats at its pinned commit
+tools/build-i2pd.sh              # the I2P router octomx-i2p (i2pd 3.0.0) for linux + win (~5 min); optional
+                                 # for development, needed by tools/release.sh
 ```
 
 * `tools/build-third-party.sh linux` builds only the Linux prefix (enough for a native build);
@@ -35,7 +37,7 @@ tools/build-third-party.sh       # static zlib 1.3.2, OpenSSL 3.5.9, Boost 1.92 
   `install-toolchain.sh`; you can stop it after the Linux Qt and run `build-third-party.sh linux`.
 * Several checkouts can share one toolchain: in the second checkout create symlinks
   `toolchain/qt`, `toolchain/llvm-mingw` (and, if you like, `third_party/linux`, `third_party/win`,
-  `third_party/src`) pointing into the first one.
+  `third_party/src`, `third_party/i2pd`) pointing into the first one.
 * Disk: Qt ≈ 3 GB, llvm-mingw 0.6 GB, wine prefix 0.8 GB, third-party sources 0.8 GB, prefixes
   2 × 250 MB, a full build tree 2-4 GB.
 

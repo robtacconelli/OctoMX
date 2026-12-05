@@ -388,6 +388,58 @@ private slots:
         QCOMPARE(download(QStringLiteral("d7")).state, TransferState::RemotelyQueued);
     }
 
+    // [i2p-1] the I2P menu of a torrent: "Only Over I2P" is disabled, with a tip that says why, for one that ran openly;
+    // leaving "only" asks first, and No changes nothing
+    void i2pMenuOfATorrent()
+    {
+        m_app.mw->showPage(QStringLiteral("transfers"));
+        TransfersPage *p = transfers();
+        MxListView *l = p->downloadList();
+        st()->setValue(QString(keys::i2p::Enabled), true);
+        const auto i2pMenu = [&](const QString &id) {
+            const QModelIndex vi = viewRowOf(l, p->downloadModel()->index(downloadRowOf(id), 0));
+            l->selectionModel()->select(vi, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            p->showDownloadMenu(vi, QPoint(5, 5));
+            QTest::qWait(10);
+            QMenu *m = uib::openMenu();
+            return m ? m->findChild<QMenu *>(QStringLiteral("i2pMenu")) : nullptr;
+        };
+        QMenu *m = i2pMenu(QStringLiteral("d11"));
+        QVERIFY(m);
+        QAction *only = uib::menuAction(m, QStringLiteral("Only Over I2P"));
+        QVERIFY(only && !only->isEnabled());
+        const QString tip = only->toolTip().simplified();   // tips are wrapped
+        QVERIFY2(tip.contains(QStringLiteral("already ran on the normal network")) && tip.contains(QStringLiteral("remove it, keeping nothing")), qPrintable(tip));
+        QVERIFY(m->toolTipsVisible());
+        uib::closeMenus();
+        // one that never ran becomes "only"; back to normal it asks
+        m = i2pMenu(QStringLiteral("d8"));
+        QVERIFY(m);
+        only = uib::menuAction(m, QStringLiteral("Only Over I2P"));
+        QVERIFY(only && only->isEnabled() && !only->toolTip().isEmpty());
+        m_asked.clear();
+        only->trigger();
+        uib::closeMenus();
+        QVERIFY(m_asked.isEmpty());
+        QCOMPARE(download(QStringLiteral("d8")).i2pMode, 2);
+        for (const int answer : {int(QMessageBox::No), int(QMessageBox::Yes)}) {
+            m = i2pMenu(QStringLiteral("d8"));
+            QVERIFY(m);
+            QAction *normal = uib::menuAction(m, QStringLiteral("Normal (no I2P)"));
+            QVERIFY(normal && normal->toolTip().simplified().contains(QStringLiteral("internet address")));
+            m_asked.clear();
+            m_answer = answer;
+            normal->trigger();
+            uib::closeMenus();
+            QCOMPARE(m_asked.size(), 1);
+            QVERIFY2(m_asked.first().startsWith(QStringLiteral("Leave I2P|")) && m_asked.first().contains(QStringLiteral("Change it all the same?")),
+                     qPrintable(m_asked.first()));
+            QCOMPARE(download(QStringLiteral("d8")).i2pMode, answer == QMessageBox::Yes ? 0 : 2);
+        }
+        m_answer = QMessageBox::Yes;
+        st()->setValue(QString(keys::i2p::Enabled), false);
+    }
+
     void perSourceCancelAndPriority()
     {
         TransfersPage *p = transfers();

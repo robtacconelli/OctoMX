@@ -38,6 +38,7 @@ set_tests_properties(engine_engine_remove_finishing_copy PROPERTIES
 mx_engine_test(tst_engine_serve)     # [up-1] serving files still downloading, hash-set rules, close reasons
 mx_engine_test(tst_set1_engine)      # [set-1] the File Transfers settings, each with its effect
 mx_engine_test(tst_engine_verify)    # [ver-1] Verify File (damaged blocks only) and Restart Download
+mx_engine_test(tst_engine_i2p)       # [i2p-1] a torrent "only over I2P": no other network hears of it
 # [ver-1] a damaged finished file is not offered while it is repaired: the Library and a second
 # OctoMX network node (two overlay nodes on 127.0.0.1, no discovery)
 if(TARGET mxnet_overlay)
