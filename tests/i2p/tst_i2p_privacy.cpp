@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [i2p-1] What the open side may learn about the hidden one: nothing. The engine and the real plugins
 // (BitTorrent, HTTP, the OctoMX network) on a fake SAM bridge; every case is one a review found open.
+#include <QtCore/QDirIterator>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QProcess>
 
@@ -168,6 +169,7 @@ struct WirePeer {
     QList<QJsonObject> got;
     QStringList topics;                     // "<topic> <type>" of every topic message
     QList<QJsonObject> bodies;              // and their bodies
+    QList<qint64> pings;                    // the "ts" of every ping
     QString linked;                         // the node id of the other side
     explicit WirePeer(FakeSam &sam, const QString &dir)
     {
@@ -180,8 +182,10 @@ struct WirePeer {
         QObject::connect(node.get(), &ovl::RatsNode::bytesReceived, node.get(), [this](const QString &from, const QString &, const QByteArray &b) {
             QJsonObject o;
             if (!ovl::decodeControl(b, &o)) return;
-            if (o.value(QStringLiteral("t")).toString() == QLatin1String("ping"))
-                return send(from, {{QStringLiteral("t"), QStringLiteral("pong")}, {QStringLiteral("v"), 1}});
+            if (o.value(QStringLiteral("t")).toString() == QLatin1String("ping")) {
+                pings << qint64(o.value(QStringLiteral("ts")).toDouble());
+                return send(from, {{QStringLiteral("t"), QStringLiteral("pong")}, {QStringLiteral("v"), 1}, {QStringLiteral("ts"), o.value(QStringLiteral("ts"))}});
+            }
             got << o;
         });
         QObject::connect(node.get(), &ovl::RatsNode::topicMessage, node.get(), [this](const QString &topic, const QString &, const QByteArray &d) {
@@ -200,24 +204,30 @@ struct WirePeer {
         for (const char *t : {"mx/presence", "mx/rooms", "mx/search", "mx/relay", "mx/hashlinks"}) node->subscribe(QString::fromLatin1(t));
     }
     void send(const QString &to, const QJsonObject &o) { node->sendBytes(to, QStringLiteral("mx"), ovl::encodeControl(o)); }
-    void hello(const QString &to)
+    void hello(const QString &to, qint64 ts = -1)   // ts: the time it tells (-1: the real one)
     {
-        const qint64 ts = QDateTime::currentMSecsSinceEpoch();
+        if (ts == -1) ts = QDateTime::currentMSecsSinceEpoch();
         const QString x = QString::fromLatin1(id.boxPublicKey().toHex()), name = QStringLiteral("Wire_00000");
         const QByteArray sign = QStringLiteral("hello\n%1\n%2\n%3\n%4").arg(node->nodeId(), x, name).arg(ts).toUtf8();
         send(to, {{QStringLiteral("t"), QStringLiteral("hello")}, {QStringLiteral("v"), 1}, {QStringLiteral("user"), id.userId()}, {QStringLiteral("node"), node->nodeId()},
                   {QStringLiteral("x"), x}, {QStringLiteral("name"), name}, {QStringLiteral("ts"), double(ts)}, {QStringLiteral("sig"), QString::fromLatin1(id.sign(sign).toHex())},
                   {QStringLiteral("caps"), QJsonArray{QStringLiteral("pm_ack")}}});
     }
-    bool linkTo(OverlayPlugin *p, int ms = 15000)
+    // helloAfterMs: the link is up for that long before this side's hello goes (a slow link, or a slow computer);
+    // helloTs: the time its hello tells (-1: the real one; kNoHello: it sends none)
+    static constexpr qint64 kNoHello = -2;
+    bool linkTo(OverlayPlugin *p, int ms = 15000, int helloAfterMs = 0, qint64 helloTs = -1)
     {
+        const int before = p->connectedUsers();
         if (!QTest::qWaitFor([&] { return p->node() && !p->node()->i2pAddress().isEmpty() && !node->i2pAddress().isEmpty(); }, ms)) return false;
         node->connectTo(p->node()->i2pAddress());   // its node id there is that of its I2P side ("also": not nodeId())
         if (!QTest::qWaitFor([&] { return !node->peers().isEmpty(); }, ms)) return false;
         linked = node->peers().first().id;
         const QString to = linked;
-        hello(to);
-        return QTest::qWaitFor([&] { return p->connectedUsers() == 1; }, ms);
+        if (helloAfterMs > 0) QTest::qWait(helloAfterMs);
+        if (helloTs == kNoHello) return true;
+        hello(to, helloTs);
+        return QTest::qWaitFor([&] { return p->connectedUsers() > before; }, ms);
     }
     // the answers to every question somebody can ask, without what must differ (ids, times, names)
     QStringList ask(OverlayPlugin *)
@@ -232,7 +242,25 @@ struct WirePeer {
         static int n = 0;
         q({{QStringLiteral("t"), QStringLiteral("pm")}, {QStringLiteral("id"), QStringLiteral("%1").arg(++n, 16, 16, QLatin1Char('b'))},
            {QStringLiteral("ts"), double(QDateTime::currentMSecsSinceEpoch())}, {QStringLiteral("name"), QStringLiteral("Wire_00000")}, {QStringLiteral("text"), QStringLiteral("hi")}});
-        QTest::qWait(3000);
+        // 3 s at least, so that what would come late is there too; on a busy computer longer: until the answer to
+        // the private message (asked last, answered in order) is there and nothing more came for 2 s
+        QElapsedTimer t;
+        t.start();
+        qsizetype seen = -1;
+        qint64 quietSince = 0;
+        auto pmAnswered = [this] {
+            for (const QJsonObject &o : std::as_const(got))
+                if (o.value(QStringLiteral("t")).toString() == QLatin1String("pm_ack")) return true;
+            return false;
+        };
+        const bool answered = QTest::qWaitFor([&] {
+            if (got.size() != seen) {
+                seen = got.size();
+                quietSince = t.elapsed();
+            }
+            return t.elapsed() >= 3000 && pmAnswered() && t.elapsed() - quietSince >= 2000;
+        }, 30000);
+        if (!answered) qWarning("no answer to the private message in 30 s");   // the comparisons tell what is missing
         QStringList out;
         for (QJsonObject o : std::as_const(got)) {
             if (o.value(QStringLiteral("t")).toString() == QLatin1String("hello")) continue;
@@ -275,7 +303,7 @@ struct HiddenCore {
     std::unique_ptr<RealCore> core;
     OverlayPlugin *ovl = nullptr;
     explicit HiddenCore(const QString &d, FakeSam *sam, const QVariantMap &more = {}, const QString &mode = QStringLiteral("only"), bool gap = false,
-                        qint64 clockSkewMs = 0) : dir(d)
+                        qint64 clockSkewMs = 0, int linkIdlePingMs = 0) : dir(d)
     {
         QDir().mkpath(dir);
         QVariantMap s{{QStringLiteral("i2p/enabled"), sam != nullptr}, {QStringLiteral("i2p/ownRouter"), sam ? sam->address() : QString()}, {QStringLiteral("i2p/trackers"), QStringList()},
@@ -291,6 +319,7 @@ struct HiddenCore {
         ovl::OverlayTimings t;
         if (!gap) t.identityGapMaxMs = 0;
         t.presenceMs = 3000;   // the first one may go before the other's subscription has arrived
+        if (linkIdlePingMs > 0) t.linkIdlePingMs = linkIdlePingMs;
         ovl->setTimings(t);
         core = std::make_unique<RealCore>(dir, QList<NetworkPlugin *>{ovl});
         core->start();
@@ -442,27 +471,153 @@ private slots:
         }
     }
 
+    // [i2p-2] the times the hidden identity sent to a peer that are neither the others' time (within real -70 s ..
+    // +5 s) nor, when allowed, its coarse clock (see OverlayPlugin::wireNow(): the own clock moved back by the shift
+    // of its identity, in steps of 30 s: never ahead of the own clock, never within 30 s of it, at most 5 minutes
+    // behind); pings must count up, not tell a time
+    static QStringList offTimes(const WirePeer &w, const OverlayPlugin *p, qint64 skew, bool coarseAllowed, bool othersAllowed)
+    {
+        QStringList off;
+        const qint64 real = QDateTime::currentMSecsSinceEpoch();
+        for (const QList<QJsonObject> *l : {&w.got, &w.bodies})
+            for (const QJsonObject &o : *l) {
+                const QString t = o.value(QStringLiteral("t")).toString();
+                if (t == QLatin1String("pong")) continue;   // the peer's own time, echoed
+                const qint64 ts = qint64(o.value(QStringLiteral("ts")).toDouble());
+                if (!o.contains(QStringLiteral("ts"))) continue;
+                const qint64 own = real + skew;   // when checked: it was sent a little before
+                const bool coarse = ts % OverlayPlugin::kCoarseStepMs == 0 && ts <= own - OverlayPlugin::kCoarseShiftMinMs
+                                    && ts >= own + p->coarseShiftMs() - OverlayPlugin::kCoarseStepMs - 20000 && ts >= own - 300000 - 20000;
+                const bool others = ts >= real - 70000 && ts <= real + 5000;
+                if (!(coarseAllowed && coarse) && !(othersAllowed && others)) off << QStringLiteral("%1 %2 s").arg(t).arg((ts - real) / 1000);
+            }
+        for (const qint64 n : w.pings)
+            if (n <= 0 || n > 1000000) off << QStringLiteral("ping %1").arg(n);
+        return off;
+    }
+
     // third round, T2: the hidden identity does not tell how far its computer's clock is off: what it sends follows the
-    // time of the others, not its own clock
+    // time of the others, or before it heard one its clock made coarse, never its exact clock
     void hiddenClockNotTold()
     {
-        for (const qint64 skew : {qint64(240000), qint64(-240000)}) {
+        for (const qint64 skew : {qint64(420000), qint64(-420000)}) {   // beyond the coarse clock's 5 minutes
             FakeSam sam;
             WirePeer a(sam, fresh(QStringLiteral("p4c-a")));
             HiddenCore c(fresh(QStringLiteral("p4c")), &sam, {}, QStringLiteral("only"), false, skew);
-            QVERIFY(a.linkTo(c.ovl));
+            // [i2p-2] the hello comes 2.5 s after the link: the first presence used to go before it, with the own
+            // clock (seen on macOS, where the link is slower); now with the coarse one
+            QVERIFY(a.linkTo(c.ovl, 15000, 2500));
             QTRY_VERIFY_WITH_TIMEOUT(!a.told().filter(QStringLiteral("presence ")).isEmpty(), 15000);
-            const qint64 real = QDateTime::currentMSecsSinceEpoch();
-            QStringList off;
-            for (const QList<QJsonObject> *l : {&a.got, &a.bodies})
-                for (const QJsonObject &o : *l) {
-                    const QString t = o.value(QStringLiteral("t")).toString();
-                    const qint64 ts = qint64(o.value(QStringLiteral("ts")).toDouble());
-                    if ((t == QLatin1String("hello") || t == QLatin1String("presence")) && (ts < real - 70000 || ts > real + 5000))
-                        off << QStringLiteral("%1 %2 s").arg(t).arg((ts - real) / 1000);
-                }
+            const QStringList off = offTimes(a, c.ovl, skew, true, true);
             QVERIFY2(off.isEmpty(), qPrintable(QStringLiteral("clock off by %1 s: ").arg(skew / 1000) + off.join(QStringLiteral(", "))));
+            // once its hello came, only the others' time
+            QTest::qWait(1000);
+            a.got.clear();
+            a.bodies.clear();
+            QTRY_VERIFY_WITH_TIMEOUT(!a.told().filter(QStringLiteral("presence ")).isEmpty(), 15000);
+            const QStringList later = offTimes(a, c.ovl, skew, false, true);
+            QVERIFY2(later.isEmpty(), qPrintable(QStringLiteral("clock off by %1 s: ").arg(skew / 1000) + later.join(QStringLiteral(", "))));
         }
+    }
+
+    // [i2p-2] review C1, and the owner's coarse clock: a first peer that stays silent, or tells no usable time (0, or
+    // 20 minutes off), gets only the coarse clock, in every message (never within 30 s of the own clock: the shift of
+    // the identity stays hidden); the pings count up. Once somebody tells a usable time, what is sent follows it
+    void hiddenClockNotToldToAnyFirstPeer()
+    {
+        for (const qint64 skew : {qint64(420000), qint64(-420000)}) {   // beyond the coarse clock's 5 minutes
+            FakeSam sam;
+            HiddenCore c(fresh(QStringLiteral("p4o")), &sam, {}, QStringLiteral("only"), false, skew, 500);
+            QVERIFY(-c.ovl->coarseShiftMs() >= OverlayPlugin::kCoarseShiftMinMs && -c.ovl->coarseShiftMs() <= OverlayPlugin::kCoarseShiftMaxMs);
+            WirePeer silent(sam, fresh(QStringLiteral("p4o-s"))), zero(sam, fresh(QStringLiteral("p4o-z"))), distant(sam, fresh(QStringLiteral("p4o-f")));
+            QVERIFY(silent.linkTo(c.ovl, 15000, 0, WirePeer::kNoHello));
+            QVERIFY(zero.linkTo(c.ovl, 15000, 0, 0));
+            QVERIFY(distant.linkTo(c.ovl, 15000, 0, QDateTime::currentMSecsSinceEpoch() + 20 * 60000));
+            QTRY_VERIFY_WITH_TIMEOUT(!zero.pings.isEmpty() && !distant.pings.isEmpty(), 20000);   // a link quiet for 4 s
+            QTRY_VERIFY_WITH_TIMEOUT(zero.topics.filter(QStringLiteral(" presence")).size() >= 3, 20000);   // presence every 3 s
+            for (const auto &[w, who] : {std::pair<WirePeer *, const char *>{&silent, "silent"}, {&zero, "zero"}, {&distant, "distant"}}) {
+                const QStringList off = offTimes(*w, c.ovl, skew, true, false);
+                QVERIFY2(off.isEmpty(), qPrintable(QStringLiteral("clock off by %1 s, to the %2 peer: ").arg(skew / 1000).arg(QLatin1String(who)) + off.join(QStringLiteral(", "))));
+            }
+            QVERIFY(!zero.got.isEmpty() && zero.got.first().value(QStringLiteral("t")).toString() == QLatin1String("hello"));
+            // an honest peer: its time is used from then on, towards everybody
+            WirePeer honest(sam, fresh(QStringLiteral("p4o-h")));
+            QVERIFY(honest.linkTo(c.ovl));
+            QTest::qWait(1000);
+            for (WirePeer *w : {&honest, &silent, &zero, &distant}) {
+                w->got.clear();
+                w->bodies.clear();
+                w->topics.clear();
+            }
+            QTRY_VERIFY_WITH_TIMEOUT(!honest.told().filter(QStringLiteral("presence ")).isEmpty() && !zero.told().filter(QStringLiteral("presence ")).isEmpty(), 15000);
+            for (const auto &[w, who] : {std::pair<WirePeer *, const char *>{&honest, "honest"}, {&silent, "silent"}, {&zero, "zero"}, {&distant, "distant"}}) {
+                const QStringList off = offTimes(*w, c.ovl, skew, false, true);
+                QVERIFY2(off.isEmpty(), qPrintable(QStringLiteral("clock off by %1 s, to the %2 peer: ").arg(skew / 1000).arg(QLatin1String(who)) + off.join(QStringLiteral(", "))));
+            }
+        }
+    }
+
+    // [i2p-2] the shift of the coarse clock belongs to the hidden identity: the same after a restart and after the
+    // mode went off and on again (averaging runs gains nothing), a new one for a new hidden identity
+    void coarseShiftStaysWithTheIdentity()
+    {
+        FakeSam sam;
+        const QString dir = fresh(QStringLiteral("p4k"));
+        qint64 first = 0;
+        QString user;
+        {
+            HiddenCore c(dir, &sam);
+            first = c.ovl->coarseShiftMs();
+            user = c.ovl->localUser().id;
+            QVERIFY(-first >= OverlayPlugin::kCoarseShiftMinMs && -first <= OverlayPlugin::kCoarseShiftMaxMs);
+        }
+        {
+            HiddenCore c(dir, &sam);
+            QCOMPARE(c.ovl->localUser().id, user);
+            QCOMPARE(c.ovl->coarseShiftMs(), first);
+            c.core->settings()->setValue(QString(keys::i2p::OverlayMode), QStringLiteral("off"));
+            QTest::qWait(300);
+            c.core->settings()->setValue(QString(keys::i2p::OverlayMode), QStringLiteral("only"));
+            QTRY_COMPARE(c.ovl->localUser().id, user);
+            QCOMPARE(c.ovl->coarseShiftMs(), first);
+        }
+        QStringList gone;   // the hidden identity's folder (beside the open one, "-i2p")
+        for (QDirIterator it(dir, QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories); it.hasNext();) {
+            const QString d = it.next();
+            if (d.endsWith(QLatin1String("-i2p"))) gone << d;
+        }
+        QCOMPARE(gone.size(), 1);
+        QVERIFY(QDir(gone.first()).removeRecursively());
+        HiddenCore c(dir, &sam);
+        QVERIFY(c.ovl->localUser().id != user);
+        QVERIFY(c.ovl->coarseShiftMs() != first);
+        QVERIFY(-c.ovl->coarseShiftMs() >= OverlayPlugin::kCoarseShiftMinMs && -c.ovl->coarseShiftMs() <= OverlayPlugin::kCoarseShiftMaxMs);
+    }
+
+    // [i2p-2] a hidden user whose clock is almost 5 minutes fast sets a topic and a MOTD before it heard anybody's time
+    // (the coarse clock): somebody who comes later takes them (others refuse what is more than 5 minutes ahead)
+    void coarseTopicIsTaken()
+    {
+        FakeSam sam;
+        HiddenCore s(fresh(QStringLiteral("p4t-s")), &sam, {}, QStringLiteral("only"), false, 290000);
+        QTRY_VERIFY_WITH_TIMEOUT(s.ovl->node() && !s.ovl->node()->i2pAddress().isEmpty(), 15000);
+        s.core->chat()->joinRoom(QStringLiteral("Lobby"));
+        QTRY_VERIFY(!s.core->chat()->joinedRooms().isEmpty());
+        const QString room = s.core->chat()->joinedRooms().first().id;
+        s.ovl->setTopic(room, QStringLiteral("Big Buck Bunny tonight"));
+        s.ovl->setMotd(room, QStringLiteral("Debian and Ubuntu images only"));
+        HiddenCore r(fresh(QStringLiteral("p4t-r")), &sam);
+        QTRY_VERIFY_WITH_TIMEOUT(r.ovl->node() && !r.ovl->node()->i2pAddress().isEmpty(), 15000);
+        r.ovl->connectPeer(s.ovl->node()->i2pAddress());
+        QTRY_VERIFY_WITH_TIMEOUT(r.ovl->connectedUsers() == 1 && s.ovl->connectedUsers() == 1, 20000);
+        r.core->chat()->joinRoom(QStringLiteral("Lobby"));
+        auto lobby = [&r] {
+            for (const ChatRoomInfo &i : r.core->chat()->joinedRooms())
+                if (i.name.startsWith(QLatin1String("Lobby"), Qt::CaseInsensitive)) return i;
+            return ChatRoomInfo();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(lobby().topic, QStringLiteral("Big Buck Bunny tonight"), 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(lobby().motd, QStringLiteral("Debian and Ubuntu images only"), 10000);
     }
 
     // owner's decision: OctoMX over I2P is chat only, also for the usual identity that is "also" there: over its I2P

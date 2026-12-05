@@ -47,8 +47,18 @@ class TstTrk1 : public QObject {
         if (!a || !a->isEnabled()) return nullptr;
         a->trigger();
         uib::closeMenus();
-        QTest::qWait(60);   // the trackers arrive
-        return m_app.mw->findChild<QDialog *>(QLatin1String(dialog));
+        // the trackers arrive later (queued, and the window of several torrents gathers the answers for 30 ms):
+        // a fixed wait is too short on a busy computer, so wait until the list of every torrent asked for is there
+        const bool many = qstrcmp(dialog, "editManyTrackers") == 0;
+        QDialog *d = nullptr;
+        const bool arrived = QTest::qWaitFor([&] {
+            d = m_app.mw->findChild<QDialog *>(QLatin1String(dialog));
+            const auto *list = d ? d->findChild<MxListView *>(QLatin1String(many ? "trackersPreview" : "trackerList")) : nullptr;
+            const int rows = list ? list->model()->rowCount() : 0;
+            return many ? rows == int(names.size()) : rows > 0;
+        }, 10000);
+        if (!arrived) qWarning("the trackers of %s did not arrive in 10 s", qPrintable(names.join(QStringLiteral(", "))));
+        return d;
     }
     template <typename T> T *part(QWidget *w, const char *name) { return w->findChild<T *>(QLatin1String(name)); }
     void click(QWidget *w, const char *name) { part<QAbstractButton>(w, name)->click(); }

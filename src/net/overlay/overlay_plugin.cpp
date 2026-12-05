@@ -167,6 +167,7 @@ void OverlayPlugin::takeIdentity()
         Q_EMIT logMessage(QStringLiteral("OctoMX overlay: cannot create identity: %1").arg(err));
     }
     m_userId = m_id.userId();
+    if (hiddenMode()) takeCoarseShift();   // [i2p-2]
     updateDisplayName();
     m_t = m_baseT;
     if (hiddenMode()) {   // a round trip takes seconds
@@ -184,6 +185,24 @@ void OverlayPlugin::takeIdentity()
     }
 }
 
+// [i2p-2] the shift of the coarse clock (wireNow()) belongs to the hidden identity: kept in identities.json with
+// its user id, drawn again only for a new one (or without a profile, for this run)
+void OverlayPlugin::takeCoarseShift()
+{
+    const QJsonObject kept = identitiesUsed(m_openDir).value(QStringLiteral("hiddenClock")).toObject();
+    const qint64 shift = static_cast<qint64>(kept.value(QStringLiteral("shift")).toDouble());
+    if (!m_openDir.isEmpty() && kept.value(QStringLiteral("user")).toString() == m_userId && -shift >= kCoarseShiftMinMs && -shift <= kCoarseShiftMaxMs) {
+        m_coarseShiftMs = shift;
+        return;
+    }
+    m_coarseShiftMs = -(kCoarseShiftMinMs + qint64(QRandomGenerator::system()->bounded(quint32(kCoarseShiftMaxMs - kCoarseShiftMinMs + 1))));
+    if (m_openDir.isEmpty()) return;
+    QJsonObject used = identitiesUsed(m_openDir);
+    used.insert(QStringLiteral("hiddenClock"), QJsonObject{{QStringLiteral("user"), m_userId}, {QStringLiteral("shift"), static_cast<double>(m_coarseShiftMs)}});
+    QSaveFile f(m_openDir + QStringLiteral("/identities.json"));
+    if (f.open(QIODevice::WriteOnly) && f.write(QJsonDocument(used).toJson(QJsonDocument::Compact)) > 0) f.commit();
+}
+
 void OverlayPlugin::noteIdentityUsed()
 {
     if (m_openDir.isEmpty()) return;
@@ -198,17 +217,28 @@ void OverlayPlugin::noteIdentityUsed()
 // not show the same offset under both identities (the checks allow minutes)
 // [i2p-1] Hidden, the time in what is sent is not this computer's: its offset would match the open identity's (a
 // clock that is off by a few seconds, or by hours). It follows the median of the others' clocks (see
-// notePeerClock()), in steps of 30 s. Only before any other time was heard (the first link, after waiting 5 s for
-// the other's hello) is the own clock used.
+// notePeerClock()), in steps of 30 s.
+// [i2p-2] Before any usable time was heard (a first peer that stays silent, or tells 0 or a time more than 10
+// minutes off, gets only this): the own clock made coarse, never exact. The clock moved back by a shift between 30 s
+// and 4.5 minutes, then down to a step of 30 s, so between 30 s and 5 minutes behind the own clock:
+// * never ahead of it: the others refuse a topic or MOTD more than 5 minutes ahead of their clock, and a clock that
+//   is itself a few minutes fast still gets them through; never behind by more than 5 minutes, so the 10 minute
+//   window takes it from a clock a few minutes slow too;
+// * the shift goes in before the rounding: the moment the value steps tells the clock plus the shift, not the clock;
+//   a larger step would hide nothing more (one step seen tells the same), and 30 s steps look like the others' time;
+// * one shift per hidden identity, kept with it (takeCoarseShift()): the same in every message and every run, so
+//   averaging messages or restarts gains nothing; a new hidden identity draws a new one
 qint64 OverlayPlugin::wireNow() const
 {
     qint64 n = localNow();
     if (!hiddenMode()) return n;
-    if (!m_peerClock.isEmpty()) {
-        QList<qint64> v = m_peerClock.values();
-        std::sort(v.begin(), v.end());
-        n += v.at(v.size() / 2);
+    if (m_peerClock.isEmpty()) {
+        const qint64 c = n + m_coarseShiftMs;
+        return c - c % kCoarseStepMs;
     }
+    QList<qint64> v = m_peerClock.values();
+    std::sort(v.begin(), v.end());
+    n += v.at(v.size() / 2);
     return n - n % 30000;
 }
 
@@ -497,18 +527,20 @@ void OverlayPlugin::start()
 
 void OverlayPlugin::stop()
 {
-    m_peerClock.clear();   // [i2p-1] heard by this identity, in this run
-    m_helloWait.clear();
+    // [i2p-1] the times heard by this identity, in this run. [i2p-2] Forgotten after the bye, which follows them
+    // too (it used to go with the own clock)
+    auto forgetClock = [this] { m_peerClock.clear(); };
     if (m_gapTimer.isActive()) {   // [i2p-1]
         m_gapTimer.stop();
         updateStatus(true);
     }
-    if (!m_running) return;
+    if (!m_running) return forgetClock();
     noteIdentityUsed();
     // tell rooms + presence we leave (best effort: the node is torn down right after)
     for (Room &r : m_rooms)
         if (r.joined) publishSigned(r.topicStr, newBody("part"));
     publishSigned(QString::fromLatin1(kTopicPresence), newBody("bye"));
+    forgetClock();
     m_running = false;
     m_tick.stop();
     finishSearches(true);
@@ -568,14 +600,7 @@ void OverlayPlugin::onPeerConnected(const RatsPeer &p)
         if (p.transport == QLatin1String("udp")) m_inboundUdp = true;
         else m_inboundTcp = true;
     }
-    if (hiddenMode() && m_peerClock.isEmpty()) {   // [i2p-1] the time it sends comes from the other's hello (wireNow())
-        m_helloWait.insert(p.id);
-        QTimer::singleShot(5000, this, [this, id = p.id] {
-            if (m_helloWait.remove(id) && m_peers.contains(id)) sendHello(id);
-        });
-    } else {
-        sendHello(p.id);
-    }
+    sendHello(p.id);   // [i2p-2] hidden with no time heard: the coarse time (wireNow()), so it no longer waits for the other's
     // [ovl-2] queued messages wait for the peer's verified hello (flushPending in onHello): a link that
     // drops right after it came up (a firewall, a lost duplicate) used to swallow them as "sent"
     Q_EMIT serversChanged();
@@ -673,7 +698,7 @@ void OverlayPlugin::sendHello(const QString &nodeId)
     h[QStringLiteral("v")] = kWireVersion;
     const QString node = m_node->nodeIdFor(nodeId);
     const QString x = QString::fromLatin1(m_id.boxPublicKey().toHex());
-    const qint64 ts = wireNow();
+    const qint64 ts = wireNow();   // [i2p-2] hidden, coarse until a time is heard
     h[QStringLiteral("user")] = m_userId;
     h[QStringLiteral("node")] = node;
     h[QStringLiteral("x")] = x;
@@ -719,7 +744,6 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
         return;
     }
     notePeerClock(user, ts);   // [i2p-1]
-    if (m_helloWait.remove(nodeId)) sendHello(nodeId);
     // another connection of the same user replaces the old mapping
     const QString old = m_nodeUser.value(nodeId);
     pit->hello = true;
@@ -1207,7 +1231,8 @@ void OverlayPlugin::checkLinks()
             QJsonObject p;
             p[QStringLiteral("t")] = QStringLiteral("ping");
             p[QStringLiteral("v")] = kWireVersion;
-            p[QStringLiteral("ts")] = static_cast<double>(wireNow());
+            // [i2p-2] hidden: a number that counts up, not a time (the pong only echoes it)
+            p[QStringLiteral("ts")] = static_cast<double>(hiddenMode() ? ++m_pingCount : wireNow());
             sendRaw(it.key(), p);
         }
     }

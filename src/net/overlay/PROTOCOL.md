@@ -468,10 +468,15 @@ The same messages over another transport (`i2p_node.h`): streams of a SAM bridge
   / `hist` and the topics presence, rooms, relay and the rooms; anything else is neither sent nor answered. It acknowledges
   every private message (never `pm_err`), its whois of itself and presence carry no `since` and the connection
   `Unknown`, its `caps` are only `pm_ack` and `ping`, and it shares no files. The `ts` it sends (hello, signed
-  bodies, `pm`, `ping`) is not its own clock: its clock plus the median of how far the others' clocks are from it (from
-  their hello and signed bodies), rounded down to 30 s; the checks allow 10 minutes of difference, so others take it. On a
-  link while it knows no other time yet it waits up to 5 s for the other's hello before sending its own (after that, the
-  own clock, rounded).
+  bodies, `pm`) is not its own clock: its clock plus the median of how far the others' clocks are from it (from
+  their hello and signed bodies, when within 10 minutes), rounded down to 30 s; the checks allow 10 minutes of
+  difference, so others take it. Its exact clock is never sent: while it has heard no usable time (a first peer that
+  stays silent, or tells 0 or a time more than 10 minutes off), everything it sends carries its clock made coarse: the
+  clock moved back by a shift between 30 s and 4.5 minutes, then down to a step of 30 s, so 30 s to 5 minutes behind
+  its clock. Never ahead, so a topic or MOTD is not refused as more than 5 minutes ahead; the moment the value steps
+  tells the clock plus the shift. The shift belongs to the hidden identity (kept in `identities.json` with its user
+  id, drawn again only for a new identity), so neither messages nor restarts can be averaged. The `ts` of its `ping`
+  is a number that counts up, not a time (the `pong` only echoes it).
 * OctoMX over I2P is chat only, for "also" too: on its I2P links a node that is there both ways sends and takes only the
   types and topics listed above (no `mxd` data, no searches, sources, whois, browse or port tests).
 * A user who is there both ways ("also") passes topic messages of those topics on between the two sides, unchanged (they

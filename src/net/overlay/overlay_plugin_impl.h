@@ -424,10 +424,18 @@ private:
     QElapsedTimer m_startedAt;
     qint64 m_onlineSinceMs = 0;
     // [i2p-1] hidden: how far the others' clocks are from ours (user -> their time minus ours); what is sent
-    // follows their median, not this computer's clock. Links wait for the other's hello while none is known
+    // follows their median, not this computer's clock (see wireNow())
     QHash<QString, qint64> m_peerClock;
-    QSet<QString> m_helloWait;
     void notePeerClock(const QString &user, qint64 ts);
+    // [i2p-2] before any usable time was heard: this computer's clock moved back by this much (see wireNow()), one
+    // value per hidden identity, kept in identities.json
+    qint64 m_coarseShiftMs = -kCoarseShiftMaxMs;
+    void takeCoarseShift();
+    qint64 m_pingCount = 0;   // [i2p-2] the hidden side's "ping" carries this, not a time
+public:
+    qint64 coarseShiftMs() const { return m_coarseShiftMs; }   // tests
+    static constexpr qint64 kCoarseStepMs = 30000, kCoarseShiftMinMs = 30000, kCoarseShiftMaxMs = 270000;
+private:
     bool m_sawInbound = false;
     NetworkStatus m_status;
     QTimer m_tick;
