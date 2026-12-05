@@ -11,15 +11,32 @@
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QRandomGenerator>
 #include <QtTest/QTest>
 
 namespace slsktest {
 
+// Counts what moves, and paces uploads to upBps when that is set (a user with a slow line)
+struct PacedLimiter : gnuttest::CountingLimiter {
+    int upBps = 0;
+    double tokens = 0;
+    QElapsedTimer clock;
+    qint64 acquire(Dir d, qint64 bytes) override
+    {
+        if (d != Up || upBps <= 0) return bytes;
+        if (!clock.isValid()) clock.start();
+        tokens = qMin<double>(upBps / 10.0, tokens + double(clock.restart()) * upBps / 1000.0);
+        const qint64 n = qMin<qint64>(bytes, qint64(tokens));
+        tokens -= double(n);
+        return n;
+    }
+};
+
 struct Node {
     gnuttest::MemSettings settings;
     gnuttest::FileLibrary library;
-    gnuttest::CountingLimiter limiter;
+    PacedLimiter limiter;
     SoulseekPlugin plugin;
     QString dir;
 

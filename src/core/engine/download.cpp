@@ -2253,27 +2253,36 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
         out->len = end - at;
         return out->len > 0;
     }
-    if (cand.isEmpty()) {
-        if (!endgame) return false;
-        RangeSet dup = inflight;
-        dup.remove(s->inflight());
-        dup.remove(foreignOwned);
-        if (streamRestricts()) dup = dup.intersected(m_streamUrgentWaiting);   // [str-1] what a player waits for, twice at most
-        dup = dup.intersected(avail);
-        restrictTrust(dup);
-        if (dup.isEmpty()) return false;
-        const qint64 start = dup.first();
-        const Range u = st->unitAt(start);
-        const qint64 end = qMin(qMin(dup.runEnd(start), start + pref), qMin(qMax(u.second, start + 1), fileEnd));
-        if (end <= start) return false;
-        out->off = start;
-        out->len = end - start;
-        return true;
+    // [slsk-1] A source that only goes forward (Soulseek) brings every byte ahead of it over its line, also those
+    // another source has brought meanwhile. So the others take what lies elsewhere first, and then its run from the
+    // end: the two meet, and nothing comes twice. (A slow machine saw eD2k overtake it from its own position, and
+    // half of what both sent was thrown away.)
+    RangeSet lane, ahead;   // the free run ahead of such a source; what it has asked for
+    for (const auto &o : m_slots) {
+        if (o.get() == s || !o->rs || !o->rs->forwardOnly() || !slotReady(o.get())) continue;
+        qint64 from = o->rs->streamPosition();
+        if (from >= 0) from += o->base;
+        if (!o->reqs.isEmpty()) from = qMax(from, o->reqs.last().end());
+        if (from < 0) continue;
+        ahead.add(o->inflight());
+        for (const Range &r : freeSet.ranges()) {
+            if (r.second <= from) continue;
+            if (r.first - from <= (8LL << 20)) lane.add(qMax(r.first, from), r.second);   // (as far as it skips)
+            break;
+        }
     }
+    const auto fromTheEnd = [&](const RangeSet &set) {
+        const Range last = set.ranges().last();
+        const qint64 start = qMax(qMax(last.first, st->unitAt(last.second - 1).first), last.second - pref);
+        out->off = start;
+        out->len = last.second - start;
+        return out->len > 0;
+    };
     QList<SourceSlot *> peers;
     QList<RangeSet> peerAvail;
     for (const auto &o : m_slots)
         if (o.get() != s && slotReady(o.get())) { peers << o.get(); peerAvail << slotAvailability(o.get()); }
+    // [slsk-1] (before the run of a forward-only source is left to it: a player, or the order, does not wait for it)
     // [dl-1] download order first (sequential / first and last); a priority, never a condition:
     // nothing of it in this source's candidates → rarest-first below
     qint64 bestPos = -1;
@@ -2286,6 +2295,39 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
             return true;
         }
         bestPos = -1;
+    }
+    if (!lane.isEmpty() && !cand.isEmpty()) {
+        RangeSet elsewhere = cand;
+        elsewhere.remove(lane);
+        if (elsewhere.isEmpty()) return fromTheEnd(cand);
+        cand = elsewhere;
+    }
+    if (cand.isEmpty()) {
+        if (!endgame) return false;
+        RangeSet dup = inflight;
+        dup.remove(s->inflight());
+        dup.remove(foreignOwned);
+        if (streamRestricts()) dup = dup.intersected(m_streamUrgentWaiting);   // [str-1] what a player waits for, twice at most
+        dup = dup.intersected(avail);
+        // [slsk-1] only what is still missing: the rest of a request can hold what others brought meanwhile (one that
+        // goes only forward reads past it), and fetching that again went on and on
+        dup = dup.intersected(st->fetchTarget());
+        restrictTrust(dup);
+        if (dup.isEmpty()) return false;
+        // [slsk-1] what a forward-only source has asked for: last, and from its end (unless a player waits for it)
+        if (!ahead.isEmpty() && (!m_streamOn || dup.intersected(m_streamUrgentWaiting).isEmpty())) {
+            RangeSet other = dup;
+            other.remove(ahead);
+            if (other.isEmpty()) return fromTheEnd(dup);
+            dup = other;
+        }
+        const qint64 start = dup.first();
+        const Range u = st->unitAt(start);
+        const qint64 end = qMin(qMin(dup.runEnd(start), start + pref), qMin(qMax(u.second, start + 1), fileEnd));
+        if (end <= start) return false;
+        out->off = start;
+        out->len = end - start;
+        return true;
     }
     // rarest-first over units, preferring units already in progress
     const RangeSet target = st->fetchTarget();

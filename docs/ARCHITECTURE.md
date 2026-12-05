@@ -207,7 +207,10 @@ kept part taken up again) can continue a file with the bytes of another copy, an
 was compared with what its record claims. A magnet that never gave its file list cannot check anything either: after
 `transfers/metadataTimeoutSec` its part file is such a file, and the torrent checks it piece by piece when the list comes. Such a source sends from one offset to the end
 (`RangeSource::forwardOnly()`): the scheduler gives it one long run of missing bytes (the second half when
-others work too), skips at most 8 MB others have filled meanwhile, and lets it end when nothing is left ahead of it.
+others work too), skips at most 8 MB others have filled meanwhile, and lets it end when nothing is left ahead of it. [slsk-1] The
+other sources take the run ahead of it last, and from its end, so the two meet instead of sending the same bytes (bytes a
+player waits for, and the sequential or first-and-last order, are taken first wherever they lie); in
+the endgame a source asks again only for bytes still missing, never for what another request merely covers.
 
 ## Uploads / sharing (Library)
 

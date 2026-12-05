@@ -8,6 +8,7 @@
 #include "core/chat_manager.h"
 #include "core/dao.h"
 #include "core/database.h"
+#include "core/engine/download.h"
 #include "core/engine/engine.h"
 #include "core/network_manager.h"
 #include "core/search_merge.h"
@@ -220,12 +221,16 @@ private slots:
     void helpsWhereHashesProveIt_data()
     {
         QTest::addColumn<bool>("same");
-        QTest::newRow("the same file") << true;
-        QTest::newRow("another file") << false;
+        QTest::addColumn<int>("bobBps");   // 0: as fast as this machine
+        QTest::newRow("the same file") << true << 0;
+        // (the test Macs: Soulseek about 2 MB/s, and eD2k sent bytes held already, again and again)
+        QTest::newRow("the same file, a slow user") << true << 1500000;
+        QTest::newRow("another file") << false << 0;
     }
     void helpsWhereHashesProveIt()
     {
         QFETCH(bool, same);
+        QFETCH(int, bobBps);
         FakeServer srv;
         QVERIFY(srv.start());
         Node a(QStringLiteral("alice"), srv), b(QStringLiteral("bob"), srv);
@@ -233,6 +238,7 @@ private slots:
         const QByteArray data = gnuttest::makeTestData(size, 1);
         b.addFile(QStringLiteral("Films/") + kName, same ? data : gnuttest::makeTestData(size, 2));
         b.share();
+        b.limiter.upBps = bobBps;
         QVERIFY(a.up() && b.up());
         etest::TestPlugin ed2k(Net::ED2K, NetworkPlugin::CanFetchRanges);
         ed2k.start();
@@ -261,7 +267,59 @@ private slots:
         qInfo().noquote() << told;
         QVERIFY2(b.library.bytesRead() > 0, qPrintable(told));
         if (same) QVERIFY2(ed2k.served(QStringLiteral("test-ed2k://x")) < size * 9 / 10, qPrintable(told));
+        // what both networks sent: the file, and little more (nothing fetched twice)
+        if (same) QVERIFY2(ed2k.served(QStringLiteral("test-ed2k://x")) + b.library.bytesRead() < size * 5 / 4, qPrintable(told));
         else QVERIFY2(b.library.bytesRead() < size / 2 + 12000000, qPrintable(told));   // the waste of one wrong copy
+    }
+
+    // A player waiting for bytes in the run ahead of a slow Soulseek user gets them from eD2k at once: the run is left
+    // to that user only for bytes nobody waits for (reviewer's case T: 4.6 to 5.4 s instead of 0.3 s)
+    void aPlayerDoesNotWaitForTheSlowUser()
+    {
+        FakeServer srv;
+        QVERIFY(srv.start());
+        Node a(QStringLiteral("alice"), srv), b(QStringLiteral("bob"), srv);
+        const qint64 size = 40000000;
+        const QByteArray data = gnuttest::makeTestData(size, 1);
+        b.addFile(QStringLiteral("Films/") + kName, data);
+        b.share();
+        b.limiter.upBps = 1000000;
+        QVERIFY(a.up() && b.up());
+        etest::TestPlugin ed2k(Net::ED2K, NetworkPlugin::CanFetchRanges);
+        ed2k.start();
+        hash::Ed2kHasher hasher;
+        hasher.update(data);
+        FileHashes h;
+        h.ed2k = hasher.finish();
+        etest::SourceConfig cfg;
+        cfg.data = data;
+        cfg.bytesPerSec = 5000000;
+        cfg.hashSet = hasher.partHashes();
+        SearchSource ed = ed2k.addSource(QStringLiteral("test-ed2k://x"), cfg, QStringLiteral("eve"));
+        Engine e(QStringLiteral("player"));
+        e.up({&a.plugin, &ed2k});
+        const QString id = e.engine->download(request(size, {ed, source(QStringLiteral("bob"), true)}, h));
+        QVERIFY(QTest::qWaitFor([&] { return b.library.bytesRead() > 0; }, 30000));
+        engine::Download *d = e.engine->downloadObject(id);
+        QVERIFY(d);
+        constexpr qint64 at = 30000000, urgent = 512 * 1024;   // ahead of the user (he starts near 19.5 MB)
+        QCOMPARE(d->streamServable(at).avail, qint64(0));
+        d->setStream(true, false, 0);
+        engine::Download::StreamRead r;
+        r.pos = at;
+        r.urgentEnd = at + urgent;
+        r.end = at + 4 * urgent;
+        r.waiting = true;
+        d->setStreamReads({r});
+        QElapsedTimer took;
+        took.start();
+        QVERIFY(QTest::qWaitFor([&] { return d->streamServable(at).avail >= urgent; }, 30000));
+        const qint64 ms = took.elapsed();
+        qInfo().noquote() << QStringLiteral("the player's bytes after %1 ms").arg(ms);
+        QVERIFY2(ms < 2000, qPrintable(QStringLiteral("the player waited %1 ms").arg(ms)));
+        d->setStream(false, false, 0);
+        QVERIFY(QTest::qWaitFor([&] { return e.engine->transfer(id).state == TransferState::Completed; }, 60000));
+        QVERIFY(e.result(id) == data);
     }
 
     // A torrent nobody seeds is filled by a Soulseek user, in one go and checked piece by piece; while the
