@@ -226,10 +226,14 @@ bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QB
 QByteArray frame(Msg type, QByteArrayView body);
 class FrameReader {
 public:
-    enum Result { NeedMore, Frame, BadHeader, Malformed };
+    enum Result { NeedMore, Frame, BadHeader, Malformed, Unsupported };
     void feed(QByteArrayView b) { m_buf += b; }
-    // The next frame: type and (decompressed) body. BadHeader ends the connection, Malformed the exchange.
+    // The next frame: type and (decompressed) body. BadHeader ends the connection, Malformed the exchange,
+    // Unsupported (a zstd dictionary this client lacks, 5.3) too, answered so.
     Result next(int *type, QByteArray *body);
+    // what is left once the peer half-closed and next() needs more (5.1, 5.2): nothing (NeedMore: the exchange
+    // failed), a header cut short (BadHeader) or a body longer than the bytes left (Malformed)
+    Result ended() const;
     QByteArray takeRaw(qint64 n);            // up to n bytes that follow a Block frame
     qint64 buffered() const { return m_buf.size() - m_pos; }
 private:

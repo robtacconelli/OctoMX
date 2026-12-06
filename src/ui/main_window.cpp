@@ -68,6 +68,7 @@ bool isLink(const QString &s)
 {
     return s.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive) ||
            s.startsWith(QLatin1String("ed2k://"), Qt::CaseInsensitive) ||
+           s.startsWith(QLatin1String("ed3k:file?"), Qt::CaseInsensitive) ||   // [ed3k-1]
            s.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) ||
            s.startsWith(QLatin1String("https://"), Qt::CaseInsensitive) ||
            s.endsWith(QLatin1String(".torrent"), Qt::CaseInsensitive);

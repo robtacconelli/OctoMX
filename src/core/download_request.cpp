@@ -20,7 +20,8 @@ bool resolveDownloadRequest(DownloadRequest &req, QString *error)
     const QString uri = req.uri.trimmed();
     if (!uri.isEmpty()) {
         const QString lower = uri.toLower();
-        if (lower.startsWith(QLatin1String("magnet:")) || lower.startsWith(QLatin1String("ed2k:"))) {
+        if (lower.startsWith(QLatin1String("magnet:")) || lower.startsWith(QLatin1String("ed2k:"))
+            || lower.startsWith(QLatin1String("ed3k:file?"))) {   // [ed3k-1]
             const hash::ParsedLink l = hash::parseLink(uri);
             if (!l.isValid()) {
                 if (error) *error = l.error.isEmpty() ? QStringLiteral("Invalid link") : l.error;

@@ -1620,6 +1620,7 @@ QString DownloadEngine::downloadHitRequest(const SearchHit &hit, const QString &
     // only real links are a download URI; the sources keep their descriptors
     const QString u = r.uri.trimmed().toLower();
     const bool link = u.startsWith(QLatin1String("magnet:")) || u.startsWith(QLatin1String("ed2k:"))
+                      || u.startsWith(QLatin1String("ed3k:file?"))   // [ed3k-1]
                       || u.startsWith(QLatin1String("http://")) || u.startsWith(QLatin1String("https://"))
                       || u.startsWith(QLatin1String("ftp://"));
     if (!link) {
@@ -1627,7 +1628,8 @@ QString DownloadEngine::downloadHitRequest(const SearchHit &hit, const QString &
         for (const SearchSource &s : hit.sources) {
             const QString su = s.uri.trimmed().toLower();
             if (s.extra.value(QStringLiteral("candidate")).toBool()) continue;
-            if (su.startsWith(QLatin1String("magnet:")) || su.startsWith(QLatin1String("ed2k:"))) { r.uri = s.uri; break; }
+            if (su.startsWith(QLatin1String("magnet:")) || su.startsWith(QLatin1String("ed2k:"))
+                || su.startsWith(QLatin1String("ed3k:file?"))) { r.uri = s.uri; break; }   // [ed3k-1]
         }
     }
     return download(r);
@@ -2001,7 +2003,8 @@ QList<PartialFile> DownloadEngine::partialFiles() const
         pf->held = k.held;
         pf->total = k.rec.size;
         const QString uri = k.rec.uri.trimmed();
-        if (uri.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive) || uri.startsWith(QLatin1String("ed2k:"), Qt::CaseInsensitive))
+        if (uri.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive) || uri.startsWith(QLatin1String("ed2k:"), Qt::CaseInsensitive)
+            || uri.startsWith(QLatin1String("ed3k:file?"), Qt::CaseInsensitive))   // [ed3k-1]
             pf->link = uri;
         else if (!k.rec.hashes.btih.isEmpty() || k.rec.hashes.ed2k.isEmpty())
             pf->link = k.rec.hashes.isEmpty() ? QString() : k.rec.hashes.toMagnet(k.rec.name, k.rec.isBundle ? -1 : k.rec.size);

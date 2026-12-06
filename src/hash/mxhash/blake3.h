@@ -24,7 +24,7 @@ public:
     static QByteArray hash(QByteArrayView data);
     // derive_key mode; outLen > 32 = extended output
     static QByteArray deriveKey(QByteArrayView context, QByteArrayView data, int outLen = kSize);
-    // extendable output of the keyed mode over an empty message (key: 32 bytes)
+    // output of any length (XOF) of the keyed mode over an empty message (key: 32 bytes)
     static QByteArray keyedStream(QByteArrayView key, int outLen);
 
     // Chaining value of one aligned part of a file that is not the whole file. chunk = its first

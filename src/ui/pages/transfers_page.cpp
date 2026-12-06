@@ -793,6 +793,7 @@ void TransfersPage::pasteLinks()
     AddLinkDialog dlg(this, core()->settings());
     const QString clip = QGuiApplication::clipboard()->text().trimmed();
     if (clip.startsWith(QLatin1String("magnet:")) || clip.startsWith(QLatin1String("ed2k://")) ||
+        clip.startsWith(QLatin1String("ed3k:file?"), Qt::CaseInsensitive) ||   // [ed3k-1]
         clip.startsWith(QLatin1String("http")))
         dlg.setText(clip);
     // [dl-1] the order flags for the new downloads: the defaults, changeable here

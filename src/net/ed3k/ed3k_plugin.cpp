@@ -12,6 +12,7 @@
 #include "ed3k_version.h"
 #include "ed3k_words.h"
 #include "mx/diagnostics.h"
+#include "mxhash/links.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -34,9 +35,10 @@ Contact parseNodeLink(const QString &text)
     const QStringList ids = u.allQueryItemValues(QStringLiteral("id")), eps = u.allQueryItemValues(QStringLiteral("ep"), QUrl::FullyDecoded);
     const QByteArray id = QByteArray::fromHex(ids.value(0).toLatin1());
     if (ids.size() != 1 || ids[0].size() != 32 || id.size() != 16 || id.toHex() != ids[0].toLower().toLatin1() || eps.size() > 2) return c;
+    bool v4 = false, v6 = false;
     for (const QString &e : eps) {
         const Endpoint ep = Endpoint::parse(e);
-        if (!ep.isValid()) return {};
+        if (!ep.isValid() || (ep.v4() ? std::exchange(v4, true) : std::exchange(v6, true))) return {};   // two of one family: invalid
         if (ep.v4()) c.ep = ep;                                // the only family this client uses
     }
     if (c.ep.isValid()) c.id = id;
@@ -75,6 +77,7 @@ PeerAddr parsePeerUri(const QString &uri, bool named)
 Ed3kPlugin::Ed3kPlugin(QObject *parent, const QString &network) : m_network(network)
 {
     setParent(parent);
+    m_hub = std::make_unique<SourceHub>(QString());            // init() gives it its file
     connect(&m_timer, &QTimer::timeout, this, &Ed3kPlugin::tick);
 }
 
@@ -84,6 +87,7 @@ void Ed3kPlugin::init(const PluginContext &ctx)
 {
     m_ctx = ctx;
     if (m_ctx.dataDir.isEmpty()) m_ctx.dataDir = QDir(ctx.profileDir).filePath(QStringLiteral("ed3k"));
+    m_hub = std::make_unique<SourceHub>(m_ctx.dataDir);
     if (!ctx.settings) return;
     connect(ctx.settings, &Settings::changed, this, [this](const QString &key, const QVariant &) {
         if (key == keys::ed3k::Nodes && m_started) {
@@ -139,6 +143,10 @@ void Ed3kPlugin::start()
     bool bound = false;
     if (!m_network.isEmpty()) bound = s->bind(QHostAddress::LocalHost, quint16(wanted));      // a test network stays on this computer
     else bound = netpolicy::bindUdp(s, m_ctx.settings, quint16(wanted), &why) || netpolicy::bindUdp(s, m_ctx.settings, 0, &why);
+    if (bound && s->localAddress().protocol() != QAbstractSocket::IPv4Protocol) {     // IPv4 only (see QuicEndpoint)
+        bound = false;
+        why = QStringLiteral("ed3k needs an IPv4 address");
+    }
     if (!m_identity) m_identity = loadIdentity();
     if (!bound || !m_identity) {
         m_error = bound ? QStringLiteral("no identity key") : why.isEmpty() ? s->errorString() : why;
@@ -161,6 +169,7 @@ void Ed3kPlugin::start()
     m_publish = std::make_unique<Publisher>(m_node.get(), m_share.get());
     m_uploads = std::make_unique<Uploads>(m_node.get(), m_share.get(), m_ctx);
     m_node->onFileRequest = [this](Exchange *x, QuicConn *c, const QByteArray &b) { m_uploads->accept(x, c, b); };
+    m_node->onSlotOffer = [this](Exchange *x, QuicConn *c, const QByteArray &b) { m_hub->slotOffer(x, c, b); };
     connect(m_uploads.get(), &Uploads::changed, this, &NetworkPlugin::uploadChanged);
     connect(m_uploads.get(), &Uploads::finished, this, &NetworkPlugin::uploadFinished);
     connect(m_uploads.get(), &Uploads::fileBytes, this, [this](qint64 n) { m_fileUp += n; });
@@ -348,7 +357,7 @@ void Ed3kPlugin::addHits(quint32 id, const QByteArray &target, const KadAnswerMs
         if (h.fileName.isEmpty() || !hitMatchesFileType(s->q, h)) continue;
         SearchSource src;
         src.net = Net::Ed3k;
-        src.uri = QStringLiteral("ed3k:root?b3=") + QString::fromLatin1(f.root.toHex());
+        src.uri = hash::formatEd3kLink(h.fileName, h.size, h.hashes);         // the link of 13.2
         src.connection = QStringLiteral("ed3k");
         src.seeds = int(qMin<quint32>(f.sources, 100000));
         src.peers = int(qMin<quint64>(quint64(f.sources) + f.partial, 100000));
@@ -426,7 +435,7 @@ RangeSource *Ed3kPlugin::openSource(const QString &downloadId, const FileHashes 
         f->size = size;
         m_values.insert(key, f);
     }
-    auto *s = new Ed3kSource(m_node.get(), m_ctx.limiter, f, p, src);
+    auto *s = new Ed3kSource(m_node.get(), m_hub.get(), m_ctx.limiter, f, p, src);
     connect(s, &Ed3kSource::fileBytes, this, [this](qint64 n) { m_fileDown += n; });
     connect(s, &Ed3kSource::badBlock, this, &Ed3kPlugin::badBlock);
     connect(s, &Ed3kSource::ed2kHashSeen, this, [this, downloadId](const QByteArray &ed2k) {

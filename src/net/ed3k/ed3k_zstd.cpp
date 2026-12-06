@@ -356,6 +356,18 @@ bool Decoder::sequences(QByteArrayView b, const QByteArray &lit)
 
 } // namespace
 
+qint64 zstdDictionaryId(QByteArrayView in)
+{
+    if (in.isEmpty()) return -1;
+    const int d = quint8(in[0]);
+    const int dictLen = (d & 3) == 3 ? 4 : d & 3;
+    const qint64 at = (d & 0x20) ? 1 : 2;
+    if (in.size() < at + dictLen) return -1;
+    qint64 id = 0;
+    for (int i = 0; i < dictLen; ++i) id |= qint64(quint8(in[at + i])) << (8 * i);
+    return id;
+}
+
 bool zstdDecode(QByteArrayView in, qint64 maxOut, QByteArray *result)
 {
     if (in.isEmpty()) return false;

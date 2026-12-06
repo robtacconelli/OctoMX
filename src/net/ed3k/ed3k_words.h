@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ed3k: how a file name is split into words and keywords (Protocol.md 10.1). Publisher, searcher and
-// storing node must do exactly the same, the targets are hashes of these words.
+// ed3k: how a file name is split into words and keywords (Protocol.md 10.1). Publisher, the one who
+// looks for a file and the storing node must do exactly the same, the targets are hashes of these words.
 #pragma once
 
 #include <QtCore/QString>

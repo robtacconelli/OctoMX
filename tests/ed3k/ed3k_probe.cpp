@@ -57,6 +57,7 @@ int main(int argc, char **argv)
         found.remove(best.root);
         out << "fetching 512 KB of \"" << best.name.left(80) << "\", " << best.size << " bytes" << Qt::endl;
         auto values = std::make_shared<FileValues>();
+        static SourceHub hub{QString()};                   // nothing kept on disk
         values->root = best.root;
         values->size = qint64(best.size);
         KadRequestMsg op;
@@ -71,7 +72,7 @@ int main(int argc, char **argv)
                 if (known) continue;
                 SearchSource d;
                 d.user.id = QString::fromLatin1(p.id.toHex());
-                auto *src = new Ed3kSource(&n, nullptr, values, p, d);
+                auto *src = new Ed3kSource(&n, &hub, nullptr, values, p, d);
                 sources.emplace_back(src);
                 QObject::connect(src, &RangeSource::data, src, [&](qint64, const QByteArray &b) { got += b.size(); });
                 QObject::connect(src, &RangeSource::stateChanged, src, [&, src, values] {

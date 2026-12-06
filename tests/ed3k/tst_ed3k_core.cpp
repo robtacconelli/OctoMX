@@ -7,6 +7,8 @@
 #include "ed3k_plugin_impl.h"
 #include "engine_env.h"
 #include "mxhash/blake3.h"
+#include "mxhash/links.h"
+#include "core/download_request.h"
 #include "core/network_manager.h"
 
 using namespace mx;
@@ -129,13 +131,17 @@ private slots:
         env.engine = std::make_unique<DownloadEngine>(ctx);
         env.engine->setTuning(env.tuning);
         env.engine->start();
-        DownloadRequest r;
-        r.name = f.name;
-        r.size = f.size;
-        r.hashes.blake3 = mx::hash::Blake3::hash(lib.data);
+        FileHashes root;
+        root.blake3 = mx::hash::Blake3::hash(lib.data);
+        DownloadRequest r;                                             // started from the file's ed3k:file link
+        r.uri = mx::hash::formatEd3kLink(f.name, f.size, root);
+        QString err;
+        QVERIFY2(resolveDownloadRequest(r, &err), qPrintable(err));
+        QCOMPARE(r.size, f.size);
+        QCOMPARE(r.name, f.name);
         SearchSource hit;                                              // as a search result names it: no address
         hit.net = Net::Ed3k;
-        hit.uri = "ed3k:root?b3=" + r.hashes.blake3.toHex();
+        hit.uri = r.uri;
         r.sources << hit;
         const QString id = env.engine->download(r);
         QVERIFY2(env.waitDone(id, 20000), qPrintable(env.info(id).statusText + QString(" found %1").arg(found.size())));

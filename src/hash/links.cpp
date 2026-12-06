@@ -77,6 +77,40 @@ bool startsWithCi(const QString &s, const char *prefix)
     return s.startsWith(QLatin1String(prefix), Qt::CaseInsensitive);
 }
 
+// [ed3k-1] a base32 token of ed3k (Protocol.md 13.2): RFC 4648 alphabet in either case, no padding or the
+// padding of RFC 4648 (to a multiple of 8 characters), bits beyond the length 0
+QByteArray ed3kBase32(const QString &t, int bytes)
+{
+    const int chars = (bytes * 8 + 4) / 5;
+    QString v = t;
+    if (v.size() > chars) {
+        if (v.size() != (chars + 7) / 8 * 8 || v.mid(chars) != QString(v.size() - chars, QLatin1Char('='))) return {};
+        v.truncate(chars);
+    }
+    if (v.size() != chars || v.contains(QLatin1Char('='))) return {};
+    bool ok = false;
+    const QByteArray out = fromBase32(v, &ok);
+    if (!ok || out.size() != bytes) return {};
+    const int spare = chars * 5 - bytes * 8;
+    const QChar last = v.at(chars - 1).toLower();
+    const int lv = last >= QLatin1Char('a') && last <= QLatin1Char('z') ? last.unicode() - 'a' : last.unicode() - '2' + 26;
+    if (lv & ((1 << spare) - 1)) return {};
+    return out;
+}
+
+// sz: decimal, no sign, no leading zero, at most 2^64 - 1 (here: what a file size can be)
+bool ed3kSize(const QString &t, qint64 *out)
+{
+    if (t.isEmpty() || t.size() > 20 || (t.size() > 1 && t.at(0) == QLatin1Char('0'))) return false;
+    for (QChar c : t)
+        if (c < QLatin1Char('0') || c > QLatin1Char('9')) return false;
+    bool ok = false;
+    const qint64 v = t.toLongLong(&ok);
+    if (!ok) return false;
+    *out = v;
+    return true;
+}
+
 // Handles one xt value. Returns false if it was a known kind with an undecodable hash.
 bool applyXt(ParsedLink &l, const QString &xt)
 {
@@ -123,7 +157,7 @@ bool applyXt(ParsedLink &l, const QString &xt)
         h = decodeHash(tail("urn:md5:"), 16);
         if (h.isEmpty()) return false;
         l.hashes.md5 = h;
-    } else if (startsWithCi(xt, "urn:blake3:")) {   // [ed3k-1]
+    } else if (startsWithCi(xt, "urn:blake3:")) {   // [ed3k-1] the form written before the ed3k:file link
         h = decodeHash(tail("urn:blake3:"), 32);
         if (h.isEmpty()) return false;
         l.hashes.blake3 = h;
@@ -173,7 +207,23 @@ ParsedLink parseMagnet(const QString &uri)
         } else if (key == QLatin1String("as")) {
             l.acceptableSources << decodeComponent(raw, false);
         } else if (key == QLatin1String("xs")) {
-            l.exactSources << decodeComponent(raw, false);
+            const QString v = decodeComponent(raw, false);
+            const ParsedLink e = startsWithCi(v, "ed3k:") ? parseEd3kLink(v) : ParsedLink();   // [ed3k-1]
+            if (e.isValid() && (l.hashes.blake3.isEmpty() || l.hashes.blake3 == e.hashes.blake3)) {
+                l.hashes.blake3 = e.hashes.blake3;
+                if (l.size < 0) l.size = e.size;
+                if (l.hashes.ed2k.isEmpty()) l.hashes.ed2k = e.hashes.ed2k;
+                if (l.name.isEmpty()) l.name = e.name;
+            } else {
+                l.exactSources << v;
+            }
+        } else if (key == QLatin1String("b3")) {   // [ed3k-1] read, never written: the root as in ed3k:file
+            const QByteArray h = ed3kBase32(decodeComponent(raw, false), 32);
+            if (!h.isEmpty()) l.hashes.blake3 = h;
+            else badXt << QStringLiteral("b3=") + raw;
+        } else if (key == QLatin1String("sz")) {
+            qint64 v = 0;
+            if (l.size < 0 && ed3kSize(decodeComponent(raw, false), &v)) l.size = v;
         } else if (key == QLatin1String("so")) {
             bool ok = true;
             l.selectOnly += parseSelectOnly(decodeComponent(raw, false), &ok);
@@ -246,11 +296,73 @@ ParsedLink parseEd2kLink(const QString &uri)
     return l;
 }
 
+ParsedLink parseEd3kLink(const QString &uri)
+{
+    ParsedLink l;
+    const QString s = uri.trimmed();
+    const auto bad = [&l](const QString &why) {
+        l = ParsedLink();
+        l.error = why;
+        return l;
+    };
+    if (!s.startsWith(QLatin1String("ed3k:file?"), Qt::CaseInsensitive) || s.mid(5, 4) != QLatin1String("file"))
+        return bad(QStringLiteral("not an ed3k file link"));
+    bool haveB3 = false, haveSz = false, haveDn = false, haveEd2k = false;
+    for (const QString &pair : s.mid(10).split(QLatin1Char('&'), Qt::SkipEmptyParts)) {
+        const int eq = pair.indexOf(QLatin1Char('='));
+        const QString key = eq < 0 ? pair : pair.left(eq);
+        const QString v = eq < 0 ? QString() : decodeComponent(pair.mid(eq + 1), false);
+        if (key == QLatin1String("b3")) {
+            if (haveB3) return bad(QStringLiteral("b3 given twice in the ed3k link"));
+            haveB3 = true;
+            l.hashes.blake3 = ed3kBase32(v, 32);
+            if (l.hashes.blake3.isEmpty()) return bad(QStringLiteral("invalid b3 in the ed3k link"));
+        } else if (key == QLatin1String("sz")) {
+            if (haveSz) return bad(QStringLiteral("sz given twice in the ed3k link"));
+            haveSz = true;
+            if (!ed3kSize(v, &l.size)) return bad(QStringLiteral("invalid sz in the ed3k link"));
+        } else if (key == QLatin1String("dn")) {
+            if (haveDn) return bad(QStringLiteral("dn given twice in the ed3k link"));
+            haveDn = true;
+            l.name = v;
+        } else if (key == QLatin1String("ed2k")) {
+            if (haveEd2k) return bad(QStringLiteral("ed2k given twice in the ed3k link"));
+            haveEd2k = true;
+            bool ok = false;
+            l.hashes.ed2k = fromHex(v, &ok);
+            if (!ok || v.size() != 32) return bad(QStringLiteral("invalid ed2k in the ed3k link"));
+        } else if (key == QLatin1String("ws")) {
+            l.webSeeds << v;
+        } else if (key == QLatin1String("wh") || key == QLatin1String("hl")) {
+            appendExtra(l.extras, key, v);
+        }                                                       // anything else: ignored
+    }
+    if (!haveB3 || !haveSz) return bad(QStringLiteral("the ed3k link lacks b3 or sz"));
+    l.kind = ParsedLink::Ed3k;
+    return l;
+}
+
+QString formatEd3kLink(const QString &name, qint64 size, const FileHashes &h)
+{
+    if (h.blake3.size() != 32 || size < 0) return {};
+    QString out = QStringLiteral("ed3k:file?b3=") + toBase32(h.blake3).toLower() + QStringLiteral("&sz=") + QString::number(size);
+    if (!name.isEmpty()) out += QStringLiteral("&dn=") + encodeComponent(name);
+    if (h.ed2k.size() == 16) out += QStringLiteral("&ed2k=") + toHex(h.ed2k);
+    return out;
+}
+
+bool isFileLink(const QString &text)
+{
+    const QString s = text.trimmed();
+    return startsWithCi(s, "magnet:") || startsWithCi(s, "ed2k://") || startsWithCi(s, "ed3k:file?");
+}
+
 ParsedLink parseLink(const QString &uri)
 {
     const QString s = uri.trimmed();
     if (startsWithCi(s, "magnet:")) return parseMagnet(s);
     if (startsWithCi(s, "ed2k:")) return parseEd2kLink(s);
+    if (startsWithCi(s, "ed3k:")) return parseEd3kLink(s);   // [ed3k-1]
     ParsedLink l;
     l.error = QStringLiteral("unsupported link");
     return l;
@@ -270,12 +382,15 @@ QString formatMagnet(const ParsedLink &l)
         parts << QStringLiteral("xt=urn:tree:tiger:") + toBase32(h.tth);
     if (!h.aich.isEmpty()) parts << QStringLiteral("xt=urn:aich:") + toBase32(h.aich);
     if (!h.md5.isEmpty()) parts << QStringLiteral("xt=urn:md5:") + toHex(h.md5);
-    if (!h.blake3.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + toHex(h.blake3);
+    // [ed3k-1] with a size, as ed3k reads it (extensions/torrent.md 7); without one the older form
+    const QString ed3k = formatEd3kLink(l.name, l.size, h);
+    if (!h.blake3.isEmpty() && ed3k.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + toHex(h.blake3);
     if (l.size >= 0) parts << QStringLiteral("xl=%1").arg(l.size);
     if (!l.name.isEmpty()) parts << QStringLiteral("dn=") + encodeComponent(l.name);
     for (const QString &t : l.trackers) parts << QStringLiteral("tr=") + encodeComponent(t);
     for (const QString &t : l.webSeeds) parts << QStringLiteral("ws=") + encodeComponent(t);
     for (const QString &t : l.acceptableSources) parts << QStringLiteral("as=") + encodeComponent(t);
+    if (!ed3k.isEmpty()) parts << QStringLiteral("xs=") + encodeComponent(ed3k);
     for (const QString &t : l.exactSources) parts << QStringLiteral("xs=") + encodeComponent(t);
     if (!l.selectOnly.isEmpty()) parts << QStringLiteral("so=") + formatSelectOnly(l.selectOnly);
     else if (!h.btih.isEmpty() && h.btFileIndex >= 0) parts << QStringLiteral("so=%1").arg(h.btFileIndex);

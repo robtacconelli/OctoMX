@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ed3k tests: users, an index node and a downloader the way the engine is one, all on this computer in a
+// named test network that cannot reach the public one. Only generated data.
+#pragma once
+
+#include <QtNetwork/QUdpSocket>
+#include <QtTest/QtTest>
+
+#include "ed3k_plugin_impl.h"
+
+using namespace mx;
+using namespace mx::ed3k;
+
+static const QString kNet = QStringLiteral("octomx test");
+
+class FakeLibrary : public LibraryAccess {
+public:
+    QHash<QByteArray, QByteArray> data;                    // sha1 -> content
+    std::atomic_bool damaged{false};
+    std::atomic<qint64> failAt{-1}, hangAt{-1};            // a read there fails / takes 3 s
+    SharedFile add(const QString &name, const QByteArray &d)
+    {
+        SharedFile f;
+        f.name = name;
+        f.path = "/nowhere/" + name;
+        f.size = d.size();
+        f.hashed = true;
+        f.hashes.sha1 = QCryptographicHash::hash(d, QCryptographicHash::Sha1);
+        f.hashes.ed2k = QCryptographicHash::hash(d, QCryptographicHash::Md4);
+        data.insert(f.hashes.sha1, d);
+        return f;
+    }
+    QList<SharedFile> sharedFiles() const override { return {}; }
+    bool findByHash(const FileHashes &, SharedFile *) const override { return false; }
+    QByteArray read(const FileHashes &h, qint64 off, qint64 len) override
+    {
+        if (off == failAt) return {};
+        if (off == hangAt) QThread::msleep(3000);
+        QByteArray d = data.value(h.sha1).mid(off, len);
+        if (damaged && off == 2 * kBlock && d.size() > 9) d[9] = char(d[9] ^ 1);
+        return d;
+    }
+    QList<QByteArray> ed2kPartHashes(const FileHashes &) const override { return {}; }
+};
+
+struct User {
+    QTemporaryDir dir;
+    FakeLibrary lib;
+    std::unique_ptr<Ed3kPlugin> p;
+    RateLimiter *limiter = nullptr;
+    User() { make(); }
+    void make()
+    {
+        p = std::make_unique<Ed3kPlugin>(nullptr, kNet);
+        PluginContext c;
+        c.library = &lib;
+        c.limiter = limiter;
+        c.profileDir = dir.path();
+        c.dataDir = dir.filePath("ed3k");
+        c.clientName = "OctoMX";
+        c.clientVersion = "test";
+        p->init(c);
+    }
+    ~User() { p.reset(); }
+};
+
+struct IndexNode {
+    std::unique_ptr<Node> n;
+    Contact contact;
+    IndexNode()
+    {
+        Node::Options o;
+        o.network = kNet;
+        o.agent = "index";
+        o.indexNode = true;
+        o.storeNeedsContacts = 1;
+        n = std::make_unique<Node>(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        if (!s->bind(QHostAddress::LocalHost, 0)) qFatal("no port");
+        n->start(s);
+        contact = {n->id(), n->adopted()};
+    }
+};
+
+// fetches a file from one source the way the engine does
+struct Fetch {
+    std::unique_ptr<RangeSource> s;
+    QByteArray got;
+    qint64 size, next = 0, step, done = 0;
+    QString error;
+    Fetch(RangeSource *src, qint64 n, qint64 stepBytes) : s(src), got(n, 0), size(n), step(stepBytes)
+    {
+        QObject::connect(src, &RangeSource::stateChanged, src, [this] { more(); });
+        QObject::connect(src, &RangeSource::data, src, [this](qint64 off, const QByteArray &b) { got.replace(off, b.size(), b); });
+        QObject::connect(src, &RangeSource::requestFinished, src, [this](qint64, qint64 len, bool ok, const QString &e) {
+            if (ok) done += len;
+            else error = e;
+            more();
+        });
+        src->open();
+    }
+    int open = 0;
+    void more()
+    {
+        while (next < size && error.isEmpty() && (s->state() == RangeSource::Ready || s->state() == RangeSource::Busy)
+               && (next - done) < s->maxPendingRequests() * step) {
+            const qint64 n = qMin(step, size - next), at = next;
+            next += n;
+            s->request(at, n);
+        }
+    }
+};
+

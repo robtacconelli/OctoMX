@@ -89,6 +89,7 @@ public:
     void close(int code = CloseNormal);
     qint64 bytesIn() const { return m_bytesIn; }
     int streamCount() const;                              // open exchanges
+    QString keyExchange() const;                          // the TLS group agreed on, "x25519"; empty before
 signals:
     void ready();
     void newStream(mx::ed3k::QuicStream *s);
@@ -130,6 +131,7 @@ public:
     // bytes on the wire: accounted by the owner (down, up)
     std::function<void(qint64, qint64)> traffic;
     std::function<void(const QByteArray &)> stray;        // a datagram that is not ed3k
+    std::function<void(const Endpoint &)> unmasked;       // a datagram of ours arrived (step 1 or 2 of 4.5)
     int flows() const { return int(m_flows.size()); }
     void send(QuicPath *p, QByteArrayView quic);          // called by OpenSSL through the BIO
 signals:

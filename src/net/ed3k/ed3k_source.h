@@ -6,6 +6,7 @@
 
 #include <QtCore/QHash>
 #include <QtCore/QPointer>
+#include <QtCore/QSet>
 #include <QtCore/QTimer>
 #include <memory>
 
@@ -14,21 +15,57 @@
 
 namespace mx::ed3k {
 
+class Ed3kSource;
+
 // Verified hash values of one file under one size, shared by its sources.
 struct FileValues {
     QByteArray root;
     qint64 size = 0;
     QHash<qint64, QByteArray> cv;                    // block -> value
-    QHash<QByteArray, qint64> refused;               // node ID -> not a source before (ms)
+    QSet<QByteArray> valuesFrom;                     // node IDs whose values are in cv
     bool sizeProven = false;                         // a block passed under this size
+};
+
+// What the sources of all downloads share (Protocol.md 12, 12.3 to 12.5):
+// - who is not used as a source of which file, for 4 h, kept when the engine lets the source go and over a
+//   restart (wall clock, in <dataDir>/avoid.txt);
+// - one file stream per uploader: of several downloads at one uploader one talks to it at a time, the
+//   others wait for their turn;
+// - the uploaders we are queued at, so a SlotOffer finds the download it is for;
+// - the ratio rule of 12: below 20 KiB/s of upload limit, at most 3, 4 or 5 times that down.
+class SourceHub : public QObject {
+    Q_OBJECT
+public:
+    explicit SourceHub(const QString &dataDir, QObject *parent = nullptr);
+    bool avoided(const QByteArray &root, const QByteArray &node) const;
+    void avoid(const QByteArray &root, const QByteArray &node, qint64 seconds = 4 * 3600);
+    bool takeTurn(const QByteArray &node, Ed3kSource *s);     // true: s may open its stream now
+    void leaveTurn(const QByteArray &node, Ed3kSource *s);    // the next one waiting gets it
+    Ed3kSource *turnOf(const QByteArray &node) const;
+    bool othersWait(const QByteArray &node) const;            // another download waits for this uploader
+    void queuedAt(const QByteArray &node);
+    void slotOffer(Exchange *x, QuicConn *c, const QByteArray &body);
+    // how much of `want` file bytes may come in now under the ratio rule
+    qint64 ratioGrant(qint64 want, RateLimiter *limiter);
+    static qint64 ratioLimit(int uploadLimit);                // bytes/s, 0 = none
+    static qint64 unixNow();
+    static inline qint64 s_clockShift = 0;                    // tests: seconds added to the wall clock
+private:
+    void save() const;
+    QString m_path;
+    QHash<QByteArray, qint64> m_avoid;                        // root + node ID -> until (Unix seconds)
+    QHash<QByteArray, QList<QPointer<Ed3kSource>>> m_turns;  // node ID -> the source talking first, then the waiting
+    QHash<QByteArray, qint64> m_queued;                       // node ID -> until (Node::now)
+    qint64 m_tokens = 0, m_tokensAt = 0;
 };
 
 class Ed3kSource : public RangeSource {
     Q_OBJECT
 public:
-    Ed3kSource(Node *n, RateLimiter *limiter, std::shared_ptr<FileValues> f, const PeerAddr &peer, const SearchSource &desc);
+    Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::shared_ptr<FileValues> f, const PeerAddr &peer,
+               const SearchSource &desc);
     ~Ed3kSource() override;
-    SearchSource descriptor() const override { return m_desc; }
+    SearchSource descriptor() const override;
     State state() const override { return m_state; }
     QString stateText() const override { return m_text; }
     QString clientName() const override;
@@ -39,6 +76,12 @@ public:
     void request(qint64 offset, qint64 length) override;
     void cancelRequests() override;
     void close() override;
+    QByteArray peerId() const { return m_peer.id; }
+    // SourceHub: the turn at this uploader came; an uploader offers a slot (false: not taken here)
+    void turnCame();
+    bool takeOffer(Exchange *x, QuicConn *c);
+    qint64 comeBackIn() const;                       // ms until it asks the uploader again; -1 = no such wait
+    bool waitsForValues() const { return m_hashFirst >= 0; }   // tests: a HashRequest is outstanding
 signals:
     void ed2kHashSeen(const QByteArray &ed2k);       // a claim of the uploader
     void fileBytes(qint64 down);
@@ -46,17 +89,23 @@ signals:
 private:
     struct Req { qint64 off = 0, len = 0, done = 0; };
     void setState(State s, const QString &text);
-    void startStream(QuicConn *c);
+    void connectNow();
+    void startStream(QuicConn *c, Exchange *offer = nullptr);
     void readMore();
     bool onFrame(int type, const QByteArray &body);  // false: the stream is over
     void onStatus(const FileStatusMsg &s);
     void blockComplete();
+    bool takeBlock(qint64 b, const QByteArray &d);   // false: the source failed
+    void verifyHeld();
     void askMore();
     void deliver();
+    void comeBackAfter(qint64 seconds, const QString &text);
+    void streamGone();
     void fail(const QString &text, bool avoid = false);
     void endStream();
 
     QPointer<Node> m_node;                           // gone when the network is switched off
+    QPointer<SourceHub> m_hub;
     RateLimiter *m_limiter;
     std::shared_ptr<FileValues> m_f;
     PeerAddr m_peer;
@@ -67,17 +116,21 @@ private:
     QPointer<QuicConn> m_conn;
     QList<Req> m_reqs;
     QHash<qint64, QByteArray> m_blocks;              // verified, not all handed on yet
+    QHash<qint64, QByteArray> m_unverified;          // arrived while their values were not there (a false size)
     QList<qint64> m_asked;                           // blocks outstanding at the uploader
     QByteArray m_have;                               // piece bitmap; missing bits are 1
     BlockMsg m_in;                                   // the block arriving now (size 0 = none)
     QByteArray m_inData;
-    qint64 m_hashFirst = -1;
-    int m_hashCount = 0, m_hashTries = 0;
-    qint64 m_lastBytes = 0, m_rateAt = 0, m_rateBytes = 0;
+    qint64 m_hashFirst = -1, m_hashAt = 0;
+    int m_hashCount = 0;
+    qint64 m_idleSince = 0;                          // nothing asked of the uploader since then
+    qint64 m_lastBytes = 0, m_heldSince = 0, m_rateAt = 0, m_rateBytes = 0, m_noValuesSince = 0;
     int m_rate = 0;
-    bool m_known = false, m_slot = false;
+    quint32 m_rank = 0, m_recheck = 0;
+    bool m_known = false, m_slot = false, m_named = false, m_waitTurn = false, m_noHashes = false;
     QTimer m_watch;
     QTimer m_again;
+    QTimer m_comeBack;                               // asks the uploader again at the time it said
 };
 
 } // namespace mx::ed3k

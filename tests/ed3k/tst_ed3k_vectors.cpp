@@ -4,6 +4,7 @@
 #include <QtTest/QtTest>
 
 #include "ed3k_base.h"
+#include "ed3k_node.h"
 #include "ed3k_tree.h"
 #include "ed3k_wire.h"
 #include "ed3k_words.h"
@@ -312,6 +313,27 @@ private slots:
         FrameReader v;
         v.feed(QByteArray(11, char(0x80)));
         QCOMPARE(v.next(&type, &body), FrameReader::BadHeader);
+        // a zstd frame naming dictionary 7, which this client lacks: UNSUPPORTED, not MALFORMED (5.3)
+        FrameReader d;
+        d.feed(hx("030aa10703000000") + hx("1b000061"));
+        QCOMPARE(d.next(&type, &body), FrameReader::Unsupported);
+        // what is left when the peer half-closed (5.1, 5.2)
+        FrameReader e;
+        QCOMPARE(e.ended(), FrameReader::NeedMore);                   // nothing: the exchange failed
+        e.feed(hx("0a"));
+        QCOMPARE(e.next(&type, &body), FrameReader::NeedMore);
+        QCOMPARE(e.ended(), FrameReader::BadHeader);                  // inside a header
+        e.feed(hx("80"));
+        QCOMPARE(e.ended(), FrameReader::BadHeader);                  // a len varint cut short
+        FrameReader g;
+        g.feed(hx("0a05616263"));
+        QCOMPARE(g.next(&type, &body), FrameReader::NeedMore);
+        QCOMPARE(g.ended(), FrameReader::Malformed);                  // a body longer than the bytes left
+        // Hello.agent: at most 64 bytes, cut at whole characters
+        const QString name = QString(30, QChar(0x00e9)) + QString::fromUtf8("\xf0\x9f\x98\x80") + "x";
+        QCOMPARE(Node::utf8Prefix(name, 64).toUtf8().size(), 64);
+        QCOMPARE(Node::utf8Prefix(name, 63), QString(30, QChar(0x00e9)));   // the 4-byte character does not fit
+        QCOMPARE(Node::utf8Prefix("abc", 64), QString("abc"));
     }
     void addresses()
     {

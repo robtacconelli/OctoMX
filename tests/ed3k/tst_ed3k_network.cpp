@@ -4,106 +4,9 @@
 #include <QtNetwork/QUdpSocket>
 #include <QtTest/QtTest>
 
-#include "ed3k_plugin_impl.h"
+#include "ed3k_test_util.h"
 #include "mxhash/blake3.h"
-
-using namespace mx;
-using namespace mx::ed3k;
-
-static const QString kNet = QStringLiteral("octomx test");
-
-class FakeLibrary : public LibraryAccess {
-public:
-    QHash<QByteArray, QByteArray> data;                    // sha1 -> content
-    std::atomic_bool damaged{false};
-    SharedFile add(const QString &name, const QByteArray &d)
-    {
-        SharedFile f;
-        f.name = name;
-        f.path = "/nowhere/" + name;
-        f.size = d.size();
-        f.hashed = true;
-        f.hashes.sha1 = QCryptographicHash::hash(d, QCryptographicHash::Sha1);
-        f.hashes.ed2k = QCryptographicHash::hash(d, QCryptographicHash::Md4);
-        data.insert(f.hashes.sha1, d);
-        return f;
-    }
-    QList<SharedFile> sharedFiles() const override { return {}; }
-    bool findByHash(const FileHashes &, SharedFile *) const override { return false; }
-    QByteArray read(const FileHashes &h, qint64 off, qint64 len) override
-    {
-        QByteArray d = data.value(h.sha1).mid(off, len);
-        if (damaged && off == 2 * kBlock && d.size() > 9) d[9] = char(d[9] ^ 1);
-        return d;
-    }
-    QList<QByteArray> ed2kPartHashes(const FileHashes &) const override { return {}; }
-};
-
-struct User {
-    QTemporaryDir dir;
-    FakeLibrary lib;
-    std::unique_ptr<Ed3kPlugin> p;
-    User() { make(); }
-    void make()
-    {
-        p = std::make_unique<Ed3kPlugin>(nullptr, kNet);
-        PluginContext c;
-        c.library = &lib;
-        c.profileDir = dir.path();
-        c.dataDir = dir.filePath("ed3k");
-        c.clientName = "OctoMX";
-        c.clientVersion = "test";
-        p->init(c);
-    }
-    ~User() { p.reset(); }
-};
-
-struct IndexNode {
-    std::unique_ptr<Node> n;
-    Contact contact;
-    IndexNode()
-    {
-        Node::Options o;
-        o.network = kNet;
-        o.agent = "index";
-        o.indexNode = true;
-        o.storeNeedsContacts = 1;
-        n = std::make_unique<Node>(Identity::generate(), o);
-        auto *s = new QUdpSocket;
-        if (!s->bind(QHostAddress::LocalHost, 0)) qFatal("no port");
-        n->start(s);
-        contact = {n->id(), n->adopted()};
-    }
-};
-
-// fetches a file from one source the way the engine does
-struct Fetch {
-    std::unique_ptr<RangeSource> s;
-    QByteArray got;
-    qint64 size, next = 0, step, done = 0;
-    QString error;
-    Fetch(RangeSource *src, qint64 n, qint64 stepBytes) : s(src), got(n, 0), size(n), step(stepBytes)
-    {
-        QObject::connect(src, &RangeSource::stateChanged, src, [this] { more(); });
-        QObject::connect(src, &RangeSource::data, src, [this](qint64 off, const QByteArray &b) { got.replace(off, b.size(), b); });
-        QObject::connect(src, &RangeSource::requestFinished, src, [this](qint64, qint64 len, bool ok, const QString &e) {
-            if (ok) done += len;
-            else error = e;
-            more();
-        });
-        src->open();
-    }
-    int open = 0;
-    void more()
-    {
-        while (next < size && error.isEmpty() && (s->state() == RangeSource::Ready || s->state() == RangeSource::Busy)
-               && (next - done) < s->maxPendingRequests() * step) {
-            const qint64 n = qMin(step, size - next), at = next;
-            next += n;
-            s->request(at, n);
-        }
-    }
-};
+#include "mxhash/links.h"
 
 class TstEd3kNetwork : public QObject {
     Q_OBJECT
@@ -118,6 +21,11 @@ class TstEd3kNetwork : public QObject {
         return s;
     }
 private slots:
+    void cleanup()
+    {
+        Node::setSecondForTests(1000);
+        SourceHub::s_clockShift = 0;
+    }
     void publishSearchDownload()
     {
         IndexNode index;
@@ -218,6 +126,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + h.blake3.toHex())), 10000);
         a.lib.damaged = true;
         QTest::qWait(50);
+        SourceHub::s_clockShift = 5 * 3600;                // past the 4 h it was not used as a source (12.3)
         b.make();                                          // the plugin again, with its profile
         b.p->start();
         f = new Fetch(b.p->openSource("d", h, content.size(), sourceOf(a)), content.size(), kBlock);
@@ -226,6 +135,7 @@ private slots:
         b.make();
         b.p->start();
         QVERIFY(b.p->node()->banned(a.p->node()->id()));
+        SourceHub::s_clockShift = 0;
         // a false size finds no use either
         User c;
         c.p->start();
@@ -234,6 +144,7 @@ private slots:
     }
     void queue()
     {
+        Node::setSecondForTests(100);                  // a closed stream's slot is held 30 s: 3 s here (12.5)
         User a;
         const QByteArray content = randomBytes(3 * int(kBlock));
         a.p->setSharedFiles({a.lib.add("debian-test.iso", content)});
@@ -254,7 +165,7 @@ private slots:
         QCOMPARE(src[4]->state(), RangeSource::Queued);
         QCOMPARE(src[4]->stateText(), QString("Remotely Queued (1)"));
         src[0]->close();
-        QTRY_COMPARE_WITH_TIMEOUT(src[4]->state(), RangeSource::Ready, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(src[4]->state(), RangeSource::Ready, 10000);
         src.clear();
     }
     void holePunching()
@@ -339,16 +250,21 @@ private slots:
     {
         IndexNode index;
         const auto id = Identity::generate();
-        const auto list = [&](const QString &network, qint64 created) {
-            PbWriter b, f, g;
+        const auto list = [&](const QString &network, qint64 created, const QByteArray &nodes6 = {}, bool alg0 = false) {
+            PbWriter b, f, g, z;
             b.num(1, quint64(created));
             b.bytes(2, packContacts({index.contact}, false));
+            b.bytes(3, nodes6);
             b.bytes(5, H("ed3k v1 nodes net", netIdOf(network), 16));
             g.num(1, 1);
             g.bytes(2, id->sign("ed3k v1 nodes" + b.out));
             f.bytes(1, b.out);
             f.bytes(2, id->publicKey());
             f.alwaysBytes(3, g.out);
+            if (alg0) {                                // a second signature, of algorithm 0
+                z.bytes(2, QByteArray(64, 'x'));
+                f.alwaysBytes(3, z.out);
+            }
             return "ed3knod\1" + f.out;
         };
         const qint64 now = QDateTime::currentSecsSinceEpoch();
@@ -356,6 +272,9 @@ private slots:
         User u;                                            // imported while the network is off, used at the start
         QCOMPARE(u.p->importServers(list("another network", now)), -1);
         QCOMPARE(u.p->importServers(list(kNet, now + 7200)), -1);
+        QCOMPARE(u.p->importServers(list(kNet, now, QByteArray(33, 1))), -1);   // nodes6 not n x 34 B
+        QCOMPARE(u.p->importServers(list(kNet, now, {}, true)), -1);            // a signature of algorithm 0
+        QCOMPARE(u.p->importServers(list(kNet, now, QByteArray(34, 0))), 1);
         for (int i = 8; i < good.size(); ++i) {
             QByteArray bad = good;
             bad[i] = char(bad[i] ^ 4);
@@ -365,6 +284,351 @@ private slots:
         u.p->start();
         QTRY_VERIFY_WITH_TIMEOUT(u.p->node()->connectionTo(index.contact.id), 10000);
     }
+    // 10.2: offline after 2 min of silence while 4 sites failed; nothing counts then; a second failure with no sign
+    // of the network since the first is held; a resume from sleep voids the failures before it
+    void offlineAndSleep()
+    {
+        Node::setSecondForTests(10);                   // 2 min are 1.2 s, 5 min 3 s
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        Kad *k = n.kad();
+        k->setPassiveForTests();
+        n.start(s);
+        QList<Contact> c;
+        for (int i = 1; i <= 6; ++i) {
+            c << Contact{randomBytes(16), Endpoint::parse(QString("10.0.%1.1:4680").arg(i))};
+            k->insertForTests(c.last());
+        }
+        QCOMPARE(k->contacts(), 6);
+        k->heard();
+        for (int i = 0; i < 4; ++i) k->failed(c[i]);
+        QCOMPARE(k->failures(c[0].id), 1);
+        QVERIFY(!k->offline());
+        QTRY_VERIFY_WITH_TIMEOUT(k->offline(), 5000);
+        QCOMPARE(k->failures(c[0].id), 0);             // counted since the network was last heard: void
+        k->failed(c[4]);
+        QCOMPARE(k->failures(c[4].id), 0);             // nothing counts while offline
+        k->heard();
+        QVERIFY(!k->offline());
+        k->failed(c[5]);
+        QTest::qWait(3300);                            // the retry, 5 min later, with nothing heard meanwhile
+        k->failed(c[5]);
+        k->maintainForTests();
+        QCOMPARE(k->contacts(), 6);                    // held, not counted yet
+        k->heard();
+        QTRY_COMPARE_WITH_TIMEOUT(k->contacts(), 5, 5000);
+        k->heard();
+        for (int i = 0; i < 3; ++i) k->failed(c[i]);
+        QThread::msleep(3500);                         // asleep: the timer comes late
+        QTest::qWait(200);
+        k->failed(c[3]);                               // one site since waking
+        QTest::qWait(1600);
+        QVERIFY(!k->offline());
+        Node::setSecondForTests(1000);
+    }
+    // 10.2: a contact due for maintenance is sent a KadRequest; an Error neither counts nor resets, and a completed
+    // connection resets nothing
+    void maintenanceAsks()
+    {
+        Node::Options ro;
+        ro.network = kNet;
+        ro.router = true;                              // in the test network its private address is open
+        Node r(Identity::generate(), ro);
+        auto *rs = new QUdpSocket;
+        QVERIFY(rs->bind(QHostAddress::LocalHost, 0));
+        r.start(rs);
+        const Contact rc{r.id(), r.adopted()};
+        Node::Options o;
+        o.network = kNet;
+        Node a(Identity::generate(), o), flood(Identity::generate(), o);
+        for (Node *x : {&a, &flood}) {
+            auto *s = new QUdpSocket;
+            QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+            x->start(s);
+        }
+        a.kad()->addSeed(rc, true);
+        QTRY_COMPARE_WITH_TIMEOUT(a.kad()->contacts(), 1, 10000);
+        // the router is busy for this host: more than 600 requests in a minute
+        QPointer<QuicConn> fc;
+        flood.reach(PeerAddr{rc.id, rc.ep, {}}, [&](QuicConn *x) { fc = x; });
+        QTRY_VERIFY_WITH_TIMEOUT(fc, 10000);
+        int answers = 0;
+        QHash<int, int> types;
+        KadRequestMsg q;
+        q.target = randomBytes(16);
+        for (int sent = 0; sent < 1000 && !types.value(int(Msg::Error)); sent += 50) {
+            for (int i = 0; i < 50; ++i)
+                flood.request(fc, Msg::KadRequest, q.encode(), 5000, [&](int t, const QByteArray &) { ++answers; ++types[t]; });
+            QTRY_COMPARE_WITH_TIMEOUT(answers, sent + 50, 10000);
+        }
+        QVERIFY(types.value(int(Msg::Error)) > 0);
+        Node::setSecondForTests(10);                   // 5 min are 3 s
+        a.kad()->failed(rc);
+        QCOMPARE(a.kad()->failures(rc.id), 1);
+        QTest::qWait(3100);                            // the next attempt counts again
+        const int before = a.kad()->refreshes();
+        a.kad()->ageForTests(61 * 60 * 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(a.kad()->refreshes() > before, 10000);
+        QTest::qWait(1000);
+        QCOMPARE(a.kad()->failures(rc.id), 1);         // BUSY: neither counted nor reset, though connected
+        QVERIFY(a.connectionTo(rc.id));
+        Node::setSecondForTests(1000);
+    }
+    // 10.3, 10.4: a store is judged over the answers other than BUSY or DECLINED (REJECTED and OLDER count, BUSY
+    // alone does not); a lookup asks the one index node logged in to, beside the walk (11)
+    void storeVerdicts()
+    {
+        IndexNode i1, i2;
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        n.start(s);
+        for (IndexNode *i : {&i1, &i2}) {
+            QPointer<QuicConn> c;
+            n.reach(PeerAddr{i->contact.id, i->contact.ep, {}}, [&](QuicConn *x) { c = x; });
+            QTRY_VERIFY_WITH_TIMEOUT(c, 10000);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(n.kad()->indexNodes().size(), 2, 10000);
+        const auto store = [&](bool badRelays = false) {
+            KadRequestMsg op;
+            op.kind = int(Kind::Source);
+            op.target = randomBytes(16);
+            op.store.emplace();
+            op.store->source = PeerRec();
+            op.store->source->ep4 = n.adopted().wire();
+            if (badRelays) op.store->source->relays4 = QByteArray(66, 0);   // 3 relays: REJECTED
+            Kad::Result got;
+            bool done = false;
+            n.kad()->lookup(op, {}, [&](const Kad::Result &r) { got = r; done = true; });
+            [&] { QTRY_VERIFY_WITH_TIMEOUT(done, 20000); }();
+            return got;
+        };
+        const int before = i1.n->kad()->requestsAnswered() + i2.n->kad()->requestsAnswered();
+        Kad::Result r = store();
+        QCOMPARE(r.stored, 1);
+        QCOMPARE(r.judged, 1);
+        QCOMPARE(i1.n->kad()->requestsAnswered() + i2.n->kad()->requestsAnswered(), before + 1);   // one index node
+        r = store(true);
+        QCOMPARE(r.stored, 0);
+        QCOMPARE(r.judged, 1);                         // REJECTED: any node would answer so; stored as far as it goes
+        for (IndexNode *i : {&i1, &i2}) i->n->kad()->records()->maxRecords = 0;
+        r = store();
+        QVERIFY(r.anyResponsible);
+        QCOMPARE(r.judged, 0);                         // BUSY alone: again in 10 min
+    }
+    // 10.3: a Peer with an endpoint or relay that is not acceptable is dropped whole; ip-diversity 2: a contact
+    // removed for a Hello without ROUTER keeps other node IDs of its host out for 1 h; 10.3: a keyword with more
+    // than 256 files goes in several Stores
+    void peersTableAndParts()
+    {
+        PeerRec p;                                     // in a named network a local address is acceptable
+        p.id = randomBytes(16);
+        p.ep4 = Endpoint::parse("10.0.0.7:4680").wire();
+        p.relays4 = Contact{randomBytes(16), Endpoint::parse("192.0.2.1:4680")}.wire();
+        QVERIFY(!PeerAddr::from(p, true).usable());
+        QVERIFY(!PeerAddr::from(p, true).ep.isValid());
+        p.relays4 = Contact{randomBytes(16), Endpoint::parse("10.0.0.9:4680")}.wire();
+        QVERIFY(PeerAddr::from(p, true).usable());
+        QCOMPARE(PeerAddr::from(p, true).relays.size(), 1);
+        p.relays4 += QByteArray(5, 0);                 // not n x 22 B
+        QVERIFY(!PeerAddr::from(p, true).usable());
+        p.relays4.clear();
+        p.ep4 = Endpoint::parse("192.0.2.7:4680").wire();
+        QVERIFY(!PeerAddr::from(p, true).usable());
+
+        const auto id = Identity::generate();
+        Node::Options ro;
+        ro.network = kNet;
+        ro.router = true;
+        auto r = std::make_unique<Node>(id, ro);
+        auto *rs = new QUdpSocket;
+        QVERIFY(rs->bind(QHostAddress::LocalHost, 0));
+        r->start(rs);
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *ns = new QUdpSocket;
+        QVERIFY(ns->bind(QHostAddress::LocalHost, 0));
+        n.start(ns);
+        n.kad()->addSeed({r->id(), r->adopted()}, true);
+        QTRY_COMPARE_WITH_TIMEOUT(n.kad()->contacts(), 1, 10000);
+        r.reset();                                     // the same node comes back, no longer a router
+        ro.router = false;
+        r = std::make_unique<Node>(id, ro);
+        rs = new QUdpSocket;
+        QVERIFY(rs->bind(QHostAddress::LocalHost, 0));
+        r->start(rs);
+        QTRY_VERIFY_WITH_TIMEOUT(!n.connectionTo(r->id()), 10000);
+        QPointer<QuicConn> c;
+        n.reach(PeerAddr{r->id(), r->adopted(), {}}, [&](QuicConn *x) { c = x; });
+        QTRY_VERIFY_WITH_TIMEOUT(c, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(n.kad()->contacts(), 0, 10000);
+        n.kad()->insertForTests({randomBytes(16), Endpoint::parse("127.0.0.1:4999")});
+        QCOMPARE(n.kad()->contacts(), 0);              // another node ID of that host: not for 1 h
+
+        User u;
+        QList<SharedFile> files;
+        for (int i = 0; i < 300; ++i) files << u.lib.add(QString("commonword %1.dat").arg(i, 4, 10, QChar('0')), randomBytes(100 + i));
+        u.p->setSharedFiles(files);
+        u.p->start();
+        QTRY_COMPARE_WITH_TIMEOUT(u.p->publisher()->keywordParts("commonword"), QList<int>({256, 44}), 30000);
+    }
+    // 5.1, 5.2: an exchange the peer half-closed inside a frame header closes the connection PROTOCOL; a body
+    // longer than the bytes left is answered Error{MALFORMED}
+    void cutFrames()
+    {
+        Node::Options o;
+        o.network = kNet;
+        Node a(Identity::generate(), o), b(Identity::generate(), o);
+        for (Node *x : {&a, &b}) {
+            auto *s = new QUdpSocket;
+            QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+            x->start(s);
+        }
+        QPointer<QuicConn> c;
+        a.reach(PeerAddr{b.id(), b.adopted(), {}}, [&](QuicConn *x) { c = x; });
+        QTRY_VERIFY_WITH_TIMEOUT(c, 10000);
+        QuicStream *q = c->openStream();
+        QVERIFY(q);
+        FrameReader r;
+        int type = 0;
+        QByteArray body;
+        connect(q, &QuicStream::readyRead, this, [&] { r.feed(q->readAll()); });
+        q->write(QByteArray::fromHex("0a05616263"), true);
+        QTRY_VERIFY_WITH_TIMEOUT(r.buffered() >= 4, 10000);
+        QCOMPARE(r.next(&type, &body), FrameReader::Frame);
+        ErrorMsg e;
+        QCOMPARE(type, int(Msg::Error));
+        QVERIFY(e.parse(body));
+        QCOMPARE(e.code, Err::Malformed);
+        int code = -2;
+        connect(c, &QuicConn::closed, this, [&](int k, bool) { code = k; });
+        QuicStream *q2 = c->openStream();
+        QVERIFY(q2);
+        q2->write(QByteArray::fromHex("0a"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(code, int(CloseProtocol), 10000);
+    }
+    // 9.2, 9.3: reach tests asked of sites in turn; a test that asked no prober is retried after 30 s doubling;
+    // a new address is tested at once; as A up to 3 routers are asked, 3 s each
+    void reachTests()
+    {
+        Node::Options o;
+        o.network = kNet;
+        o.testAnyAddress = true;
+        Node n(Identity::generate(), o);
+        std::unique_ptr<Node> as[2];
+        auto *ns = new QUdpSocket;
+        QVERIFY(ns->bind(QHostAddress::LocalHost, 0));
+        n.start(ns);
+        for (int i = 0; i < 2; ++i) {
+            as[i] = std::make_unique<Node>(Identity::generate(), o);
+            auto *s = new QUdpSocket;
+            if (!s->bind(QHostAddress(QString("127.0.%1.1").arg(i + 1)), 0)) {
+                delete s;
+                QSKIP("needs the loopback addresses 127.0.1.1 and 127.0.2.1");
+            }
+            as[i]->start(s);
+            for (int k = 1; k <= 3; ++k)                // routers that never answer
+                as[i]->kad()->insertForTests({randomBytes(16), Endpoint::parse(QString("10.%1.%2.1:4680").arg(i + 1).arg(k))});
+            QPointer<QuicConn> c;
+            n.reach(PeerAddr{as[i]->id(), as[i]->adopted(), {}}, [&](QuicConn *x) { c = x; });
+            QTRY_VERIFY_WITH_TIMEOUT(c, 10000);
+        }
+        n.askReachTestForTests();
+        QTRY_VERIFY_WITH_TIMEOUT(as[0]->reachTestsForwarded() + as[1]->reachTestsForwarded() == 3, 15000);
+        const int first = as[0]->reachTestsForwarded() == 3 ? 0 : 1;
+        QTRY_COMPARE_WITH_TIMEOUT(n.testBackoff(), 60000, 15000);
+        QVERIFY(n.nextReachTestIn() > 25000 && n.nextReachTestIn() <= 30000);
+        n.askReachTestForTests();                       // the other site now
+        QTRY_COMPARE_WITH_TIMEOUT(as[1 - first]->reachTestsForwarded(), 3, 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(n.testBackoff(), 120000, 15000);
+        QCOMPARE(as[first]->reachTestsForwarded(), 3);
+        n.localSignal();                                // e.g. a new local address
+        QVERIFY(n.nextReachTestIn() <= 0);
+    }
+    // IPv6 is not done: datagrams from an IPv6 address are not read, so no connection comes from there
+    void ipv4Only()
+    {
+        Node::Options o;
+        o.network = kNet;
+        Node a(Identity::generate(), o), b(Identity::generate(), o);
+        for (Node *x : {&a, &b}) {
+            auto *s = new QUdpSocket;
+            if (!s->bind(QHostAddress::LocalHostIPv6, 0)) {
+                delete s;
+                QSKIP("no IPv6 loopback here");
+            }
+            x->start(s);
+        }
+        bool done = false;
+        QPointer<QuicConn> c;
+        a.reach(PeerAddr{b.id(), Endpoint::from(QHostAddress::LocalHostIPv6, b.quic()->port()), {}}, [&](QuicConn *x) {
+            c = x;
+            done = true;
+        }, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QVERIFY(!c);
+    }
+    // 9.2 "Address moved": 3 new sites move the adopted endpoint only within 10 min after a local signal
+    void addressMoved()
+    {
+        Node n(Identity::generate(), Node::Options());
+        const Endpoint e1 = Endpoint::parse("203.0.113.5:4680"), e2 = Endpoint::parse("203.0.113.6:4680");
+        for (const char *p : {"192.0.2.1:1", "198.51.100.1:1", "203.0.113.1:1"}) n.addReport(Endpoint::parse(p), e1);
+        QCOMPARE(n.adopted(), e1);
+        QTest::qWait(5);
+        for (const char *p : {"198.18.0.1:1", "198.18.1.1:1", "198.19.0.1:1"}) n.addReport(Endpoint::parse(p), e2);
+        QVERIFY(n.adopted() != e2);                    // 3 against 3: no lead
+        QTest::qWait(5);
+        n.localSignal();                               // e.g. the end of offline
+        n.addReport(Endpoint::parse("198.18.0.1:1"), e2);
+        QCOMPARE(n.adopted(), e2);
+    }
+    // 4.6: at most 64 open connections with one host and 256 with one site
+    void openConnectionsPerSite()
+    {
+        QList<Endpoint> open;
+        for (int i = 0; i < 64; ++i) open << Endpoint::parse(QString("198.51.100.7:%1").arg(1000 + i));
+        QVERIFY(Node::openLimitReached(open, Endpoint::parse("198.51.100.7:9"), false));
+        QVERIFY(!Node::openLimitReached(open, Endpoint::parse("198.51.100.8:9"), false));
+        open.clear();
+        for (int i = 0; i < 256; ++i) open << Endpoint::parse(QString("198.51.100.%1:%2").arg(1 + i / 2).arg(1000 + i));
+        QVERIFY(Node::openLimitReached(open, Endpoint::parse("198.51.100.200:9"), false));
+        QVERIFY(!Node::openLimitReached(open, Endpoint::parse("192.0.2.1:9"), false));
+        open.clear();
+        for (int i = 0; i < 300; ++i) open << Endpoint::parse(QString("10.0.0.1:%1").arg(1000 + i));
+        QVERIFY(!Node::openLimitReached(open, Endpoint::parse("10.0.0.1:9"), true));   // private, in a named network
+    }
+    // 11: an index node bounds the records of one publisher host and site over all targets, and all records
+    void indexBoundOverAllTargets()
+    {
+        RecordStore st(false);
+        st.maxPerHost = 5;
+        st.maxPerSite = 12;
+        st.maxRecords = 20;
+        const qint64 now = QDateTime::currentSecsSinceEpoch();
+        const auto put = [&](const char *from) {
+            PeerRec p;
+            return st.putSource(randomBytes(16), randomBytes(16), p, {}, Endpoint::parse(from), now);
+        };
+        for (int i = 0; i < 5; ++i) QCOMPARE(put("198.51.100.1:1"), Stored);
+        QCOMPARE(put("198.51.100.1:2"), Rejected);     // the host's bound, over all targets
+        for (int i = 0; i < 5; ++i) QCOMPARE(put("198.51.100.2:1"), Stored);
+        QCOMPARE(put("198.51.100.3:1"), Stored);
+        QCOMPARE(put("198.51.100.3:1"), Stored);
+        QCOMPARE(put("198.51.100.3:1"), Rejected);     // the site's bound
+        for (int i = 0; i < 8; ++i) QCOMPARE(put(qPrintable(QString("192.0.2.%1:1").arg(i + 1))), Stored);
+        QCOMPARE(st.records(), 20);
+        QCOMPARE(put("203.0.113.1:1"), BusyResult);    // full over all
+        st.expire(now + 6 * 3600);
+        QCOMPARE(st.records(), 0);
+        QCOMPARE(put("198.51.100.1:1"), Stored);
+    }
     void links()
     {
         const Contact c = parseNodeLink("ed3k:node?id=cf617f4479e97358c9d31741900a90ae&ep=8.8.4.4:4680");
@@ -372,7 +636,8 @@ private slots:
         QCOMPARE(parseNodeLink(nodeLink(c)), c);
         for (const char *bad : {"", "ed3k:node?id=cf&ep=8.8.4.4:1", "ed3k:Node?id=cf617f4479e97358c9d31741900a90ae&ep=8.8.4.4:1",
                                 "ed3k:node?id=cf617f4479e97358c9d31741900a90ae", "ed3k:node?id=cf617f4479e97358c9d31741900a90ae&ep=8.8.4.4:0",
-                                "ed3k:node?id=cf617f4479e97358c9d31741900a90ag&ep=8.8.4.4:1"})
+                                "ed3k:node?id=cf617f4479e97358c9d31741900a90ag&ep=8.8.4.4:1",
+                                "ed3k:node?id=cf617f4479e97358c9d31741900a90ae&ep=8.8.4.4:1&ep=8.8.8.8:1"})
             QVERIFY2(parseNodeLink(bad).id.isEmpty(), bad);
         PeerAddr p;
         p.id = c.id;
@@ -382,6 +647,60 @@ private slots:
         QCOMPARE(q.id, p.id);
         QCOMPARE(q.ep, p.ep);
         QCOMPARE(q.relays, p.relays);
+    }
+    // 13.2 ed3k:file links: read strictly, written as the template; magnets carry one in xs (torrent.md 7) and
+    // the older xt=urn:blake3 form is still read
+    void fileLinks()
+    {
+        using namespace mx::hash;
+        const QByteArray empty = QByteArray::fromHex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+        const QString b3 = "v4jutopv7gq2nicajxvdnxgjjgn4wjojvxarfn6mtkj4vza7gjra";
+        ParsedLink l = parseLink("ED3K:file?sz=0&b3=" + b3 + "&dn=a+b%20c.txt&x=1&ed2k=31D6CFE0D16AE931B73C59D7E0C089C0");
+        QVERIFY2(l.isValid(), qPrintable(l.error));
+        QCOMPARE(l.kind, ParsedLink::Ed3k);
+        QCOMPARE(l.hashes.blake3, empty);
+        QCOMPARE(l.size, 0);
+        QCOMPARE(l.name, QString("a+b c.txt"));       // + is a plus sign
+        QCOMPARE(l.hashes.ed2k.toHex(), QByteArray("31d6cfe0d16ae931b73c59d7e0c089c0"));
+        FileHashes h;
+        h.blake3 = empty;
+        h.ed2k = l.hashes.ed2k;
+        const QString w = formatEd3kLink("a+b c.txt", 0, h);
+        QCOMPARE(w, "ed3k:file?b3=" + b3 + "&sz=0&dn=a%2Bb%20c.txt&ed2k=31d6cfe0d16ae931b73c59d7e0c089c0");
+        QVERIFY(parseLink(b3.toUpper().prepend("ed3k:file?sz=5&b3=") + "====").isValid());     // upper case, RFC padding
+        QVERIFY(isFileLink(w));
+        const QString ok = "ed3k:file?b3=" + b3 + "&sz=5";
+        for (const QString &bad : QStringList{QString("ed3k:File?b3=%1&sz=5").arg(b3), QString("ed3k:file?B3=%1&sz=5").arg(b3),
+                                   ok + "&b3=" + b3, ok + "&sz=5", ok + "&dn=a&dn=b", "ed3k:file?b3=" + b3,
+                                   QString("ed3k:file?sz=5"), "ed3k:file?b3=" + b3 + "&sz=05", "ed3k:file?b3=" + b3 + "&sz=-5",
+                                   "ed3k:file?b3=" + b3 + "&sz=+5", "ed3k:file?b3=" + b3 + "&sz=18446744073709551616",
+                                   "ed3k:file?b3=" + b3.left(51) + "b&sz=5",           // bits beyond the length not 0
+                                   "ed3k:file?b3=" + b3 + "==&sz=5",                   // padding not to a multiple of 8
+                                   "ed3k:file?b3=" + b3.left(50) + "&sz=5", "ed3k:file?b3=" + b3.left(51) + "1&sz=5",
+                                   ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089c", ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089cg"})
+            QVERIFY2(!parseLink(bad).isValid(), qPrintable(bad));
+        // a magnet: the ed3k:file link in xs; read back
+        const QString m = h.toMagnet("x y", 1234);
+        QVERIFY2(m.contains("xs=ed3k%3Afile%3Fb3%3D" + b3 + "%26sz%3D1234"), qPrintable(m));
+        QVERIFY(!m.contains("urn:blake3"));
+        l = parseLink(m);
+        QCOMPARE(l.hashes.blake3, empty);
+        QCOMPARE(l.size, 1234);
+        QVERIFY(l.exactSources.isEmpty());
+        ParsedLink f;
+        f.hashes.blake3 = empty;
+        f.size = 1234;
+        f.name = "x y";
+        QCOMPARE(parseLink(formatMagnet(f)).hashes.blake3, empty);
+        QVERIFY(formatMagnet(f).contains("xs=ed3k%3Afile"));
+        f.size = -1;                                  // no size: the older form
+        QVERIFY(formatMagnet(f).contains("xt=urn:blake3:" + empty.toHex()));
+        l = parseLink("magnet:?xt=urn:blake3:" + empty.toHex() + "&xl=7");
+        QCOMPARE(l.hashes.blake3, empty);
+        QCOMPARE(l.size, 7);
+        l = parseLink("magnet:?b3=" + b3 + "&sz=8");  // what the review names; read, not written
+        QCOMPARE(l.hashes.blake3, empty);
+        QCOMPARE(l.size, 8);
     }
 };
 

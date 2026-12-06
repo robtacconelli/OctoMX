@@ -30,13 +30,16 @@ PeerAddr PeerAddr::from(const PeerRec &p, bool named)
 {
     PeerAddr a;
     a.id = p.id;
+    // a Peer with an endpoint or relay that is not acceptable is dropped whole (10.3)
     const Endpoint e = Endpoint::fromWire(p.ep4);
-    if (acceptable(e, named)) a.ep = e;
+    if (!p.ep4.isEmpty() && !acceptable(e, named)) return {};
+    a.ep = e;
     QList<Contact> r;
-    parseContacts(p.relays4, false, &r, 3);
-    if (r.size() > 2) return {};
-    for (const Contact &c : std::as_const(r))
-        if (acceptable(c.ep, named)) a.relays << c;
+    if (!parseContacts(p.relays4, false, &r, 3) || r.size() > 2) return {};
+    for (const Contact &c : std::as_const(r)) {
+        if (!acceptable(c.ep, named)) return {};
+        a.relays << c;
+    }
     return a;
 }
 
@@ -78,10 +81,10 @@ Node::Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent)
         }
         auto &hostBudget = m_budget[host];
         hostBudget << now();
-        int open = 0;
+        QList<Endpoint> open;
         for (const Session &s : std::as_const(m_sessions))
-            open += s.conn && groupKey(s.conn->remote(), Group::Host) == host;
-        if (!exempt && (recent(&hostBudget, now(), kMin) > 30 || open >= 64 || m_sessions.size() > 2000)) {
+            if (s.conn) open << s.conn->remote();
+        if (!exempt && (recent(&hostBudget, now(), kMin) > 30 || openLimitReached(open, c->remote(), named()) || m_sessions.size() > 2000)) {
             c->close(CloseBusy);
             return;
         }
@@ -105,10 +108,31 @@ Node::Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent)
         }
         emit probeSeen(nonce, from);
     });
+    // 10.2: any datagram that unmasks from an acceptable address shows the network works
+    m_quic->unmasked = [this](const Endpoint &from) { if (acceptable(from, named())) m_kad->heard(); };
     connect(&m_sweep, &QTimer::timeout, this, &Node::sweep);
 }
 
 Node::~Node() { shutdown(); }
+
+QString Node::utf8Prefix(const QString &s, int bytes)
+{
+    QString t = s;
+    while (t.toUtf8().size() > bytes) t.chop(t.size() > 1 && t.back().isLowSurrogate() ? 2 : 1);
+    return t;
+}
+
+bool Node::openLimitReached(const QList<Endpoint> &open, const Endpoint &from, bool namedNetwork)
+{
+    if (namedNetwork && isPrivate(from)) return false;
+    const QByteArray host = groupKey(from, Group::Host), site = groupKey(from, Group::Site);
+    int h = 0, s = 0;
+    for (const Endpoint &e : open) {
+        h += groupKey(e, Group::Host) == host;
+        s += groupKey(e, Group::Site) == site;
+    }
+    return h >= 64 || s >= 256;
+}
 
 void Node::start(QUdpSocket *s)
 {
@@ -205,7 +229,8 @@ HelloMsg Node::ownHello(QuicConn *c) const
 {
     HelloMsg h;
     h.caps = m_opt.indexNode ? quint64(CapIndex | CapRelay) : 0;
-    h.agent = m_opt.agent.left(60);
+    if (m_opt.router && nat() == NatOpen) h.caps |= CapRouter;
+    h.agent = utf8Prefix(m_opt.agent, 64);                     // at most 64 bytes, whole characters
     h.observed = c->remote().wire();
     const Endpoint e = ownEndpoint();
     if (e.v4()) h.ep4 = e.wire();
@@ -252,13 +277,22 @@ void Node::onStream(QuicConn *c, QuicStream *q)
         QByteArray body;
         switch (x->reader.next(&type, &body)) {
         case FrameReader::NeedMore:
-            if (q->atEnd()) q->reset();
-            return;
+            if (!q->atEnd()) return;
+            switch (x->reader.ended()) {
+            case FrameReader::BadHeader: return c->close(CloseProtocol);     // the exchange ended inside a header
+            case FrameReader::Malformed:                                     // a body longer than what is left
+                QObject::disconnect(q, nullptr, x, nullptr);
+                return x->error(Err::Malformed);
+            default: return q->reset();                                      // nothing: the exchange failed
+            }
         case FrameReader::BadHeader:
             return c->close(CloseProtocol);
         case FrameReader::Malformed:
             QObject::disconnect(q, nullptr, x, nullptr);
             return x->error(Err::Malformed);
+        case FrameReader::Unsupported:
+            QObject::disconnect(q, nullptr, x, nullptr);
+            return x->error(Err::Unsupported);
         case FrameReader::Frame:
             break;
         }
@@ -320,8 +354,8 @@ void Node::dispatch(Exchange *x, QuicConn *c, int type, const QByteArray &body)
         return x->send(Msg::Relay, a.encode(), true);
     }
     case Msg::SlotOffer:
-        // our requests stay connected while they wait, so no uploader has a slot to offer this way
-        return x->error(Err::Denied);
+        if (onSlotOffer) return onSlotOffer(x, c, body);
+        return x->error(Err::Denied);                         // queued nowhere
     case Msg::Hello:
         return x->error(Err::Malformed);
     default:
@@ -351,9 +385,14 @@ void Node::request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs,
         int t = 0;
         QByteArray b;
         switch (x->reader.next(&t, &b)) {
-        case FrameReader::NeedMore: if (q->atEnd()) end(-1, {}); return;
+        case FrameReader::NeedMore:
+            if (!q->atEnd()) return;
+            end(-1, {});
+            if (x->reader.ended() == FrameReader::BadHeader) c->close(CloseProtocol);
+            return;
         case FrameReader::Frame: return end(t, b);
-        case FrameReader::Malformed: return end(-1, {});
+        case FrameReader::Malformed:
+        case FrameReader::Unsupported: return end(-1, {});
         case FrameReader::BadHeader:
             end(-1, {});
             c->close(CloseProtocol);
@@ -368,8 +407,19 @@ void Node::request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs,
 void Node::observe(QuicConn *c, const Endpoint &seen)
 {
     if (!c->weDialled() || !isGlobalUnicast(seen) || !isGlobalUnicast(c->remote()) || !seen.v4()) return;
-    m_reports.insert(groupKey(c->remote(), Group::Site), {seen, now()});
+    addReport(c->remote(), seen);
+}
+
+void Node::addReport(const Endpoint &peer, const Endpoint &seen)
+{
+    m_reports.insert(groupKey(peer, Group::Site), {seen, now()});
     reclassify();
+}
+
+void Node::localSignal()
+{
+    m_signalAt = now();
+    m_nextTest = 0;
 }
 
 void Node::reclassify()
@@ -380,6 +430,23 @@ void Node::reclassify()
         ++n[it->ep];
         ++it;
     }
+    // 9.2 "Address moved": within 10 min after a local signal, the 3 newest reports, from 3 sites, naming one
+    // endpoint other than the one adopted last make older reports of other endpoints stop counting
+    if (m_lastAdopted.isValid() && m_signalAt && now() - m_signalAt <= 10 * kMin && m_reports.size() >= 3) {
+        QList<qint64> times;
+        for (const Report &r : std::as_const(m_reports)) times << r.at;
+        std::sort(times.begin(), times.end(), std::greater<qint64>());
+        const qint64 third = times[2];
+        QSet<QByteArray> newest;                               // a tie at the third: all of that time count
+        for (const Report &r : std::as_const(m_reports))
+            if (r.at >= third) newest.insert(r.ep.wire());
+        const Endpoint moved = newest.size() == 1 ? Endpoint::fromWire(*newest.cbegin()) : Endpoint();
+        if (moved.isValid() && moved != m_lastAdopted) {
+            m_reports.removeIf([&](const auto &it) { return it.value().ep != moved; });
+            n.clear();
+            n.insert(moved, int(m_reports.size()));
+        }
+    }
     Endpoint lead;
     int best = 0, second = 0;
     for (auto it = n.cbegin(); it != n.cend(); ++it) {
@@ -389,8 +456,11 @@ void Node::reclassify()
     if (named() && isPrivate(m_adopted)) return;
     const Endpoint was = m_adopted;
     m_adopted = best >= 3 && best >= 2 * second ? lead : Endpoint();
+    if (m_adopted.isValid()) m_lastAdopted = m_adopted;
     if (m_adopted != was) {
         if (m_adopted.isValid()) m_unreachable.clear();       // the failure may have been our old network
+        m_nextTest = 0;                                        // tested again at once (9.2)
+        m_testBackoff = 30000;
         m_kad->ownAddressChanged();
         emit addressChanged();
     }
@@ -456,11 +526,20 @@ void Node::recheckReachability() { m_nextTest = 0; }
 
 void Node::askReachTest()
 {
-    // a peer we dialled, of a site that did not answer a test lately
+    // a peer we dialled, of a site that did not answer a test lately; of those the site asked longest ago, so
+    // sites take turns and no single peer decides (9.2)
+    const Session *pick = nullptr;
     for (const Session &s : std::as_const(m_sessions)) {
-        if (!s.helloDone || !s.conn || !s.conn->weDialled() || !isGlobalUnicast(s.conn->remote())) continue;
+        if (!s.helloDone || !s.conn || !s.conn->weDialled() || !(isGlobalUnicast(s.conn->remote()) || m_opt.testAnyAddress)) continue;
         const QByteArray site = groupKey(s.conn->remote(), Group::Site);
         if (now() - m_probed.value(site, 0) < kHour) continue;
+        if (!pick || m_testAsked.value(site, 0) < m_testAsked.value(groupKey(pick->conn->remote(), Group::Site), 0)) pick = &s;
+    }
+    if (pick) {
+        const Session &s = *pick;
+        const QByteArray site = groupKey(s.conn->remote(), Group::Site);
+        m_testAsked.insert(site, now());
+        if (m_testAsked.size() > 1000) m_testAsked.clear();
         ReachTestMsg t;
         t.nonce = QRandomGenerator::global()->generate64() | 1;
         m_testNonces.insert(t.nonce, now() + 15000);
@@ -469,9 +548,12 @@ void Node::askReachTest()
         request(s.conn, Msg::ReachTest, t.encode(), 10000, [this, nonce = t.nonce](int type, const QByteArray &b) {
             ReachTestMsg a;
             if (type != int(Msg::ReachTest) || !a.parse(b) || !a.ok) {
-                m_nextTest = qMin(m_nextTest, now() + 5 * kMin);       // no prober was asked: another peer later
+                // no prober was asked: another peer after 30 s, doubling up to 60 min
+                m_nextTest = qMin(m_nextTest, now() + m_testBackoff);
+                m_testBackoff = qMin<qint64>(m_testBackoff * 2, kHour);
                 return;
             }
+            m_testBackoff = 30000;
             QTimer::singleShot(5000, this, [this, nonce] {
                 if (!m_testNonces.remove(nonce)) return;              // the PROBE came
                 m_testSites.remove(nonce);
@@ -483,6 +565,8 @@ void Node::askReachTest()
     m_nextTest = now() + 30000;
 }
 
+qint64 Node::testBackoff() const { return m_testBackoff; }
+
 void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
 {
     ReachTestMsg a;
@@ -490,22 +574,40 @@ void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
     auto &l = m_budget["t" + groupKey(c->remote(), Group::Host)];
     l << now();
     if (recent(&l, now(), kMin) > 1 && !(named() && isPrivate(c->remote()))) return x->error(Err::Busy, 60);
-    const PeerAddr b = m_kad->proberFor(c->peerId());
-    if (!b.usable()) return x->send(Msg::ReachTest, a.encode(), true);
+    const QList<PeerAddr> bs = m_kad->probersFor(c->peerId(), 3);
+    if (bs.isEmpty()) return x->send(Msg::ReachTest, a.encode(), true);
     ReachTestMsg f;
     f.targetId = c->peerId();
     f.targetEp = c->remote().wire();
     f.nonce = t.nonce;
+    forwardReachTest(x, f, bs);
+}
+
+// 9.3 step 4: one B after the other, 3 s each, until one agrees; a B declining, BUSY or silent counts as no
+void Node::forwardReachTest(Exchange *x, const ReachTestMsg &f, QList<PeerAddr> bs)
+{
     const QPointer<Exchange> back(x);
-    reach(b, [this, f, back](QuicConn *r) {
-        if (!r) {
-            if (back) back->send(Msg::ReachTest, ReachTestMsg().encode(), true);
-            return;
-        }
-        request(r, Msg::ReachTest, f.encode(), 3000, [back](int type, const QByteArray &body) {
-            ReachTestMsg got, out;
-            out.ok = type == int(Msg::ReachTest) && got.parse(body) && got.ok;
-            if (back) back->send(Msg::ReachTest, out.encode(), true);
+    if (bs.isEmpty()) {
+        if (back) back->send(Msg::ReachTest, ReachTestMsg().encode(), true);
+        return;
+    }
+    const PeerAddr b = bs.takeFirst();
+    ++m_forwarded;
+    const auto over = std::make_shared<bool>(false);
+    const auto next = [this, back, f, bs, over](bool ok) {
+        if (*over || !back) return;
+        *over = true;
+        if (!ok) return forwardReachTest(back, f, bs);
+        ReachTestMsg out;
+        out.ok = true;
+        back->send(Msg::ReachTest, out.encode(), true);
+    };
+    QTimer::singleShot(3000, back, [next] { next(false); });
+    reach(b, [this, f, next](QuicConn *r) {
+        if (!r) return next(false);
+        request(r, Msg::ReachTest, f.encode(), 3000, [next](int type, const QByteArray &body) {
+            ReachTestMsg got;
+            next(type == int(Msg::ReachTest) && got.parse(body) && got.ok);
         });
     }, 3000);
 }

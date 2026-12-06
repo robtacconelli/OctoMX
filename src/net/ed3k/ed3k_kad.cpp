@@ -15,6 +15,7 @@ namespace {
 constexpr int kBucket = 10, kAlpha = 3, kPerAnswer = 16;
 constexpr qint64 kMin = 60 * 1000;
 qint64 nowSec() { return QDateTime::currentSecsSinceEpoch(); }
+qint64 minute() { return 60 * Node::second(); }             // the waits of 10.2 (shorter in tests)
 
 int commonBits(QByteArrayView a, QByteArrayView b)
 {
@@ -39,11 +40,15 @@ void Diversity::add(const Endpoint &e)
 }
 
 // ---------------------------------------------------------------- records of an index node
-void RecordStore::count(const QByteArray &host, int d)
+void RecordStore::count(const QByteArray &host, const QByteArray &site, int d)
 {
     int &n = m_perHost[host];
     n += d;
     if (n <= 0) m_perHost.remove(host);
+    int &m = m_perSite[site];
+    m += d;
+    if (m <= 0) m_perSite.remove(site);
+    m_records += d;
 }
 
 StoreResult RecordStore::putSource(const QByteArray &target, const QByteArray &id, const PeerRec &p, const QString &name,
@@ -63,13 +68,14 @@ StoreResult RecordStore::putSource(const QByteArray &target, const QByteArray &i
         int host = 0, site = 0;
         if (at != m_sources.constEnd())
             for (const Source &o : *at) { host += o.host == s.host; site += o.site == s.site; }
-        if (!exempt && (host >= 8 || site >= 32 || heldBy(s.host) >= 20000)) return Rejected;
+        if (!exempt && (host >= 8 || site >= 32 || overBound(s.host, s.site))) return Rejected;
         if (at != m_sources.constEnd() && at->size() >= 10000) return Full;
-        if (m_sources.size() >= 500000) return BusyResult;
+        if (m_records >= maxRecords) return BusyResult;
     } else {
-        count(at->value(id).host, -1);
+        const Source &old = at->value(id);
+        count(old.host, old.site, -1);
     }
-    count(s.host, 1);
+    count(s.host, s.site, 1);
     m_sources[target].insert(id, s);
     return Stored;
 }
@@ -99,22 +105,22 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
         int mine = 0, site = 0;
         for (const QList<Entry> &l : std::as_const(files))
             for (const Entry &o : l) { mine += o.key == key; site += o.site == e.site; }
-        if (mine >= 1000 || (!exempt && (site >= 2000 || heldBy(e.host) >= 20000))) return Rejected;
+        if (mine >= 1000 || (!exempt && (site >= 2000 || overBound(e.host, e.site)))) return Rejected;
     }
     if (held.isEmpty() && files.size() >= 100000) return Full;
-    if (held.isEmpty() && m_perHost.size() > 1000000) return BusyResult;
+    if (held.isEmpty() && m_records >= maxRecords) return BusyResult;
     if (at < 0 && held.size() >= 3) {
         at = 0;                                                // the one stored longest ago goes
         for (int i = 1; i < held.size(); ++i)
             if (held[i].stored < held[at].stored) at = i;
     }
     if (at >= 0) {
-        count(held[at].host, -1);
+        count(held[at].host, held[at].site, -1);
         held[at] = e;
     } else {
         held << e;
     }
-    count(e.host, 1);
+    count(e.host, e.site, 1);
     files.insert(root, held);
     return Stored;
 }
@@ -169,7 +175,7 @@ void RecordStore::expire(qint64 t)
 {
     for (auto it = m_sources.begin(); it != m_sources.end();) {
         for (auto s = it->begin(); s != it->end();) {
-            if (s->expires <= t) { count(s->host, -1); s = it->erase(s); } else ++s;
+            if (s->expires <= t) { count(s->host, s->site, -1); s = it->erase(s); } else ++s;
         }
         it = it->isEmpty() ? m_sources.erase(it) : std::next(it);
     }
@@ -177,7 +183,7 @@ void RecordStore::expire(qint64 t)
         for (auto f = it->begin(); f != it->end();) {
             f->removeIf([&](const Entry &e) {
                 if (qint64(e.rec.expires) > t) return false;
-                count(e.host, -1);
+                count(e.host, e.site, -1);
                 return true;
             });
             f = f->isEmpty() ? it->erase(f) : std::next(f);
@@ -223,6 +229,7 @@ void Kad::start()
         }
     }
     m_nextSave = Node::now() + 60 * kMin;
+    m_quietFrom = m_lastTick = Node::now();
     m_timer.start(2000);
 }
 
@@ -275,13 +282,16 @@ bool Kad::readNodeList(const QByteArray &data, const QString &network, QList<Con
     if (!r.ok() || !s.parse(QByteArrayView(data).sliced(8))) return false;
     QByteArray sig;
     int ed = 0;
-    for (const SignatureMsg &x : std::as_const(s.sigs))
+    for (const SignatureMsg &x : std::as_const(s.sigs)) {
+        if (x.alg == 0) return false;                          // alg 0 makes it invalid (10.7)
         if (x.alg == 1) { sig = x.sig; ++ed; }
+    }
     if (ed != 1 || !verifyStrict(key, "ed3k v1 nodes" + body, sig)) return false;
     PbReader b(body);
     while (b.next()) {
         if (b.field() == 1 && b.isNum()) created = b.num();
         else if (b.field() == 2 && b.isBytes()) n4 = b.bytes();
+        else if (b.field() == 3 && b.isBytes() && b.bytes().size() % 34) return false;   // nodes6: n x 34 B
         else if (b.field() == 5 && b.isBytes()) tag = b.bytes();
     }
     const QByteArray net = netIdOf(network);
@@ -326,7 +336,9 @@ bool Kad::canStore() const { return m_table.size() >= m_node->options().storeNee
 
 QByteArray Kad::ownRouting() const
 {
-    const Endpoint e = m_node->ownEndpoint();
+    // before an endpoint is adopted: the one the first router we dialled saw (10.2 "First lookups")
+    Endpoint e = m_node->ownEndpoint();
+    if (!e.isValid()) e = m_firstObserved;
     return e.isValid() ? routingId(m_node->id(), e, m_node->named()) : m_node->id();
 }
 
@@ -358,28 +370,77 @@ void Kad::insert(const Contact &c, bool dialledIn)
     emit changed();
 }
 
-void Kad::failed(const QByteArray &id)
+void Kad::remove(int i, bool reseed)
 {
+    const Entry e = m_table.takeAt(i);
+    const QByteArray host = groupKey(e.c.ep, Group::Host);
+    m_removedHosts.insert(host, Node::now() + 60 * kMin);
+    m_removedIds.insert(host, e.c.id);
+    if (reseed && m_seeds.size() < 1000) m_seeds << e.c;                                  // asked again when the table is empty
+    emit changed();
+}
+
+// 10.2: dropped after two failed attempts in a row, the second 5 min after the first; failures before then
+// count as the first. While offline nothing counts; a second failure with no sign of a working network since
+// the first is held, and drops the contact only once there is one.
+void Kad::failed(const Contact &c)
+{
+    if (m_offline) return;
+    m_failedSites.insert(groupKey(c.ep, Group::Site));
+    const qint64 t = Node::now();
     for (int i = 0; i < m_table.size(); ++i) {
         Entry &e = m_table[i];
-        if (e.c.id != id) continue;
-        if (e.fails && Node::now() - e.failedAt < 5 * kMin) return;             // several lookups failed at once: one failure
-        e.failedAt = Node::now();
-        if (++e.fails < 2) return;
-        const QByteArray host = groupKey(e.c.ep, Group::Host);
-        m_removedHosts.insert(host, Node::now() + 60 * kMin);
-        m_removedIds.insert(host, id);
-        if (m_seeds.size() < 1000) m_seeds << e.c;                              // asked again when the table is empty
-        m_table.removeAt(i);
-        emit changed();
-        return;
+        if (e.c.id != c.id) continue;
+        if (e.fails && t - e.failedAt < 5 * minute()) return;                   // several lookups failed at once: one failure
+        if (!e.fails) {
+            e.fails = 1;
+            e.failedAt = t;
+            return;
+        }
+        if (m_heard <= e.failedAt) {
+            e.held = true;
+            return;
+        }
+        return remove(i);
     }
 }
 
+// only a KadAnswer counting no failed attempt resets the count; a connection alone does not (10.2)
 void Kad::worked(const QByteArray &id)
 {
     for (Entry &e : m_table)
-        if (e.c.id == id) { e.fails = 0; e.verified = Node::now(); }
+        if (e.c.id == id) { e.fails = 0; e.held = false; e.verified = Node::now(); }
+}
+
+int Kad::failures(const QByteArray &id) const
+{
+    for (const Entry &e : m_table)
+        if (e.c.id == id) return e.fails;
+    return -1;
+}
+
+void Kad::ageForTests(qint64 ms)
+{
+    for (Entry &e : m_table) e.verified -= ms;
+}
+
+void Kad::heard()
+{
+    m_heard = Node::now();
+    m_failedSites.clear();
+    if (!m_offline) return;
+    m_offline = false;                                         // back: every bucket and contact is looked at soon
+    refreshSoon();
+    m_node->localSignal();
+}
+
+void Kad::refreshSoon()
+{
+    const qint64 t = Node::now();
+    const qint64 n = qMax<qint64>(1, m_table.size());
+    for (int i = 0; i < m_table.size(); ++i) m_table[i].verified = qMin(m_table[i].verified, t - 60 * minute() + i * 5 * minute() / n);
+    m_nextSelf = 0;
+    m_selfLookups = 0;
 }
 
 QList<Contact> Kad::closest(const QByteArray &target, int n) const
@@ -399,23 +460,31 @@ void Kad::onSession(QuicConn *c, const HelloMsg &h)
     if (router && acceptable(c->remote(), m_node->named()) && c->remote().v4())
         insert({c->peerId(), c->remote()}, !c->weDialled());
     else
-        m_table.removeIf([&](const Entry &e) { return e.c.id == c->peerId(); });
+        for (int i = int(m_table.size()) - 1; i >= 0; --i)
+            if (m_table[i].c.id == c->peerId()) remove(i, false);  // remembered like any removal (ip-diversity 2)
+    if (router && c->weDialled() && !m_firstObserved.isValid()) {
+        const Endpoint seen = Endpoint::fromWire(h.observed);
+        if (acceptable(seen, m_node->named()) && seen.v4()) m_firstObserved = seen;
+    }
     emit changed();
 }
 
 void Kad::ownAddressChanged() { m_nextSelf = 0; }
 
-PeerAddr Kad::proberFor(const QByteArray &asker) const
+QList<PeerAddr> Kad::probersFor(const QByteArray &asker, int n) const
 {
     QList<Contact> l;
     for (const Entry &e : m_table)
         if (e.c.id != asker && !m_node->connectionTo(e.c.id)) l << e.c;
-    PeerAddr p;
-    if (l.isEmpty()) return p;
-    const Contact c = l[QRandomGenerator::global()->bounded(int(l.size()))];
-    p.id = c.id;
-    p.ep = c.ep;
-    return p;
+    std::shuffle(l.begin(), l.end(), *QRandomGenerator::global());
+    QList<PeerAddr> out;
+    for (int i = 0; i < l.size() && i < n; ++i) {
+        PeerAddr p;
+        p.id = l[i].id;
+        p.ep = l[i].ep;
+        out << p;
+    }
+    return out;
 }
 
 void Kad::firstContact()
@@ -428,7 +497,8 @@ void Kad::firstContact()
         p.id = l[i].id;
         p.ep = l[i].ep;
         m_node->reach(p, [this, c = l[i]](QuicConn *conn) {
-            if (conn || m_kept.contains(c)) return;
+            if (!conn && !m_offline) m_failedSites.insert(groupKey(c.ep, Group::Site));   // an attempt that failed (10.2)
+            if (conn || m_kept.contains(c) || m_offline) return;   // offline: it says nothing of the node
             m_seeds.removeAll(c);                              // a listed node that does not answer is dropped
         });
     }
@@ -437,6 +507,25 @@ void Kad::firstContact()
 void Kad::maintain()
 {
     const qint64 t = Node::now();
+    // resume from sleep: the timer fired more than 2 min late. The silence starts again, the failures before say
+    // nothing of the network now, and every bucket and contact is looked at soon (10.2)
+    if (m_lastTick && t - m_lastTick - m_timer.interval() > 2 * minute()) {
+        m_quietFrom = t;
+        m_failedSites.clear();
+        refreshSoon();
+        m_node->localSignal();
+    }
+    m_lastTick = t;
+    // own network down: 2 min without a connection or datagram while attempts at 4 sites failed
+    const qint64 quiet = qMax(m_heard, m_quietFrom);
+    if (!m_offline && quiet && t - quiet >= 2 * minute() && m_failedSites.size() >= 4) {
+        m_offline = true;
+        for (Entry &e : m_table)
+            if (e.fails && e.failedAt >= m_heard) { e.fails = 0; e.held = false; }   // void
+    }
+    for (int i = int(m_table.size()) - 1; i >= 0; --i)
+        if (m_table[i].held && m_heard > m_table[i].failedAt) remove(i);
+    if (m_passive) return;
     if (m_store && t / 60000 != (t - 2000) / 60000) m_store->expire(nowSec());
     if (t > m_nextSave) { save(); m_nextSave = t + 60 * kMin; }
     const bool linked = !m_table.isEmpty() || !indexNodes().isEmpty();
@@ -464,13 +553,27 @@ void Kad::maintain()
         op.target = target;
         lookup(op, {}, {});
     }
-    for (Entry &e : m_table) {                                 // one old contact at a time is asked again
-        if (t - e.verified < 60 * kMin || t - e.failedAt < 5 * kMin) continue;
-        e.verified = t - 55 * kMin;
+    for (Entry &e : m_table) {                                 // one old contact at a time is asked again, with a request
+        if (t - e.verified < 60 * minute() || (e.fails && t - e.failedAt < 5 * minute())) continue;
+        e.verified = t - 55 * minute();
         PeerAddr p;
         p.id = e.c.id;
         p.ep = e.c.ep;
-        m_node->reach(p, [this, id = e.c.id](QuicConn *conn) { conn ? worked(id) : failed(id); });
+        const QPointer<Kad> self(this);
+        m_node->reach(p, [self, c = e.c](QuicConn *conn) {
+            if (!self) return;
+            if (!conn) return self->failed(c);
+            KadRequestMsg op;
+            op.target = self->ownRouting();
+            op.want = 1;
+            ++self->m_refreshes;
+            self->m_node->request(conn, Msg::KadRequest, op.encode(), 5000, [self, c](int type, const QByteArray &b) {
+                KadAnswerMsg a;
+                if (!self) return;
+                if (type == int(Msg::KadAnswer) && a.parse(b)) self->worked(c.id);
+                else if (type != int(Msg::Error)) self->failed(c);           // an Error neither counts nor resets
+            });
+        });
         break;
     }
 }
@@ -487,6 +590,7 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     rate.removeIf([](qint64 t) { return Node::now() - t > kMin; });
     if (m_requests.size() > 5000) m_requests.clear();
     if (rate.size() > 600) return x->error(Err::Busy, 60);
+    ++m_answered;
 
     // contacts closer to the target than we are, as the asker judges it
     Endpoint own = m_node->adopted();
@@ -541,7 +645,7 @@ Lookup::Lookup(Kad *k, const KadRequestMsg &op, const Kad::Each &each, const Kad
 {
     m_op.want = 1;
     const auto index = m_op.kind ? k->indexNodes() : QList<Contact>();
-    for (int i = 0; i < index.size() && i < 4; ++i) add(index[i], true);        // asked beside the walk
+    if (!index.isEmpty()) add(index[0], true);                 // the one logged in to, asked beside the walk (11)
     const auto near = k->closest(op.target, 20);
     for (const Contact &c : near) add(c);
     QTimer::singleShot(60000, this, &Lookup::finish);
@@ -646,7 +750,7 @@ void Lookup::answered(int i, int type, const QByteArray &body, QuicConn *conn)
                       && nodes.size() <= kPerAnswer;
     if (!good) {
         c.state = Failed;
-        if (type != int(Msg::Error)) m_kad->failed(c.c.id);
+        if (type != int(Msg::Error)) m_kad->failed(c.c);
         return step();
     }
     m_kad->worked(c.c.id);
@@ -658,23 +762,22 @@ void Lookup::answered(int i, int type, const QByteArray &body, QuicConn *conn)
     if (a.responsible && m_op.store) {
         c.results = a.results;
         c.stored = a.results.isEmpty() || a.results.contains(quint64(Stored)) || a.results.contains(quint64(Older));
+        c.judged = a.results.isEmpty();
+        for (quint64 v : std::as_const(a.results)) c.judged = c.judged || (v != quint64(BusyResult) && v != quint64(Declined));
     }
     const QPointer<Lookup> self(this);
     if (a.responsible && m_each) {
         m_each(a, conn);
         if (!self || m_over) return;
     }
-    if (!index) {
-        Diversity d(1, 2, 4, m_node->named());                 // of one answer; none of the answerer's own host
-        for (const Contact &n : std::as_const(nodes)) {
-            if (!n.ep.isValid() || !(distance(m_kad->routing(n), m_op.target) < from)) continue;
-            if (!(m_node->named() && isPrivate(n.ep)) && groupKey(n.ep, Group::Host) == host) continue;
-            if (d.take(n.ep)) add(n);
-        }
-    } else {
-        for (const Contact &n : std::as_const(nodes)) add(n);
+    Diversity d(1, 2, 4, m_node->named());                     // of one answer; none of the answerer's own host
+    for (const Contact &n : std::as_const(nodes)) {            // an index node's contacts no different
+        if (!n.ep.isValid() || !(distance(m_kad->routing(n), m_op.target) < from)) continue;
+        if (!(m_node->named() && isPrivate(n.ep)) && groupKey(n.ep, Group::Host) == host) continue;
+        if (d.take(n.ep)) add(n);
     }
     Q_UNUSED(ep)
+    Q_UNUSED(index)
     step();
 }
 
@@ -690,6 +793,7 @@ void Lookup::finish()
         if (c.state != Answered || !c.responsible || !(c.index || set.contains(i))) continue;
         r.anyResponsible = true;
         ++(c.stored ? r.stored : r.refused);
+        r.judged += c.judged;
     }
     deleteLater();
     if (m_done) m_done(r);

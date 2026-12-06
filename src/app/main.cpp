@@ -467,7 +467,7 @@ int main(int argc, char **argv)
     const QCommandLineOption oNoWizard(QStringLiteral("no-wizard"), QStringLiteral("Do not show the Setup Wizard on the first start."));
     for (const auto *o : {&oProfile, &oDemo, &oFrozen, &oPage, &oSize, &oShot, &oDelay, &oScript, &oMin, &oIcons, &oNoWizard})
         cl.addOption(*o);
-    cl.addPositionalArgument(QStringLiteral("links"), QStringLiteral("magnet:, ed2k://, http(s):// links or .torrent files."));
+    cl.addPositionalArgument(QStringLiteral("links"), QStringLiteral("magnet:, ed2k://, ed3k:file, http(s):// links or .torrent files."));
     cl.process(app);
 
     if (cl.isSet(oIcons))

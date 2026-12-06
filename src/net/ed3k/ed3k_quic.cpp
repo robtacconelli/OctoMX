@@ -282,6 +282,13 @@ int QuicConn::streamCount() const
     return n;
 }
 
+QString QuicConn::keyExchange() const
+{
+    if (!m_ssl || !m_ready) return {};
+    const char *n = SSL_group_to_name(m_ssl, SSL_get_negotiated_group(m_ssl));
+    return n ? QString::fromLatin1(n).toLower() : QString();
+}
+
 void QuicConn::close(int code)
 {
     if (m_closed) return;
@@ -421,7 +428,10 @@ SSL_CTX *QuicEndpoint::makeCtx(bool server)
     if (!c) return nullptr;
     static const unsigned char rpk[] = {TLSEXT_cert_type_rpk};
     if (!SSL_CTX_set1_server_cert_type(c, rpk, 1) || !SSL_CTX_set1_client_cert_type(c, rpk, 1)
-        || SSL_CTX_use_PrivateKey(c, m_id->pkey()) != 1 || !SSL_CTX_set1_sigalgs_list(c, "ed25519")) {
+        || SSL_CTX_use_PrivateKey(c, m_id->pkey()) != 1 || !SSL_CTX_set1_sigalgs_list(c, "ed25519")
+        // X25519 alone, as version 1 says (4.1): OpenSSL 3.5 would also offer X25519MLKEM768, 1.2 KB more in every
+        // ClientHello (two Initial datagrams) and a handshake unlike other clients' (docs/hybrid-key-exchange.md)
+        || !SSL_CTX_set1_groups_list(c, "X25519")) {
         SSL_CTX_free(c);
         return nullptr;
     }
@@ -547,12 +557,13 @@ void QuicEndpoint::deliver(QuicPath *p, const QByteArray &quic)
 
 void QuicEndpoint::received(const Endpoint &from, const QByteArray &datagram)
 {
-    if (!from.isValid()) return;
+    if (!from.isValid() || !from.v4()) return;                // IPv4 only until IPv6 is done as 8 and 9 say
     Dgram d;
     // 1. a connection we dialled
     const auto conns = m_dialled.values(from);
     for (const QPointer<QuicConn> &c : conns) {
         if (!c || c->m_closed || !unmaskDatagram(m_netId, c->m_path->obfId, FromAcceptor, datagram, &d)) continue;
+        if (unmasked) unmasked(from);
         if (d.kind == DgramKind::Probe) break;
         QByteArray quic = d.body;
         if (d.kind == DgramKind::Fragment) quic = m_fragments.add(from, d.body, m_clock.elapsed());
@@ -568,6 +579,7 @@ void QuicEndpoint::received(const Endpoint &from, const QByteArray &datagram)
         if (stray) stray(datagram);
         return;
     }
+    if (unmasked) unmasked(from);
     if (d.kind == DgramKind::Probe) {
         if (d.body.size() == 8) emit probe(qFromBigEndian<quint64>(d.body.constData()), from);
         return;

@@ -574,8 +574,9 @@ bool BlockRequestMsg::parse(QByteArrayView b)
 {
     PbReader r(b);
     while (r.next()) {
-        if (r.field() == 1) { if (!r.packedInto(&offset, 64)) return false; }
-        else if (r.field() == 2) { if (!r.packedInto(&length, 64)) return false; }
+        // more ranges than may be outstanding are refused DENIED by the uploader, not MALFORMED here (12.2)
+        if (r.field() == 1) { if (!r.packedInto(&offset, 65536)) return false; }
+        else if (r.field() == 2) { if (!r.packedInto(&length, 65536)) return false; }
         else if (r.field() == 3 && r.isNum()) raw = r.num() != 0;
     }
     return r.ok() && offset.size() == length.size();
@@ -771,13 +772,24 @@ FrameReader::Result FrameReader::next(int *type, QByteArray *body)
     *type = (tag >> 1) > 100000 ? 100000 : int(tag >> 1);
     Result res = Frame;
     if (tag & 1) {
-        if (!zstdDecode(raw, kMaxBody, body)) res = Malformed;
+        if (!zstdDecode(raw, kMaxBody, body)) res = zstdDictionaryId(raw) > 0 ? Unsupported : Malformed;
     } else {
         *body = raw.toByteArray();
     }
     m_pos += a + c + qsizetype(len);
     compact();
     return res;
+}
+
+FrameReader::Result FrameReader::ended() const
+{
+    const QByteArrayView b = QByteArrayView(m_buf).sliced(m_pos);
+    if (b.isEmpty()) return NeedMore;
+    quint64 tag = 0, len = 0;
+    const int a = PbReader::varint(b, &tag);
+    if (a <= 0) return BadHeader;
+    const int c = PbReader::varint(b.sliced(a), &len);
+    return c <= 0 ? BadHeader : Malformed;
 }
 
 QByteArray FrameReader::takeRaw(qint64 n)

@@ -44,6 +44,9 @@ public:
     void recheckConnectivity() override;
     void portMappingChanged(const PortMapping &m) override;
     Node *node() const { return m_node.get(); }                // tests
+    SourceHub *hub() const { return m_hub.get(); }             // tests
+    Uploads *uploads() const { return m_uploads.get(); }       // tests
+    Publisher *publisher() const { return m_publish.get(); }   // tests
 private:
     struct Search { SearchQuery q; QSet<QByteArray> seen; int hits = 0; int pages = 0; };
     struct Wanted { QByteArray root; qint64 next = 0; bool running = false; };
@@ -60,6 +63,7 @@ private:
     QString m_network;
     std::shared_ptr<Identity> m_identity;
     std::unique_ptr<ShareIndex> m_share;                       // outlives the node
+    std::unique_ptr<SourceHub> m_hub;                          // what the sources share; outlives the node
     std::unique_ptr<Node> m_node;
     std::unique_ptr<Publisher> m_publish;
     std::unique_ptr<Uploads> m_uploads;

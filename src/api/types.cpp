@@ -217,11 +217,19 @@ QString FileHashes::toMagnet(const QString &name, qint64 size) const
     else if (!tth.isEmpty())  parts << QStringLiteral("xt=urn:tree:tiger:") + base32(tth);
     if (!aich.isEmpty())  parts << QStringLiteral("xt=urn:aich:") + base32(aich);
     if (!md5.isEmpty())   parts << QStringLiteral("xt=urn:md5:") + QString::fromLatin1(md5.toHex());
-    if (!blake3.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + QString::fromLatin1(blake3.toHex());   // [ed3k-1]
+    // [ed3k-1] a BLAKE3 root with a size as the ed3k:file link in xs (ed3k extensions/torrent.md 7), else the older xt
+    const bool ed3k = blake3.size() == 32 && size > 0;
+    if (!blake3.isEmpty() && !ed3k) parts << QStringLiteral("xt=urn:blake3:") + QString::fromLatin1(blake3.toHex());
     if (!btih.isEmpty() && btFileIndex >= 0) parts << QStringLiteral("so=%1").arg(btFileIndex);
     if (size > 0) parts << QStringLiteral("xl=%1").arg(size);
     if (!name.isEmpty())
         parts << QStringLiteral("dn=") + QString::fromLatin1(QUrl::toPercentEncoding(name));
+    if (ed3k) {
+        QString link = QStringLiteral("ed3k:file?b3=") + base32(blake3).toLower() + QStringLiteral("&sz=%1").arg(size);
+        if (!name.isEmpty()) link += QStringLiteral("&dn=") + QString::fromLatin1(QUrl::toPercentEncoding(name));
+        if (ed2k.size() == 16) link += QStringLiteral("&ed2k=") + QString::fromLatin1(ed2k.toHex());
+        parts << QStringLiteral("xs=") + QString::fromLatin1(QUrl::toPercentEncoding(link));
+    }
     return QStringLiteral("magnet:?") + parts.join(QLatin1Char('&'));
 }
 

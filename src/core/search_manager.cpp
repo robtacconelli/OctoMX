@@ -597,7 +597,8 @@ bool SearchManager::parseHashQuery(const QString &textIn, SearchQuery *q, Search
     if (text.isEmpty() || !q) return false;
     const QString lower = text.toLower();
     if (lower.startsWith(QLatin1String("magnet:")) || lower.startsWith(QLatin1String("ed2k://"))
-        || lower.startsWith(QLatin1String("ed2k:|")) || lower.startsWith(QLatin1String("ed2k:%7c"))) {
+        || lower.startsWith(QLatin1String("ed2k:|")) || lower.startsWith(QLatin1String("ed2k:%7c"))
+        || lower.startsWith(QLatin1String("ed3k:file?"))) {   // [ed3k-1]
         hash::ParsedLink l = hash::parseLink(text);
         if (!l.isValid() || l.hashes.isEmpty()) return false;
         q->hashes = l.hashes;
@@ -607,7 +608,8 @@ bool SearchManager::parseHashQuery(const QString &textIn, SearchQuery *q, Search
             *linkSource = SearchSource();
             linkSource->uri = text;
             linkSource->net = l.kind == hash::ParsedLink::Magnet && !l.hashes.btih.isEmpty() ? Net::BitTorrent
-                              : l.kind == hash::ParsedLink::Ed2k ? Net::ED2K : Net::Unknown;
+                              : l.kind == hash::ParsedLink::Ed2k ? Net::ED2K
+                              : l.kind == hash::ParsedLink::Ed3k ? Net::Ed3k : Net::Unknown;   // [ed3k-1]
         }
         return true;
     }

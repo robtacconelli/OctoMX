@@ -86,6 +86,9 @@ private slots:
         QCOMPARE(out->peerId(), b->identity().nodeId());
         QCOMPARE(in->peerId(), a->identity().nodeId());
         QCOMPARE(in->remote(), at(*a));
+        // X25519 alone (4.1), no post-quantum hybrid group
+        QCOMPARE(out->keyExchange(), QString("x25519"));
+        QCOMPARE(in->keyExchange(), QString("x25519"));
         // a request and its answer
         QByteArray got, answer;
         connect(in, &QuicConn::newStream, this, [&](QuicStream *s) {

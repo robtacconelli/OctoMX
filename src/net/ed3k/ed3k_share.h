@@ -65,11 +65,21 @@ public:
     void addressChanged();
     int published() const { return m_published; }               // files whose source record is out
 private:
-    struct Item { QByteArray target; QByteArray root; QString word; qint64 due = 0; bool out = false; };
+    // a keyword with more than 256 files goes in several Stores of 256 records (10.3): one item per part
+    struct Item { QByteArray target; QByteArray root; QString word; qint64 due = 0; int part = 0; bool out = false; };
     void tick();
     void storeSource(int i);
     void storeKeyword(int i);
-    QList<SignedMsg> signedFor(const QString &word, const QByteArray &target) const;
+    QList<SignedMsg> signedFor(const QString &word, const QByteArray &target, int part = 0) const;
+public:
+    QList<int> keywordParts(const QString &word) const         // tests: records in each Store of a keyword
+    {
+        QList<int> l;
+        for (const Item &i : m_words)
+            if (i.word == word) l << int(signedFor(i.word, i.target, i.part).size());
+        return l;
+    }
+private:
     Node *m_node;
     ShareIndex *m_share;
     QList<Item> m_sources, m_words;
@@ -89,6 +99,7 @@ public:
     void stopAll();
     int active() const;
     int waiting() const;
+    int badChecks() const { return m_badChecks; }              // tests: BadBlock reports acted on
 signals:
     void changed(const mx::TransferInfo &t);
     void finished(const QString &uploadId);
@@ -103,26 +114,39 @@ private:
         QByteArray block;                                       // being sent
         qint64 at = 0;                                          // bytes of it handed to QUIC
         qint64 queued = 0, slotSince = 0, slotBytes = 0, total = 0, lastWant = 0, lastPing = 0, mark = 0, markAt = 0;
-        int rate = 0;
+        qint64 holdUntil = 0;                                   // the slot waits this long for a new file stream (12.5)
+        int rate = 0, readToken = 0;
+        QHash<quint64, qint64> sentAt;                          // block offset -> when its Block went out on this stream
         bool slot = false, mustAnswer = false, pinged = false, reading = false;
     };
+    struct Place { qint64 queued = 0, until = 0; };
     Up *of(const QByteArray &peer);
     void message(const QByteArray &peer);
     void status(Up *u, bool full, bool brief);
     void promote();
     void takeSlot(Up *u, const QByteArray &why);
     void pump(const QByteArray &peer);
-    void drop(const QByteArray &peer, const QString &text);
+    void drop(const QByteArray &peer, const QString &text, bool keepPlace = false);
+    void streamEnded(const QByteArray &peer, bool connectionLost);
+    void detach(Up *u);
     void tick();
     void report(const Up &u, const QString &endText = {});
+    // 12.2: a piece that could not be read (or not within 45 s) is cleared from `have` until it reads again
+    void unreadable(const QByteArray &peer, quint64 offset);
+    bool held(const QByteArray &root, quint64 offset) const;
+    std::optional<QByteArray> haveOf(const QByteArray &root, qint64 size) const;   // none: the complete file
+    void badBlock(const QByteArray &peer, quint64 offset);
     int rank(const Up &u) const;
     Node *m_node;
     ShareIndex *m_share;
     PluginContext m_ctx;
     QHash<QByteArray, Up> m_ups;                                // one per node ID
-    QHash<QByteArray, qint64> m_places;                         // a lost connection keeps its place for 30 min
+    QHash<QByteArray, Place> m_places;                          // a lost connection keeps its place for 30 min (12.5)
     QHash<QByteArray, qint64> m_valuesSent;                     // peer + root -> hash values in this day
     QHash<QByteArray, int> m_badReports;
+    int m_badChecks = 0;
+    QHash<QByteArray, qint64> m_badChecked;                     // root + block offset -> last check (1 per block and hour)
+    QHash<QByteArray, QHash<qint64, qint64>> m_unreadable;      // root -> piece -> until (then read again)
     QTimer m_timer;
     int m_next = 1;
     qint64 m_day = 0;

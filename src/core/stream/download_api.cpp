@@ -135,6 +135,7 @@ DownloadRequest requestOfHit(const SearchHit &hit)
     DownloadRequest r = requestFromHit(hit);
     const QString u = r.uri.trimmed().toLower();
     const bool link = u.startsWith(QLatin1String("magnet:")) || u.startsWith(QLatin1String("ed2k:"))
+                      || u.startsWith(QLatin1String("ed3k:file?"))   // [ed3k-1]
                       || u.startsWith(QLatin1String("http://")) || u.startsWith(QLatin1String("https://"))
                       || u.startsWith(QLatin1String("ftp://"));
     if (!link) {
@@ -142,7 +143,8 @@ DownloadRequest requestOfHit(const SearchHit &hit)
         for (const SearchSource &s : hit.sources) {
             const QString su = s.uri.trimmed().toLower();
             if (s.extra.value(QStringLiteral("candidate")).toBool()) continue;
-            if (su.startsWith(QLatin1String("magnet:")) || su.startsWith(QLatin1String("ed2k:"))) { r.uri = s.uri; break; }
+            if (su.startsWith(QLatin1String("magnet:")) || su.startsWith(QLatin1String("ed2k:"))
+                || su.startsWith(QLatin1String("ed3k:file?"))) { r.uri = s.uri; break; }   // [ed3k-1]
         }
     }
     return r;

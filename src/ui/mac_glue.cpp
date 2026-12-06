@@ -35,7 +35,7 @@ QString OpenEventFilter::linkOf(const QString &file, const QString &url)
         return file.endsWith(QLatin1String(".torrent"), Qt::CaseInsensitive) ? QFileInfo(file).absoluteFilePath() : QString();
     const QUrl u(url);
     const QString s = u.scheme().toLower();
-    if (s == QLatin1String("magnet") || s == QLatin1String("ed2k"))
+    if (s == QLatin1String("magnet") || s == QLatin1String("ed2k") || s == QLatin1String("ed3k"))   // [ed3k-1]
         return url;
     if (u.isLocalFile() && u.toLocalFile().endsWith(QLatin1String(".torrent"), Qt::CaseInsensitive))
         return u.toLocalFile();

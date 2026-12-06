@@ -52,6 +52,8 @@ public:
         bool indexNode = false;
         int storeNeedsContacts = 10;   // bootstrap.md 4.1
         bool assumeClosed = false;     // tests: behave as behind a router
+        bool router = false;           // says it is a Kad router while open (2)
+        bool testAnyAddress = false;   // tests: reach tests also of peers at local addresses
     };
     enum Nat : int { NatUnknown = 0, NatOpen, NatCone, NatSymmetric };
     struct Session {
@@ -93,6 +95,17 @@ public:
     int sessions() const { return int(m_sessions.size()); }
     int incomingCount() const { return m_incoming; }
     void recheckReachability();
+    // 9.2 "Address moved": a local address change, the end of offline or a resume from sleep (10.2) opens a
+    // 10 min window in which 3 new sites agreeing move the adopted endpoint at once
+    void localSignal();
+    void addReport(const Endpoint &site, const Endpoint &seen);   // what a peer of that site sees as our address
+    // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
+    void askReachTestForTests() { askReachTest(); }
+    qint64 nextReachTestIn() const { return m_nextTest - now(); }
+    qint64 testBackoff() const;                                // tests: the wait after a test that asked no prober
+    int reachTestsForwarded() const { return m_forwarded; }   // tests: B asked as A
+    static QString utf8Prefix(const QString &s, int bytes);   // the longest start of s in at most `bytes` of UTF-8
+    static bool openLimitReached(const QList<Endpoint> &open, const Endpoint &from, bool namedNetwork);
 
     void ban(const QByteArray &id, qint64 seconds);
     bool banned(const QByteArray &id) const;
@@ -102,13 +115,20 @@ public:
 
     // exchanges that belong to file transfers
     std::function<void(Exchange *x, QuicConn *c, const QByteArray &fileRequest)> onFileRequest;
+    // an uploader offers a slot (12.5); unset: DENIED, as from a node we are not queued at
+    std::function<void(Exchange *x, QuicConn *c, const QByteArray &slotOffer)> onSlotOffer;
     static qint64 now();                              // ms, monotonic
+    // a second of the queue waits of 12.5 (come back after `recheck`, `retry_after`, the 30 min a place is kept):
+    // 1000 ms; tests make it shorter
+    static qint64 second() { return s_second; }
+    static void setSecondForTests(qint64 ms) { s_second = ms; }
 signals:
     void sessionReady(mx::ed3k::QuicConn *c);
     void addressChanged();
     void logLine(const QString &text);
 private:
     friend class PeerDial;
+    static inline qint64 s_second = 1000;
     struct Report { Endpoint ep; qint64 at = 0; };
     void addConn(QuicConn *c);
     void onStream(QuicConn *c, QuicStream *s);
@@ -117,6 +137,7 @@ private:
     HelloMsg ownHello(QuicConn *c) const;
     void onPunch(Exchange *x, QuicConn *c, const PunchMsg &p);
     void onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t);
+    void forwardReachTest(Exchange *x, const ReachTestMsg &f, QList<PeerAddr> bs);
     void probeBurst(const QByteArray &id, const Endpoint &to, quint64 nonce, int left);
     void observe(QuicConn *c, const Endpoint &seen);
     void reclassify();
@@ -140,9 +161,12 @@ private:
     QHash<QByteArray, qint64> m_unasked;                       // site -> a connection we did not ask for
     QHash<quint64, qint64> m_testNonces;                       // reach tests of ours: nonce -> expires
     QHash<quint64, QByteArray> m_testSites;
-    int m_testsWithoutProbe = 0;
+    int m_testsWithoutProbe = 0, m_forwarded = 0;
+    qint64 m_testBackoff = 30000;                              // 9.2: a test that asked no prober is retried after this
+    QHash<QByteArray, qint64> m_testAsked;                     // site -> when a test was last asked there (in turn)
     QHash<QByteArray, qint64> m_probed;                        // site of the asked peer -> a PROBE arrived
-    Endpoint m_adopted;
+    Endpoint m_adopted, m_lastAdopted;
+    qint64 m_signalAt = 0;
     quint16 m_mapped = 0;
     int m_incoming = 0;
     qint64 m_nextTest = 0;
