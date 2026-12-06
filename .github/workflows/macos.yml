@@ -160,6 +160,19 @@ jobs:
           MX_TEST_JOBS: "2"   # the timing tests of the limiter, the engine and HTTP need some quiet
         run: tools/mac/test.sh build/mac build/out/tests offscreen
 
+      # the 1167 extra loopback addresses are only for the Soulseek tests above: with them the system resolver of the
+      # arm64 runners stops answering (every name, localhost too), so the live test and the uploads below would fail
+      - name: Remove the extra loopback addresses
+        if: ${{ always() }}
+        run: |
+          sudo sh -c 'for i in $(seq 0 999); do n=$((i + 1)); ifconfig lo0 -alias 127.1.$((n / 256)).$((n % 256)) 2>/dev/null; done;
+                      for n in $(seq 1 160); do ifconfig lo0 -alias 127.2.0.$n 2>/dev/null; done;
+                      for n in $(seq 16 21); do ifconfig lo0 -alias 127.0.0.$n 2>/dev/null; done; ifconfig lo0 -alias 127.0.9.1 2>/dev/null; true'
+          sudo killall -HUP mDNSResponder 2>/dev/null || true
+          for h in localhost archive.org github.com; do
+            perl -MTime::HiRes=time -MSocket -e '$t=time; @a=gethostbyname($ARGV[0]); printf("resolver: %s %s in %.1f s\n", $ARGV[0], (@a ? "found" : "NOT FOUND"), time-$t)' "$h"
+          done
+
       - name: Test UI with the Cocoa platform
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: tools/mac/test-cocoa.sh build/mac build/out/tests

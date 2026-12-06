@@ -28,6 +28,10 @@ run_limited() { perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$@"; }
 note() { echo "$*" | tee -a "$SUM"; }
 export MX_OVERLAY_DISCOVERY=0 MX_SOUND_OFF=1 LC_ALL=en_US.UTF-8
 RC=0
+# how this machine's resolver answers (the networks and the web index need names): seconds per lookup
+for h in archive.org github.com router.bittorrent.com; do
+    note "resolver: $h $(perl -MTime::HiRes=time -MSocket -e '$t=time; @a=gethostbyname($ARGV[0]); printf("%s in %.1f s", (@a ? "found" : "NOT FOUND"), time-$t)' "$h")"
+done
 
 profile() { # <dir> <port base>: own ports, no port mapping, no update check, incoming in the profile
     mkdir -p "$1"
@@ -70,7 +74,7 @@ if [ -f "$LOG" ]; then
     note "   internet networks online: $N connect events"; [ "$N" -ge 2 ] || RC=1
     WEB=$(grep -cE 'mx.web: search [0-9]+ .* ok .* [1-9][0-9]* hits' "$LOG")
     note "   HTTPS web search: $WEB index sites answered with hits $(grep -m1 -E 'mx.web: search [0-9]+ .* ok .* [1-9][0-9]* hits' "$LOG" | cut -c25-120)"
-    [ "$WEB" -gt 0 ] || RC=1
+    [ "$WEB" -gt 0 ] || { RC=1; note "   web search lines: $(grep -E 'mx.web' "$LOG" | grep -viE ' ok .* [1-9][0-9]* hits' | head -n 8 | cut -c12-170 | tr '\n' ';')"; }
     note "   TLS warnings: $(grep -iE 'ssl|tls' "$LOG" | grep -ciE 'warn|fail|error')  $(grep -iE 'ssl|tls' "$LOG" | grep -iE 'warn|fail|error' | head -n 2 | cut -c1-120 | tr '\n' ';')"
     note "   firewall / local network: $(grep -m2 -E 'macOS Firewall|default gateway|gateway' "$LOG" | cut -c12-140 | tr '\n' ';')"
     note "   last lines: $(tail -n 2 "$LOG" | cut -c1-120 | tr '\n' ';')"
