@@ -2,195 +2,13 @@
 // ed3k: waiting in an uploader's queue and choosing sources (Protocol.md 12.3 to 12.5), against uploaders
 // written here frame by frame, and against OctoMX's own uploader. Only generated data, on this computer.
 #include "ed3k_test_util.h"
+#include "ed3k_fake_up.h"
 #include "ed3k_tree.h"
 #include "mxhash/blake3.h"
 
+using namespace mx::ed3k::test;
+
 namespace {
-
-// One zstd frame of the 5.3 profile (no magic number) of RLE blocks: `n` times the byte `c`
-QByteArray rleFrame(char c, qint64 n, bool dictionary = false)
-{
-    QByteArray f;
-    f += char(dictionary ? 0xA1 : 0xA0);               // single segment, 4 bytes of content size, maybe a dictionary ID
-    if (dictionary) f += char(7);
-    for (int i = 0; i < 4; ++i) f += char(n >> (8 * i));
-    for (qint64 at = 0; at < n;) {
-        const qint64 k = qMin<qint64>(128 * 1024, n - at);
-        at += k;
-        const quint32 h = (at == n ? 1 : 0) | 1 << 1 | quint32(k) << 3;
-        f += char(h);
-        f += char(h >> 8);
-        f += char(h >> 16);
-        f += c;
-    }
-    return f;
-}
-
-// An uploader that answers as a test tells it: queues, sends away, offers slots, holds blocks back.
-struct FakeUp {
-    std::unique_ptr<Node> n;
-    QByteArray content, root;
-    HashTree tree;
-    int corrupt = -1;                                  // this block goes out damaged
-    bool compress = false;                             // blocks of one repeated byte go out as zstd (12.3)
-    int wrongPlain = -1, dictionary = -1;              // this block's frame decodes to another length / names a dictionary
-    QList<bool> raws;                                  // BlockRequest.raw of every request
-    bool hold = false;                                 // blocks wait for release()
-    QList<std::function<void()>> held;
-    // the answer to the first FileRequest of a stream; unset: a slot
-    std::function<void(Exchange *x, const FileRequestMsg &m)> first;
-    QList<FileRequestMsg> requests;                    // every FileRequest, of every stream
-    QList<qint64> requestAt;
-    QList<QPointer<Exchange>> streams;
-    QList<int> errors;                                 // codes of Error frames received
-    QPointer<QuicConn> conn;
-    int hashRequests = 0;
-    int hashMode = 0;                                  // HashRequest: 0 answered, 1 never answered, 2 NOT_FOUND
-    QTimer pinger;                                     // FileStatus now and then, while blocks are held back
-    explicit FakeUp(const QByteArray &data) : content(data)
-    {
-        Node::Options o;
-        o.network = kNet;
-        o.agent = "fake uploader";
-        n = std::make_unique<Node>(Identity::generate(), o);
-        auto *s = new QUdpSocket;
-        if (!s->bind(QHostAddress::LocalHost, 0)) qFatal("no port");
-        n->start(s);
-        QByteArray values;
-        for (qint64 i = 0; i < blockCount(data.size()); ++i)
-            values += mx::hash::Blake3::subtreeCv(QByteArrayView(data).sliced(i * kBlock, blockLength(data.size(), i)), quint64(i * (kBlock / 1024)));
-        tree = HashTree(values);
-        root = mx::hash::Blake3::hash(data);
-        n->onFileRequest = [this](Exchange *x, QuicConn *c, const QByteArray &body) {
-            conn = c;
-            streams << x;
-            FileRequestMsg m;
-            m.parse(body);
-            seen(m);
-            serve(x);
-            if (first) first(x, m);
-            else grant(x, true);
-        };
-    }
-    void seen(const FileRequestMsg &m)
-    {
-        requests << m;
-        requestAt << Node::now();
-    }
-    PeerAddr addr() const
-    {
-        PeerAddr a;
-        a.id = n->id();
-        a.ep = n->adopted();
-        return a;
-    }
-    SearchSource source() const
-    {
-        SearchSource s;
-        s.net = Net::Ed3k;
-        s.uri = peerUri(addr());
-        return s;
-    }
-    void status(Exchange *x, bool full, quint32 rank, quint32 recheck)
-    {
-        FileStatusMsg s;
-        if (full) {
-            s.size = quint64(content.size());
-            s.have = QByteArray();
-            s.name = "debian-test.iso";
-        }
-        s.rank = rank;
-        s.recheck = recheck;
-        x->send(Msg::FileStatus, s.encode());
-    }
-    void grant(Exchange *x, bool full) { status(x, full, 0, 0); }
-    void sendBlock(const QPointer<Exchange> &x, qint64 b)
-    {
-        if (!x || !x->stream()) return;
-        QByteArray d = content.mid(b * kBlock, blockLength(content.size(), b));
-        if (b == corrupt) d[7] = char(d[7] ^ 1);
-        BlockMsg m;
-        m.offset = quint64(b * kBlock);
-        if (compress) {
-            m.plain = quint32(d.size());
-            if (b == wrongPlain) d.chop(1);
-            d = rleFrame(d[0], d.size(), b == dictionary);
-        }
-        m.size = quint32(d.size());
-        x->send(Msg::Block, m.encode());
-        x->stream()->write(d);
-    }
-    void release()
-    {
-        const auto h = held;
-        held.clear();
-        for (const auto &f : h) f();
-    }
-    // the frames after the first FileRequest; `answerFirst`: a stream opened here, the first FileRequest is answered
-    void serve(Exchange *x, bool answerFirst = false)
-    {
-        const QPointer<Exchange> px(x);
-        auto pending = std::make_shared<bool>(answerFirst);
-        QObject::connect(x->stream(), &QuicStream::readyRead, x, [this, px, pending] {
-            if (!px || !px->stream()) return;
-            px->reader.feed(px->stream()->readAll());
-            int type = 0;
-            QByteArray body;
-            while (px && px->reader.next(&type, &body) == FrameReader::Frame) {
-                if (type == int(Msg::FileRequest)) {
-                    FileRequestMsg m;
-                    m.parse(body);
-                    seen(m);
-                    if (*pending) {
-                        *pending = false;
-                        grant(px, true);
-                    }
-                } else if (type == int(Msg::BlockRequest)) {
-                    BlockRequestMsg m;
-                    m.parse(body);
-                    raws << m.raw;
-                    for (quint64 off : std::as_const(m.offset)) {
-                        const qint64 b = qint64(off) / kBlock;
-                        if (hold) held << [this, px, b] { sendBlock(px, b); };
-                        else sendBlock(px, b);
-                    }
-                } else if (type == int(Msg::HashRequest)) {
-                    HashRequestMsg m;
-                    m.parse(body);
-                    ++hashRequests;
-                    if (hashMode == 1) continue;
-                    if (hashMode == 2) {
-                        ErrorMsg e;
-                        e.code = Err::NotFound;
-                        px->send(Msg::Error, e.encode());       // does not close the stream
-                        continue;
-                    }
-                    HashAnswerMsg a;
-                    a.cvs = tree.values(qint64(m.first), m.count);
-                    a.proof = tree.proof(qint64(m.first), m.count);
-                    px->send(Msg::HashAnswer, a.encode());
-                } else if (type == int(Msg::Error)) {
-                    ErrorMsg e;
-                    e.parse(body);
-                    errors << int(e.code);
-                }
-            }
-        });
-    }
-    // 12.5: a free slot for the downloader at the other end of `conn`
-    Exchange *offer()
-    {
-        QuicStream *q = conn ? conn->openStream() : nullptr;
-        if (!q) return nullptr;
-        auto *x = new Exchange(q, q);
-        PbWriter w;
-        w.bytes(1, root);
-        x->send(Msg::SlotOffer, w.out);
-        streams << x;
-        serve(x, true);
-        return x;
-    }
-};
 
 // fetches a file the way the engine does, from one source; requests one block after the other
 struct Client {
@@ -439,43 +257,72 @@ private slots:
         // the engine lets the source go; the download still wants the file
         c.reset();
         b.p->findSources("d", h, up.content.size(), "debian-test.iso");
-        // the engine opens a source when it is told of one, at once (Download::addSources), or never
+        // the engine opens a known source that failed some seconds after it is told of it again (its backoff
+        // shortened to 5 s, Download::addSources): here 2 s
         QSignalSpy found(b.p.get(), &NetworkPlugin::sourcesFound);
-        bool engineOpens = false;
         std::unique_ptr<Client> again;
         connect(b.p.get(), &NetworkPlugin::sourcesFound, this, [&](const QString &id, const QList<SearchSource> &l) {
-            if (!engineOpens || l.size() != 1) return;
-            again = std::make_unique<Client>(b.p->openSource(id, h, up.content.size(), l[0]), up.content.size());
-            again->s->open();
+            if (l.size() != 1) return;
+            QTimer::singleShot(2000, this, [&, id, src = l[0]] {
+                again = std::make_unique<Client>(b.p->openSource(id, h, up.content.size(), src), up.content.size());
+                again->s->open();
+            });
         });
         QPointer<QuicConn> oc;
         up.n->reach(PeerAddr{b.p->node()->id(), b.p->node()->adopted(), {}}, [&](QuicConn *k) { oc = k; });
         QTRY_VERIFY_WITH_TIMEOUT(oc && oc->isReady(), 10000);
         up.conn = oc;
-        // review of fdcbe51, 5: the engine does not open it (paused, at its source limit...): NOT_FOUND at once,
-        // not an offer left open for 20 s
-        QElapsedTimer t;
-        t.start();
         QVERIFY(up.offer());
-        QTRY_COMPARE_WITH_TIMEOUT(up.errors, QList<int>({int(Err::NotFound)}), 5000);
-        QVERIFY(t.elapsed() < 3000);
-        QCOMPARE(found.size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(found.size(), 1, 5000);
         QCOMPARE(found[0][0].toString(), QString("d"));
         QCOMPARE(found[0][1].value<QList<SearchSource>>().size(), 1);
-        // it opens one: the offer is taken on its exchange
-        up.errors.clear();
-        engineOpens = true;
-        QVERIFY(up.offer());
-        QTRY_VERIFY_WITH_TIMEOUT(again && again->ready(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(again && again->ready(), 10000);   // on the offer's exchange
         QVERIFY(up.errors.isEmpty());
         QCOMPARE(up.requests.last().root, up.root);
+        // review of 446d319, 1: what the engine said when it let a source go decides. Banned (or removed by
+        // the user): it will not be opened, NOT_FOUND at once
+        const auto offerAnswer = [&] {
+            up.errors.clear();
+            const int before = int(found.size());
+            if (!up.offer()) return -2;
+            (void)QTest::qWaitFor([&] { return !up.errors.isEmpty(); }, 1500);
+            return up.errors.isEmpty() ? (found.size() > before ? 0 : -1) : up.errors.first();
+        };
+        QObject::disconnect(b.p.get(), &NetworkPlugin::sourcesFound, this, nullptr);
+        again->s->setCloseReason("banned", "removed by the user");
+        again->s->close();
+        again.reset();
+        QCOMPARE(offerAnswer(), int(Err::NotFound));
+        b.p->findSources("d", h, up.content.size(), "debian-test.iso");
+        QCOMPARE(offerAnswer(), int(Err::NotFound));    // looking for sources again does not undo a ban
+        // paused: NOT_FOUND until the download looks for sources again; then the offer waits for a source (0)
+        Client paused(b.p->openSource("d", h, up.content.size(), up.source()), up.content.size());
+        paused.s->open();
+        QTRY_COMPARE_WITH_TIMEOUT(paused.s->state(), RangeSource::Queued, 10000);
+        paused.s->setCloseReason("paused", QString());
+        paused.s->close();
+        b.p->stopFindSources("d");
+        QCOMPARE(offerAnswer(), int(Err::NotFound));
+        b.p->findSources("d", h, up.content.size(), "debian-test.iso");
+        QCOMPARE(offerAnswer(), 0);
+        // a long queue left (Auto Enter Queue): NOT_FOUND until the engine opens that source again
+        Client parked(b.p->openSource("d", h, up.content.size(), up.source()), up.content.size());
+        parked.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(parked.s->state() == RangeSource::Queued || parked.ready(), 10000);   // or the offer's slot
+        parked.s->setCloseReason("dropped", "Remote queue too long (40 > 20)");
+        parked.s->close();
+        QCOMPARE(offerAnswer(), int(Err::NotFound));
+        b.p->findSources("d", h, up.content.size(), "debian-test.iso");
+        QCOMPARE(offerAnswer(), int(Err::NotFound));
     }
 
-    // review of fdcbe51, 4: a download that gave the uploader away with nothing to ask gets it back later
-    // (the engine can give it ranges only once it holds the uploader), from a holder that has nothing to ask
+    // review of fdcbe51, 4 and of 446d319, 4: a download that gave the uploader away with nothing to ask stays
+    // Ready, so the engine can ask it for ranges; asked, it gets the uploader back from a holder that has nothing
+    // to ask. Two downloads with nothing to ask never swap. The uploader counts the peer's idle time over the
+    // switch (OctoMX's Uploads keep lastWant)
     void yieldedDownloadGetsTheTurnBack()
     {
-        Node::setSecondForTests(100);                  // 5 s are 0.5 s, 30 s are 3 s
+        Node::setSecondForTests(100);                  // 5 s are 0.5 s
         User a, b;
         const QByteArray one = randomBytes(2 * int(kBlock)), two = randomBytes(2 * int(kBlock));
         a.p->setSharedFiles({a.lib.add("debian-one.iso", one), a.lib.add("debian-two.iso", two)});
@@ -486,16 +333,72 @@ private slots:
                                  && QFile::exists(a.dir.filePath("ed3k/trees/" + r2.toHex())), 10000);
         Client c1(b.p->openSource("d1", hashesOf(r1), one.size(), sourceOf(a)), one.size());
         Client c2(b.p->openSource("d2", hashesOf(r2), two.size(), sourceOf(a)), two.size());
+        auto *s1 = static_cast<Ed3kSource *>(c1.s.get());
+        auto *s2 = static_cast<Ed3kSource *>(c2.s.get());
         c1.s->open();
         c2.s->open();
-        QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(c2.ready(), 10000);   // the first had nothing to ask: it gave the uploader away
-        QVERIFY(!c1.ready());
-        // the second asks nothing either; the first wants the uploader again and gets it back
-        QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready() && s1->hasStream(), 10000);
+        const QByteArray peer = b.p->node()->id();
+        QTRY_VERIFY_WITH_TIMEOUT(a.p->uploads()->lastWantOf(peer) > 0, 5000);
+        const qint64 wanted = a.p->uploads()->lastWantOf(peer);
+        // the first had nothing to ask: the second, which never had its turn, gets the uploader
+        QTRY_VERIFY_WITH_TIMEOUT(c2.ready() && s2->hasStream(), 10000);
+        QVERIFY(!s1->hasStream());
+        QCOMPARE(c1.s->state(), RangeSource::Ready);    // the engine may ask it
+        QCOMPARE(a.p->uploads()->lastWantOf(peer), wanted);   // a switch of files asks for nothing
+        // neither asks anything: no swapping back and forth (5 s here are 50 s)
+        const qsizetype states1 = c1.states.size(), states2 = c2.states.size();
+        QTest::qWait(5000);
+        QCOMPARE(c1.states.size(), states1);
+        QCOMPARE(c2.states.size(), states2);
+        QVERIFY(s2->hasStream());
+        QVERIFY(!s1->hasStream());
+        // the engine asks the first for ranges: it gets the uploader back and the file
         c1.s->request(0, one.size());
-        QTRY_COMPARE_WITH_TIMEOUT(c1.done, one.size(), 10000);
+        QTRY_VERIFY2_WITH_TIMEOUT(c1.done == one.size(), qPrintable(c1.s->stateText() + " | " + c1.errors.join(';') + " | " + c2.s->stateText()), 10000);
         QVERIFY(c1.got == one);
+        QVERIFY(!s2->hasStream());
+        Node::setSecondForTests(1000);
+    }
+
+    // review of 446d319, 4: a download the engine asks for ranges while another download of the same uploader
+    // keeps asking gets its turn after 20 s; the holder's ranges not done wait for its next turn, no request fails
+    void busyDownloadsTakeTurns()
+    {
+        Node::setSecondForTests(100);                  // 20 s are 2 s
+        FakeUp up(randomBytes(12 * int(kBlock)));
+        up.hold = true;
+        QTimer release;                                // one block every 400 ms
+        connect(&release, &QTimer::timeout, this, [&] { if (!up.held.isEmpty()) up.held.takeFirst()(); });
+        release.start(400);
+        User b;
+        b.p->start();
+        const FileHashes h = hashesOf(up.root);
+        Client c1(b.p->openSource("d1", h, up.content.size(), up.source()), up.content.size());
+        Client c2(b.p->openSource("d2", h, up.content.size(), up.source()), up.content.size());
+        auto *s1 = static_cast<Ed3kSource *>(c1.s.get());
+        auto *s2 = static_cast<Ed3kSource *>(c2.s.get());
+        c1.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready() && s1->hasStream(), 10000);
+        c2.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(c2.ready() && s2->hasStream(), 10000);   // c1 had nothing to ask
+        QCOMPARE(c1.s->state(), RangeSource::Ready);
+        // both asked for the whole file (4.8 s of it); c2 holds the uploader and asks 2 blocks at a time
+        QElapsedTimer t;
+        t.start();
+        c1.s->request(0, up.content.size());
+        c2.s->request(0, up.content.size());
+        QTRY_VERIFY_WITH_TIMEOUT(!up.held.isEmpty(), 2000);
+        QVERIFY(up.held.size() <= 2);
+        QTRY_VERIFY_WITH_TIMEOUT(s1->hasStream(), 6000);   // after about 2 s, when c2's asked blocks are in
+        QVERIFY2(t.elapsed() >= 1500, qPrintable(QString::number(t.elapsed())));
+        QVERIFY(!s2->hasStream());
+        QVERIFY2(c2.s->state() == RangeSource::Busy, qPrintable(c2.s->stateText() + " | " + c2.errors.join(';') + " | " + QString::number(c2.done) + " | " + QString::number(up.held.size())));    // its ranges wait for the next turn
+        QTRY_COMPARE_WITH_TIMEOUT(c1.done, up.content.size(), 30000);
+        QTRY_COMPARE_WITH_TIMEOUT(c2.done, up.content.size(), 30000);
+        QVERIFY(c1.got == up.content);
+        QVERIFY(c2.got == up.content);
+        QVERIFY2(c1.errors.isEmpty() && c2.errors.isEmpty(), qPrintable((c1.errors + c2.errors).join(';')));
         Node::setSecondForTests(1000);
     }
 

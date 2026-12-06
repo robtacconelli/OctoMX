@@ -4,6 +4,7 @@
 #include <QtNetwork/QUdpSocket>
 #include <QtTest/QtTest>
 
+#include "ed3k_fake_up.h"
 #include "ed3k_plugin_impl.h"
 #include "engine_env.h"
 #include "mxhash/blake3.h"
@@ -152,6 +153,66 @@ private slots:
         QVERIFY(readFile(env.info(id).savePath) == lib.data);
         QCOMPARE(env.info(id).hashes.blake3, r.hashes.blake3);
         QCOMPARE(env.info(id).hashes.ed2k, f.hashes.ed2k);             // checked over the whole file by now
+        env.engineDown(true);
+    }
+
+    // review of 446d319, 1: an uploader offers a slot for a source the engine closed after a failure and holds
+    // back (its retry minutes away). The real engine opens that source again some seconds after it is told of
+    // it once more (Download::addSources), so the offer waits for it and is taken; never NOT_FOUND, which
+    // would cost the place in the uploader's queue
+    void slotOfferForAFailedSource()
+    {
+        Contact c;
+        auto index = indexNode(&c);
+        mx::ed3k::test::FakeUp up(mx::ed3k::randomBytes(2 * int(kBlock)), kNet);
+        int asked = 0;
+        up.first = [&](Exchange *x, const FileRequestMsg &) {
+            if (++asked == 1) return x->error(Err::Denied);        // the first time: refused, the source fails
+            up.grant(x, true);
+        };
+        QTemporaryDir dir;
+        auto mine = std::make_unique<Ed3kPlugin>(nullptr, kNet);
+        PluginContext x;
+        x.profileDir = dir.path();
+        x.dataDir = dir.filePath("ed3k");
+        mine->init(x);
+        mine->start();
+        mine->addServer(nodeLink(c), {});
+        QTRY_COMPARE_WITH_TIMEOUT(mine->status().state, ConnState::Connected, 10000);
+        Env env(QStringLiteral("ed3k-offer"));
+        env.settings.setValue(keys::ed3k::Enabled, true);
+        env.tuning.sourceRetryBaseMs = 120000;                         // a failed source waits minutes
+        EngineContext ctx;
+        ctx.settings = &env.settings;
+        ctx.db = env.db.get();
+        ctx.uploads = env.uploads.get();
+        ctx.plugins << mine.get();
+        ctx.profileDir = env.root;
+        env.engine = std::make_unique<DownloadEngine>(ctx);
+        env.engine->setTuning(env.tuning);
+        env.engine->start();
+        FileHashes root;
+        root.blake3 = up.root;
+        DownloadRequest r;
+        r.uri = mx::hash::formatEd3kLink(QStringLiteral("debian-test.iso"), up.content.size(), root);
+        QString err;
+        QVERIFY2(resolveDownloadRequest(r, &err), qPrintable(err));
+        const QString id = env.engine->download(r);
+        SearchSource s = up.source();                                  // as the plugin names a source it found
+        s.user.net = Net::Ed3k;
+        s.user.id = QString::fromLatin1(up.n->id().toHex());
+        s.user.name = s.user.id.left(12);
+        s.user.address = up.n->adopted().toString();
+        s.connection = QStringLiteral("ed3k");
+        emit mine->sourcesFound(id, {s});
+        QTRY_VERIFY2_WITH_TIMEOUT(asked == 1, qPrintable(env.info(id).statusText), 15000);
+        QTest::qWait(1500);                                            // the engine has closed the source
+        QVERIFY(up.conn && up.conn->isReady());
+        QVERIFY(up.offer());
+        QTRY_VERIFY_WITH_TIMEOUT(up.requests.size() >= 2 || !up.errors.isEmpty(), 25000);
+        QVERIFY2(up.errors.isEmpty(), "the offer was refused");
+        QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText));
+        QCOMPARE(readFile(env.info(id).savePath), up.content);
         env.engineDown(true);
     }
 

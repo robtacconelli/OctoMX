@@ -464,6 +464,7 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     if (!m_share->find(m.root)) return x->error(Err::NotFound);
     const QByteArray peer = c->peerId();
     Up *u = of(peer);
+    const bool known = u;
     QPointer<Exchange> old;
     if (!u) {
         if (m_ups.size() >= kMaxQueue) return x->error(Err::Busy, 1800);
@@ -489,7 +490,10 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     ++u->readToken;
     u->holdUntil = 0;                                          // a held slot goes on (12.5)
     u->mustAnswer = u->pinged = false;
-    u->lastWant = u->lastPing = Node::now();
+    // a slot holder that changes files (one stream per uploader: its downloads take turns) is not asking for
+    // anything by that: the slot goes when the peer as a whole asked nothing for 30 s
+    if (!known || !u->slot) u->lastWant = Node::now();
+    u->lastPing = Node::now();
     connect(x->stream(), &QuicStream::readyRead, this, [this, peer] { message(peer); });
     connect(x->stream(), &QuicStream::drained, this, [this, peer] { pump(peer); });
     connect(x->stream(), &QuicStream::failed, this, [this, peer, c = QPointer<QuicConn>(c)] {

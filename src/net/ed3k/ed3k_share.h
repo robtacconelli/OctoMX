@@ -107,6 +107,7 @@ public:
     int active() const;
     int waiting() const;
     int badChecks() const { return m_badChecks; }              // tests: BadBlock reports acted on
+    qint64 lastWantOf(const QByteArray &peer) { const Up *u = of(peer); return u ? u->lastWant : -1; }   // tests
 signals:
     void changed(const mx::TransferInfo &t);
     void finished(const QString &uploadId);

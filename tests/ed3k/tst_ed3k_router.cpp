@@ -553,7 +553,7 @@ private slots:
         // in the store itself
         RecordStore m(false);
         int allowed = 100;
-        m.mayVerify = [&] { return allowed-- > 0; };
+        m.mayVerify = [&](const QByteArray &) { return allowed-- > 0; };
         const QByteArray target = keywordTarget("commonword"), root = randomBytes(32);
         const SignedMsg rec = keywordRecord(*id, "commonword", root, "commonword x.dat", t + 3600);
         QCOMPARE(m.putKeyword(target, 0, rec, id->publicKey(), site(1), t), Stored);
@@ -582,6 +582,53 @@ private slots:
         r.n->kad()->maxRecordsPerHost = 1000;
         r.n->kad()->maxVerifies = 0;
         QCOMPARE(store(1, 20), QList<quint64>({quint64(BusyResult)}));
+    }
+
+    // review of 446d319, 3: each host its share of the signature checks, so a few hosts cannot use them all;
+    // a host that sends 3 bad signatures in a minute stores nothing for 10 minutes
+    void signatureChecksPerHost()
+    {
+        Router r;
+        auto l1 = leafNode(), l2 = leafNode(false, QHostAddress("127.0.1.1"));    // another host
+        if (!l2) QSKIP("needs the loopback address 127.0.1.1");
+        QPointer<QuicConn> c1 = connectTo(l1.get(), r.contact), c2 = connectTo(l2.get(), r.contact);
+        QVERIFY(c1 && c2);
+        Kad *k = r.n->kad();
+        QCOMPARE(k->verifiesPerHost(), 3000 / 8);
+        const qint64 t = QDateTime::currentSecsSinceEpoch();
+        const auto id = Identity::generate();
+        int named = 0;
+        const auto store = [&](Node *leaf, QuicConn *c, int n, bool bad, int *error = nullptr) {
+            KadRequestMsg kw;
+            kw.kind = int(Kind::Keyword);
+            kw.target = keywordTarget("commonword");
+            kw.store.emplace();
+            kw.store->signer = id->publicKey();
+            for (int i = 0; i < n; ++i) {
+                SignedMsg rec = keywordRecord(*id, "commonword", randomBytes(32), QString("commonword %1.dat").arg(named++), t + 3600);
+                if (bad) rec.sigs[0].sig[5] = char(rec.sigs[0].sig[5] ^ 1);
+                kw.store->files << rec;
+            }
+            const Asked a = ask(leaf, c, Msg::KadRequest, kw.encode());
+            KadAnswerMsg x;
+            ErrorMsg e;
+            if (error) *error = a.type == int(Msg::Error) && e.parse(a.body) ? int(e.code) : -1;
+            if (a.type != int(Msg::KadAnswer) || !x.parse(a.body)) return QList<quint64>();
+            return x.results;
+        };
+        k->maxVerifiesPerHost = 3;
+        QCOMPARE(store(l1.get(), c1, 4, false), QList<quint64>({Stored, Stored, Stored, BusyResult}));
+        QCOMPARE(store(l2.get(), c2, 2, false), QList<quint64>(2, quint64(Stored)));   // the other host has its own
+        k->maxVerifiesPerHost = 100;
+        QCOMPARE(store(l2.get(), c2, 2, true), QList<quint64>(2, quint64(Rejected)));
+        QCOMPARE(store(l2.get(), c2, 1, false), QList<quint64>({Stored}));             // two bad: not yet
+        QCOMPARE(store(l2.get(), c2, 1, true), QList<quint64>({Rejected}));
+        QVERIFY(k->storesBlockedFor(groupKey(Endpoint{QByteArray::fromHex("7f000101"), 1}, Group::Host)) > 9 * 60000);
+        QCOMPARE(k->storesBlockedFor(groupKey(Endpoint{QByteArray::fromHex("7f000001"), 1}, Group::Host)), qint64(0));
+        int error = 0;
+        QVERIFY(store(l2.get(), c2, 1, false, &error).isEmpty());                      // the third: blocked
+        QCOMPARE(error, int(Err::Busy));
+        QCOMPARE(store(l1.get(), c1, 1, false), QList<quint64>({Stored}));             // the other host is not
     }
 
     // review of fdcbe51, 3: the bytes of record answers follow the upload limit, in all and per host; contacts
@@ -717,6 +764,32 @@ private slots:
         QVERIFY(n.nextReachTestIn() > 15 * 60000 && n.nextReachTestIn() <= 20 * 60000);
         QTRY_VERIFY_WITH_TIMEOUT(b.n->probesSent() == 1, 10000);
         QTRY_VERIFY_WITH_TIMEOUT(n.nextReachTestIn() <= 60000, 10000);
+    }
+
+    // review of 446d319, 2: a node that is not open (behind a NAT) never gets a PROBE: it tests hourly as
+    // before (9.2), not every minute
+    void closedNodeTestsHourly()
+    {
+        Node::Options o;
+        o.network = kNet;
+        o.testAnyAddress = true;
+        Node n(Identity::generate(), o);
+        auto *ns = new QUdpSocket;
+        QVERIFY(ns->bind(QHostAddress::LocalHost, 0));
+        n.start(ns);
+        n.setClosedForTests(true);
+        QVERIFY(n.nat() != Node::NatOpen);
+        Router b, forwarder;
+        forwarder.n->kad()->insertForTests(b.contact);
+        QPointer<QuicConn> c;
+        n.reach(PeerAddr{forwarder.n->id(), forwarder.n->adopted(), {}}, [&](QuicConn *x) { c = x; });
+        QTRY_VERIFY_WITH_TIMEOUT(c, 10000);
+        n.dropProbesForTests(true);
+        n.askReachTestForTests();
+        QVERIFY(n.nextReachTestIn() > 55 * 60000);
+        QTRY_VERIFY_WITH_TIMEOUT(b.n->probesSent() == 1, 10000);
+        QTest::qWait(6000);                             // the 5 s for the PROBE are over
+        QVERIFY2(n.nextReachTestIn() > 50 * 60000, qPrintable(QString::number(n.nextReachTestIn())));
     }
 
     // 11 with keyword-load.md 3 and 4: at an index node a full level moves a file one level down; a search

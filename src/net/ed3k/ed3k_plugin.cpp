@@ -436,6 +436,7 @@ void Ed3kPlugin::findSources(const QString &downloadId, const FileHashes &h, qin
     Wanted &w = m_wanted[downloadId];
     w.root = h.blake3;
     w.next = 0;
+    if (m_hub) m_hub->allowRoot(h.blake3);                    // resumed: its uploaders' offers are wanted again
     if (m_started) lookForSources(downloadId);
 }
 

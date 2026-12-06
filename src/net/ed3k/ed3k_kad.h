@@ -50,8 +50,9 @@ public:
     int records() const { return m_records; }
     qint64 bytes() const { return m_bytes; }                   // what the records take in the heap
     int verified() const { return m_verified; }                // signature checks made (tests)
-    // asked before each signature check; false: the record is answered BUSY (a bound over all hosts)
-    std::function<bool()> mayVerify;
+    // asked before each signature check (the publisher's host); false: the record is answered BUSY
+    std::function<bool(const QByteArray &host)> mayVerify;
+    std::function<void(const QByteArray &host)> badSignature;   // a record whose signature did not hold
     void setPageSaltForTests(const QByteArray &s) { newPageSalt(s); }
     // 11 "Limits over all targets": records held per publisher host and site, over all targets and kinds
     // (beyond: REJECTED, the node has room); and all records together, in number and bytes (beyond: BUSY).
@@ -154,6 +155,9 @@ public:
     // policy, 10.3): requests per source host and minute, per host and kind; records offered per host and
     // minute (each may cost a signature check); signature checks per minute in all; answers per minute
     int maxPerHost = 600, maxPerKind = 300, maxAnswers = 12000, maxRecordsPerHost = 600, maxVerifies = 3000;
+    int maxVerifiesPerHost = -1;                                // -1: an eighth of maxVerifies, at least 50
+    int verifiesPerHost() const { return maxVerifiesPerHost >= 0 ? maxVerifiesPerHost : qMax(50, maxVerifies / 8); }
+    qint64 storesBlockedFor(const QByteArray &host) const;     // ms its stores are refused yet (bad signatures)
     // bytes of record answers (searches and stores) a minute, in all and per host: by default a part of the
     // user's upload limit (`upLimit`, bytes/s, 0 = none) and a modest amount without one; answers with
     // contacts only (routing) are never refused for it. -1: the default
@@ -185,6 +189,7 @@ private:
     RateCounter m_rate;                                        // requests per source host, and per host and kind
     QList<QPair<qint64, qint64>> m_load;                       // answers of the last minute: time, bytes
     qint64 m_loadBytes = 0;                                    // their sum
+    QHash<QByteArray, qint64> m_blocked;                       // host -> until: its stores are refused (bad signatures)
     QTimer m_timer;
     QString m_file;
     qint64 m_nextSelf = 0, m_nextSeeds = 0, m_nextSave = 0;

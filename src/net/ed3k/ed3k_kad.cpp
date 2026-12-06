@@ -233,9 +233,12 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     if (!full && ((at < 0 && m_records >= maxRecords) || m_bytes - goes + e.bytes + (kt == m_files.constEnd() ? kTargetBytes : 0) > maxBytes))
         return BusyResult;
     // now the signature: within the checks this node makes a minute, else BUSY (the publisher tries again)
-    if (mayVerify && !mayVerify()) return BusyResult;
+    if (mayVerify && !mayVerify(e.host)) return BusyResult;
     ++m_verified;
-    if (!signatureValid(s, Kind::Keyword, target, key)) return Rejected;
+    if (!signatureValid(s, Kind::Keyword, target, key)) {
+        if (badSignature) badSignature(e.host);
+        return Rejected;
+    }
     if (full) {                                                // FULL only for a record that is valid
         m_fullAt.insert(target, t);
         return Full;
@@ -380,8 +383,22 @@ Kad::Kad(Node *n) : QObject(n), m_node(n)
             maxRecordsPerHost = 6000;
             maxVerifies = 30000;
         }
-        // signature checks of all hosts together, so no group of hosts keeps this thread busy
-        m_store->mayVerify = [this] { return m_rate.add(QByteArrayLiteral("v"), Node::now()) <= maxVerifies; };
+        // signature checks: each host its share, and all hosts together a bound, so no host or group of hosts
+        // keeps this thread busy; a host whose records fail it 3 times in a minute stores nothing for 10 min
+        m_store->mayVerify = [this](const QByteArray &host) {
+            const qint64 t = Node::now();
+            const QByteArray mine = "v" + host;
+            if (m_rate.count(mine, t) >= verifiesPerHost() || m_rate.count(QByteArrayLiteral("v"), t) >= maxVerifies) return false;
+            m_rate.add(mine, t);
+            m_rate.add(QByteArrayLiteral("v"), t);
+            return true;
+        };
+        m_store->badSignature = [this](const QByteArray &host) {
+            const qint64 t = Node::now();
+            if (m_rate.add("x" + host, t) < 3) return;
+            if (m_blocked.size() > 10000) m_blocked.removeIf([t](const auto &it) { return it.value() <= t; });
+            m_blocked.insert(host, t + 10 * kMin);
+        };
     }
     connect(&m_timer, &QTimer::timeout, this, &Kad::maintain);
 }
@@ -796,6 +813,11 @@ qint64 Kad::answerBytesPerHost() const
     return qMax<qint64>(64 * 1024, answerBytesPerMinute() / 8);
 }
 
+qint64 Kad::storesBlockedFor(const QByteArray &host) const
+{
+    return qMax<qint64>(0, m_blocked.value(host, 0) - Node::now());
+}
+
 bool Kad::responsibleFor(const QByteArray &target) const
 {
     if (m_node->options().indexNode) return true;
@@ -858,6 +880,8 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     if (kind == int(Kind::None) || !records) return send(a);
     if (m_load.size() >= maxAnswers || m_loadBytes >= answerBytesPerMinute() || m_rate.count("B" + host, now) >= answerBytesPerHost())
         return x->error(Err::Busy, 30);
+    if (m.store && kind == int(Kind::Keyword))                 // its records failed the signature check lately
+        if (const qint64 ms = storesBlockedFor(host); ms > 0) return x->error(Err::Busy, quint32(ms / 1000 + 1));
     // requests per source host and kind: beyond, a store gets BUSY for every record, a search Error{BUSY}
     bool over = m_rate.add("k" + QByteArray::number(kind) + host, now) > maxPerKind;
     if (over && m.search) return x->error(Err::Busy, 60);

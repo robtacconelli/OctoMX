@@ -561,8 +561,9 @@ void Node::askReachTest()
             QTimer::singleShot(5000, this, [this, nonce] {
                 if (!m_testNonces.remove(nonce)) return;              // the PROBE came
                 m_testSites.remove(nonce);
-                // no PROBE: another peer's test soon, so a second failure (no longer open) is known in minutes
-                m_nextTest = qMin(m_nextTest, now() + kMin);
+                // no PROBE while open: another peer's test soon, so a second failure (no longer open) is known in
+                // minutes. A node not open now waits as usual (9.2): behind a NAT it never gets a PROBE
+                if (nat() == NatOpen) m_nextTest = qMin(m_nextTest, now() + kMin);
                 if (++m_testsWithoutProbe >= 2) { m_probed.clear(); reclassify(); }
             });
         });

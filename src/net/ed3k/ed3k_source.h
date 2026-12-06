@@ -44,11 +44,19 @@ public:
     Ed3kSource *turnOf(const QByteArray &node) const;
     // another download waits for this uploader and wants ranges of it (not one that gave its turn away idle)
     bool othersWant(const QByteArray &node, const Ed3kSource *self) const;
+    qint64 othersAskedSince(const QByteArray &node, const Ed3kSource *self) const;   // the longest waiting with ranges, 0: none
     void queuedAt(const QByteArray &node);
     void slotOffer(Exchange *x, QuicConn *c, const QByteArray &body);
     // an offer no source can take yet, for a download that wants the file: kept until a source opens for it
     std::function<QString(const QByteArray &root)> wantedBy;   // root -> download ID; empty: none wants it
     bool takeParked(const QByteArray &node, const QByteArray &root, Exchange **x, QuicConn **c);
+    // the engine let a source go and will not open it soon: an offer of that uploader for that file is
+    // answered NOT_FOUND at once. Until the download looks for sources again (paused or removed), or until
+    // the engine opens that source again (it left a long queue, Auto Enter Queue; the user banned or removed it)
+    enum Refusal { UntilResumed, UntilOpened };
+    void refuse(const QByteArray &node, const QByteArray &root, Refusal until);
+    void allow(const QByteArray &node, const QByteArray &root) { m_refused.remove(root + node); }
+    void allowRoot(const QByteArray &root);                    // those until resumed
     // how much of `want` file bytes may come in now under the ratio rule: room asks, use takes
     qint64 ratioRoom(qint64 want, RateLimiter *limiter);
     void ratioUse(qint64 n, RateLimiter *limiter);
@@ -66,6 +74,7 @@ private:
     QHash<QByteArray, QList<QPointer<Ed3kSource>>> m_turns;  // node ID -> the source talking first, then the waiting
     QHash<QByteArray, qint64> m_queued;                       // node ID -> until (Node::now)
     QHash<QByteArray, Parked> m_parked;                       // node ID -> an offer waiting for a source
+    QHash<QByteArray, Refusal> m_refused;                     // root + node ID -> until when
     qint64 m_tokens = 0, m_tokensAt = 0;
 };
 
@@ -86,14 +95,17 @@ public:
     void request(qint64 offset, qint64 length) override;
     void cancelRequests() override;
     void close() override;
+    void setCloseReason(const QString &code, const QString &text) override { m_closeCode = code; m_closeText = text; }
     QByteArray peerId() const { return m_peer.id; }
     // SourceHub: the turn at this uploader came; an uploader offers a slot (false: not taken here)
     void turnCame();
     bool takeOffer(Exchange *x, QuicConn *c);
     bool hasStream() const { return bool(m_x); }
-    // waits for the uploader and wants it: one that gave it away with nothing to ask wants it again after 30 s
-    // (the engine can give it ranges only once it has the uploader), so the holder, idle, hands it back
-    bool wantsTurn() const { return m_waitTurn && (!m_yielded || Node::now() - m_yieldedAt >= 30 * Node::second()); }
+    // waits for the uploader and wants it: one that never had its turn, or one that gave it away with nothing
+    // to ask and has been asked for ranges since (it stays Ready while it waits, so the engine can ask it)
+    bool wantsTurn() const { return m_waitTurn && !m_yielded; }
+    // waits for its turn with ranges the engine asked of it since then (0: not)
+    qint64 askedWhileWaiting() const { return m_waitTurn && !m_x && !m_reqs.isEmpty() ? m_askedSince : 0; }
     QByteArray root() const { return m_f->root; }
     qint64 comeBackIn() const;                       // ms until it asks the uploader again; -1 = no such wait
     bool waitsForValues() const { return m_hashFirst >= 0; }   // tests: a HashRequest is outstanding
@@ -126,7 +138,7 @@ private:
     PeerAddr m_peer;
     SearchSource m_desc;
     State m_state = Idle;
-    QString m_text, m_agent;
+    QString m_text, m_agent, m_closeCode, m_closeText;
     QPointer<Exchange> m_x;
     QPointer<QuicConn> m_conn;
     QList<Req> m_reqs;
@@ -139,12 +151,13 @@ private:
     qint64 m_hashFirst = -1, m_hashAt = 0;
     int m_hashCount = 0;
     qint64 m_idleSince = 0;                          // nothing asked of the uploader since then
+    qint64 m_askedSince = 0;                         // waiting for its turn, asked for ranges since then
+    bool m_handing = false;                          // asks no more blocks: the turn goes once they are in
     qint64 m_lastBytes = 0, m_heldSince = 0, m_rateAt = 0, m_rateBytes = 0, m_noValuesSince = 0;
     int m_rate = 0;
     quint32 m_rank = 0, m_recheck = 0;
     bool m_known = false, m_slot = false, m_named = false, m_waitTurn = false, m_noHashes = false;
     bool m_yielded = false;                          // gave the uploader away with nothing to ask
-    qint64 m_yieldedAt = 0;
     QTimer m_watch;
     QTimer m_again;
     QTimer m_comeBack;                               // asks the uploader again at the time it said

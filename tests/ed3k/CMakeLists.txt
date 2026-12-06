@@ -20,13 +20,13 @@ target_link_libraries(tst_ed3k_router PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
 add_test(NAME ed3k_router COMMAND tst_ed3k_router)
 set_tests_properties(ed3k_router PROPERTIES TIMEOUT 300)
 
-add_executable(tst_ed3k_queue tst_ed3k_queue.cpp ed3k_test_util.h)
+add_executable(tst_ed3k_queue tst_ed3k_queue.cpp ed3k_test_util.h ed3k_fake_up.h)
 target_link_libraries(tst_ed3k_queue PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
 add_test(NAME ed3k_queue COMMAND tst_ed3k_queue)
 set_tests_properties(ed3k_queue PROPERTIES TIMEOUT 300)
 
 if(TARGET mxcore)
-    add_executable(tst_ed3k_core tst_ed3k_core.cpp ${CMAKE_SOURCE_DIR}/tests/engine/engine_fakes.h
+    add_executable(tst_ed3k_core tst_ed3k_core.cpp ed3k_fake_up.h ${CMAKE_SOURCE_DIR}/tests/engine/engine_fakes.h
                    ${CMAKE_SOURCE_DIR}/tests/core/fake_plugin.h)
     target_link_libraries(tst_ed3k_core PRIVATE mxnet_ed3k mxcore Qt6::Test)
     target_include_directories(tst_ed3k_core PRIVATE ${CMAKE_SOURCE_DIR}/tests/engine ${CMAKE_SOURCE_DIR}/tests/core)
