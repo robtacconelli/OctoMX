@@ -282,6 +282,23 @@ struct WirePeer {
             }
         return out;
     }
+    // [i2p-4] until nothing more came for 2 s (at most 15 s): a second hello or anything else that would come late is
+    // there too when told() is taken, on a busy computer as well
+    void quiet()
+    {
+        QElapsedTimer t;
+        t.start();
+        qsizetype seen = -1;
+        qint64 since = 0;
+        const bool calm = QTest::qWaitFor([&] {
+            if (got.size() + bodies.size() != seen) {
+                seen = got.size() + bodies.size();
+                since = t.elapsed();
+            }
+            return t.elapsed() - since >= 2000;
+        }, 15000);
+        if (!calm) qWarning("messages still coming after 15 s");   // the comparisons tell what came
+    }
     // what the hello and the presence tell of the user: all of it, but for keys, addresses, names and times
     QStringList told() const
     {
@@ -439,6 +456,7 @@ private slots:
             HiddenCore c(fresh(QStringLiteral("p4")), &sam);
             QVERIFY(a.linkTo(c.ovl));
             QTRY_VERIFY_WITH_TIMEOUT(!a.told().filter(QStringLiteral("presence ")).isEmpty(), 15000);
+            a.quiet();
             plainTold = a.told();
             QVERIFY2(a.unrounded().isEmpty(), qPrintable(a.unrounded().join(QLatin1Char(' '))));
             plain = a.ask(c.ovl);
@@ -457,17 +475,26 @@ private slots:
             c.core->users()->ignore(u, true);
             QVERIFY(b.linkTo(c.ovl));
             QTRY_VERIFY_WITH_TIMEOUT(!b.told().filter(QStringLiteral("presence ")).isEmpty(), 15000);
+            b.quiet();
             specialTold = b.told();
             special = b.ask(c.ovl);
         }
-        QCOMPARE(special, plain);
-        QVERIFY2(plainTold.size() == 2, qPrintable(plainTold.join(QLatin1Char('\n'))));
-        QCOMPARE(specialTold, plainTold);
+        // [i2p-4] a failure shows every list whole (the CI log keeps only the FAIL! line and its message)
+        const auto all = [&](const QStringList &more = {}) {
+            QStringList out;
+            const QList<QPair<const char *, QStringList>> l{{"plain", plain}, {"special", special}, {"plainTold", plainTold}, {"specialTold", specialTold}, {"other", more}};
+            for (const auto &p : l) out << QStringLiteral("%1 (%2): [%3]").arg(QLatin1String(p.first)).arg(p.second.size()).arg(p.second.join(QStringLiteral(" | ")));
+            return out.join(QLatin1Char('\n'));
+        };
+        QVERIFY2(special == plain, qPrintable(all()));
+        QVERIFY2(plainTold.size() == 2, qPrintable(all()));   // one hello, one presence
+        QVERIFY2(specialTold == plainTold, qPrintable(all()));
         {   // the automatic reply goes to nobody
             HiddenCore c(fresh(QStringLiteral("p4y")), &sam, {{QStringLiteral("messages/autoReply"), true}, {QStringLiteral("messages/autoReplyText"), QStringLiteral("Alice is away")}});
             WirePeer d(sam, fresh(QStringLiteral("p4-d")));
             QVERIFY(d.linkTo(c.ovl));
-            QCOMPARE(d.ask(c.ovl), plain);
+            const QStringList other = d.ask(c.ovl);
+            QVERIFY2(other == plain, qPrintable(all(other)));
         }
     }
 

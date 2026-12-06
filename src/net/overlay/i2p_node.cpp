@@ -127,7 +127,7 @@ void I2pNode::stop()
     saveContacts();
     m_running = false;
     m_tick.stop();
-    const auto links = m_peers.values();
+    const auto links = m_peers.values() + std::exchange(m_opening, {});
     m_peers.clear();
     for (const auto &l : links)
         if (QTcpSocket *s = l->sock) {
@@ -235,7 +235,7 @@ void I2pNode::sessionLost(const QString &why)
             s->abort();
             s->deleteLater();
         }
-    for (const auto &l : m_peers.values()) dropLink(l, QStringLiteral("I2P is gone"));
+    for (const auto &l : m_peers.values() + m_opening) dropLink(l, QStringLiteral("I2P is gone"));
 }
 
 void I2pNode::accept()
@@ -275,7 +275,7 @@ bool I2pNode::connectTo(const QString &a)
     if (!isI2pAddress(address)) return false;
     m_contacts[address];
     if (!m_running || m_session.isEmpty() || address == m_address || m_dialing.contains(address)) return true;
-    for (const auto &l : std::as_const(m_peers)) if (l->address == address) return true;
+    if (linkedTo(address)) return true;
     m_dialing.insert(address);
     const auto failed = [this, address] {
         if (!m_dialing.remove(address)) return;
@@ -317,6 +317,13 @@ bool I2pNode::connectTo(const QString &a)
     return true;
 }
 
+bool I2pNode::linkedTo(const QString &address) const
+{
+    for (const auto &l : std::as_const(m_peers)) if (l->address == address) return true;
+    for (const auto &l : std::as_const(m_opening)) if (l->address == address) return true;   // [i2p-4]
+    return false;
+}
+
 void I2pNode::takeLink(QTcpSocket *s, const QByteArray &destination, bool inbound)
 {
     const QByteArray h = destinationHash(destination);
@@ -330,6 +337,7 @@ void I2pNode::takeLink(QTcpSocket *s, const QByteArray &destination, bool inboun
     l->address = b32(h);
     l->inbound = inbound;
     l->sock = s;
+    m_opening << l;   // [i2p-4] until its first frame
     s->setReadBufferSize(2 * kMaxFrame);
     connect(s, &QTcpSocket::readyRead, this, [this, l] { onFrames(l); });
     connect(s, &QTcpSocket::disconnected, this, [this, l] { dropLink(l, QStringLiteral("closed")); });
@@ -379,6 +387,7 @@ void I2pNode::onFrames(const std::shared_ptr<Link> &l)
 void I2pNode::onFrame(const std::shared_ptr<Link> &l, char type, const QByteArray &payload)
 {
     if (!l->hello) {
+        m_opening.removeOne(l);
         if (type != 0 || payload != "octomx-i2p/1 " + m_cfg.protocol.toUtf8() || l->id == m_nodeId) return dropLink(l, QStringLiteral("another protocol"));
         l->hello = true;
         const std::shared_ptr<Link> old = m_peers.value(l->id);
@@ -431,6 +440,7 @@ void I2pNode::dropLink(const std::shared_ptr<Link> &l, const QString &why)
         s->abort();
         s->deleteLater();
     }
+    m_opening.removeOne(l);
     if (m_peers.value(l->id) != l) return;
     m_peers.remove(l->id);
     Q_EMIT peerDisconnected(l->id, why);
@@ -523,16 +533,14 @@ void I2pNode::tick()
         if (!m_control && now - m_sessionAtMs > 10000) openSession();
         return;
     }
-    if (m_peers.size() + m_dialing.size() < kPeerTarget) {
+    if (m_peers.size() + m_opening.size() + m_dialing.size() < kPeerTarget) {
         QList<QPair<qint64, QString>> ready;
         for (auto it = m_contacts.cbegin(); it != m_contacts.cend(); ++it)
             if (it->nextMs <= now && it.key() != m_address && !m_dialing.contains(it.key())) ready << qMakePair(it->seenMs, it.key());
         std::sort(ready.begin(), ready.end(), std::greater<>());
         for (const auto &c : std::as_const(ready)) {
-            if (m_dialing.size() >= 4 || m_peers.size() + m_dialing.size() >= kPeerTarget) break;
-            bool linked = false;
-            for (const auto &l : std::as_const(m_peers)) linked = linked || l->address == c.second;
-            if (!linked) connectTo(c.second);
+            if (m_dialing.size() >= 4 || m_peers.size() + m_opening.size() + m_dialing.size() >= kPeerTarget) break;
+            if (!linkedTo(c.second)) connectTo(c.second);
         }
     }
     // the trackers: at once, then every 10 minutes while alone, every hour otherwise

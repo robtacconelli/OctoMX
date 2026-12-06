@@ -246,6 +246,7 @@ public:
     QList<QByteArray> sessions() const { QList<QByteArray> v; call([&] { v = m_core->sessions(); }); return v; }
     QByteArray destinationOf(const QByteArray &session) const { QByteArray v; call([&] { v = m_core->destinationOf(session); }); return v; }
     int sessionCount() const { int v = 0; call([&] { v = m_core->sessionCount(); }); return v; }
+    QStringList connects() const { QStringList v; call([&] { v = m_core->connects; }); return v; }   // [i2p-4] destinations dialled (b32)
     void dropAll() { call([this] { m_core->dropAll(); }); }
     // a router that hangs: it takes connections (the system does) and answers nothing, until resume()
     void hang()

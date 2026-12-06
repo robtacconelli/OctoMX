@@ -475,7 +475,9 @@ The same messages over another transport (`i2p_node.h`): streams of a SAM bridge
 * A peer's node id is the SHA-256 of its I2P destination, as the bridge names it; `hello` is signed over it as always.
 * Addresses (`addrs` of hello, presence, reach) may hold one `<52 characters>.b32.i2p`. Nodes without I2P cannot parse
   it and skip it. A node that is only there over I2P sends nothing else and dials nothing else.
-* Two links between the same users (both dialled): the one opened by the smaller node id stays.
+* Two links between the same users (both dialled): the one opened by the smaller node id stays. A node does not dial an address
+  again while a link to it is opening (up, its first frame not there yet): it would replace the first one, with what was
+  on its way (i2p-4).
 * First contact: addresses heard of before, bootstrap peers, and, only when `i2p/overlayTrackers` is on (off by
   default), the open trackers in `i2p/trackers`, announced to as a torrent with the info-hash SHA-1(`octomx-i2p <protocol>`).
 * A node that is only there over I2P ("hidden") speaks only `hello`, `ping` / `pong`, `pm`, `pm_ack`, `pm_err`, `hist_req`

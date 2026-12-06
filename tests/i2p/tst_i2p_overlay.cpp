@@ -8,6 +8,8 @@
 #include "i2p_node.h"
 #include "mx/i2p.h"
 
+#include <QtNetwork/QTcpSocket>
+
 using namespace mx::ovl;
 using namespace ovltest;
 using i2ptest::FakeSam;
@@ -182,6 +184,51 @@ private slots:
     }
 
     // the choice applies at once; each identity stays what it was
+    // [i2p-4] a link this node opened is not dialled again while the other side's first frame is on its way. On a slow
+    // computer the node's tick (each second) came in between: a second link, the first one replaced, a second hello,
+    // and what was on its way on the first one lost (seen as TstI2pPrivacy::hiddenIdentityAnswersAlike on macOS)
+    void dialsOnceWhileTheLinkOpens()
+    {
+        FakeSam sam;
+        // the other side: a SAM session that takes a stream and says nothing on it
+        QTcpSocket ctl, acc;
+        auto ask = [](QTcpSocket &s, const QByteArray &line) {
+            if (!line.isEmpty()) s.write(line);
+            while (!s.canReadLine())
+                if (!s.waitForReadyRead(5000)) return QByteArray();
+            return s.readLine().trimmed();
+        };
+        for (QTcpSocket *s : {&ctl, &acc}) {
+            s->connectToHost(QHostAddress::LocalHost, sam.port());
+            QVERIFY(s->waitForConnected(5000));
+            QVERIFY(ask(*s, "HELLO VERSION MIN=3.1 MAX=3.3\n").startsWith("HELLO REPLY RESULT=OK"));
+        }
+        const QByteArray created = ask(ctl, "SESSION CREATE STYLE=STREAM ID=quiet DESTINATION=TRANSIENT\n");
+        const QByteArray dest = created.mid(created.indexOf("DESTINATION=") + 12);
+        QVERIFY2(created.contains("RESULT=OK") && !dest.isEmpty(), created.constData());
+        QVERIFY(ask(acc, "STREAM ACCEPT ID=quiet\n").contains("RESULT=OK"));
+        const QString quiet = QString::fromLatin1(i2ptest::b32Of(dest));
+        // the side that dials
+        const QString dir = freshDir(QStringLiteral("i2p-dial-once"));
+        mx::SimpleSettings s;
+        s.setValue(QString(mx::keys::i2p::Enabled), true);
+        s.setValue(QString(mx::keys::i2p::OwnRouter), sam.address());
+        mx::I2p i2p(&s, dir);
+        i2p.setActive(true);
+        I2pNode node(&i2p);
+        RatsNodeConfig c;
+        c.protocol = QString::fromLatin1(kOverlayProtocol);
+        c.dht = c.mdns = c.reconnect = c.pex = false;
+        c.channels = {QStringLiteral("mx")};
+        c.dataDir = dir;
+        node.start(c);
+        QVERIFY(waitFor([&] { return !node.i2pAddress().isEmpty(); }, 15000));
+        QVERIFY(node.connectTo(quiet));
+        QTest::qWait(4500);   // ticks of the node
+        QCOMPARE(sam.connects().count(quiet), 1);
+        node.stop();
+    }
+
     // [i2p-3] the presences held for later links go with the identity (here with no gap between the two): the hidden
     // one never passes on what the open one heard. stop() forgets them too
     void heldPresenceGoesWithTheIdentity()

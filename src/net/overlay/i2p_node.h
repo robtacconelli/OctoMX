@@ -106,6 +106,10 @@ private:
     QByteArray m_keys, m_destination;
     QPointer<QTcpSocket> m_control, m_accepting;
     QHash<QString, std::shared_ptr<Link>> m_peers;
+    // [i2p-4] links up whose first frame has not come yet: not dialled again meanwhile (on a slow computer the tick
+    // came in between, and the second link replaced the first, with what was on its way)
+    QList<std::shared_ptr<Link>> m_opening;
+    bool linkedTo(const QString &address) const;
     QSet<QString> m_dialing;
     QHash<QString, Contact> m_contacts;
     QHash<QString, Validator> m_topics;
