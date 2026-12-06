@@ -36,6 +36,9 @@ public:
     ~I2p() override;
 
     void setActive(bool on);           // the networks are connected: I2P runs when it is switched on
+    // [i2p-3] closing: the router of OctoMX gets graceMs to end, then it is killed. Before the networks are destroyed,
+    // so that a router that hangs cannot keep their sessions (and OctoMX) from ending: its bridge is gone at once
+    void endRouter(int graceMs = 3000);
     I2pStatus status() const { return m_status; }
     bool ready() const { return m_status.state == I2pStatus::Ready; }
     QString samHost() const { return m_host; }

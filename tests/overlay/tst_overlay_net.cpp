@@ -6,6 +6,7 @@
 // topologies are built by explicit dials: direct (A-B), relayed (A-C-B) and firewalled (a node that
 // refuses direct inbound links, as behind a home router without a forwarded port).
 #include "ovl_test_support.h"
+#include "ovl_crypto.h"
 
 #include <QtCore/QJsonArray>
 
@@ -383,6 +384,83 @@ private slots:
         // and Carol, who had the direct link, knew within seconds
         QVERIFY(!C->plugin->isUserOnline(bob));
         B->plugin->stop();
+    }
+
+    // [i2p-3] a user who links after the others announced themselves sees them at once, from the presences its first
+    // peer holds (pres_sync), not with their next presence a minute later; and they see it
+    void lateLinkSeesEveryone()
+    {
+        auto A = node(QStringLiteral("Alice")), B = node(QStringLiteral("Bob")), C = node(QStringLiteral("Carol"));
+        mx::ovl::OverlayTimings t = fastTimings();
+        t.presenceMs = 60000;   // the default
+        t.presenceTimeoutMs = 150000;
+        for (Instance *n : {A.get(), B.get(), C.get()}) n->plugin->setTimings(t);
+        A->start();
+        B->start();
+        C->start();
+        QVERIFY(link(*B, *A));
+        QTest::qWait(2500);   // Alice's first presence went (1 s after her first peer)
+        QVERIFY(link(*B, *C));
+        QVERIFY2(waitFor([&] { return C->plugin->isUserOnline(A->me()); }, 10000), "Alice's presence did not reach Carol");
+        QVERIFY2(waitFor([&] { return A->plugin->isUserOnline(C->me()); }, 10000), "Carol's presence did not reach Alice");
+    }
+
+    // [i2p-3] the times a user signs come from their clock: an older presence, replayed (pres_sync) or late through the
+    // mesh, rolls nothing back, and none brings back a user who quit after it
+    void olderPresenceChangesNothing()
+    {
+        auto A = node(QStringLiteral("Alice")), B = node(QStringLiteral("Bob"));
+        A->start();
+        B->start();
+        QVERIFY(link(*A, *B));
+        mx::ovl::Identity zoe;
+        QVERIFY(zoe.loadOrCreate(freshDir(QStringLiteral("zoe-keys"))));
+        const QString topic = QStringLiteral("mx/presence");
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        auto env = [&](const char *t, const QString &name, qint64 ts) {
+            QJsonObject b;
+            b[QStringLiteral("t")] = QLatin1String(t);
+            b[QStringLiteral("v")] = 1;
+            b[QStringLiteral("id")] = QString::fromLatin1(QUuid::createUuid().toRfc4122().toHex());
+            b[QStringLiteral("ts")] = static_cast<double>(ts);
+            b[QStringLiteral("name")] = name;
+            b[QStringLiteral("node")] = QString::fromLatin1(QCryptographicHash::hash(zoe.publicKey(), QCryptographicHash::Sha256).toHex());
+            b[QStringLiteral("x")] = QString::fromLatin1(zoe.boxPublicKey().toHex());
+            b[QStringLiteral("addrs")] = QJsonArray{QStringLiteral("192.0.2.7:4662")};
+            b[QStringLiteral("pi")] = 60;
+            const QByteArray body = QJsonDocument(b).toJson(QJsonDocument::Compact);
+            return QByteArray("S\x01", 2) + zoe.publicKey() + zoe.sign(QByteArray(mx::ovl::kOverlayProtocol) + '\n' + topic.toUtf8() + '\n' + body) + body;
+        };
+        auto sync = [&](const QByteArray &e) {
+            QJsonObject m;
+            m[QStringLiteral("t")] = QStringLiteral("pres_sync");
+            m[QStringLiteral("v")] = 1;
+            m[QStringLiteral("items")] = QJsonArray{QString::fromLatin1(e.toBase64())};
+            m[QStringLiteral("ages")] = QJsonArray{1000};
+            A->plugin->controlForTest(B->plugin->nodeId(), m);
+        };
+        mx::UserRef z;
+        z.net = mx::Net::Overlay;
+        z.id = zoe.userId();
+        A->plugin->topicForTest(topic, env("presence", QStringLiteral("Zoe_2"), now));
+        QVERIFY(A->plugin->isUserOnline(z));
+        QCOMPARE(A->plugin->knownName(zoe.userId()), QStringLiteral("Zoe_2"));
+        // older: replayed, and late through the mesh. Nothing is rolled back
+        sync(env("presence", QStringLiteral("Zoe_1"), now - 30000));
+        QCOMPARE(A->plugin->knownName(zoe.userId()), QStringLiteral("Zoe_2"));
+        A->plugin->topicForTest(topic, env("presence", QStringLiteral("Zoe_0"), now - 20000));
+        QCOMPARE(A->plugin->knownName(zoe.userId()), QStringLiteral("Zoe_2"));
+        QVERIFY(A->plugin->isUserOnline(z));
+        // she quits: nothing from before brings her back, a newer presence does
+        A->plugin->topicForTest(topic, env("bye", QString(), now + 1000));
+        QVERIFY(!A->plugin->isUserOnline(z));
+        sync(env("presence", QStringLiteral("Zoe_2"), now + 500));
+        QVERIFY(!A->plugin->isUserOnline(z));
+        A->plugin->topicForTest(topic, env("presence", QStringLiteral("Zoe_2"), now + 1000));
+        QVERIFY(!A->plugin->isUserOnline(z));
+        A->plugin->topicForTest(topic, env("presence", QStringLiteral("Zoe_3"), now + 2000));
+        QVERIFY(A->plugin->isUserOnline(z));
+        QCOMPARE(A->plugin->knownName(zoe.userId()), QStringLiteral("Zoe_3"));
     }
 
     // ---------------------------------------------------------------- browse / transfer reachability

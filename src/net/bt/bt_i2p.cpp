@@ -98,6 +98,7 @@ void BtPlugin::makeHiddenSide()
     m_hidden->m_isHidden = true;
     m_hidden->m_switchMinMs = m_switchMinMs;
     m_hidden->m_switchMaxMs = m_switchMaxMs;
+    m_hidden->m_sessionEndMs = m_sessionEndMs;
     connect(m_hidden, &NetworkPlugin::uploadChanged, this, &NetworkPlugin::uploadChanged);
     connect(m_hidden, &NetworkPlugin::uploadFinished, this, &NetworkPlugin::uploadFinished);
     connect(m_hidden, &NetworkPlugin::logMessage, this, &NetworkPlugin::logMessage);

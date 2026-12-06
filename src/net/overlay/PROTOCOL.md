@@ -120,8 +120,22 @@ messages expire through the `ts` freshness check.
   rooms at the same moment (Part line "X has left the room (connection lost)" / "(timed out)"), and an
   open private-message window gets the System line "X is offline (...)" / "X is online.".
 * A user who comes back is online again with their first hello (direct link) or presence (sent 1 s
-  after the first link, so through the mesh within a second or two); undelivered private messages to
-  them are sent at that moment.
+  after the first link whose hello came, so through the mesh within a second or two); undelivered private
+  messages to them are sent at that moment.
+* **A link that comes later** (i2p-3): after the hello of a new link, each side sends the other once
+  `pres_sync {items: [base64 envelope ...], ages: [ms ...]}`: the last `mx/presence` envelope of every user it
+  has online (not the peer's own, not its own), newest first, at most 64 in messages of 16, unchanged as their
+  users signed them, and how long ago each came (in steps of 5 s from a hidden node). The receiver checks every
+  envelope like a presence from the mesh (signature, `ts` within 10 minutes, an id not seen yet), takes it as
+  presence seen `age` ago (a relayed user's time-out runs from then) and passes it on to nobody; a link brings at
+  most 64. So a user who links after the others announced themselves sees them at once instead of with their next
+  presence (up to `pi` later). The `ts` of a replayed envelope is not taken as a peer's clock (section 14). The
+  presences held for this go with the identity: stopping or changing the mode forgets them.
+* **Newest first** (i2p-3): the `ts` a user signs come from one clock, theirs, so each node keeps the newest
+  presence `ts` and the newest `bye` `ts` of every user. A presence with a `ts` not after their last `bye` is
+  dropped (it cannot bring back a user who quit); a replayed one older than their newest presence is dropped; a
+  live one from the mesh that is older (their clock was set back) keeps the user online but changes nothing of
+  their name, addresses or caps. A `bye` older than their newest presence (from before a restart) is ignored.
 
 ## 5. Chat
 
@@ -465,11 +479,11 @@ The same messages over another transport (`i2p_node.h`): streams of a SAM bridge
 * First contact: addresses heard of before, bootstrap peers, and, only when `i2p/overlayTrackers` is on (off by
   default), the open trackers in `i2p/trackers`, announced to as a torrent with the info-hash SHA-1(`octomx-i2p <protocol>`).
 * A node that is only there over I2P ("hidden") speaks only `hello`, `ping` / `pong`, `pm`, `pm_ack`, `pm_err`, `hist_req`
-  / `hist` and the topics presence, rooms, relay and the rooms; anything else is neither sent nor answered. It acknowledges
+  / `hist`, `pres_sync` and the topics presence, rooms, relay and the rooms; anything else is neither sent nor answered. It acknowledges
   every private message (never `pm_err`), its whois of itself and presence carry no `since` and the connection
   `Unknown`, its `caps` are only `pm_ack` and `ping`, and it shares no files. The `ts` it sends (hello, signed
   bodies, `pm`) is not its own clock: its clock plus the median of how far the others' clocks are from it (from
-  their hello and signed bodies, when within 10 minutes), rounded down to 30 s; the checks allow 10 minutes of
+  their hello and signed bodies heard live, not a replayed `hist` or `pres_sync`, when within 10 minutes), rounded down to 30 s; the checks allow 10 minutes of
   difference, so others take it. Its exact clock is never sent: while it has heard no usable time (a first peer that
   stays silent, or tells 0 or a time more than 10 minutes off), everything it sends carries its clock made coarse: the
   clock moved back by a shift between 30 s and 4.5 minutes, then down to a step of 30 s, so 30 s to 5 minutes behind

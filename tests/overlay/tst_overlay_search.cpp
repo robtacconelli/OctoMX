@@ -272,8 +272,9 @@ private slots:
 
     void hashLinksGossiped()
     {
-        // B publishes the hash set of a file it completed (and does not share); C caches it from
-        // the gossip, so A's lookup is answered although no library holds the file.
+        // B publishes the hash set of a file it completed (and does not share); A and C cache it from
+        // the gossip, so A's lookup is answered although no library holds the file (from A's own copy, and
+        // from C's when the lookup reaches it), and C keeps it on disk.
         mx::FileHashes all;
         all.btih = QByteArray::fromHex("dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c");
         all.btFileIndex = 1;
@@ -295,16 +296,24 @@ private slots:
         const auto got = hl.first().at(1).value<mx::FileHashes>();
         QCOMPARE(got.btih, all.btih);
         QCOMPARE(got.sha1, all.sha1);
-        // size mismatch: dropped by the answerer and by the asker
+        // size mismatch: dropped by the answerer and by the asker. [i2p-3] Asked with another known hash than the
+        // first lookup: an answer to the first one that comes late (C's, after A's own copy answered at once:
+        // seen on macOS) carries the first lookup's hashes and is told apart; nothing may answer the second
+        mx::FileHashes known2;
+        known2.sha1 = all.sha1;
         QSignalSpy hl2(A->plugin, &mx::NetworkPlugin::hashLinksFound);
-        A->plugin->lookupHashLinks(known, size + 5);
+        A->plugin->lookupHashLinks(known2, size + 5);
         QTest::qWait(2000);
-        bool wrong = false;
-        for (const auto &a : hl2) wrong |= a.at(2).toLongLong() == size;
-        QVERIFY(!wrong);
+        QStringList wrong;
+        for (const auto &a : hl2)
+            if (a.at(0).value<mx::FileHashes>().sha1 == known2.sha1 && a.at(0).value<mx::FileHashes>().ed2k.isEmpty())
+                wrong << QString::number(a.at(2).toLongLong());
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(QLatin1Char(' '))));
         // persisted LRU (C): survives a restart
         C->plugin->stop();
-        QVERIFY(QFile::exists(C->profile + QStringLiteral("/overlay/hashlinks.json")));
+        QFile f(C->profile + QStringLiteral("/overlay/hashlinks.json"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QVERIFY(f.readAll().contains(all.btih.toHex()));   // C got it from the gossip
     }
 
     void conflictingAnswerDropped()

@@ -587,7 +587,8 @@ bool overI2p(const QString &what)
 {
     static const QSet<QString> chat{QStringLiteral("hello"), QStringLiteral("ping"), QStringLiteral("pong"), QStringLiteral("pm"),
                                     QStringLiteral("pm_ack"), QStringLiteral("pm_err"), QStringLiteral("hist_req"), QStringLiteral("hist"),
-                                    QStringLiteral("mx/presence"), QStringLiteral("mx/rooms"), QStringLiteral("mx/relay")};
+                                    QStringLiteral("pres_sync"), QStringLiteral("mx/presence"), QStringLiteral("mx/rooms"),
+                                    QStringLiteral("mx/relay")};
     return chat.contains(what) || what.startsWith(QLatin1String("mx/room/"));
 }
 

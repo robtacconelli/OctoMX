@@ -74,8 +74,9 @@ BtPlugin::~BtPlugin()
     if (m_worker) {
         Worker *w = m_worker;
         m_worker = nullptr;
-        QMetaObject::invokeMethod(w, [w] {
-            w->teardown(3000);
+        const int endMs = m_sessionEndMs;
+        QMetaObject::invokeMethod(w, [w, endMs] {
+            w->teardown(3000, endMs);
             delete w;
         }, Qt::BlockingQueuedConnection);
     }

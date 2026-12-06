@@ -112,7 +112,7 @@ private slots:
         a.p()->start();
         QVERIFY(waitFor([&] { return !a.p()->node()->i2pAddress().isEmpty(); }, 15000));
         QTest::qWait(3000);
-        QCOMPARE(sam.announces.size(), 0);
+        QCOMPARE(sam.announces().size(), 0);
     }
 
     // no I2P: the network waits and says so
@@ -139,9 +139,14 @@ private slots:
         open.p()->start();
         QVERIFY(link(*open.i, *both.i));
         QVERIFY(waitFor([&] { return !both.p()->node()->i2pAddress().isEmpty() && !hidden.p()->node()->i2pAddress().isEmpty(); }, 15000));
+        // [i2p-3] the hidden user comes after the others announced themselves (their first presence goes 1 s after the
+        // first link, the next one a minute later): it sees them at once all the same, from the presences "both" holds
+        QVERIFY(waitFor([&] { return both.p()->isUserOnline(open->me()) && open.p()->isUserOnline(both->me()); }, 15000));
+        QTest::qWait(2500);
         hidden.p()->connectPeer(both.p()->node()->i2pAddress());
         QVERIFY(waitFor([&] { return hidden.p()->connectedUsers() == 1; }, 15000));
-        QVERIFY2(waitFor([&] { return open.p()->isUserOnline(hidden->me()) && hidden.p()->isUserOnline(open->me()); }, 20000), "presence did not pass");
+        QVERIFY2(waitFor([&] { return hidden.p()->isUserOnline(open->me()); }, 10000), "the open user's presence did not reach the hidden one");
+        QVERIFY2(waitFor([&] { return open.p()->isUserOnline(hidden->me()); }, 10000), "the hidden user's presence did not reach the open one");
         QSignalSpy rx(open->events, &mx::ChatEvents::messageReceived), back(hidden->events, &mx::ChatEvents::messageReceived);
         hidden->chat->joinRoom(QStringLiteral("Lobby"));
         open->chat->joinRoom(QStringLiteral("Lobby"));
@@ -177,6 +182,24 @@ private slots:
     }
 
     // the choice applies at once; each identity stays what it was
+    // [i2p-3] the presences held for later links go with the identity (here with no gap between the two): the hidden
+    // one never passes on what the open one heard. stop() forgets them too
+    void heldPresenceGoesWithTheIdentity()
+    {
+        FakeSam sam;
+        I2pUser a(QStringLiteral("Alice"), &sam, QStringLiteral("off")), b(QStringLiteral("Bob"), nullptr, QStringLiteral("off"));
+        a.p()->start();
+        b.p()->start();
+        QVERIFY(link(*a.i, *b.i));
+        QVERIFY(waitFor([&] { return a.p()->heldPresenceCount() == 1 && b.p()->heldPresenceCount() == 1; }, 10000));
+        const mx::UserRef open = a->me();
+        a->settings.setValue(QString(mx::keys::i2p::OverlayMode), QStringLiteral("only"));
+        QVERIFY(waitFor([&] { return a->me().id != open.id; }, 10000));
+        QCOMPARE(a.p()->heldPresenceCount(), 0);
+        b.p()->stop();
+        QCOMPARE(b.p()->heldPresenceCount(), 0);
+    }
+
     void changingTheMode()
     {
         FakeSam sam;

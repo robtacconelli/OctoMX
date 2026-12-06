@@ -92,7 +92,11 @@ public:
     void beginOffline();
     bool quitSaving() const { return m_quitSaving.load(); }
     void armQuitSaving() { m_quitSaving = true; }   // any thread: beginOffline() was posted
-    void teardown(int timeoutMs);                  // save everything + destroy the session
+    // save everything + destroy the session. [i2p-3] The session gets endLimitMs to end (stop announces, its
+    // threads); past it, it is left to end by itself and false is returned: an I2P router that hangs must not keep
+    // OctoMX from closing. Everything was saved before (the resume data, as long as timeoutMs allows)
+    bool teardown(int timeoutMs, int endLimitMs = kSessionEndMs);
+    static constexpr int kSessionEndMs = 10000;
     void applyConfig(const Config &cfg);
     void setRateLimits(int downBps, int upBps);
     void setUserNodes(const QStringList &nodes, const QStringList &trackers);

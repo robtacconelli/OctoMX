@@ -12,7 +12,9 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QProcess>
+#include <QtCore/QThread>
 #include <QtTest/QtTest>
 
 #include <cstdio>
@@ -32,14 +34,18 @@ static void append(const char *line)
     if (f.open(QIODevice::Append)) f.write(QByteArray(line) + '\n');
 }
 
-// the part octomx-i2p plays: reads its options, tells its state, ends with stdin
-static int router()
+// the part octomx-i2p plays: reads its options, tells its state, ends with stdin ([i2p-3] or, hung, never)
+static int router(bool hung)
 {
     std::string line;
     append("start");
     while (std::getline(std::cin, line) && !line.empty() && line != "\r") append(line.c_str());
     std::puts("sam 4321\nstate routers=90 in=3 out=3 transit=0 online=1 clock=ok net=ok");
     std::fflush(stdout);
+    while (hung) {
+        append("beat");
+        QThread::msleep(50);
+    }
     while (std::getline(std::cin, line)) {
         append(line.c_str());
         if (line.rfind("bandwidth 99", 0) == 0) return 7;   // "crash"
@@ -174,6 +180,26 @@ private slots:
     }
 
     // OctoMX is killed: the router ends by itself
+    // [i2p-3] closing with a router that hangs: endRouter() kills it after its grace, before the networks end
+    void hungRouterIsKilled()
+    {
+        mx::SimpleSettings s;
+        s.setValue(QString(k::i2p::Enabled), true);
+        mx::I2p i(&s, m_dir);
+        i.setProgram(QCoreApplication::applicationFilePath(), {QStringLiteral("--router-hung")});
+        i.setActive(true);
+        QTRY_VERIFY(i.ready());
+        QTRY_VERIFY(seen().contains("beat"));
+        i.setActive(false);   // NetworkManager::stopAll()
+        QElapsedTimer t;
+        t.start();
+        i.endRouter(500);
+        QVERIFY2(t.elapsed() < 2500, qPrintable(QString::number(t.elapsed())));
+        const QByteArray then = seen();
+        QTest::qWait(500);
+        QCOMPARE(seen(), then);   // it beats no more
+    }
+
     void noOrphan()
     {
         QProcess p;
@@ -190,7 +216,8 @@ private slots:
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
-    if (app.arguments().contains(QStringLiteral("--router"))) return router();
+    if (app.arguments().contains(QStringLiteral("--router"))) return router(false);
+    if (app.arguments().contains(QStringLiteral("--router-hung"))) return router(true);
     if (app.arguments().value(1) == QLatin1String("--owner")) return owner(app.arguments().value(2));
     TstI2pRouter t;
     return QTest::qExec(&t, argc, argv);

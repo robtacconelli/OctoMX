@@ -97,6 +97,7 @@ NetworkManager::NetworkManager(Settings *settings, const QList<NetworkPlugin *> 
 NetworkManager::~NetworkManager()
 {
     stopAll();
+    if (m_i2p) m_i2p->endRouter();   // [i2p-3] a router that hangs: killed before the networks end their sessions
     qDeleteAll(m_plugins);
     m_plugins.clear();
 }

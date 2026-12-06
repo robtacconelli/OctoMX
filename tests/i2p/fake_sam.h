@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [i2p-1] A SAM bridge for tests: sessions made here reach each other as if I2P lay between them, and
 // "http://<tracker>" is an open BitTorrent tracker inside it. Nothing leaves this computer.
+// [i2p-3] It runs in a thread of its own, like the router in a process of its own: a test that blocks its own thread
+// (a plugin shutting down waits for its BitTorrent session, which waits for the bridge) does not stop the bridge
+// from answering. On macOS the bridge waited for the blocked test thread, and the test for the bridge, until the
+// test function timed out.
 #pragma once
+
+#include <atomic>
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QHash>
 #include <QtCore/QPointer>
 #include <QtCore/QRandomGenerator>
+#include <QtCore/QSemaphore>
+#include <QtCore/QThread>
 #include <QtCore/QUrl>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
@@ -36,9 +44,9 @@ inline QByteArray b32Of(const QByteArray &b64)
     return out + ".b32.i2p";
 }
 
-class FakeSam : public QObject {
+class FakeSamCore : public QObject {
 public:
-    FakeSam()
+    FakeSamCore()
     {
         m_server.listen(QHostAddress::LocalHost);
         QObject::connect(&m_server, &QTcpServer::newConnection, this, [this] {
@@ -49,7 +57,7 @@ public:
             }
         });
     }
-    ~FakeSam() override
+    ~FakeSamCore() override
     {
         for (QTcpSocket *s : findChildren<QTcpSocket *>()) s->disconnect(this);
     }
@@ -202,6 +210,63 @@ private:
         s->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
         s->disconnectFromHost();
     }
+};
+
+// the bridge the tests use: everything it holds lives in its thread, and is read there
+class FakeSam {
+public:
+    FakeSam()
+    {
+        m_thread.setObjectName(QStringLiteral("fake SAM bridge"));
+        m_ctx.moveToThread(&m_thread);
+        m_thread.start();
+        call([this] {
+            m_core = new FakeSamCore;
+            m_port = m_core->port();
+            m_tracker = m_core->tracker();
+        });
+    }
+    ~FakeSam()
+    {
+        resume();
+        call([this] {
+            delete m_core;
+            m_ctx.moveToThread(nullptr);   // destroyed here, by the thread that made it
+        });
+        m_thread.quit();
+        m_thread.wait();
+    }
+    FakeSam(const FakeSam &) = delete;
+    FakeSam &operator=(const FakeSam &) = delete;
+    quint16 port() const { return m_port; }
+    QString address() const { return QStringLiteral("127.0.0.1:%1").arg(m_port); }
+    QString tracker() const { return m_tracker; }
+    QList<QUrl> announces() const { QList<QUrl> v; call([&] { v = m_core->announces; }); return v; }   // what reached the tracker
+    void clearAnnounces() { call([this] { m_core->announces.clear(); }); }
+    QList<QByteArray> sessions() const { QList<QByteArray> v; call([&] { v = m_core->sessions(); }); return v; }
+    QByteArray destinationOf(const QByteArray &session) const { QByteArray v; call([&] { v = m_core->destinationOf(session); }); return v; }
+    int sessionCount() const { int v = 0; call([&] { v = m_core->sessionCount(); }); return v; }
+    void dropAll() { call([this] { m_core->dropAll(); }); }
+    // a router that hangs: it takes connections (the system does) and answers nothing, until resume()
+    void hang()
+    {
+        if (m_hung.exchange(true)) return;
+        QMetaObject::invokeMethod(&m_ctx, [this] { m_wake.acquire(); }, Qt::QueuedConnection);
+    }
+    void resume()
+    {
+        if (m_hung.exchange(false)) m_wake.release();
+    }
+
+private:
+    template <typename F> void call(F f) const { QMetaObject::invokeMethod(const_cast<QObject *>(&m_ctx), f, Qt::BlockingQueuedConnection); }
+    QThread m_thread;
+    QObject m_ctx;   // lives in m_thread: what is called runs there
+    QSemaphore m_wake;
+    std::atomic<bool> m_hung{false};
+    FakeSamCore *m_core = nullptr;
+    quint16 m_port = 0;
+    QString m_tracker;
 };
 
 } // namespace i2ptest

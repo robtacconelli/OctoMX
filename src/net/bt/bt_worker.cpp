@@ -10,6 +10,8 @@
 #include <climits>
 #include <cstring>
 #include <algorithm>
+#include <future>
+#include <thread>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QJsonDocument>
@@ -740,10 +742,10 @@ void Worker::goOffline(int timeoutMs)
     updateStatus();
 }
 
-void Worker::teardown(int timeoutMs)
+bool Worker::teardown(int timeoutMs, int endLimitMs)
 {
     if (!m_ses)
-        return;
+        return true;
     if (m_online) {
         goOffline(timeoutMs);
     } else {
@@ -761,12 +763,23 @@ void Worker::teardown(int timeoutMs)
     m_ses->set_alert_notify([] {});
     QElapsedTimer el;
     el.start();
-    {
-        lt::session_proxy proxy = m_ses->abort();
-        m_ses.reset();
-    }
-    qCInfo(lcBt) << "session destroyed in" << el.elapsed() << "ms";
+    // [i2p-3] the session's threads end in a thread of their own, waited for up to endLimitMs. Nothing of the
+    // session points into this worker any more (the alert notification is empty, the pacing state is shared)
+    auto proxy = std::make_unique<lt::session_proxy>(m_ses->abort());
+    m_ses.reset();   // does not wait while the proxy lives
+    std::promise<void> ended;
+    std::future<void> done = ended.get_future();
+    std::thread([p = std::move(proxy), e = std::move(ended)]() mutable {
+        p.reset();   // waits for the session's threads
+        e.set_value();
+    }).detach();
+    const bool inTime = done.wait_for(std::chrono::milliseconds(qMax(0, endLimitMs))) == std::future_status::ready;
+    if (inTime)
+        qCInfo(lcBt) << "session destroyed in" << el.elapsed() << "ms";
+    else
+        qCWarning(lcBt) << "the session did not end in" << endLimitMs << "ms (an I2P router that does not answer?), left to end by itself";
     m_sinkObj = nullptr;
+    return inTime;
 }
 
 void Worker::applyConfig(const Config &cfg)

@@ -69,10 +69,15 @@ I2p::I2p(Settings *settings, const QString &profileDir, QObject *parent)
 
 I2p::~I2p()
 {
+    endRouter();
+}
+
+void I2p::endRouter(int graceMs)
+{
     stopRouter();
     for (QProcess *p : findChildren<QProcess *>()) {   // told to end, mostly a moment ago
         p->disconnect();
-        if (p->state() != QProcess::NotRunning && !p->waitForFinished(3000)) {
+        if (p->state() != QProcess::NotRunning && !p->waitForFinished(graceMs)) {
             p->kill();
             p->waitForFinished(2000);
         }

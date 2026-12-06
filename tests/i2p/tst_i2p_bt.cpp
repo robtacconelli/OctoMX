@@ -8,6 +8,9 @@
 #include "bt_plugin_impl.h"
 #include "mx/i2p.h"
 
+#include <QtCore/QElapsedTimer>
+#include <QtCore/QUrlQuery>
+
 using namespace bttest;
 using i2ptest::FakeSam;
 
@@ -94,7 +97,7 @@ private slots:
         netrecord::clear();
         QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(seed.snap(id).finished, 20000);
-        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces.isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces().isEmpty(), 20000);
 
         get.up({sam.tracker()});
         QTRY_VERIFY(get.i2p->ready());
@@ -113,9 +116,13 @@ private slots:
         QTRY_COMPARE(sha1File(dir + QStringLiteral("/got/big_buck_bunny.bin")), sha1File(file));
         QTest::qWait(2000);
         QCOMPARE(tracker.hits + webSeed.hits + peer.hits, 0);
-        for (const QUrl &u : std::as_const(sam.announces)) {
+        for (const QUrl &u : sam.announces()) {
             QVERIFY(!u.toString().contains(QLatin1String("ipv4=")) && !u.toString().contains(QLatin1String("ipv6=")));
-            QVERIFY2(!u.toString().contains(QLatin1String("-OX")), "the peer id names OctoMX");
+            // [i2p-3] the peer id itself: the whole address also holds the random I2P destination (ip=), where "-OX" can
+            // come by chance (once under wine)
+            const QByteArray peerId = QByteArray::fromPercentEncoding(QUrlQuery(u).queryItemValue(QStringLiteral("peer_id"), QUrl::FullyEncoded).toLatin1());
+            QCOMPARE(peerId.size(), 20);
+            QVERIFY2(!peerId.startsWith("-OX"), qPrintable(QStringLiteral("the peer id names OctoMX: ") + QString::fromLatin1(peerId.toPercentEncoding())));
         }
 #ifdef MX_NET_RECORD
         const QStringList other = netrecord::except({sam.port()});
@@ -160,7 +167,7 @@ private slots:
         seed.up({sam.tracker()});
         QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(seed.snap(id).finished, 20000);
-        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces.isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces().isEmpty(), 20000);
         get.be->reannounce(id);
         QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).hasMetadata, 60000);
         QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
@@ -203,6 +210,56 @@ private slots:
         get.settings.setValue(QString(mx::keys::i2p::Enabled), true);
         QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
         QCOMPARE(tracker.hits, 0);
+    }
+
+    // [i2p-3] the I2P router hangs (it takes connections and answers nothing): OctoMX still closes in a bounded time,
+    // and what was downloaded is saved. On macOS a session waited for such a bridge until the test timed out
+    void hungRouterClose()
+    {
+        FakeSam sam;
+        const QString dir = freshDir(QStringLiteral("i2p-hung"));
+        makeFile(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 600000, 5);
+        const QByteArray torrent = makeTorrent(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 32768);
+        const QString id = infoHashOf(torrent);
+        QString err;
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), get(dir + QStringLiteral("/b"), sam.address());
+        seed.up({sam.tracker()});
+        QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(seed.snap(id).finished, 20000);
+        get.up({sam.tracker()});
+        QTRY_VERIFY(get.i2p->ready());
+        QCOMPARE(get.be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:%1").arg(id), QByteArray(), dir + QStringLiteral("/got"), false, {},
+                                       mx::I2pMode::Only, &err), id);
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
+        sam.hang();
+        // closed as the program closes: prepare, stop (the resume data), the plugin goes
+        auto close = [](I2pNode &n) {
+            QElapsedTimer t;
+            t.start();
+            n.plugin->prepareStop(false);
+            if (!QTest::qWaitFor([&] { return !n.plugin->savePending(); }, 20000)) return qint64(-1);
+            n.plugin->stop();
+            n.destroy();
+            return t.elapsed();
+        };
+        const qint64 limit = mx::bt::Worker::kSessionEndMs + 5000;
+        qint64 ms = close(get);
+        QVERIFY2(ms >= 0 && ms < limit, qPrintable(QString::number(ms)));
+        // started again while the router still hangs: everything is there, from the disk
+        get.up({sam.tracker()});
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).hasMetadata && get.snap(id).finished, 20000);
+        QCOMPARE(get.snap(id).totalDone, qint64(600000));
+        // a session that does not end in its time is left to end by itself: the plugin goes at once, nothing is lost
+        static_cast<mx::bt::BtPlugin *>(get.plugin.get())->setSessionEndLimit(0);
+        ms = close(get);
+        QVERIFY2(ms >= 0 && ms < 5000, qPrintable(QString::number(ms)));
+        get.up({sam.tracker()});
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).hasMetadata && get.snap(id).finished, 20000);
+        ms = close(get);
+        QVERIFY2(ms >= 0 && ms < limit, qPrintable(QString::number(ms)));
+        ms = close(seed);
+        QVERIFY2(ms >= 0 && ms < limit, qPrintable(QString::number(ms)));
+        QCOMPARE(sha1File(dir + QStringLiteral("/got/big_buck_bunny.bin")), sha1File(dir + QStringLiteral("/seed/big_buck_bunny.bin")));
     }
 
     // by hand, over the real I2P: MX_I2P_LIVE = a SAM bridge, MX_I2P_LIVE_FILE = a freely licensed film.

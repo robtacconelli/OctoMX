@@ -36,6 +36,12 @@ public:
         m_switchMaxMs = qMax(minMs, maxMs);
         if (m_hidden) m_hidden->setI2pSwitchDelay(minMs, maxMs);
     }
+    // [i2p-3] how long a session may take to end when the plugin is destroyed (Worker::teardown())
+    void setSessionEndLimit(int ms)
+    {
+        m_sessionEndMs = ms;
+        if (m_hidden) m_hidden->setSessionEndLimit(ms);
+    }
 
     // NetworkPlugin
     Net net() const override { return Net::BitTorrent; }
@@ -149,6 +155,7 @@ private:
     bool m_isHidden = false;
     bool m_addAlso = false, m_addHeld = false;   // for the torrent being added now
     int m_switchMinMs = 10 * 60000, m_switchMaxMs = 30 * 60000;   // [i2p-1] a torrent moved to or from "only" starts this much later
+    int m_sessionEndMs = Worker::kSessionEndMs;   // [i2p-3]
     QSet<QString> m_also, m_moving;
 
     PluginContext m_ctx;

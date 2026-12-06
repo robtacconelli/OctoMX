@@ -165,6 +165,7 @@ public:
         int dropped = 0;
         qint64 lastRxMs = 0;          // [ovl-2] last byte from this peer (liveness)
         qint64 lastPingMs = 0;
+        int presenceSyncLeft = 0;     // [i2p-3] presences of others this link may still bring (pres_sync)
     };
     void dropPeer(const QString &nodeId, const QString &reason);   // [ovl-2] forget a link (after the checks)
     void checkLinks();
@@ -186,6 +187,7 @@ public:
         QString pingId;
         qint64 offlineSinceMs = 0;    // [ovl-2] when they went offline (bye, lost link, timeout)
         QString offlineWhy;
+        qint64 presenceTs = 0, byeTs = 0;   // [i2p-3] the newest presence and bye this user signed (their own clock)
         bool has(const char *cap) const { return caps.contains(QLatin1String(cap)); }
     };
     // Send a control message to a user/node; dials (known addresses) and queues it for up to
@@ -256,7 +258,16 @@ private:
     void publishSigned(const QString &topic, const QJsonObject &body);
     void subscribeTopic(const QString &topic, int maxBytes);
     void announcePresence();
-    void onPresence(const QString &userId, const QJsonObject &body, bool bye);
+    // [i2p-3] false: older than what is known of the user (nothing of it was taken); replayed: from pres_sync
+    bool onPresence(const QString &userId, const QJsonObject &body, bool bye, bool replayed = false);
+    // [i2p-3] a link that comes after the others' presence: the last presence of every user online, as they signed
+    // it, goes to it once after its hello (pres_sync), so it does not wait up to a minute for their next one
+    static constexpr int kPresenceSyncMax = 64;
+    struct HeldPresence { QByteArray env; qint64 rxMs = 0; };
+    QHash<QString, HeldPresence> m_heldPresence;
+    void holdPresence(const QString &userId, const QByteArray &env);
+    void sendPresenceSync(const QString &nodeId);
+    void onPresenceSync(const QString &nodeId, const QJsonObject &o);
     void touchUser(const QString &userId, const QJsonObject &body, const QString &nodeId);
     void setUserOnline(const QString &userId, bool online);
     void tick();
@@ -434,6 +445,11 @@ private:
     qint64 m_pingCount = 0;   // [i2p-2] the hidden side's "ping" carries this, not a time
 public:
     qint64 coarseShiftMs() const { return m_coarseShiftMs; }   // tests
+    // [i2p-3] tests
+    int heldPresenceCount() const { return int(m_heldPresence.size()); }
+    QString knownName(const QString &userId) const { return m_users.value(userId).name; }
+    void controlForTest(const QString &nodeId, const QJsonObject &o) { handleControl(nodeId, o); }
+    void topicForTest(const QString &topic, const QByteArray &env) { onTopic(topic, QString(), env); }
     static constexpr qint64 kCoarseStepMs = 30000, kCoarseShiftMinMs = 30000, kCoarseShiftMaxMs = 270000;
 private:
     bool m_sawInbound = false;

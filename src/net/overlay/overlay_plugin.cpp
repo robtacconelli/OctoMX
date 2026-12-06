@@ -276,6 +276,7 @@ void OverlayPlugin::changeMode()
     m_pmVerdicts.clear();
     m_pmVerdictOrder.clear();
     m_users.clear();
+    m_heldPresence.clear();   // [i2p-3] (stop() did, and nothing came since: said here too)
     m_rooms.clear();
     m_find.clear();
     m_directory.clear();
@@ -529,7 +530,11 @@ void OverlayPlugin::stop()
 {
     // [i2p-1] the times heard by this identity, in this run. [i2p-2] Forgotten after the bye, which follows them
     // too (it used to go with the own clock)
-    auto forgetClock = [this] { m_peerClock.clear(); };
+    // [i2p-3] and the presences it holds for later links: the other identity never passes on what this one heard
+    auto forgetClock = [this] {
+        m_peerClock.clear();
+        m_heldPresence.clear();
+    };
     if (m_gapTimer.isActive()) {   // [i2p-1]
         m_gapTimer.stop();
         updateStatus(true);
@@ -595,6 +600,7 @@ void OverlayPlugin::onPeerConnected(const RatsPeer &p)
     st.lastRxMs = st.connectedMs;
     st.lastPingMs = 0;
     st.hello = false;
+    st.presenceSyncLeft = kPresenceSyncMax;   // [i2p-3]
     if (p.inbound) m_sawInbound = true;
     if (p.inbound && p.transport != QLatin1String("relay") && p.transport != QLatin1String("i2p")) {   // [diag-1]
         if (p.transport == QLatin1String("udp")) m_inboundUdp = true;
@@ -746,6 +752,7 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
     notePeerClock(user, ts);   // [i2p-1]
     // another connection of the same user replaces the old mapping
     const QString old = m_nodeUser.value(nodeId);
+    const bool firstHello = !pit->hello;   // [i2p-3]
     pit->hello = true;
     pit->userId = user;
     m_nodeUser[nodeId] = user;
@@ -782,6 +789,7 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
     flushPending(nodeId, QStringLiteral("u:") + user);   // [ovl-2] queued before its node was known
     if (before != nodeId && !m_peers.contains(before)) flushPending(nodeId, before);
     for (const QString &a : std::as_const(u.addrs)) m_node->learnAddress(a);
+    if (firstHello) sendPresenceSync(nodeId);   // [i2p-3]
     Q_EMIT serversChanged();
 }
 
@@ -975,6 +983,7 @@ void OverlayPlugin::handleControl(const QString &nodeId, const QJsonObject &o)
     if (t == QLatin1String("whois")) return onWhois(nodeId, o, false);
     if (t == QLatin1String("whois_err")) return onWhois(nodeId, o, true);
     if (t == QLatin1String("hist_req")) return onHistoryRequest(nodeId, o);
+    if (t == QLatin1String("pres_sync")) return onPresenceSync(nodeId, o);   // [i2p-3]
     if (t == QLatin1String("hist")) return onHistory(nodeId, o);
     if (t == QLatin1String("hits")) return onHits(nodeId, o);
     if (t == QLatin1String("src")) return onSources(nodeId, o);
@@ -1057,7 +1066,10 @@ void OverlayPlugin::onTopic(const QString &topic, const QString &, const QByteAr
     notePeerClock(uid, jInt(body, "ts", 0));   // [i2p-1]
     if (topic == QLatin1String(kTopicPresence)) {
         const QString t = jStr(body, "t", 16);
-        if (t == QLatin1String("presence") || t == QLatin1String("bye")) onPresence(uid, body, t == QLatin1String("bye"));
+        if (t != QLatin1String("presence") && t != QLatin1String("bye")) return;
+        if (!onPresence(uid, body, t == QLatin1String("bye"))) return;
+        if (t == QLatin1String("presence")) holdPresence(uid, data);   // [i2p-3]
+        else m_heldPresence.remove(uid);
         return;
     }
     if (topic == QLatin1String(kTopicRooms)) return onDirectory(body);
@@ -1089,6 +1101,79 @@ void OverlayPlugin::announcePresence()
     publishSigned(QString::fromLatin1(kTopicPresence), b);
 }
 
+void OverlayPlugin::holdPresence(const QString &userId, const QByteArray &env)
+{
+    if (!m_heldPresence.contains(userId) && m_heldPresence.size() >= 1024) {   // the oldest goes
+        auto oldest = m_heldPresence.begin();
+        for (auto it = m_heldPresence.begin(); it != m_heldPresence.end(); ++it)
+            if (it->rxMs < oldest->rxMs) oldest = it;
+        m_heldPresence.erase(oldest);
+    }
+    m_heldPresence.insert(userId, {env, nowMs()});
+}
+
+// [i2p-3] a new link: the presences of the users online (not the peer's own, not ours: the hello tells those), the
+// newest first. Unchanged, signed by their users; the receiver takes them as presence and passes them on to nobody
+void OverlayPlugin::sendPresenceSync(const QString &nodeId)
+{
+    const QString peerUser = m_nodeUser.value(nodeId);
+    const qint64 now = nowMs(), maxAge = 2LL * m_t.presenceMs + 30000;   // a relayed user's time-out (PROTOCOL.md 4)
+    QList<QPair<qint64, QString>> fresh;
+    for (auto it = m_heldPresence.cbegin(); it != m_heldPresence.cend(); ++it) {
+        const auto u = m_users.constFind(it.key());
+        if (it.key() == peerUser || u == m_users.cend() || !u->online || now - it->rxMs > maxAge) continue;
+        fresh << qMakePair(it->rxMs, it.key());
+    }
+    std::sort(fresh.begin(), fresh.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    QJsonArray items, ages;   // ages: ms since each came here, so the receiver's time-out runs from then
+    auto flush = [&] {
+        if (items.isEmpty()) return;
+        QJsonObject m;
+        m[QStringLiteral("t")] = QStringLiteral("pres_sync");
+        m[QStringLiteral("v")] = kWireVersion;
+        m[QStringLiteral("items")] = items;
+        m[QStringLiteral("ages")] = ages;
+        sendRaw(nodeId, m);
+        items = ages = QJsonArray();
+    };
+    for (int i = 0; i < fresh.size() && i < kPresenceSyncMax; ++i) {
+        items << QString::fromLatin1(m_heldPresence.value(fresh[i].second).env.toBase64());
+        const qint64 age = now - fresh[i].first;
+        ages << static_cast<double>(hiddenMode() ? age / 5000 * 5000 : age);   // the hidden side: no exact times
+        if (items.size() == 16) flush();
+    }
+    flush();
+}
+
+void OverlayPlugin::onPresenceSync(const QString &nodeId, const QJsonObject &o)
+{
+    auto pit = m_peers.find(nodeId);
+    if (pit == m_peers.end()) return;
+    const QString topic = QString::fromLatin1(kTopicPresence);
+    const QJsonArray items = jArr(o, "items", 16), ages = jArr(o, "ages", 16);
+    const qint64 maxAge = 2LL * m_t.presenceMs + 30000;
+    for (int i = 0; i < items.size(); ++i) {
+        const QJsonValue v = items.at(i);
+        if (pit->presenceSyncLeft <= 0) return;   // a link brings this many, once
+        --pit->presenceSyncLeft;
+        if (!v.isString() || v.toString().size() > 2 * maxBytesForTopic(topic)) continue;
+        const QByteArray raw = QByteArray::fromBase64(v.toString().toLatin1());
+        QString uid;
+        QJsonObject body;
+        // signed by its user: a peer cannot make anyone appear. The time it carries is not taken as a peer's clock
+        // (it may be minutes old): only what is said live counts for the hidden identity's time
+        if (!parseEnvelope(topic, raw, maxBytesForTopic(topic), true, &uid, &body)) continue;
+        if (uid == m_userId || !speaks(topic) || jStr(body, "t", 16) != QLatin1String("presence")) continue;
+        if (!m_seen.insert(jStr(body, "id", 64))) continue;
+        const qint64 age = qBound(qint64(0), static_cast<qint64>(ages.at(i).toDouble()), maxAge);
+        if (!onPresence(uid, body, false, true)) continue;   // older than what we know of the user
+        holdPresence(uid, raw);
+        m_heldPresence[uid].rxMs = nowMs() - age;
+        UserInfo &u = m_users[uid];
+        if (!u.direct) u.lastSeenMs = nowMs() - age;   // seen then, not now
+    }
+}
+
 void OverlayPlugin::touchUser(const QString &userId, const QJsonObject &body, const QString &nodeId)
 {
     UserInfo &u = m_users[userId];
@@ -1098,18 +1183,35 @@ void OverlayPlugin::touchUser(const QString &userId, const QJsonObject &body, co
     u.lastSeenMs = nowMs();
 }
 
-void OverlayPlugin::onPresence(const QString &userId, const QJsonObject &b, bool bye)
+bool OverlayPlugin::onPresence(const QString &userId, const QJsonObject &b, bool bye, bool replayed)
 {
+    // [i2p-3] the times a user signs come from one clock, theirs: an older presence (late through the mesh, or
+    // replayed by pres_sync) changes nothing of what a newer one said, and none brings back a user who quit after it
+    const qint64 ts = jInt(b, "ts", 0);
+    const auto known = m_users.find(userId);
     if (bye) {
         // [ovl-2] a bye is signed by the user: honour it also from a direct peer (it used to be ignored,
         // so a user who quit stayed Online until the link timed out)
-        auto it = m_users.find(userId);
-        if (it != m_users.end()) {
-            it->lastSeenMs = 0;
-            it->pingSentMs = 0;
+        if (known != m_users.end()) {
+            if (ts < known->presenceTs) return false;   // from before a newer presence (a restart)
+            known->byeTs = qMax(known->byeTs, ts);
+            known->lastSeenMs = 0;
+            known->pingSentMs = 0;
             userWentOffline(userId, QStringLiteral("quit"));
         }
-        return;
+        return true;
+    }
+    if (known != m_users.end() && ts <= known->byeTs) return false;   // said before the quit
+    if (known != m_users.end() && ts < known->presenceTs) {
+        if (replayed) return false;
+        // live through the mesh, but older than the newest one (their clock was set back): the user is there, what it
+        // says is not taken
+        known->lastSeenMs = nowMs();
+        if (!known->online) {
+            setUserOnline(userId, true);
+            pmRetryFor(userId);
+        }
+        return false;
     }
     const QString node = jStr(b, "node", 64).toLower();
     touchUser(userId, b, node);
@@ -1130,6 +1232,7 @@ void OverlayPlugin::onPresence(const QString &userId, const QJsonObject &b, bool
             if (v.isString()) u.caps << cleanText(v.toString(), 16);
     }
     u.pingSentMs = 0;
+    u.presenceTs = qMax(u.presenceTs, ts);
     if (!u.direct) {
         u.addrs.clear();
         for (const QJsonValue &v : jArr(b, "addrs", 8))
@@ -1142,6 +1245,7 @@ void OverlayPlugin::onPresence(const QString &userId, const QJsonObject &b, bool
         setUserOnline(userId, true);
         if (cameBack) pmRetryFor(userId);
     }
+    return true;
 }
 
 void OverlayPlugin::setUserOnline(const QString &userId, bool online)
@@ -1451,8 +1555,10 @@ void OverlayPlugin::tick()
     const qint64 now = nowMs();
     if (now - m_usedNotedMs > 60000) noteIdentityUsed();   // [i2p-1] a crash must not lose it
     const bool havePeers = !m_peers.isEmpty();
-    // presence: soon after the first peer, then every presenceMs
-    if (havePeers && (m_lastPresenceMs == 0 ? m_startedAt.elapsed() > 1000 : now - m_lastPresenceMs >= m_t.presenceMs))
+    // presence: soon after the first peer, then every presenceMs. [i2p-3] The first one once a peer's hello came: by
+    // then the peer told the topics it takes (an I2P link sends them first), so the first presence is not lost
+    const bool helloPeer = std::any_of(m_peers.cbegin(), m_peers.cend(), [](const PeerState &p) { return p.hello; });
+    if (havePeers && (m_lastPresenceMs == 0 ? helloPeer && m_startedAt.elapsed() > 1000 : now - m_lastPresenceMs >= m_t.presenceMs))
         announcePresence();
     // [set-1] the connection type others see changed by itself (Settings > Queuing: another type while
     // this many uploads run): told at once, not at the next announcement a minute later

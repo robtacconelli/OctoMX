@@ -727,26 +727,26 @@ private slots:
         w.switchMaxMs = 4500;
         w.up(false);
         QCOMPARE(w.be->addTorrentI2p(QString(), t, w.env.root + QStringLiteral("/seed"), false, {}, I2pMode::Only, &err), id);
-        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces.isEmpty(), 40000);
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces().isEmpty(), 40000);
         QTRY_VERIFY_WITH_TIMEOUT(w.be->snapshot(id).finished, 10000);
         QTest::qWait(1500);
         QSet<QByteArray> before;
         for (const QByteArray &s : sam.sessions()) before << sam.destinationOf(s);
         QVERIFY(!before.isEmpty());
         QCOMPARE(tracker.asked, QStringList());
-        sam.announces.clear();
+        sam.clearAnnounces();
         QElapsedTimer since;
         since.start();
         QVERIFY(w.be->setTorrentI2pMode(id, I2pMode::Off));
         QCOMPARE(w.be->torrentI2pMode(id), I2pMode::Off);
         QTest::qWait(1500);
         QStringList told;
-        for (const QUrl &u : std::as_const(sam.announces)) told << u.query();
+        for (const QUrl &u : sam.announces()) told << u.query();
         QVERIFY2(told.filter(QStringLiteral("event=stopped")).isEmpty(), qPrintable(told.join(QLatin1Char(' '))));
         QVERIFY2(w.be->snapshot(id).statusText.startsWith(QStringLiteral("Starts at")), qPrintable(w.be->snapshot(id).statusText));
         QTRY_VERIFY_WITH_TIMEOUT(!tracker.asked.isEmpty(), 20000);
         QVERIFY2(since.elapsed() >= 3900, qPrintable(QString::number(since.elapsed())));
-        for (const QUrl &u : std::as_const(sam.announces)) told << u.query();
+        for (const QUrl &u : sam.announces()) told << u.query();
         QVERIFY2(told.filter(QStringLiteral("event=stopped")).isEmpty(), qPrintable(told.join(QLatin1Char(' '))));
         // third round, T1 (c): the torrents that stay keep their address (a new one at this moment would only be the old
         // one's successor)
