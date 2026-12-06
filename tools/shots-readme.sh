@@ -13,7 +13,7 @@
 #   --keep       keep the work folder (build/shots-readme/run: profiles, logs, full screen grabs)
 #
 # Every picture is the Windows build running under wine with the real Win32 window frame (title bar
-# with the program icon and "OctoMX v5.11 ..."), cropped exactly to the window, 100 %, no scaling:
+# with the program icon and "OctoMX v5.12 ..."), cropped exactly to the window, 100 %, no scaling:
 # wine in its own prefix (build/shots-readme/wineprefix, Windows 2000 standard colours, a 1280x1024
 # virtual desktop) on its own Xvnc. Nothing is written to the real HOME, ~/.wine or ~/Downloads:
 # HOME points into the work folder, every run has its own --profile and MX_OS_ROOT, downloads go
@@ -523,7 +523,7 @@ for s in $LIVE_SHOTS $DEMO_SHOTS; do
         # the filter words ($EXCLUDE) are names of other sites: covered where the window shows them, in the
         # filter field and in the status line
         if [ "$s" = search ]; then
-            python3 - "$RUN/raw/$s.png" <<'PY' || { FAILED+=("$s"); continue; }
+            "$PY" - "$RUN/raw/$s.png" <<'PY' || { FAILED+=("$s"); continue; }
 import sys
 from PIL import Image, ImageDraw
 im = Image.open(sys.argv[1]).convert('RGB')
