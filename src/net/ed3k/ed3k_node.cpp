@@ -228,8 +228,10 @@ void Node::addConn(QuicConn *c)
 HelloMsg Node::ownHello(QuicConn *c) const
 {
     HelloMsg h;
-    h.caps = m_opt.indexNode ? quint64(CapIndex | CapRelay) : 0;
-    if (m_opt.router && nat() == NatOpen) h.caps |= CapRouter;
+    h.caps = m_opt.indexNode ? quint64(CapIndex) : 0;
+    if (actsAsRouter()) h.caps |= CapRouter;
+    // RELAY while relaying is offered and a slot is free (9.4); a ROUTER MUST set it then
+    if ((m_opt.indexNode || actsAsRouter()) && relayRoom()) h.caps |= CapRelay;
     h.agent = utf8Prefix(m_opt.agent, 64);                     // at most 64 bytes, whole characters
     h.observed = c->remote().wire();
     const Endpoint e = ownEndpoint();
@@ -336,18 +338,20 @@ void Node::dispatch(Exchange *x, QuicConn *c, int type, const QByteArray &body)
     case Msg::Relay: {
         RelayMsg m, a;
         if (!m.parse(body)) return x->error(Err::Malformed);
-        if (!m_opt.indexNode) return x->error(Err::Unsupported);
         Session &s = m_sessions[c];
+        // a router relays while it is one; a slot it holds stays until its connection ends (9.4)
+        if (m.reserve && !s.leafOfOurs && !m_opt.indexNode && !actsAsRouter()) return x->error(Err::Unsupported);
         if (m.reserve && !s.leafOfOurs) {
-            int all = 0, host = 0, site = 0;
+            int host = 0, site = 0;
+            bool again = false;                                // the same leaf on another connection: one slot
             for (const Session &o : std::as_const(m_sessions)) {
-                if (!o.leafOfOurs || !o.conn || o.conn->peerId() == c->peerId()) continue;
-                ++all;
+                if (!o.leafOfOurs || !o.conn) continue;
+                if (o.conn->peerId() == c->peerId()) { again = true; continue; }
                 host += groupKey(o.conn->remote(), Group::Host) == groupKey(c->remote(), Group::Host);
                 site += groupKey(o.conn->remote(), Group::Site) == groupKey(c->remote(), Group::Site);
             }
             const bool exempt = named() && isPrivate(c->remote());
-            if (all >= 200 || (!exempt && (host >= 2 || site >= 4))) return x->error(Err::Busy);
+            if (!again && (!relayRoom() || (!exempt && (host >= 2 || site >= 4)))) return x->error(Err::Busy, 60);
         }
         s.leafOfOurs = m.reserve;
         a.ttl = m.reserve ? 30 : 0;
@@ -570,7 +574,23 @@ qint64 Node::testBackoff() const { return m_testBackoff; }
 void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
 {
     ReachTestMsg a;
-    if (!t.targetId.isEmpty() || t.tcpPort) return x->send(Msg::ReachTest, a.encode(), true);    // only routers probe
+    if (!t.targetId.isEmpty()) {                               // we are B (9.3 step 3): one PROBE, if a router
+        const Endpoint to = Endpoint::fromWire(t.targetEp);
+        if (!actsAsRouter() || t.tcpPort || t.targetId.size() != 16 || !acceptable(to, named()))
+            return x->send(Msg::ReachTest, a.encode(), true);
+        auto &perTarget = m_budget["b" + groupKey(to, Group::Host)];
+        auto &all = m_budget[QByteArrayLiteral("b")];
+        perTarget << now();
+        all << now();
+        // 2 a minute per target address, whichever A asks; and a bound on all, so no A makes us a prober for many
+        if (recent(&perTarget, now(), kMin) > 2 || recent(&all, now(), kMin) > 60) return x->error(Err::Busy, 60);
+        m_quic->sendProbe(t.targetId, to, t.nonce);
+        m_sentTo.insert(groupKey(to, Group::Host), now());
+        ++m_probes;
+        a.ok = true;
+        return x->send(Msg::ReachTest, a.encode(), true);
+    }
+    if (t.tcpPort) return x->send(Msg::ReachTest, a.encode(), true);
     auto &l = m_budget["t" + groupKey(c->remote(), Group::Host)];
     l << now();
     if (recent(&l, now(), kMin) > 1 && !(named() && isPrivate(c->remote()))) return x->error(Err::Busy, 60);
@@ -613,6 +633,16 @@ void Node::forwardReachTest(Exchange *x, const ReachTestMsg &f, QList<PeerAddr> 
 }
 
 // ---------------------------------------------------------------- relays and hole punching
+int Node::relayedLeaves() const
+{
+    QSet<QByteArray> leaves;
+    for (const Session &s : m_sessions)
+        if (s.leafOfOurs && s.conn) leaves.insert(s.conn->peerId());
+    return int(leaves.size());
+}
+
+bool Node::relayRoom() const { return relayedLeaves() < (m_opt.indexNode ? 200 : m_opt.relaySlots); }
+
 void Node::wantRelays()
 {
     if (nat() == NatOpen || m_down) return;
@@ -642,7 +672,7 @@ void Node::onPunch(Exchange *x, QuicConn *c, const PunchMsg &p)
         return recent(&l, now(), kMin) > max;
     };
     if (p.seen == 0) {                                         // we are asked as a relay
-        if (!m_opt.indexNode) return x->error(Err::Unsupported);
+        if (!m_opt.indexNode && !m_opt.router) return x->error(Err::Unsupported);
         QuicConn *leaf = nullptr;
         for (const Session &s : std::as_const(m_sessions))
             if (s.leafOfOurs && s.conn && s.conn->peerId() == p.peerId) leaf = s.conn;
@@ -754,6 +784,15 @@ void Node::sweep()
         // QUIC here keeps a connection alive by itself, so an unused one is closed, not left to time out
         const bool second = connectionTo(c->peerId()) != c;
         if (t - s->lastUse > (second ? 5000 : 30000)) c->close(CloseNormal);
+    }
+    // a router no longer reachable from outside drops ROUTER and RELAY on new connections (Hello), keeps no
+    // records any more and takes relays itself; its own Peer changed (10.4 "Own address changed")
+    const bool router = actsAsRouter();
+    if (router != m_wasRouter) {
+        m_wasRouter = router;
+        emit logLine(router ? QStringLiteral("ed3k: reachable from outside, acting as a router")
+                            : QStringLiteral("ed3k: not reachable from outside, no longer a router"));
+        if (!router) emit addressChanged();
     }
     if (nat() != NatOpen) wantRelays();
     if (!named() && t > m_nextTest) askReachTest();

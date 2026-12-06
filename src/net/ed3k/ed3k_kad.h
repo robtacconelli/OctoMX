@@ -27,36 +27,67 @@ private:
     QHash<QByteArray, int> m_n;
 };
 
-// What an index node holds. Only sources and keyword records; everything is bounded.
+// What a storing node holds, a Kad router for the targets in its zone (10.3) or an index node for every target (11).
+// Only sources and keyword records; everything is bounded: per target (10.8, ip-diversity 2.4), per publisher
+// host and site over all targets (11), and as a whole in records and bytes (BUSY).
 class RecordStore {
 public:
-    explicit RecordStore(bool named) : m_named(named) {}
+    explicit RecordStore(bool named);
     StoreResult putSource(const QByteArray &target, const QByteArray &id, const PeerRec &p, const QString &name,
                           const Endpoint &from, qint64 nowSec);
+    // signer: the Store named the key in `signer`, it is not the connection's (10.8)
     StoreResult putKeyword(const QByteArray &target, int level, const SignedMsg &s, const QByteArray &key,
-                           const Endpoint &from, qint64 nowSec);
+                           const Endpoint &from, qint64 nowSec, bool signer = false);
     void findSources(const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 nowSec) const;
     void findFiles(const QByteArray &target, const QueryMsg &q, KadAnswerMsg *a, qint64 nowSec) const;
-    void expire(qint64 nowSec);
+    // 10.8: files under a keyword target in percent of the level size; FULL answered within the record lifetime
+    quint32 load(const QByteArray &target) const;
+    bool spill(const QByteArray &target, int kind, qint64 nowSec) const;
+    void expire(qint64 nowSec);                                 // also replaces the paging salt every 24 h
     int files() const;
     int sources() const;
     int records() const { return m_records; }
+    qint64 bytes() const { return m_bytes; }                   // what the records take in memory, roughly
+    void setPageSaltForTests(const QByteArray &s) { newPageSalt(s); }
     // 11 "Limits over all targets": records held per publisher host and site, over all targets and kinds
-    // (beyond: REJECTED, the node has room); and all records together (beyond: BUSY). Local policy.
+    // (beyond: REJECTED, the node has room); and all records together, in number and bytes (beyond: BUSY).
+    // Local policy; an index node takes wider ones than a router.
     int maxPerHost = 20000, maxPerSite = 50000, maxRecords = 1000000;
+    qint64 maxBytes = qint64(1) << 30;
+    // per target (10.8): the level size, files of one publisher key and site under a keyword, sources of a file
+    int levelSize = 100000, filesPerKey = 1000, filesPerSite = 2000, sourcesPerFile = 10000;
 private:
-    struct Source { PeerRec p; QString name; QByteArray host, site; qint64 expires = 0; };
-    struct Entry { SignedMsg s; RecordMsg rec; QByteArray key, host, site; qint64 stored = 0; };
-    bool overBound(const QByteArray &host, const QByteArray &site) const
-    {
-        return m_perHost.value(host, 0) >= maxPerHost || m_perSite.value(site, 0) >= maxPerSite;
-    }
-    void count(const QByteArray &host, const QByteArray &site, int d);
-    QHash<QByteArray, QHash<QByteArray, Source>> m_sources;             // target -> node ID
-    QHash<QByteArray, QHash<QByteArray, QList<Entry>>> m_files;         // target -> root (3 publishers)
+    struct Source { PeerRec p; QString name; QByteArray host, site, page; qint64 expires = 0; int bytes = 0; };
+    struct Entry { SignedMsg s; RecordMsg rec; QByteArray key, host, site, page; qint64 stored = 0; int bytes = 0; };
+    struct Sources { QHash<QByteArray, Source> byNode; QHash<QByteArray, int> hosts, sites; };
+    // per file at most 3 records; a file counts for a key and a site while a kept record of it has them
+    struct Keyword { QHash<QByteArray, QList<Entry>> byRoot; QHash<QByteArray, int> keyFiles, siteFiles; };
+    bool exempt(const Endpoint &from) const { return m_named && isPrivate(from); }
+    void count(const QByteArray &host, const QByteArray &site, int bytes, int d);
+    void account(Keyword &k, const QList<Entry> &held, int d);
+    QByteArray page(QByteArrayView a, QByteArrayView b = {}) const;
+    void newPageSalt(const QByteArray &salt);
+    QHash<QByteArray, Sources> m_sources;                      // target -> node ID
+    QHash<QByteArray, Keyword> m_files;                        // target -> root
+    QHash<QByteArray, qint64> m_fullAt;                        // target -> the last FULL answered
     QHash<QByteArray, int> m_perHost, m_perSite;
+    QByteArray m_pageSalt;                                     // paging order (10.3), replaced every 24 h
+    qint64 m_pageSaltAt = 0;
     int m_records = 0;
+    qint64 m_bytes = 0;
     bool m_named;
+};
+
+// Requests counted per key in windows of one minute; a key whose window ended is forgotten, so many keys
+// never wipe the count of one that is over.
+class RateCounter {
+public:
+    int add(const QByteArray &key, qint64 nowMs, int n = 1);   // the count of the current window, this one included
+    int size() const { return int(m_w.size()); }
+private:
+    struct W { qint64 start = 0; int n = 0; };
+    QHash<QByteArray, W> m_w;
+    qint64 m_pruned = 0;
 };
 
 class Lookup;
@@ -90,7 +121,8 @@ public:
     // One lookup carrying a request. each = every answer of a responsible node.
     using Each = std::function<void(const KadAnswerMsg &a, QuicConn *from)>;
     using Done = std::function<void(const Result &r)>;
-    void lookup(const KadRequestMsg &op, const Each &each, const Done &done);
+    // withIndex: the index node logged in to is asked beside the walk (11)
+    void lookup(const KadRequestMsg &op, const Each &each, const Done &done, bool withIndex = true);
 
     void answer(Exchange *x, QuicConn *c, const KadRequestMsg &m);
     void onSession(QuicConn *c, const HelloMsg &h);
@@ -108,12 +140,22 @@ public:
     void maintainForTests() { maintain(); }
     void setPassiveForTests() { m_passive = true; }          // no lookups or dials of its own
     int requestsAnswered() const { return m_answered; }
+    // a clock that runs on while the computer sleeps, unlike Node::now() (10.2 "resume from sleep")
+    static qint64 awakeNow();
+    static inline qint64 s_sleepForTests = 0;                 // ms added to awakeNow(): a sleep that never happened
     int refreshes() const { return m_refreshes; }             // contacts asked again (10.2 maintenance)
     void ownAddressChanged();
     // routers for somebody's reach test (9.3 step 2): in random order, not the asker, none connected to it
     // as far as we know
     QList<PeerAddr> probersFor(const QByteArray &asker, int n) const;
     RecordStore *records() { return m_store.get(); }
+    // 10.3 "Responsibility": an index node for every target; a ROUTER open now when it knows fewer than K
+    // contacts closer to the target than its own routing ID
+    bool responsibleFor(const QByteArray &target) const;
+    // what a storing node answers at most, so carrying others' queries stays within a router's means (local
+    // policy, 10.3): requests per source host and minute, per host and kind, answers and their bytes per minute
+    int maxPerHost = 600, maxPerKind = 300, maxAnswers = 12000;
+    qint64 maxAnswerBytes = 16 * 1024 * 1024;
 signals:
     void changed();
 private:
@@ -134,11 +176,12 @@ private:
     QHash<QByteArray, qint64> m_removedHosts;                  // host -> until: no other node ID from there
     QHash<QByteArray, QByteArray> m_removedIds;
     std::unique_ptr<RecordStore> m_store;
-    QHash<QByteArray, QList<qint64>> m_requests;
+    RateCounter m_rate;                                        // requests per source host, and per host and kind
+    QList<QPair<qint64, qint64>> m_load;                       // answers of the last minute: time, bytes
     QTimer m_timer;
     QString m_file;
     qint64 m_nextSelf = 0, m_nextSeeds = 0, m_nextSave = 0;
-    qint64 m_heard = 0, m_quietFrom = 0, m_lastTick = 0;        // 10.2: last sign of a working network, silence counted from
+    qint64 m_heard = 0, m_quietFrom = 0, m_lastTick = 0;      // m_lastTick on awakeNow()        // 10.2: last sign of a working network, silence counted from
     QSet<QByteArray> m_failedSites;                            // sites of failed attempts since then
     int m_selfLookups = 0, m_answered = 0, m_refreshes = 0;
     bool m_running = false, m_offline = false, m_passive = false;
@@ -148,7 +191,7 @@ private:
 class Lookup : public QObject {
     Q_OBJECT
 public:
-    Lookup(Kad *k, const KadRequestMsg &op, const Kad::Each &each, const Kad::Done &done);
+    Lookup(Kad *k, const KadRequestMsg &op, const Kad::Each &each, const Kad::Done &done, bool withIndex);
 private:
     enum State { New, Asked, Answered, Failed };
     struct Cand { Contact c; QByteArray dist; State state = New; bool responsible = false, index = false; QList<quint64> results; bool stored = false, judged = false; };

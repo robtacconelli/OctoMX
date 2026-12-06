@@ -734,6 +734,7 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.check(ed3k::Enabled, QObject::tr("Enable ed3k (experimental)"));
         f.spin(ed3k::Port, QObject::tr("UDP port"));
         f.edit(ed3k::Nodes, QObject::tr("First nodes (ed3k:node links; separated by ;)"));
+        f.check(ed3k::Router, QObject::tr("Act as an ed3k router"));
         f.check(ed3k::IndexNode, QObject::tr("Keep an index for other ed3k users"));
         f.endGroup();
     }

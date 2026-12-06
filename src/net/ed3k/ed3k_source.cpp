@@ -90,11 +90,22 @@ Ed3kSource *SourceHub::turnOf(const QByteArray &node) const
     return nullptr;
 }
 
-bool SourceHub::othersWait(const QByteArray &node) const
+bool SourceHub::othersWant(const QByteArray &node, const Ed3kSource *self) const
 {
-    int n = 0;
-    for (const QPointer<Ed3kSource> &p : m_turns.value(node)) n += !p.isNull();
-    return n > 1;
+    for (const QPointer<Ed3kSource> &p : m_turns.value(node))
+        if (p && p != self && p->wantsTurn()) return true;
+    return false;
+}
+
+bool SourceHub::takeParked(const QByteArray &node, const QByteArray &root, Exchange **x, QuicConn **c)
+{
+    const auto it = m_parked.find(node);
+    if (it == m_parked.end() || it->root != root) return false;
+    const Parked p = m_parked.take(node);
+    if (!p.x || !p.x->stream() || !p.c || !p.c->isReady()) return false;
+    *x = p.x;
+    *c = p.c;
+    return true;
 }
 
 void SourceHub::queuedAt(const QByteArray &node)
@@ -117,7 +128,28 @@ void SourceHub::slotOffer(Exchange *x, QuicConn *c, const QByteArray &body)
     const QByteArray node = c->peerId();
     if (Ed3kSource *s = turnOf(node)) {
         if (s->takeOffer(x, c)) return;
-        if (x->stream()) x->stream()->leave();
+        if (s->hasStream()) {                                  // the slot comes on the stream it has open
+            if (x->stream()) x->stream()->leave();
+            return;
+        }
+    }
+    // no source can take it now, the engine may have let it go: a download that wants the file gets one, and it
+    // takes the offer; else it ends unanswered, as a failed offer (12.5), so the place is not lost
+    const QString download = wantedBy ? wantedBy(root) : QString();
+    if (!download.isEmpty()) {
+        if (const auto old = m_parked.take(node); old.x && old.x->stream()) old.x->stream()->leave();
+        m_parked.insert(node, Parked{x, c, root});
+        const QPointer<Exchange> px(x);
+        QTimer::singleShot(20000, this, [this, node, px] {
+            const auto it = m_parked.find(node);
+            if (it == m_parked.end() || it->x != px) return;
+            m_parked.erase(it);
+            if (px && px->stream()) px->stream()->leave();
+        });
+        PeerAddr p;
+        p.id = node;
+        p.ep = c->remote();
+        emit offerWaits(download, p);
         return;
     }
     const bool queued = m_queued.value(node, 0) >= Node::now();
@@ -131,7 +163,7 @@ qint64 SourceHub::ratioLimit(int up)
     return qint64(up) * (up < 4 * 1024 ? 3 : up < 10 * 1024 ? 4 : 5);
 }
 
-qint64 SourceHub::ratioGrant(qint64 want, RateLimiter *l)
+qint64 SourceHub::ratioRoom(qint64 want, RateLimiter *l)
 {
     const qint64 rate = ratioLimit(l ? l->limitBps(RateLimiter::Up) : 0);
     if (!rate) return want;
@@ -139,9 +171,12 @@ qint64 SourceHub::ratioGrant(qint64 want, RateLimiter *l)
     if (!m_tokensAt) m_tokens = rate / 4;
     m_tokens = qMin(rate / 2, m_tokens + (now - m_tokensAt) * rate / 1000);   // half a second of burst
     m_tokensAt = now;
-    const qint64 n = qBound<qint64>(0, m_tokens, want);
-    m_tokens -= n;
-    return n;
+    return qBound<qint64>(0, m_tokens, want);
+}
+
+void SourceHub::ratioUse(qint64 n, RateLimiter *l)
+{
+    if (ratioLimit(l ? l->limitBps(RateLimiter::Up) : 0)) m_tokens -= n;
 }
 
 // ---------------------------------------------------------------- one source
@@ -165,17 +200,19 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
             m_hashFirst = -1;
             m_noHashes = true;
         }
-        // a stream with nothing asked for 5 s gives the uploader to another download waiting for it, and
-        // waits for its turn again (one file stream per uploader, 12.5)
-        if (!m_x || !m_reqs.isEmpty() || !m_asked.isEmpty()) m_idleSince = 0;
+        // a slot with nothing asked for 5 s gives the uploader to another download that waits for it and wants
+        // ranges (it gets the slot the uploader holds 30 s for a new stream), and waits for its turn again (one
+        // file stream per uploader, 12.5). Queued, nothing is given away: the place in the queue is this one's.
+        if (!m_x || !m_slot || !m_reqs.isEmpty() || !m_asked.isEmpty()) m_idleSince = 0;
         else if (!m_idleSince) m_idleSince = t;
-        if (m_idleSince && t - m_idleSince >= 5 * Node::second() && m_hub && m_hub->othersWait(m_peer.id)) {
+        if (m_idleSince && t - m_idleSince >= 5 * Node::second() && m_hub && m_hub->othersWant(m_peer.id, this)) {
             m_idleSince = 0;
             endStream();
             m_hub->leaveTurn(m_peer.id, this);
-            m_waitTurn = true;                               // others wait: behind them now
+            m_waitTurn = m_yielded = true;                   // behind them now, wanting nothing
+            m_rank = 0;
             m_hub->takeTurn(m_peer.id, this);
-            setState(Queued, QStringLiteral("Waiting: another download asks this user first"));
+            setState(Connecting, QStringLiteral("Waiting: another download asks this user first"));
             return;
         }
         const QPointer<Ed3kSource> self(this);
@@ -244,20 +281,24 @@ void Ed3kSource::open()
         });
         return;
     }
-    if (!m_hub->takeTurn(m_peer.id, this)) {               // 12.5: one file stream per uploader
+    // 12.5: one file stream per uploader. Waiting for the turn is no place in a remote queue: Connecting
+    if (!m_hub->takeTurn(m_peer.id, this)) {
         m_waitTurn = true;
-        setState(Queued, QStringLiteral("Waiting: another download asks this user first"));
+        setState(Connecting, QStringLiteral("Waiting: another download asks this user first"));
         return;
     }
     setState(Connecting, QStringLiteral("Connecting..."));
+    Exchange *offer = nullptr;
+    QuicConn *conn = nullptr;
+    if (m_hub->takeParked(m_peer.id, m_f->root, &offer, &conn)) return startStream(conn, offer);   // it was opened for it
     connectNow();
 }
 
 void Ed3kSource::turnCame()
 {
     if (!m_waitTurn) return;
-    m_waitTurn = false;
-    if (m_state != Queued || m_x) return;
+    m_waitTurn = m_yielded = false;
+    if ((m_state != Queued && m_state != Connecting) || m_x) return;
     setState(Connecting, QStringLiteral("Connecting..."));
     connectNow();
 }
@@ -279,6 +320,8 @@ void Ed3kSource::connectNow()
 
 bool Ed3kSource::takeOffer(Exchange *x, QuicConn *c)
 {
+    // the turn was handed to this one and turnCame() has not run yet: the offer is its own
+    if (m_waitTurn && m_hub && m_hub->turnOf(m_peer.id) == this) m_waitTurn = m_yielded = false;
     if (m_x || m_waitTurn || (m_state != Queued && m_state != Connecting)) return false;
     startStream(c, x);
     return true;
@@ -316,6 +359,9 @@ void Ed3kSource::startStream(QuicConn *c, Exchange *offer)
 void Ed3kSource::streamGone()
 {
     if (m_comeBack.isActive()) return endStream();   // sent away until a later time: closing is normal
+    // queued: the uploader keeps the place 30 min after a lost connection (12.5); back in a minute
+    if (!m_slot && m_state == Queued && m_rank > 0)
+        return comeBackAfter(60, QStringLiteral("Remotely Queued (%1)").arg(m_rank));
     fail(QStringLiteral("Connection closed"));
 }
 
@@ -328,8 +374,10 @@ void Ed3kSource::readMore()
         if (q->available() > 0) {
             const qint64 want = qMin<qint64>(q->available(), 64 * 1024);
             const bool free = m_limiter && m_conn && m_limiter->exempt(m_conn->remote().address());
-            qint64 n = !m_limiter || free ? want : m_limiter->acquireFor(RateLimiter::Down, Net::Ed3k, want);
-            if (n > 0 && m_hub) n = m_hub->ratioGrant(n, m_limiter);
+            // the ratio rule first, so the limiter gives no tokens that are not used
+            qint64 n = m_hub ? m_hub->ratioRoom(want, m_limiter) : want;
+            if (n > 0 && m_limiter && !free) n = m_limiter->acquireFor(RateLimiter::Down, Net::Ed3k, n);
+            if (n > 0 && m_hub) m_hub->ratioUse(n, m_limiter);
             if (n <= 0) {
                 if (!m_heldSince) m_heldSince = Node::now();
                 q->pauseReading(true);

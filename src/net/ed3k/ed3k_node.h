@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ed3k: one node: its connections with their Hello, requests and answers, what others see as our
-// address, relays and hole punching (Protocol.md 4.6, 5.5, 8, 9). It is a leaf: it uses Kad, it is never
-// put into routing tables. With Options::indexNode it also keeps records for others (11) and relays.
+// address, relays and hole punching (Protocol.md 4.6, 5.5, 8, 9). A leaf uses Kad and is never put into
+// routing tables. With Options::router it is a Kad router while reachable from outside (2): others put it in
+// their tables, it keeps records for the targets in its zone, relays for leaves and probes for reach tests.
+// With Options::indexNode it keeps records for every target (11) and relays.
 #pragma once
 
 #include <QtCore/QElapsedTimer>
@@ -52,7 +54,8 @@ public:
         bool indexNode = false;
         int storeNeedsContacts = 10;   // bootstrap.md 4.1
         bool assumeClosed = false;     // tests: behave as behind a router
-        bool router = false;           // says it is a Kad router while open (2)
+        bool router = false;           // a Kad router while open (2): ROUTER and RELAY, records, prober B
+        int relaySlots = 16;           // leaves a router relays for (9.4: at least 1, SHOULD 8)
         bool testAnyAddress = false;   // tests: reach tests also of peers at local addresses
     };
     enum Nat : int { NatUnknown = 0, NatOpen, NatCone, NatSymmetric };
@@ -88,6 +91,11 @@ public:
     Endpoint ownEndpoint() const;                     // what we advertise; invalid when not known
     Endpoint adopted() const { return m_adopted; }
     Nat nat() const;
+    // ROUTER in Hello: only while the reach tests or unasked connections show it open (9.2), never behind a NAT
+    bool actsAsRouter() const { return m_opt.router && nat() == NatOpen; }
+    void setClosedForTests(bool closed) { m_opt.assumeClosed = closed; }   // reachability lost, or back
+    int relayedLeaves() const;
+    int probesSent() const { return m_probes; }               // tests: PROBEs sent as B of a reach test
     QList<Contact> relays() const;                    // at most 2 that hold a reservation for us
     PeerAddr ownAddr() const;
     bool sourceReachable() const;                     // 10.4 "Unreachable source"
@@ -143,6 +151,7 @@ private:
     void reclassify();
     void askReachTest();
     void wantRelays();
+    bool relayRoom() const;                                    // a free slot for one more leaf
     void sweep();
 
     Options m_opt;
@@ -161,7 +170,8 @@ private:
     QHash<QByteArray, qint64> m_unasked;                       // site -> a connection we did not ask for
     QHash<quint64, qint64> m_testNonces;                       // reach tests of ours: nonce -> expires
     QHash<quint64, QByteArray> m_testSites;
-    int m_testsWithoutProbe = 0, m_forwarded = 0;
+    int m_testsWithoutProbe = 0, m_forwarded = 0, m_probes = 0;
+    bool m_wasRouter = false;
     qint64 m_testBackoff = 30000;                              // 9.2: a test that asked no prober is retried after this
     QHash<QByteArray, qint64> m_testAsked;                     // site -> when a test was last asked there (in turn)
     QHash<QByteArray, qint64> m_probed;                        // site of the asked peer -> a PROBE arrived

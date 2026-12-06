@@ -117,6 +117,7 @@ inline const Proof kProofs[] = {
     {"ed3k/port", "test", "tests/ed3k/tst_ed3k_core.cpp", "everySettingHasItsEffect", ""},
     {"ed3k/nodes", "test", "tests/ed3k/tst_ed3k_core.cpp", "everySettingHasItsEffect", ""},
     {"ed3k/indexNode", "test", "tests/ed3k/tst_ed3k_core.cpp", "everySettingHasItsEffect", ""},
+    {"ed3k/router", "test", "tests/ed3k/tst_ed3k_core.cpp", "everySettingHasItsEffect", ""},
     {"gnutella/enabled", "test", "tests/core/tst_network.cpp", "lifecycle", ""},
     {"gnutella/port", "test", "tests/netpolicy/tst_netsettings.cpp", "gnutellaPortUltrapeersAndCaches", ""},   // [net-2]
     {"gnutella/maxUltrapeers", "test", "tests/netpolicy/tst_netsettings_p2p.cpp", "gnutellaUltrapeerCount", ""},   // [net-3]

@@ -267,6 +267,7 @@ inline constexpr K Enabled{"ed3k/enabled"};
 inline constexpr K Port{"ed3k/port"};
 inline constexpr K Nodes{"ed3k/nodes"};             // first nodes: ed3k:node links
 inline constexpr K IndexNode{"ed3k/indexNode"};     // keep an index for other users
+inline constexpr K Router{"ed3k/router"};           // act as a Kad router while reachable from outside
 }
 
 namespace http {

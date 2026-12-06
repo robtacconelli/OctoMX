@@ -70,8 +70,14 @@ private:
     void tick();
     void storeSource(int i);
     void storeKeyword(int i);
+    QList<QByteArray> rootsFor(const QString &word, int part) const;      // the files of one Store, sorted
+    SignedMsg recordFor(const QByteArray &root, const QByteArray &target) const;
     QList<SignedMsg> signedFor(const QString &word, const QByteArray &target, int part = 0) const;
+    // keyword-load.md 3 at the index node: each file has a level per keyword; a refresh first tries one level
+    // up, a FULL level moves it down, up to 15; done(any) tells whether the index node said anything that counts
+    void storeAtIndex(const QString &word, const QList<QByteArray> &roots, const std::function<void(bool counted)> &done);
 public:
+    int levelOf(const QString &word, const QByteArray &root) const { return m_levels.value(word + '\n' + root.toHex(), 0); }
     QList<int> keywordParts(const QString &word) const         // tests: records in each Store of a keyword
     {
         QList<int> l;
@@ -83,6 +89,7 @@ private:
     Node *m_node;
     ShareIndex *m_share;
     QList<Item> m_sources, m_words;
+    QHash<QString, int> m_levels;                              // word and root -> level at the index node
     QTimer m_timer;
     qint64 m_lastRestore = 0, m_restoreWait = 0;
     bool m_busy = false;

@@ -127,6 +127,7 @@ const QHash<QString, const char *> &tipTable()
         {"ed3k/enabled", QT_TR_NOOP("Search, download and share on ed3k too. Experimental: its specification is a draft and can still change.")},
         {"ed3k/port", QT_TR_NOOP("The UDP port other ed3k users connect to. A change reconnects ed3k at once.")},
         {"ed3k/nodes", QT_TR_NOOP("Where ed3k starts when it knows nobody yet: ed3k:node links of nodes you know. Separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.")},
+        {"ed3k/router", QT_TR_NOOP("Help carry the ed3k network: while other users can reach you from outside (an open port), you keep part of its search index, pass on their connection requests and test their ports. It takes some memory and bandwidth, with limits. Behind a router without an open port it does nothing.")},
         {"ed3k/indexNode", QT_TR_NOOP("Keep the names and addresses other ed3k users publish to you and answer their searches, as an eD2k server does. Never their files.")},
         // ---- HTTP / web / rats
         {"http/enabled", QT_TR_NOOP("Download from web and FTP addresses, and use web sources of torrents and eD2k links.")},

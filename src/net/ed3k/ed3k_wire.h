@@ -125,6 +125,7 @@ struct StoreMsg {
     std::optional<SignedMsg> note;
     QByteArray signer, also;
     QStringList fileNames;
+    int records = 0;                     // parse: record fields of every kind (10.3: 1, 2, 3, 5, 7, 9, 10, 11, 13, 15)
     QByteArray encode() const;
     bool parse(QByteArrayView b);
 };

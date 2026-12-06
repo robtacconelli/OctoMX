@@ -382,9 +382,10 @@ QString formatMagnet(const ParsedLink &l)
         parts << QStringLiteral("xt=urn:tree:tiger:") + toBase32(h.tth);
     if (!h.aich.isEmpty()) parts << QStringLiteral("xt=urn:aich:") + toBase32(h.aich);
     if (!h.md5.isEmpty()) parts << QStringLiteral("xt=urn:md5:") + toHex(h.md5);
-    // [ed3k-1] with a size, as ed3k reads it (extensions/torrent.md 7); without one the older form
+    // [ed3k-1] the root as xt (other magnet readers and older OctoMX), and with a size also the ed3k:file link in
+    // xs, as ed3k reads it (extensions/torrent.md 7)
     const QString ed3k = formatEd3kLink(l.name, l.size, h);
-    if (!h.blake3.isEmpty() && ed3k.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + toHex(h.blake3);
+    if (!h.blake3.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + toHex(h.blake3);
     if (l.size >= 0) parts << QStringLiteral("xl=%1").arg(l.size);
     if (!l.name.isEmpty()) parts << QStringLiteral("dn=") + encodeComponent(l.name);
     for (const QString &t : l.trackers) parts << QStringLiteral("tr=") + encodeComponent(t);

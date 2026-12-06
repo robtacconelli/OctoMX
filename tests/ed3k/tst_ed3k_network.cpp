@@ -322,10 +322,10 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(k->contacts(), 5, 5000);
         k->heard();
         for (int i = 0; i < 3; ++i) k->failed(c[i]);
-        QThread::msleep(3500);                         // asleep: the timer comes late
-        QTest::qWait(200);
+        Kad::s_sleepForTests += 3500;                  // asleep: the clock that runs on in sleep jumps, the timer comes late
+        QTest::qWait(2200);
         k->failed(c[3]);                               // one site since waking
-        QTest::qWait(1600);
+        QTest::qWait(2500);                            // a tick of the 2 s timer comes meanwhile
         QVERIFY(!k->offline());
         Node::setSecondForTests(1000);
     }
@@ -682,7 +682,8 @@ private slots:
         // a magnet: the ed3k:file link in xs; read back
         const QString m = h.toMagnet("x y", 1234);
         QVERIFY2(m.contains("xs=ed3k%3Afile%3Fb3%3D" + b3 + "%26sz%3D1234"), qPrintable(m));
-        QVERIFY(!m.contains("urn:blake3"));
+        // beside it the root as xt and the size as xl, for other magnet readers and older OctoMX
+        QVERIFY2(m.contains("xt=urn:blake3:" + empty.toHex()) && m.contains("xl=1234"), qPrintable(m));
         l = parseLink(m);
         QCOMPARE(l.hashes.blake3, empty);
         QCOMPARE(l.size, 1234);
@@ -693,6 +694,7 @@ private slots:
         f.name = "x y";
         QCOMPARE(parseLink(formatMagnet(f)).hashes.blake3, empty);
         QVERIFY(formatMagnet(f).contains("xs=ed3k%3Afile"));
+        QVERIFY(formatMagnet(f).contains("xt=urn:blake3:" + empty.toHex()) && formatMagnet(f).contains("xl=1234"));
         f.size = -1;                                  // no size: the older form
         QVERIFY(formatMagnet(f).contains("xt=urn:blake3:" + empty.toHex()));
         l = parseLink("magnet:?xt=urn:blake3:" + empty.toHex() + "&xl=7");

@@ -42,20 +42,30 @@ public:
     bool takeTurn(const QByteArray &node, Ed3kSource *s);     // true: s may open its stream now
     void leaveTurn(const QByteArray &node, Ed3kSource *s);    // the next one waiting gets it
     Ed3kSource *turnOf(const QByteArray &node) const;
-    bool othersWait(const QByteArray &node) const;            // another download waits for this uploader
+    // another download waits for this uploader and wants ranges of it (not one that gave its turn away idle)
+    bool othersWant(const QByteArray &node, const Ed3kSource *self) const;
     void queuedAt(const QByteArray &node);
     void slotOffer(Exchange *x, QuicConn *c, const QByteArray &body);
-    // how much of `want` file bytes may come in now under the ratio rule
-    qint64 ratioGrant(qint64 want, RateLimiter *limiter);
+    // an offer no source can take yet, for a download that wants the file: kept until a source opens for it
+    std::function<QString(const QByteArray &root)> wantedBy;   // root -> download ID; empty: none wants it
+    bool takeParked(const QByteArray &node, const QByteArray &root, Exchange **x, QuicConn **c);
+    // how much of `want` file bytes may come in now under the ratio rule: room asks, use takes
+    qint64 ratioRoom(qint64 want, RateLimiter *limiter);
+    void ratioUse(qint64 n, RateLimiter *limiter);
+    qint64 ratioGrant(qint64 want, RateLimiter *limiter) { const qint64 n = ratioRoom(want, limiter); ratioUse(n, limiter); return n; }
     static qint64 ratioLimit(int uploadLimit);                // bytes/s, 0 = none
     static qint64 unixNow();
     static inline qint64 s_clockShift = 0;                    // tests: seconds added to the wall clock
+signals:
+    void offerWaits(const QString &downloadId, const mx::ed3k::PeerAddr &uploader);   // a source is wanted for it
 private:
+    struct Parked { QPointer<Exchange> x; QPointer<QuicConn> c; QByteArray root; };
     void save() const;
     QString m_path;
     QHash<QByteArray, qint64> m_avoid;                        // root + node ID -> until (Unix seconds)
     QHash<QByteArray, QList<QPointer<Ed3kSource>>> m_turns;  // node ID -> the source talking first, then the waiting
     QHash<QByteArray, qint64> m_queued;                       // node ID -> until (Node::now)
+    QHash<QByteArray, Parked> m_parked;                       // node ID -> an offer waiting for a source
     qint64 m_tokens = 0, m_tokensAt = 0;
 };
 
@@ -80,6 +90,8 @@ public:
     // SourceHub: the turn at this uploader came; an uploader offers a slot (false: not taken here)
     void turnCame();
     bool takeOffer(Exchange *x, QuicConn *c);
+    bool hasStream() const { return bool(m_x); }
+    bool wantsTurn() const { return m_waitTurn && !m_yielded; }
     qint64 comeBackIn() const;                       // ms until it asks the uploader again; -1 = no such wait
     bool waitsForValues() const { return m_hashFirst >= 0; }   // tests: a HashRequest is outstanding
 signals:
@@ -128,6 +140,7 @@ private:
     int m_rate = 0;
     quint32 m_rank = 0, m_recheck = 0;
     bool m_known = false, m_slot = false, m_named = false, m_waitTurn = false, m_noHashes = false;
+    bool m_yielded = false;                          // gave the uploader away with nothing to ask
     QTimer m_watch;
     QTimer m_again;
     QTimer m_comeBack;                               // asks the uploader again at the time it said

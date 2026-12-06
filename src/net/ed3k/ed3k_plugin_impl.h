@@ -51,7 +51,8 @@ private:
     struct Search { SearchQuery q; QSet<QByteArray> seen; int hits = 0; int pages = 0; };
     struct Wanted { QByteArray root; qint64 next = 0; bool running = false; };
     void answerPage(quint32 id, const KadRequestMsg &op, const KadAnswerMsg &a, QuicConn *from, int page);
-    void addHits(quint32 id, const QByteArray &target, const KadAnswerMsg &a);
+    void addHits(quint32 id, const KadRequestMsg &op, const KadAnswerMsg &a);
+    void finishSearch(quint32 id, qint64 latest);
     void lookForSources(const QString &downloadId);
     void badBlock(const QByteArray &node);
     void loadBad();

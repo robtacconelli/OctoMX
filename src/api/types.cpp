@@ -217,9 +217,10 @@ QString FileHashes::toMagnet(const QString &name, qint64 size) const
     else if (!tth.isEmpty())  parts << QStringLiteral("xt=urn:tree:tiger:") + base32(tth);
     if (!aich.isEmpty())  parts << QStringLiteral("xt=urn:aich:") + base32(aich);
     if (!md5.isEmpty())   parts << QStringLiteral("xt=urn:md5:") + QString::fromLatin1(md5.toHex());
-    // [ed3k-1] a BLAKE3 root with a size as the ed3k:file link in xs (ed3k extensions/torrent.md 7), else the older xt
+    // [ed3k-1] a BLAKE3 root as xt (other magnet readers and older OctoMX), and with a size also as the ed3k:file
+    // link in xs (ed3k extensions/torrent.md 7)
     const bool ed3k = blake3.size() == 32 && size > 0;
-    if (!blake3.isEmpty() && !ed3k) parts << QStringLiteral("xt=urn:blake3:") + QString::fromLatin1(blake3.toHex());
+    if (!blake3.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + QString::fromLatin1(blake3.toHex());
     if (!btih.isEmpty() && btFileIndex >= 0) parts << QStringLiteral("so=%1").arg(btFileIndex);
     if (size > 0) parts << QStringLiteral("xl=%1").arg(size);
     if (!name.isEmpty())

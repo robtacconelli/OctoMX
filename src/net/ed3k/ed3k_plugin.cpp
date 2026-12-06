@@ -88,15 +88,35 @@ void Ed3kPlugin::init(const PluginContext &ctx)
     m_ctx = ctx;
     if (m_ctx.dataDir.isEmpty()) m_ctx.dataDir = QDir(ctx.profileDir).filePath(QStringLiteral("ed3k"));
     m_hub = std::make_unique<SourceHub>(m_ctx.dataDir);
+    // 12.5: a slot offer for a file a download still wants is taken, also when the engine let its source go
+    // or after a restart: the download is told of the uploader, and the source it opens takes the offer
+    m_hub->wantedBy = [this](const QByteArray &root) {
+        for (auto it = m_wanted.cbegin(); it != m_wanted.cend(); ++it)
+            if (it->root == root) return it.key();
+        return QString();
+    };
+    connect(m_hub.get(), &SourceHub::offerWaits, this, [this](const QString &downloadId, const PeerAddr &p) {
+        if (!m_started || !m_wanted.contains(downloadId)) return;
+        SearchSource s;
+        s.net = Net::Ed3k;
+        s.user.net = Net::Ed3k;
+        s.user.id = QString::fromLatin1(p.id.toHex());
+        s.user.name = s.user.id.left(12);
+        s.user.address = p.ep.toString();
+        s.uri = peerUri(p);
+        s.connection = QStringLiteral("ed3k");
+        emit sourcesFound(downloadId, {s});
+    });
     if (!ctx.settings) return;
     connect(ctx.settings, &Settings::changed, this, [this](const QString &key, const QVariant &) {
         if (key == keys::ed3k::Nodes && m_started) {
             m_node->kad()->forgetKept();
             useNodesSetting();
-        } else if ((key == keys::ed3k::Port || key == keys::ed3k::IndexNode) && m_started) {
-            QTimer::singleShot(0, this, [this] {               // both at once: one restart
+        } else if ((key == keys::ed3k::Port || key == keys::ed3k::IndexNode || key == keys::ed3k::Router) && m_started) {
+            QTimer::singleShot(0, this, [this] {               // several at once: one restart
                 if (!m_started || (m_ctx.settings->i(keys::ed3k::Port) == m_wantedPort
-                                   && m_ctx.settings->b(keys::ed3k::IndexNode) == m_node->options().indexNode))
+                                   && m_ctx.settings->b(keys::ed3k::IndexNode) == m_node->options().indexNode
+                                   && m_ctx.settings->b(keys::ed3k::Router) == m_node->options().router))
                     return;
                 stop();
                 start();
@@ -159,6 +179,7 @@ void Ed3kPlugin::start()
     o.network = m_network;
     o.agent = (m_ctx.clientName + QLatin1Char(' ') + m_ctx.clientVersion).trimmed();
     o.indexNode = m_ctx.settings && m_ctx.settings->b(keys::ed3k::IndexNode);
+    o.router = m_ctx.settings && m_ctx.settings->b(keys::ed3k::Router);    // without settings (tests): a leaf
     if (!m_network.isEmpty()) o.storeNeedsContacts = 1;
     if (!m_share) m_share = std::make_unique<ShareIndex>(m_ctx.library, m_ctx.dataDir);
     m_node = std::make_unique<Node>(m_identity, o);
@@ -305,20 +326,50 @@ void Ed3kPlugin::search(const SearchQuery &q)
     if (exts.size() <= 40)
         for (const QString &e : exts) op.search->exts << normaliseName(e);
     const quint32 id = q.id;
-    const auto pages = std::make_shared<int>(0);
     m_node->kad()->lookup(op, [this, id, op](const KadAnswerMsg &a, QuicConn *from) { answerPage(id, op, a, from, 0); },
-                          [this, id](const Kad::Result &) {
-        // further pages of the last answers may still be on their way
-        QTimer::singleShot(m_searches.value(id).pages > 0 ? 5000 : 0, this, [this, id] { if (m_searches.remove(id)) emit searchDone(id); });
-    });
+                          [this, id](const Kad::Result &) { finishSearch(id, Node::now() + 20000); });
+}
+
+// further pages and levels of the last answers may still be on their way: done when they are, 20 s at most
+void Ed3kPlugin::finishSearch(quint32 id, qint64 latest)
+{
+    const auto s = m_searches.constFind(id);
+    if (s == m_searches.constEnd()) return;
+    if (s->pages > 0 && Node::now() < latest) {
+        QTimer::singleShot(200, this, [this, id, latest] { finishSearch(id, latest); });
+        return;
+    }
+    m_searches.remove(id);
+    emit searchDone(id);
 }
 
 void Ed3kPlugin::answerPage(quint32 id, const KadRequestMsg &op, const KadAnswerMsg &a, QuicConn *from, int page)
 {
     const auto s = m_searches.find(id);
     if (s == m_searches.end()) return;
-    addHits(id, op.target, a);
-    if (!a.more || a.files.isEmpty() || page >= 4 || s->hits >= s->q.maxResults || !from) return;
+    addHits(id, op, a);
+    if (s->hits >= s->q.maxResults || !from) return;
+    // an index node with `spill` holds more under this word one level down (11, keyword-load.md 4): asked
+    // there too, up to level 15; Kad has level 0 only
+    const Node::Session *ses = m_node->session(from);
+    if (page == 0 && a.spill && op.level < 15 && ses && (ses->hello.caps & CapIndex)) {
+        QStringList rest;
+        const QString word = searchKeyword(s->q.text + QLatin1Char(' ') + s->q.text2, &rest);
+        KadRequestMsg down = op;
+        down.want = 0;
+        down.level = op.level + 1;
+        down.target = keywordTarget(word, int(down.level));
+        down.search->offset = 0;
+        ++s->pages;
+        const QPointer<QuicConn> c(from);
+        m_node->request(from, Msg::KadRequest, down.encode(), 5000, [this, id, down, c](int type, const QByteArray &b) {
+            const auto s = m_searches.find(id);
+            if (s != m_searches.end()) --s->pages;
+            KadAnswerMsg x;
+            if (type == int(Msg::KadAnswer) && x.parse(b) && x.responsible) answerPage(id, down, x, c, 0);
+        });
+    }
+    if (!a.more || a.files.isEmpty() || page >= 4) return;
     KadRequestMsg next = op;
     next.want = 0;
     next.search->offset = op.search->offset + quint32(a.files.size());
@@ -332,7 +383,7 @@ void Ed3kPlugin::answerPage(quint32 id, const KadRequestMsg &op, const KadAnswer
     });
 }
 
-void Ed3kPlugin::addHits(quint32 id, const QByteArray &target, const KadAnswerMsg &a)
+void Ed3kPlugin::addHits(quint32 id, const KadRequestMsg &op, const KadAnswerMsg &a)
 {
     const auto s = m_searches.find(id);
     if (s == m_searches.end()) return;
@@ -341,7 +392,8 @@ void Ed3kPlugin::addHits(quint32 id, const QByteArray &target, const KadAnswerMs
     for (int i = 0; i < a.files.size() && i < 100 && s->hits < s->q.maxResults; ++i) {
         const SignedMsg &r = a.files[i];
         RecordMsg rec;
-        if (r.key >= quint32(a.keys.size()) || !keywordRecordValid(r, target, 0, a.keys[r.key], now, false, &rec)) continue;
+        if (r.key >= quint32(a.keys.size()) || !keywordRecordValid(r, op.target, int(op.level), a.keys[r.key], now, false, &rec))
+            continue;
         const FileInfo &f = *rec.file;
         if (f.size == 0 || s->seen.contains(f.root)) continue;
         SearchHit h;

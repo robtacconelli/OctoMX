@@ -414,6 +414,9 @@ bool StoreMsg::parse(QByteArrayView b)
     while (r.next()) {
         if (!r.isBytes()) continue;
         switch (r.field()) {
+        case 1: case 2: case 3: case 5: case 7: case 9: case 10: case 11: case 13: case 15: ++records; break;
+        }
+        switch (r.field()) {
         case 1: if (!sub(r, &source)) return false; break;
         case 2: if (!subList(r, &files, kMaxItems)) return false; break;
         case 3: if (!sub(r, &note)) return false; break;

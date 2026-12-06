@@ -174,7 +174,8 @@ void Publisher::filesChanged()
         }
     }
     std::sort(m_sources.begin(), m_sources.end(), [](const Item &a, const Item &b) { return a.target < b.target; });
-    if (RecordStore *own = m_node->kad()->records()) {         // an index node finds its own files too
+    RecordStore *own = m_node->options().indexNode ? m_node->kad()->records() : nullptr;
+    if (own) {                                                 // an index node finds its own files too
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const Endpoint self = m_node->ownEndpoint();
         if (self.isValid()) {
@@ -200,15 +201,32 @@ void Publisher::addressChanged()
     for (Item &i : m_sources) i.due = qMin(i.due, at);
 }
 
-QList<SignedMsg> Publisher::signedFor(const QString &word, const QByteArray &target, int part) const
+QList<QByteArray> Publisher::rootsFor(const QString &word, int part) const
 {
-    QList<SignedMsg> l;
     QList<QByteArray> roots;                                   // in the order of their roots, so parts stay apart
     for (const SharedRoot &f : m_share->files())
         if (publishKeywords(f.file.name).contains(word)) roots << f.root;
     std::sort(roots.begin(), roots.end());
-    for (qsizetype k = qsizetype(part) * 256; k < roots.size() && l.size() < 256; ++k) {
-        const SharedRoot &f = *m_share->files().constFind(roots[k]);
+    return roots.mid(qsizetype(part) * 256, 256);
+}
+
+QList<SignedMsg> Publisher::signedFor(const QString &word, const QByteArray &target, int part) const
+{
+    QList<SignedMsg> l;
+    const auto roots = rootsFor(word, part);
+    for (const QByteArray &root : roots) {
+        const SignedMsg s = recordFor(root, target);
+        if (!s.body.isEmpty()) l << s;
+    }
+    return l;
+}
+
+SignedMsg Publisher::recordFor(const QByteArray &root, const QByteArray &target) const
+{
+    {
+        const SharedRoot *found = m_share->find(root);
+        if (!found) return {};
+        const SharedRoot &f = *found;
         RecordMsg r;
         r.expires = quint64(QDateTime::currentSecsSinceEpoch() + 24 * 3600);
         r.file.emplace();
@@ -222,9 +240,9 @@ QList<SignedMsg> Publisher::signedFor(const QString &word, const QByteArray &tar
         SignedMsg s;
         s.body = r.encode();
         s.sigs = {{1, m_node->quic()->identity().sign(signedInput(Kind::Keyword, target, s.body))}};
-        if (r.file->name.toUtf8().size() <= 255 && signedSize(s) <= 1024) l << s;
+        if (r.file->name.toUtf8().size() <= 255 && signedSize(s) <= 1024) return s;
     }
-    return l;
+    return {};
 }
 
 void Publisher::tick()
@@ -323,12 +341,88 @@ void Publisher::storeKeyword(int i)
         return;
     }
     m_busy = true;
-    m_node->kad()->lookup(op, {}, [this, target, part](const Kad::Result &r) {
-        m_busy = false;
-        for (Item &x : m_words)
-            // judged over the nodes not answering BUSY or DECLINED; none: again in 10 min (10.3 "Publisher")
-            if (x.target == target && x.part == part) x.due = Node::now() + (r.judged > 0 ? 20 * kHour : 10 * kMin);
-    });
+    const QString word = m_words[i].word;
+    // on Kad at level 0 only (10.8); at the index node by each file's level there (11, keyword-load.md 3)
+    m_node->kad()->lookup(op, {}, [this, target, part, word](const Kad::Result &r) {
+        const auto finish = [this, target, part](bool counted) {
+            m_busy = false;
+            for (Item &x : m_words)
+                // judged over the nodes not answering BUSY or DECLINED; none: again in 10 min (10.3 "Publisher")
+                if (x.target == target && x.part == part) x.due = Node::now() + (counted ? 20 * kHour : 10 * kMin);
+        };
+        if (m_node->kad()->indexNodes().isEmpty()) return finish(r.judged > 0);
+        storeAtIndex(word, rootsFor(word, part), [finish, judged = r.judged > 0](bool counted) { finish(judged || counted); });
+    }, false);
+}
+
+void Publisher::storeAtIndex(const QString &word, const QList<QByteArray> &roots, const std::function<void(bool)> &done)
+{
+    struct Job { int level; QList<QByteArray> roots; bool up; };
+    struct State { QList<Job> jobs; QSet<QByteArray> placed; bool counted = false; };
+    auto st = std::make_shared<State>();
+    QHash<int, QList<QByteArray>> up, here;
+    for (const QByteArray &r : roots) {
+        const int l = levelOf(word, r);
+        (l > 0 ? up[l - 1] : here[0]) << r;
+    }
+    for (auto it = up.cbegin(); it != up.cend(); ++it) st->jobs << Job{it.key(), it.value(), true};   // step 1
+    for (auto it = here.cbegin(); it != here.cend(); ++it) st->jobs << Job{it.key(), it.value(), false};
+    const QPointer<Publisher> self(this);
+    // the request on its way holds the next step; the step itself only a weak pointer, so nothing is left over
+    auto next = std::make_shared<std::function<void()>>();
+    *next = [self, st, word, done, weak = std::weak_ptr<std::function<void()>>(next)] {
+        const auto next = weak.lock();
+        if (!self || !next) return;
+        if (st->jobs.isEmpty()) return done(st->counted);
+        const Job job = st->jobs.takeFirst();
+        const QList<Contact> index = self->m_node->kad()->indexNodes();
+        QuicConn *conn = index.isEmpty() ? nullptr : self->m_node->connectionTo(index[0].id);
+        KadRequestMsg op;
+        op.kind = int(Kind::Keyword);
+        op.level = quint32(job.level);
+        op.target = keywordTarget(word, job.level);
+        op.store.emplace();
+        QList<QByteArray> sent;
+        for (const QByteArray &r : job.roots) {
+            const SignedMsg s = self->recordFor(r, op.target);
+            if (s.body.isEmpty()) continue;
+            op.store->files << s;
+            sent << r;
+        }
+        if (!conn || sent.isEmpty()) return (*next)();
+        self->m_node->request(conn, Msg::KadRequest, op.encode(), 10000, [self, st, word, job, sent, next](int type, const QByteArray &b) {
+            if (!self) return;
+            KadAnswerMsg a;
+            QList<QByteArray> full;
+            if (type == int(Msg::KadAnswer) && a.parse(b) && a.responsible) {
+                for (int k = 0; k < sent.size(); ++k) {
+                    const quint64 v = a.results.value(k, quint64(Stored));         // missing entries read STORED
+                    const QString key = word + '\n' + sent[k].toHex();
+                    if (v == quint64(Stored) || v == quint64(Older)) {             // placed: one node, so all of them
+                        st->counted = true;
+                        st->placed.insert(sent[k]);
+                        self->m_levels.insert(key, job.level);
+                        if (!job.level) self->m_levels.remove(key);
+                    } else if (v == quint64(Full)) {
+                        st->counted = true;
+                        full << sent[k];
+                    }
+                    // BUSY, REJECTED, DECLINED: the level stays, again at the next refresh
+                }
+            }
+            if (job.up) {                                      // not placed one level up: at its own level, step 2
+                QList<QByteArray> stay;
+                for (const QByteArray &r : job.roots)
+                    if (!st->placed.contains(r)) stay << r;
+                if (!stay.isEmpty()) st->jobs << Job{job.level + 1, stay, false};
+            } else if (!full.isEmpty() && job.level < 15) {    // step 3: a full level, one down
+                for (const QByteArray &r : std::as_const(full)) self->m_levels.insert(word + '\n' + r.toHex(), job.level + 1);
+                st->jobs << Job{job.level + 1, full, false};
+            }
+            (*next)();
+        });
+    };
+    (*next)();
 }
 
 // ---------------------------------------------------------------- uploads
@@ -713,7 +807,8 @@ void Uploads::drop(const QByteArray &peer, const QString &text, bool keepPlace)
     if (!p) return;
     const Up u = *p;
     m_ups.remove(peer);
-    if (keepPlace) m_places.insert(peer, Place{u.queued, Node::now() + 1800 * Node::second()});
+    // a slot holder had its turn: back within 30 min it waits behind those who waited meanwhile (12.5)
+    if (keepPlace) m_places.insert(peer, Place{u.slot || u.holdUntil ? Node::now() : u.queued, Node::now() + 1800 * Node::second()});
     if (u.x && u.x->stream()) {
         QObject::disconnect(u.x->stream(), nullptr, this, nullptr);
         u.x->stream()->leave();

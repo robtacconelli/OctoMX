@@ -1549,8 +1549,10 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   GWebCaches, trackers, DHT routers, the port checker named in the Connection Test).
 * **ed3k (experimental)** [ed3k-1] (issue 1; not in 3.53): Settings ▸ `ed3k (experimental)`, one group with a
   line that says its rules are a draft, `Enable ed3k (experimental)` (ed3k/enabled, off by default), `UDP port`
-  (ed3k/port), `First nodes (ed3k:node links; separated by ;)` (ed3k/nodes) and `Keep an index for other ed3k
-  users` (ed3k/indexNode, off). The network appears as `ed3k` on the Networks page, in the search's network
+  (ed3k/port), `First nodes (ed3k:node links; separated by ;)` (ed3k/nodes), `Act as an ed3k router`
+  (ed3k/router, on; it takes effect only while the node is reachable from outside, and then keeps part of the
+  network's index, relays for users behind routers and probes their ports, within limits on memory and
+  bandwidth) and `Keep an index for other ed3k users` (ed3k/indexNode, off). The network appears as `ed3k` on the Networks page, in the search's network
   menu (`ed3k (experimental)`), in results and transfers, and as an unticked box in the Setup Wizard;
   `Recommended settings (everything on)` does not turn it on. Networks ▸ Import .MET also reads an ed3k node list
   (`.ed3knod`): the first nodes of a user who knows nobody yet.

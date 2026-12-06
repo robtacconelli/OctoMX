@@ -379,6 +379,7 @@ QList<SettingDef> buildSchema()
     B.port(ed3k::Port, 4680, "ed3k port (UDP)");
     B.sl(ed3k::Nodes, QStringList(), "ed3k first nodes (ed3k:node links)");
     B.b(ed3k::IndexNode, false, "Keep an ed3k index for other users");
+    B.b(ed3k::Router, true, "Act as an ed3k router (only while reachable from outside)");
 
     // ---- HTTP
     B.b(http::Enabled, true, "Enable HTTP/FTP sources");

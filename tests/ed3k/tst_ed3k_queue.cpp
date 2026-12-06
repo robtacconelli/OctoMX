@@ -214,8 +214,17 @@ struct Client {
 // a user's speed limits, nothing else
 struct Limits : RateLimiter {
     int up = 0, down = 0;
-    qint64 acquire(Dir, qint64 bytes) override { return bytes; }
+    qint64 acquiredDown = 0, fileDown = 0;           // tokens taken for download, file bytes that came
+    qint64 acquire(Dir d, qint64 bytes) override
+    {
+        if (d == Down) acquiredDown += bytes;
+        return bytes;
+    }
     void account(Dir, Net, qint64) override {}
+    void accountTraffic(Dir d, Net, qint64, qint64 payload) override
+    {
+        if (d == Down) fileDown += payload;
+    }
     int limitBps(Dir d) const override { return d == Up ? up : down; }
 };
 
@@ -360,7 +369,7 @@ private slots:
         c1.s->open();
         c2.s->open();
         QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 10000);
-        QCOMPARE(c2.s->state(), RangeSource::Queued);
+        QCOMPARE(c2.s->state(), RangeSource::Connecting);     // no remote queue: Auto Enter Queue does not close it
         QVERIFY(c2.s->stateText().startsWith("Waiting"));
         QCOMPARE(c2.s->descriptor().extra.value("queueRank").toInt(), 0);   // no position: Auto Enter Queue leaves it
         c1.s->request(0, one.size());
@@ -374,6 +383,77 @@ private slots:
         c2.s->request(0, two.size());
         QTRY_COMPARE_WITH_TIMEOUT(c2.done, two.size(), 10000);
         QVERIFY(c2.got == two);
+    }
+
+    // review of 7a1cfb8, 1: two downloads queued at one uploader do not swap the stream; only a slot with nothing
+    // asked goes to a download that waits for it. 5: an offer while the turn is handed on is the next one's.
+    void queuedDownloadsKeepTheirStream()
+    {
+        Node::setSecondForTests(100);                  // 5 s are 0.5 s
+        FakeUp up(randomBytes(2 * int(kBlock)));
+        up.first = [&](Exchange *x, const FileRequestMsg &) { up.status(x, true, 3, 0); };   // queued, stays connected
+        User b;
+        b.p->start();
+        Client c1(b.p->openSource("d1", hashesOf(up.root), up.content.size(), up.source()), up.content.size());
+        Client c2(b.p->openSource("d2", hashesOf(randomBytes(32)), up.content.size(), up.source()), up.content.size());
+        c1.s->open();
+        c2.s->open();
+        QTRY_COMPARE_WITH_TIMEOUT(c1.s->stateText(), QString("Remotely Queued (3)"), 10000);
+        QCOMPARE(c2.s->state(), RangeSource::Connecting);
+        QTest::qWait(3000);
+        QCOMPARE(up.requests.size(), 1);               // never given away while queued
+        QCOMPARE(c1.s->stateText(), QString("Remotely Queued (3)"));
+        QVERIFY(c2.s->stateText().startsWith("Waiting"));
+        // the first download ends; before the second hears of its turn, the uploader's offer comes: it takes it
+        auto *s2 = static_cast<Ed3kSource *>(c2.s.get());
+        QuicConn *conn = b.p->node()->connectionTo(up.n->id());
+        QVERIFY(conn);
+        c1.s->close();
+        QuicStream *q = conn->openStream();            // stands for the offer's exchange
+        auto *x = new Exchange(q, q);
+        PbWriter w;
+        w.bytes(1, up.root);
+        b.p->hub()->slotOffer(x, conn, w.out);
+        QVERIFY(s2->hasStream());
+        QTRY_COMPARE_WITH_TIMEOUT(up.requests.size(), 2, 5000);
+    }
+
+    // review of 7a1cfb8, 2: queued, a lost connection is no failure: back later; an offer for a file a download
+    // still wants is taken also when the engine let its source go
+    void offerAfterTheSourceWentAway()
+    {
+        Node::setSecondForTests(1000);
+        FakeUp up(randomBytes(2 * int(kBlock)));
+        up.first = [&](Exchange *x, const FileRequestMsg &) { up.status(x, true, 2, 0); };
+        User b;
+        b.p->start();
+        const FileHashes h = hashesOf(up.root);
+        auto c = std::make_unique<Client>(b.p->openSource("d", h, up.content.size(), up.source()), up.content.size());
+        c->s->open();
+        QTRY_COMPARE_WITH_TIMEOUT(c->s->stateText(), QString("Remotely Queued (2)"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(up.conn && up.conn->isReady(), 5000);
+        up.conn->close(CloseNormal);
+        QTRY_VERIFY_WITH_TIMEOUT(static_cast<Ed3kSource *>(c->s.get())->comeBackIn() > 0, 5000);
+        QCOMPARE(c->s->state(), RangeSource::Queued);
+        QVERIFY(!c->states.contains(RangeSource::Failed));
+        // the engine lets the source go; the download still wants the file
+        c.reset();
+        b.p->findSources("d", h, up.content.size(), "debian-test.iso");
+        QSignalSpy found(b.p.get(), &NetworkPlugin::sourcesFound);
+        QPointer<QuicConn> oc;
+        up.n->reach(PeerAddr{b.p->node()->id(), b.p->node()->adopted(), {}}, [&](QuicConn *k) { oc = k; });
+        QTRY_VERIFY_WITH_TIMEOUT(oc && oc->isReady(), 10000);
+        up.conn = oc;
+        QVERIFY(up.offer());
+        QTRY_COMPARE_WITH_TIMEOUT(found.size(), 1, 5000);
+        QCOMPARE(found[0][0].toString(), QString("d"));
+        const auto l = found[0][1].value<QList<SearchSource>>();
+        QCOMPARE(l.size(), 1);
+        Client again(b.p->openSource("d", h, up.content.size(), l[0]), up.content.size());
+        again.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(again.ready(), 10000);   // on the offer's exchange
+        QVERIFY(up.errors.isEmpty());
+        QCOMPARE(up.requests.last().root, up.root);
     }
 
     // Bug 2: not used for 4 h after wrong data, also when the engine let the source go and after a restart
@@ -525,6 +605,8 @@ private slots:
         QVERIFY(c.got == content);
         // 512 KiB at 80 KiB/s with half a second of burst: 6 s
         QVERIFY2(t.elapsed() > 5500, qPrintable(QString::number(t.elapsed())));
+        // review of 7a1cfb8: the ratio rule is asked first, so the limiter gave no token that was not used
+        QCOMPARE(l.acquiredDown, l.fileDown);
         l.up = 0;
         QCOMPARE(b.p->hub()->ratioGrant(1 << 20, &l), qint64(1 << 20));
     }
@@ -728,6 +810,38 @@ private slots:
         cs[1]->s->close();
         QTRY_VERIFY_WITH_TIMEOUT(cs[4]->ready(), 10000);
         QCOMPARE(cs[5]->s->state(), RangeSource::Queued);
+    }
+
+    // review of 7a1cfb8, 4: a slot holder that loses its connection and comes back had its turn: it waits behind
+    // those who were waiting
+    void slotHolderBackWaitsBehind()
+    {
+        Node::setSecondForTests(20);
+        User a;
+        const QByteArray content = randomBytes(2 * int(kBlock));
+        a.p->setSharedFiles({a.lib.add("debian-test.iso", content)});
+        a.p->start();
+        const FileHashes h = hashesOf(mx::hash::Blake3::hash(content));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + h.blake3.toHex())), 10000);
+        std::vector<std::unique_ptr<User>> users;
+        std::vector<std::unique_ptr<Client>> cs;
+        for (int i = 0; i < 6; ++i) {
+            users.push_back(std::make_unique<User>());
+            users.back()->p->start();
+            cs.push_back(std::make_unique<Client>(users.back()->p->openSource("d", h, content.size(), sourceOf(a)), content.size()));
+            cs.back()->s->open();
+            QTRY_VERIFY_WITH_TIMEOUT(cs.back()->ready() || cs.back()->s->state() == RangeSource::Queued, 10000);
+        }
+        QVERIFY(cs[0]->ready());
+        QCOMPARE(cs[5]->s->stateText(), QString("Remotely Queued (2)"));
+        users[0]->p->stop();                           // the holder's connection is lost mid-turn
+        QTRY_VERIFY_WITH_TIMEOUT(cs[4]->ready(), 10000);
+        QCOMPARE(cs[5]->s->state(), RangeSource::Queued);       // first in the queue now
+        users[0]->p->start();
+        cs[0] = std::make_unique<Client>(users[0]->p->openSource("d", h, content.size(), sourceOf(a)), content.size());
+        cs[0]->s->open();
+        QTRY_COMPARE_WITH_TIMEOUT(cs[0]->s->state(), RangeSource::Queued, 10000);
+        QCOMPARE(cs[0]->s->stateText(), QString("Remotely Queued (2)"));   // behind it
     }
 };
 

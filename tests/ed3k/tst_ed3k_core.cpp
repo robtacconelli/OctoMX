@@ -82,7 +82,11 @@ private slots:
             const Node::Session *s = q ? index->session(q) : nullptr;
             return s ? s->hello.caps : quint64(99);
         };
-        QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(0), 10000);
+        // ed3k/router: on by default; in the test network a local address counts as reachable from outside
+        QVERIFY(settings.b(keys::ed3k::Router));
+        QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(CapRouter | CapRelay), 10000);
+        settings.setValue(keys::ed3k::Router, false);
+        QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(0), 20000);
         settings.setValue(keys::ed3k::IndexNode, true);
         QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(CapIndex | CapRelay), 20000);
         settings.setValue(keys::ed3k::Enabled, false);
