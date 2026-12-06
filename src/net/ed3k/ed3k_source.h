@@ -45,6 +45,7 @@ public:
     // another download waits for this uploader and wants ranges of it (not one that gave its turn away idle)
     bool othersWant(const QByteArray &node, const Ed3kSource *self) const;
     qint64 othersAskedSince(const QByteArray &node, const Ed3kSource *self) const;   // the longest waiting with ranges, 0: none
+    void slotChanged(const QByteArray &node);                 // the holder got or lost its slot, or the turn moved
     void queuedAt(const QByteArray &node);
     void slotOffer(Exchange *x, QuicConn *c, const QByteArray &body);
     // an offer no source can take yet, for a download that wants the file: kept until a source opens for it
@@ -75,6 +76,7 @@ private:
     QHash<QByteArray, qint64> m_queued;                       // node ID -> until (Node::now)
     QHash<QByteArray, Parked> m_parked;                       // node ID -> an offer waiting for a source
     QHash<QByteArray, Refusal> m_refused;                     // root + node ID -> until when
+    QSet<QByteArray> m_slotNews;                              // nodes whose waiting downloads are told soon
     qint64 m_tokens = 0, m_tokensAt = 0;
 };
 
@@ -105,7 +107,10 @@ public:
     // to ask and has been asked for ranges since (it stays Ready while it waits, so the engine can ask it)
     bool wantsTurn() const { return m_waitTurn && !m_yielded; }
     // waits for its turn with ranges the engine asked of it since then (0: not)
-    qint64 askedWhileWaiting() const { return m_waitTurn && !m_x && !m_reqs.isEmpty() ? m_askedSince : 0; }
+    qint64 askedWhileWaiting() const { return m_waitTurn && !m_x ? m_askedSince : 0; }
+    bool hasSlot() const { return m_x && m_slot; }
+    // waiting for its turn: the download holding the uploader has a slot there, or not (SourceHub::slotChanged)
+    void holderSlot(bool has);
     QByteArray root() const { return m_f->root; }
     qint64 comeBackIn() const;                       // ms until it asks the uploader again; -1 = no such wait
     bool waitsForValues() const { return m_hashFirst >= 0; }   // tests: a HashRequest is outstanding
@@ -127,6 +132,7 @@ private:
     void askMore();
     void deliver();
     void comeBackAfter(qint64 seconds, const QString &text);
+    void giveBack(State st, const QString &text);    // waiting: its requests go back to the engine, no fault of it
     void streamGone();
     void fail(const QString &text, bool avoid = false);
     void endStream();
@@ -152,6 +158,7 @@ private:
     int m_hashCount = 0;
     qint64 m_idleSince = 0;                          // nothing asked of the uploader since then
     qint64 m_askedSince = 0;                         // waiting for its turn, asked for ranges since then
+    QTimer m_waitReqs;                               // requests taken while waiting go back before the engine's timeout
     bool m_handing = false;                          // asks no more blocks: the turn goes once they are in
     qint64 m_lastBytes = 0, m_heldSince = 0, m_rateAt = 0, m_rateBytes = 0, m_noValuesSince = 0;
     int m_rate = 0;

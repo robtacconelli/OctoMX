@@ -1837,13 +1837,13 @@ void Download::connectSource(SourceSlot *s)
     });
 }
 
-void Download::closeSlot(SourceSlot *s, bool failed, const QString &why)
+void Download::closeSlot(SourceSlot *s, bool failed, const QString &why, const QString &code)
 {
     if (s->rs) {
         RangeSource *rs = s->rs;
         QObject::disconnect(rs, nullptr, this, nullptr);
         s->rs = nullptr;
-        rs->setCloseReason(s->banned ? QStringLiteral("banned") : QStringLiteral("dropped"), why);   // [up-1] told to the uploader
+        rs->setCloseReason(!code.isEmpty() ? code : s->banned ? RangeSource::closeBanned() : QStringLiteral("dropped"), why);   // [up-1] told to the uploader
         rs->close();
         rs->deleteLater();
     }
@@ -4868,7 +4868,7 @@ void Download::enforceQueueLimit(SourceSlot *s)
     const QString why = aeq > 0 ? QStringLiteral("Remote queue too long (%1 > %2)").arg(rank).arg(aeq)
                                 : QStringLiteral("Not entering remote queues (Auto Enter Queue: Never)");
     qCInfo(lcEngine) << m_rec.id << "leaving the remote queue of" << s->key << ":" << why;
-    closeSlot(s, false, why);
+    closeSlot(s, false, why, RangeSource::closeLeftQueue());   // [ed3k-1] the plugin knows it is not opened soon
     s->aeqParked = true;
     s->lastError = why;
     s->retryAtMs = now + qint64(afs > 0 ? afs : 30) * m_host->tuning().afsMinuteMs;

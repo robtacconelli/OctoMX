@@ -29,6 +29,50 @@ struct Client {
     bool ready() const { return s->state() == RangeSource::Ready || s->state() == RangeSource::Busy; }
 };
 
+// asks as the engine does: what is missing, whenever the source is Ready, and again after a range went back
+// (Range not available is no fault). Notes how long a request waited for its first byte (the engine ends one
+// after 60 s without data)
+struct Fetcher {
+    RangeSource *s;
+    QByteArray got;
+    qint64 next = 0, size = 0;
+    bool pending = false;
+    QStringList faults;
+    int returned = 0;
+    QElapsedTimer clock;
+    qint64 askedAt = -1, longest = 0;
+    Fetcher(RangeSource *src, qint64 n) : s(src), got(n, 0), size(n)
+    {
+        clock.start();
+        QObject::connect(src, &RangeSource::stateChanged, src, [this] { QTimer::singleShot(0, s, [this] { ask(); }); });
+        QObject::connect(src, &RangeSource::data, src, [this](qint64 off, const QByteArray &b) {
+            got.replace(off, b.size(), b);
+            if (off == next) next += b.size();
+            waited();
+        });
+        QObject::connect(src, &RangeSource::requestFinished, src, [this](qint64, qint64, bool ok, const QString &e) {
+            pending = false;
+            waited();
+            if (!ok && e == RangeSource::rangeNotAvailableError()) ++returned;
+            else if (!ok) faults << e;
+            QTimer::singleShot(0, s, [this] { ask(); });
+        });
+    }
+    void waited()
+    {
+        if (askedAt >= 0) longest = qMax(longest, clock.elapsed() - askedAt);
+        askedAt = -1;
+    }
+    void ask()
+    {
+        if (pending || next >= size || (s->state() != RangeSource::Ready && s->state() != RangeSource::Busy)) return;
+        pending = true;
+        askedAt = clock.elapsed();
+        s->request(next, size - next);
+    }
+    bool done() const { return next >= size; }
+};
+
 // a user's speed limits, nothing else
 struct Limits : RateLimiter {
     int up = 0, down = 0;
@@ -289,7 +333,7 @@ private slots:
             return up.errors.isEmpty() ? (found.size() > before ? 0 : -1) : up.errors.first();
         };
         QObject::disconnect(b.p.get(), &NetworkPlugin::sourcesFound, this, nullptr);
-        again->s->setCloseReason("banned", "removed by the user");
+        again->s->setCloseReason(RangeSource::closeBanned(), "removed by the user");
         again->s->close();
         again.reset();
         QCOMPARE(offerAnswer(), int(Err::NotFound));
@@ -299,7 +343,7 @@ private slots:
         Client paused(b.p->openSource("d", h, up.content.size(), up.source()), up.content.size());
         paused.s->open();
         QTRY_COMPARE_WITH_TIMEOUT(paused.s->state(), RangeSource::Queued, 10000);
-        paused.s->setCloseReason("paused", QString());
+        paused.s->setCloseReason(RangeSource::closePaused(), QString());
         paused.s->close();
         b.p->stopFindSources("d");
         QCOMPARE(offerAnswer(), int(Err::NotFound));
@@ -309,17 +353,17 @@ private slots:
         Client parked(b.p->openSource("d", h, up.content.size(), up.source()), up.content.size());
         parked.s->open();
         QTRY_VERIFY_WITH_TIMEOUT(parked.s->state() == RangeSource::Queued || parked.ready(), 10000);   // or the offer's slot
-        parked.s->setCloseReason("dropped", "Remote queue too long (40 > 20)");
+        parked.s->setCloseReason(RangeSource::closeLeftQueue(), "Remote queue too long (40 > 20)");
         parked.s->close();
         QCOMPARE(offerAnswer(), int(Err::NotFound));
         b.p->findSources("d", h, up.content.size(), "debian-test.iso");
         QCOMPARE(offerAnswer(), int(Err::NotFound));
     }
 
-    // review of fdcbe51, 4 and of 446d319, 4: a download that gave the uploader away with nothing to ask stays
-    // Ready, so the engine can ask it for ranges; asked, it gets the uploader back from a holder that has nothing
-    // to ask. Two downloads with nothing to ask never swap. The uploader counts the peer's idle time over the
-    // switch (OctoMX's Uploads keep lastWant)
+    // review of fdcbe51, 4 and of 446d319, 4: a download that gave the uploader away with nothing to ask is Ready
+    // while the next one holds the slot, so the engine can ask it for ranges; asked, it gets the uploader back
+    // from a holder that has nothing to ask. Two downloads with nothing to ask never swap. The uploader counts
+    // the peer's idle time over the switch (OctoMX's Uploads keep lastWant)
     void yieldedDownloadGetsTheTurnBack()
     {
         Node::setSecondForTests(100);                  // 5 s are 0.5 s
@@ -342,9 +386,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(a.p->uploads()->lastWantOf(peer) > 0, 5000);
         const qint64 wanted = a.p->uploads()->lastWantOf(peer);
         // the first had nothing to ask: the second, which never had its turn, gets the uploader
-        QTRY_VERIFY_WITH_TIMEOUT(c2.ready() && s2->hasStream(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(c2.ready() && s2->hasSlot(), 10000);
         QVERIFY(!s1->hasStream());
-        QCOMPARE(c1.s->state(), RangeSource::Ready);    // the engine may ask it
+        QTRY_COMPARE_WITH_TIMEOUT(c1.s->state(), RangeSource::Ready, 2000);   // the engine may ask it
         QCOMPARE(a.p->uploads()->lastWantOf(peer), wanted);   // a switch of files asks for nothing
         // neither asks anything: no swapping back and forth (5 s here are 50 s)
         const qsizetype states1 = c1.states.size(), states2 = c2.states.size();
@@ -354,23 +398,24 @@ private slots:
         QVERIFY(s2->hasStream());
         QVERIFY(!s1->hasStream());
         // the engine asks the first for ranges: it gets the uploader back and the file
-        c1.s->request(0, one.size());
-        QTRY_VERIFY2_WITH_TIMEOUT(c1.done == one.size(), qPrintable(c1.s->stateText() + " | " + c1.errors.join(';') + " | " + c2.s->stateText()), 10000);
-        QVERIFY(c1.got == one);
+        Fetcher f1(c1.s.get(), one.size());
+        f1.ask();
+        QTRY_VERIFY2_WITH_TIMEOUT(f1.done(), qPrintable(c1.s->stateText() + " | " + f1.faults.join(';') + " | " + c2.s->stateText()), 10000);
+        QVERIFY(f1.got == one);
+        QVERIFY(f1.faults.isEmpty());
         QVERIFY(!s2->hasStream());
         Node::setSecondForTests(1000);
     }
 
-    // review of 446d319, 4: a download the engine asks for ranges while another download of the same uploader
-    // keeps asking gets its turn after 20 s; the holder's ranges not done wait for its next turn, no request fails
-    void busyDownloadsTakeTurns()
+    // two downloads at one uploader, asked by an engine for the whole file, while the uploader sends a block
+    // every `everyMs`; returns the two fetchers' longest wait for a first byte and how many ranges went back
+    void takeTurns(int everyMs, qint64 *longest, int *returned)
     {
-        Node::setSecondForTests(100);                  // 20 s are 2 s
         FakeUp up(randomBytes(12 * int(kBlock)));
         up.hold = true;
-        QTimer release;                                // one block every 400 ms
+        QTimer release;
         connect(&release, &QTimer::timeout, this, [&] { if (!up.held.isEmpty()) up.held.takeFirst()(); });
-        release.start(400);
+        release.start(everyMs);
         User b;
         b.p->start();
         const FileHashes h = hashesOf(up.root);
@@ -381,24 +426,99 @@ private slots:
         c1.s->open();
         QTRY_VERIFY_WITH_TIMEOUT(c1.ready() && s1->hasStream(), 10000);
         c2.s->open();
-        QTRY_VERIFY_WITH_TIMEOUT(c2.ready() && s2->hasStream(), 10000);   // c1 had nothing to ask
-        QCOMPARE(c1.s->state(), RangeSource::Ready);
-        // both asked for the whole file (4.8 s of it); c2 holds the uploader and asks 2 blocks at a time
+        QTRY_VERIFY_WITH_TIMEOUT(c2.ready() && s2->hasSlot(), 10000);   // c1 had nothing to ask
+        QTRY_COMPARE_WITH_TIMEOUT(c1.s->state(), RangeSource::Ready, 2000);
+        // both asked; c2 holds the uploader and asks 2 blocks at a time once c1 waits with ranges
         QElapsedTimer t;
         t.start();
-        c1.s->request(0, up.content.size());
-        c2.s->request(0, up.content.size());
+        Fetcher f1(c1.s.get(), up.content.size()), f2(c2.s.get(), up.content.size());
+        f1.ask();
+        f2.ask();
         QTRY_VERIFY_WITH_TIMEOUT(!up.held.isEmpty(), 2000);
         QVERIFY(up.held.size() <= 2);
-        QTRY_VERIFY_WITH_TIMEOUT(s1->hasStream(), 6000);   // after about 2 s, when c2's asked blocks are in
+        QTRY_VERIFY_WITH_TIMEOUT(s1->hasStream(), 10000);   // after 20 s (2 s here), when c2's asked blocks are in
         QVERIFY2(t.elapsed() >= 1500, qPrintable(QString::number(t.elapsed())));
         QVERIFY(!s2->hasStream());
-        QVERIFY2(c2.s->state() == RangeSource::Busy, qPrintable(c2.s->stateText() + " | " + c2.errors.join(';') + " | " + QString::number(c2.done) + " | " + QString::number(up.held.size())));    // its ranges wait for the next turn
-        QTRY_COMPARE_WITH_TIMEOUT(c1.done, up.content.size(), 30000);
-        QTRY_COMPARE_WITH_TIMEOUT(c2.done, up.content.size(), 30000);
-        QVERIFY(c1.got == up.content);
-        QVERIFY(c2.got == up.content);
-        QVERIFY2(c1.errors.isEmpty() && c2.errors.isEmpty(), qPrintable((c1.errors + c2.errors).join(';')));
+        QTRY_VERIFY_WITH_TIMEOUT(f1.done() && f2.done(), 60000);
+        QVERIFY(f1.got == up.content);
+        QVERIFY(f2.got == up.content);
+        QVERIFY2(f1.faults.isEmpty() && f2.faults.isEmpty(), qPrintable((f1.faults + f2.faults).join(';')));
+        *longest = qMax(f1.longest, f2.longest);
+        *returned = f1.returned + f2.returned;
+    }
+
+    // review of 446d319, 4 and of a1dbc26, 1: a download the engine asks for ranges while another download of
+    // the same uploader keeps asking gets its turn after 20 s; the holder's ranges not done go back to the
+    // engine as no fault. However slow the uploader, no request waits as long as the engine's timeout (60 s,
+    // 3 of them close the source): a waiting one gives its requests back after 40 s and keeps its claim
+    void busyDownloadsTakeTurns()
+    {
+        Node::setSecondForTests(100);                  // 20 s are 2 s, 40 s are 4 s, the engine's 60 s are 6 s
+        qint64 longest = 0;
+        int returned = 0;
+        takeTurns(400, &longest, &returned);           // 0.4 s a block: c2's 2 blocks are in within the 4 s
+        if (QTest::currentTestFailed()) return Node::setSecondForTests(1000);
+        QVERIFY2(longest < 4500, qPrintable(QString::number(longest)));
+        takeTurns(1800, &longest, &returned);          // 1.8 s a block (15 KiB/s and less, scaled)
+        if (QTest::currentTestFailed()) return Node::setSecondForTests(1000);
+        QVERIFY2(longest < 5000, qPrintable(QString::number(longest)));   // under the engine's 6 s
+        QVERIFY(returned > 0);
+        Node::setSecondForTests(1000);
+    }
+
+    // review of a1dbc26, 1: a download waiting for its turn is Ready only while the holder has a slot. Queued
+    // or sent away for hours, the holder hands nothing over: the waiting one gives its requests back (no fault)
+    // and waits, not Ready, so the engine asks it nothing that would time out
+    void waitingFollowsTheHolderSlot()
+    {
+        Node::setSecondForTests(100);
+        FakeUp up(randomBytes(4 * int(kBlock)));
+        up.first = [&](Exchange *x, const FileRequestMsg &) {     // the second stream (c2's) is queued first
+            if (up.streams.size() == 2) up.status(x, true, 2, 0);
+            else up.grant(x, true);
+        };
+        User b;
+        b.p->start();
+        const FileHashes h = hashesOf(up.root);
+        Client c1(b.p->openSource("d1", h, up.content.size(), up.source()), up.content.size());
+        Client c2(b.p->openSource("d2", h, up.content.size(), up.source()), up.content.size());
+        auto *s1 = static_cast<Ed3kSource *>(c1.s.get());
+        auto *s2 = static_cast<Ed3kSource *>(c2.s.get());
+        c1.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 10000);
+        c2.s->open();
+        // c1 has nothing to ask and gives the uploader to c2, which is queued there: c1 is not Ready
+        QTRY_COMPARE_WITH_TIMEOUT(c2.s->state(), RangeSource::Queued, 10000);
+        QVERIFY(!s1->hasStream());
+        QTest::qWait(500);
+        QCOMPARE(c1.s->state(), RangeSource::Connecting);
+        up.grant(up.streams.last(), true);
+        QTRY_VERIFY_WITH_TIMEOUT(s2->hasSlot(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(c1.s->state(), RangeSource::Ready, 2000);
+        up.hold = true;                                // c2 keeps asking, so it keeps the uploader
+        Fetcher f1(c1.s.get(), up.content.size()), f2(c2.s.get(), up.content.size());
+        f2.ask();
+        f1.ask();
+        QTRY_COMPARE_WITH_TIMEOUT(c1.s->state(), RangeSource::Busy, 2000);
+        // the uploader queues c2: c1 gives its requests back and waits quietly
+        QVERIFY(!up.streams.isEmpty() && up.streams.last());
+        up.status(up.streams.last(), true, 3, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(c1.s->state() == RangeSource::Connecting && f1.returned == 1, 2000);
+        QVERIFY(f1.faults.isEmpty());
+        QTest::qWait(1000);
+        QCOMPARE(c1.s->state(), RangeSource::Connecting);
+        QCOMPARE(f1.returned, 1);                      // asked nothing since
+        // a slot again: c1 may be asked
+        up.grant(up.streams.last(), true);
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 2000);
+        // queued with a recheck of hours: the holder closes its stream and waits; so does c1
+        up.status(up.streams.last(), true, 3, 7200);
+        QTRY_COMPARE_WITH_TIMEOUT(c2.s->state(), RangeSource::Queued, 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(c1.s->state(), RangeSource::Connecting, 2000);
+        QTest::qWait(1000);
+        QCOMPARE(c1.s->state(), RangeSource::Connecting);
+        QVERIFY2(f1.faults.isEmpty(), qPrintable(f1.faults.join(';')));
+        for (const QString &e : std::as_const(f2.faults)) QCOMPARE(e, QString("Upload slot taken back"));   // the holder's own
         Node::setSecondForTests(1000);
     }
 

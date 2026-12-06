@@ -211,8 +211,15 @@ public:
     // [added by up-1] Why the engine stops using this source, said just before close() so a network
     // that can tell the uploader does (the OctoMX overlay's get_close reason). code: "done" (the
     // download is complete), "paused", "cancelled", "quit", "banned" (text = the reason shown to the
-    // user), "dropped" (any other: slow, failing, not needed now).
+    // user), "queue" ([ed3k-1] it left the uploader's queue by Auto Enter Queue and opens the source
+    // again only after Auto Find Sources minutes; text as shown), "dropped" (any other: slow, failing,
+    // not needed now). A network whose uploaders know no "queue" tells them "dropped".
     virtual void setCloseReason(const QString &code, const QString &text) { Q_UNUSED(code) Q_UNUSED(text) }
+    // [ed3k-1] the codes a plugin acts on, shared with the engine
+    static QString closeBanned() { return QStringLiteral("banned"); }
+    static QString closePaused() { return QStringLiteral("paused"); }
+    static QString closeCancelled() { return QStringLiteral("cancelled"); }
+    static QString closeLeftQueue() { return QStringLiteral("queue"); }
 signals:
     void stateChanged();
     void availabilityChanged();

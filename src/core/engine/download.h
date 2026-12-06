@@ -369,7 +369,7 @@ private:
     SourceSlot *slotFor(const QString &key) const;
     void openMoreSources();
     void openSlot(SourceSlot *s);
-    void closeSlot(SourceSlot *s, bool failed, const QString &why);
+    void closeSlot(SourceSlot *s, bool failed, const QString &why, const QString &code = QString());   // code: banned / dropped by default
     void closeAllSources(const QString &code = QStringLiteral("dropped"));   // [up-1] code: RangeSource::setCloseReason
     void connectSource(SourceSlot *s);
     void onSourceState(SourceSlot *s);

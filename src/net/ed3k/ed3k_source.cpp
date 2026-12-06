@@ -79,8 +79,27 @@ void SourceHub::leaveTurn(const QByteArray &node, Ed3kSource *s)
         m_turns.erase(it);
         return;
     }
-    if (had)
+    if (had) {
         QTimer::singleShot(0, this, [next = it->first()] { if (next) next->turnCame(); });
+        slotChanged(node);
+    }
+}
+
+// The downloads waiting for an uploader may be asked for ranges only while the one holding it has a slot there
+// (they can get the turn soon); else they wait quietly, not Ready, so the engine gives them nothing that would
+// time out (its requests end after 60 s without data, and a source closes after 3 of them).
+void SourceHub::slotChanged(const QByteArray &node)
+{
+    if (m_slotNews.contains(node)) return;
+    m_slotNews.insert(node);
+    QTimer::singleShot(0, this, [this, node] {
+        m_slotNews.remove(node);
+        const QList<QPointer<Ed3kSource>> l = m_turns.value(node);
+        const Ed3kSource *holder = turnOf(node);
+        const bool has = holder && holder->hasSlot();
+        for (const QPointer<Ed3kSource> &p : l)
+            if (p && p != holder) p->holderSlot(has);
+    });
 }
 
 Ed3kSource *SourceHub::turnOf(const QByteArray &node) const
@@ -217,6 +236,11 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
 {
     m_again.setSingleShot(true);
     m_comeBack.setSingleShot(true);
+    m_waitReqs.setSingleShot(true);
+    connect(&m_waitReqs, &QTimer::timeout, this, [this] {
+        if (!m_x && m_waitTurn && m_state == Busy && !m_reqs.isEmpty())
+            giveBack(Ready, QStringLiteral("Ready (another download of this user has the turn)"));
+    });
     connect(&m_again, &QTimer::timeout, this, &Ed3kSource::readMore);
     connect(&m_comeBack, &QTimer::timeout, this, [this] { if (!m_x && m_state == Queued && !m_waitTurn) connectNow(); });
     connect(&m_watch, &QTimer::timeout, this, [this] {
@@ -236,7 +260,7 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
         // - with nothing asked for 5 s, to another download that waits for it and wants ranges (one that never
         //   had its turn, or one the engine asked for ranges while it waited);
         // - asking, after another one was asked for ranges 20 s ago: no new blocks asked, and the turn goes once
-        //   the asked ones are in; the ranges not done yet wait for the next turn (requests are not failed)
+        //   the asked ones are in; the ranges not done yet go back to the engine (not as a fault)
         if (!m_x || !m_slot || !m_reqs.isEmpty() || !m_asked.isEmpty()) m_idleSince = 0;
         else if (!m_idleSince) m_idleSince = t;
         if (m_x && m_slot && m_hub) {
@@ -253,13 +277,12 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
             endStream();                                     // may ask for ranges of it while this one waits
             m_known = known;
             m_hub->leaveTurn(m_peer.id, this);
-            m_waitTurn = true;
-            m_yielded = m_reqs.isEmpty();                    // nothing to ask: wants the uploader once asked
-            m_askedSince = m_reqs.isEmpty() ? 0 : t;
+            m_waitTurn = m_yielded = true;                   // wants the uploader again once asked for ranges
+            m_askedSince = 0;
             m_rank = 0;
             m_hub->takeTurn(m_peer.id, this);
-            if (m_reqs.isEmpty()) setState(Ready, QStringLiteral("Ready (another download of this user has the turn)"));
-            else setState(Busy, QStringLiteral("Waiting for its turn at this user"));
+            // Ready again once the next one has its slot (SourceHub::slotChanged)
+            giveBack(Connecting, QStringLiteral("Waiting: another download of this user has the turn"));
             return;
         }
         const QPointer<Ed3kSource> self(this);
@@ -346,8 +369,12 @@ void Ed3kSource::turnCame()
 {
     if (!m_waitTurn) return;
     m_waitTurn = m_yielded = false;
+    m_askedSince = 0;
     if ((m_state != Queued && m_state != Connecting && m_state != Ready && m_state != Busy) || m_x) return;
-    if (m_reqs.isEmpty()) setState(Connecting, QStringLiteral("Connecting..."));   // else Busy: they wait for the slot
+    // what the engine asked while it waited goes back: the uploader may queue it now; Ready with the slot
+    const QPointer<Ed3kSource> self(this);
+    giveBack(Connecting, QStringLiteral("Connecting..."));
+    if (!self || m_state != Connecting || m_x || m_waitTurn) return;
     Exchange *offer = nullptr;
     QuicConn *conn = nullptr;
     if (m_hub && m_hub->takeParked(m_peer.id, m_f->root, &offer, &conn)) return startStream(conn, offer);   // waited for it
@@ -552,6 +579,7 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
     if (s.rank) {
         const bool had = m_slot;
         m_slot = *s.rank == 0;
+        if (m_slot != had && m_hub) m_hub->slotChanged(m_peer.id);   // the downloads waiting behind may be asked, or not
         if (m_slot) {
             m_rank = 0;
             setState(m_reqs.isEmpty() ? Ready : Busy, m_reqs.isEmpty() ? QStringLiteral("Ready") : QStringLiteral("Transferring"));
@@ -586,6 +614,32 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
     askMore();
 }
 
+void Ed3kSource::giveBack(State st, const QString &text)
+{
+    m_waitReqs.stop();
+    const auto reqs = m_reqs;
+    m_reqs.clear();
+    setState(st, text);                              // first, so the engine asks nothing more of it unless Ready
+    const QPointer<Ed3kSource> self(this);
+    for (const Req &r : reqs) {
+        emit requestFinished(r.off, r.len, false, rangeNotAvailableError());   // asked again where it can be
+        if (!self) return;
+    }
+}
+
+void Ed3kSource::holderSlot(bool has)
+{
+    if (!m_waitTurn || m_x) return;
+    if (has) {                                       // knows what the uploader has from its own turn: may be asked
+        if (m_known && m_state == Connecting) setState(Ready, QStringLiteral("Ready (another download of this user has the turn)"));
+        return;
+    }
+    if (m_state != Ready && m_state != Busy) return;
+    m_yielded = true;                                // the holder lost its slot (queued, sent away): no claim, quiet
+    m_askedSince = 0;
+    giveBack(Connecting, QStringLiteral("Waiting: another download of this user has the turn"));
+}
+
 // The stream ends now (the uploader closes it too); the source waits in the queue and comes back then.
 void Ed3kSource::comeBackAfter(qint64 seconds, const QString &text)
 {
@@ -605,8 +659,11 @@ void Ed3kSource::request(qint64 off, qint64 len)
 {
     // waiting for its turn at this uploader after it gave the stream away: asked for ranges, it wants the
     // uploader again, and the download holding it hands it over once it has nothing to ask (12.5)
+    // Ready only while the holder has a slot. They go back before the engine would time them out (40 s), the
+    // claim on the turn stays
     if (!m_x && m_waitTurn && (m_state == Ready || m_state == Busy) && len > 0 && off >= 0 && off <= m_f->size - len) {
-        if (m_reqs.isEmpty()) m_askedSince = Node::now();
+        if (!m_askedSince) m_askedSince = Node::now();
+        if (m_reqs.isEmpty()) m_waitReqs.start(int(qMin<qint64>(40 * Node::second(), INT_MAX)));
         m_reqs << Req{off, len, 0};
         m_yielded = false;
         setState(Busy, QStringLiteral("Waiting for its turn at this user"));
@@ -775,8 +832,10 @@ void Ed3kSource::cancelRequests()
 {
     // no message takes a range back (12.1): what is outstanding still arrives and is kept if it is useful
     m_reqs.clear();
+    m_waitReqs.stop();
     if (!m_x && m_waitTurn && m_state == Busy) {               // nothing to ask any more: no claim on the turn
         m_yielded = true;
+        m_askedSince = 0;
         setState(Ready, QStringLiteral("Ready (another download of this user has the turn)"));
     }
     if (m_slot && m_state == Busy) setState(Ready, QStringLiteral("Ready"));
@@ -784,6 +843,7 @@ void Ed3kSource::cancelRequests()
 
 void Ed3kSource::endStream()
 {
+    if (m_slot && m_x && m_hub) m_hub->slotChanged(m_peer.id);
     m_watch.stop();
     m_again.stop();
     if (m_x && m_x->stream()) {
@@ -805,6 +865,7 @@ void Ed3kSource::fail(const QString &text, bool avoid)
     if (avoid && m_hub) m_hub->avoid(m_f->root, m_peer.id, kAvoid);
     endStream();
     m_comeBack.stop();
+    m_waitReqs.stop();
     m_waitTurn = false;
     if (m_hub) m_hub->leaveTurn(m_peer.id, this);
     const auto reqs = m_reqs;
@@ -821,16 +882,14 @@ void Ed3kSource::close()
 {
     endStream();
     m_comeBack.stop();
+    m_waitReqs.stop();
     m_waitTurn = false;
     if (m_hub) {
         m_hub->leaveTurn(m_peer.id, this);
         // what the engine said (RangeSource::setCloseReason): it will not open this source again soon
-        const bool forGood = m_closeCode == QLatin1String("banned");
-        const bool longQueue = m_closeCode == QLatin1String("dropped")
-                               && (m_closeText.startsWith(QLatin1String("Remote queue too long"))
-                                   || m_closeText.startsWith(QLatin1String("Not entering remote queues")));
-        if (forGood || longQueue) m_hub->refuse(m_peer.id, m_f->root, SourceHub::UntilOpened);
-        else if (m_closeCode == QLatin1String("paused") || m_closeCode == QLatin1String("cancelled"))
+        if (m_closeCode == closeBanned() || m_closeCode == closeLeftQueue())
+            m_hub->refuse(m_peer.id, m_f->root, SourceHub::UntilOpened);
+        else if (m_closeCode == closePaused() || m_closeCode == closeCancelled())
             m_hub->refuse(m_peer.id, m_f->root, SourceHub::UntilResumed);
     }
     m_reqs.clear();
