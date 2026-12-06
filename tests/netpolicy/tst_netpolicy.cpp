@@ -30,6 +30,7 @@
 #include "mx/update_check.h"
 
 #include <QtCore/QTemporaryDir>
+#include <QtNetwork/QHostInfo>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
 #include <QtNetwork/QTcpServer>
@@ -45,6 +46,20 @@ namespace {
 
 const QString kAdapter = QStringLiteral("127.0.0.2");   // the "VPN" of these tests
 const QString kMissing = QStringLiteral("192.0.2.77");  // an address this computer does not have
+
+// the system can look up "localhost" in a few seconds (on some macOS test machines the resolver hangs for every
+// name, this one too: the relay then cannot look it up either, which is not what is tested)
+bool localhostResolves()
+{
+    QObject context;   // a late answer, after 5 s, goes nowhere
+    bool done = false, ok = false;
+    const int id = QHostInfo::lookupHost(QStringLiteral("localhost"), &context, [&](const QHostInfo &hi) {
+        done = true;
+        ok = hi.error() == QHostInfo::NoError && !hi.addresses().isEmpty();
+    });
+    if (!QTest::qWaitFor([&] { return done; }, 5000)) QHostInfo::abortHostLookup(id);
+    return done && ok;
+}
 
 bool haveSecondLoopback()
 {
@@ -259,8 +274,12 @@ void TstNetPolicy::relayBindsWebRequests()
     QCOMPARE(web.tcpCount(), 1);
     QCOMPARE(web.tcpCount(kAdapter), 1);   // from the adapter, not from 127.0.0.1
     // by name too (the relay looks it up): still from the adapter
-    QCOMPARE(get(QStringLiteral("http://localhost:%1/b").arg(web.port())), QByteArray("hello"));
-    QCOMPARE(web.tcpCount(), web.tcpCount(kAdapter));
+    if (localhostResolves()) {
+        QCOMPARE(get(QStringLiteral("http://localhost:%1/b").arg(web.port())), QByteArray("hello"));
+        QCOMPARE(web.tcpCount(), web.tcpCount(kAdapter));
+    } else {
+        qWarning("by name: not checked, this system does not look up \"localhost\" within 5 s");
+    }
     // adapter gone: the request fails, nothing arrives
     const int before = web.tcpCount();
     s.setValue(QString(keys::connection::BindInterface), kMissing);
