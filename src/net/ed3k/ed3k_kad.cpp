@@ -54,11 +54,29 @@ void Diversity::add(const Endpoint &e)
 // ---------------------------------------------------------------- records of a storing node
 namespace {
 constexpr qint64 kSourceLife = 5 * 3600, kKeywordLife = 24 * 3600;
-int sizeOf(const PeerRec &p, const QString &name)
-{
-    return int(p.ep4.size() + p.ep6.size() + p.relays4.size() + p.relays6.size() + name.size() * 2) + 256;
-}
+// What a record takes in the heap: the allocator's chunks (glibc: the size and 8 bytes, in steps of 16, at
+// least 32) of every byte array and string, the record in its list, its slot in the hashes. Measured against
+// the allocator in tst_ed3k_router storeMemory.
+qint64 chunk(qint64 n) { return n <= 0 ? 0 : qMax<qint64>(32, (n + 8 + 15) & ~qint64(15)); }
+qint64 heap(const QByteArray &b) { return b.isEmpty() ? 0 : chunk(16 + b.size() + 1); }
+qint64 heap(const QString &s) { return s.isEmpty() ? 0 : chunk(16 + 2 * (s.size() + 1)); }
+constexpr qint64 kEntrySlot = 224, kSourceSlot = 140;   // map nodes and list room per record, and its counts
 } // namespace
+
+int RecordStore::sourceBytes(const Source &s)
+{
+    return int(sizeof(Source) + kSourceSlot + heap(s.p.id) + heap(s.p.ep4) + heap(s.p.ep6) + heap(s.p.relays4) + heap(s.p.relays6)
+               + heap(s.name) + heap(s.host) + heap(s.site) + heap(s.page) + heap(s.p.id) /* its key in the hash */);
+}
+
+int RecordStore::entryBytes(const Entry &e)
+{
+    qint64 n = sizeof(Entry) + kEntrySlot + heap(e.s.body) + chunk(16 + e.s.sigs.size() * qint64(sizeof(SignatureMsg)));
+    for (const SignatureMsg &g : e.s.sigs) n += heap(g.sig);
+    const FileInfo &f = *e.rec.file;
+    n += heap(f.root) + heap(f.ed2k) + heap(f.name) + heap(f.artist) + heap(f.album) + heap(f.title) + heap(f.codec);
+    return int(n + heap(e.key) + heap(e.host) + heap(e.site) + heap(e.page));
+}
 
 RecordStore::RecordStore(bool named) : m_named(named) { newPageSalt(randomBytes(32)); }
 
@@ -121,7 +139,7 @@ StoreResult RecordStore::putSource(const QByteArray &target, const QByteArray &i
     s.site = groupKey(from, Group::Site);
     s.expires = t + kSourceLife;
     s.page = page(id);
-    s.bytes = sizeOf(s.p, name);
+    s.bytes = sourceBytes(s);
     const auto at = m_sources.constFind(target);
     const Source *old = nullptr;
     if (at != m_sources.constEnd())
@@ -140,7 +158,9 @@ StoreResult RecordStore::putSource(const QByteArray &target, const QByteArray &i
         m_fullAt.insert(target, t);
         return Full;
     }
-    if ((!old && m_records >= maxRecords) || m_bytes - (old ? old->bytes : 0) + s.bytes > maxBytes) return BusyResult;
+    const int fresh = at == m_sources.constEnd() ? kTargetBytes : 0;
+    if ((!old && m_records >= maxRecords) || m_bytes - (old ? old->bytes : 0) + s.bytes + fresh > maxBytes) return BusyResult;
+    m_bytes += fresh;
     Sources &x = m_sources[target];
     if (old) {
         const Source o = *old;
@@ -160,7 +180,8 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
                                     const Endpoint &from, qint64 t, bool signer)
 {
     Entry e;
-    if (level > 15 || !keywordRecordValid(s, target, level, key, t, true, &e.rec)) return Rejected;
+    // the signature is checked last: what is OLDER, over a bound or BUSY costs no check (11)
+    if (level > 15 || !keywordRecordValid(s, target, level, key, t, true, &e.rec, false)) return Rejected;
     e.s = s;
     e.s.key = 0;
     e.key = key;
@@ -168,7 +189,7 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     e.site = groupKey(from, Group::Site);
     e.stored = t;
     e.page = page(e.rec.file->root, key);
-    e.bytes = int(e.s.body.size() * 2 + e.rec.file->name.size() * 2) + 320;
+    e.bytes = entryBytes(e);
     const bool free = exempt(from);
     const QByteArray root = e.rec.file->root;
     const auto kt = m_files.constFind(target);
@@ -177,6 +198,7 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     int at = -1;
     for (int i = 0; i < held.size() && at < 0; ++i)
         if (held[i].key == key) at = i;
+    // an older record of that key, or the same one again (byte for byte, so not newer): OLDER, nothing checked (11)
     if (at >= 0 && held[at].rec.expires >= e.rec.expires) return Older;
     if (at < 0 && !free)                                       // 2: a site holding a place gives its least fresh one
         for (int i = 0; i < held.size(); ++i)
@@ -188,27 +210,37 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
         // a Store with signer never takes the place of another publisher of another site
         if (signer && held[at].key != key && held[at].site != e.site) return Rejected;
     }
-    // address and publisher limits before the target's (ip-diversity 2.4)
-    bool keyHeld = false, siteHeld = false, hostHeld = false;
+    // address and publisher limits before the target's (ip-diversity 2.4). The file counts for a site while
+    // a record of that site is kept: one that goes for a record of its own site (rule 2) leaves the count as
+    // it is. Over all targets the same: a record replaced by one of its host or site costs that host or site
+    // nothing new.
+    bool keyHeld = false, siteHeld = false;
     for (int i = 0; i < held.size(); ++i) {
-        if (i == at && held[i].key != key) continue;           // the record that goes counts for nothing
-        keyHeld = keyHeld || held[i].key == key;
         siteHeld = siteHeld || held[i].site == e.site;
+        if (i == at && held[i].key != key) continue;           // the key of the record that goes counts no more
+        keyHeld = keyHeld || held[i].key == key;
     }
-    if (at >= 0 && held[at].key == key) hostHeld = held[at].host == e.host;
-    const bool siteNew = !(at >= 0 && held[at].key == key && held[at].site == e.site);
+    const bool hostHeld = at >= 0 && held[at].host == e.host;
+    const bool siteNew = !(at >= 0 && held[at].site == e.site);
     if (!keyHeld && kt != m_files.constEnd() && kt->keyFiles.value(key, 0) >= filesPerKey) return Rejected;
     if (!free) {
         if (!siteHeld && kt != m_files.constEnd() && kt->siteFiles.value(e.site, 0) >= filesPerSite) return Rejected;
         if ((!hostHeld && m_perHost.value(e.host, 0) >= maxPerHost) || (siteNew && m_perSite.value(e.site, 0) >= maxPerSite))
             return Rejected;
     }
-    if (held.isEmpty() && kt != m_files.constEnd() && kt->byRoot.size() >= levelSize) {
+    const bool full = held.isEmpty() && kt != m_files.constEnd() && kt->byRoot.size() >= levelSize;
+    const int goes = at >= 0 ? held[at].bytes : 0;
+    if (!full && ((at < 0 && m_records >= maxRecords) || m_bytes - goes + e.bytes + (kt == m_files.constEnd() ? kTargetBytes : 0) > maxBytes))
+        return BusyResult;
+    // now the signature: within the checks this node makes a minute, else BUSY (the publisher tries again)
+    if (mayVerify && !mayVerify()) return BusyResult;
+    ++m_verified;
+    if (!signatureValid(s, Kind::Keyword, target, key)) return Rejected;
+    if (full) {                                                // FULL only for a record that is valid
         m_fullAt.insert(target, t);
         return Full;
     }
-    const int goes = at >= 0 ? held[at].bytes : 0;
-    if ((at < 0 && m_records >= maxRecords) || m_bytes - goes + e.bytes > maxBytes) return BusyResult;
+    if (kt == m_files.constEnd()) m_bytes += kTargetBytes;
     Keyword &k = m_files[target];
     QList<Entry> now = held;
     if (at >= 0) now[at] = e;
@@ -293,6 +325,7 @@ void RecordStore::expire(qint64 t)
             if (--x.sites[s->site] <= 0) x.sites.remove(s->site);
             s = x.byNode.erase(s);
         }
+        if (x.byNode.isEmpty()) m_bytes -= kTargetBytes;
         it = x.byNode.isEmpty() ? m_sources.erase(it) : std::next(it);
     }
     for (auto it = m_files.begin(); it != m_files.end();) {
@@ -307,6 +340,7 @@ void RecordStore::expire(qint64 t)
             }
             f = f->isEmpty() ? k.byRoot.erase(f) : std::next(f);
         }
+        if (k.byRoot.isEmpty()) m_bytes -= kTargetBytes;
         it = k.byRoot.isEmpty() ? m_files.erase(it) : std::next(it);
     }
     for (auto it = m_fullAt.begin(); it != m_fullAt.end();) it = t - it.value() >= kKeywordLife ? m_fullAt.erase(it) : std::next(it);
@@ -327,18 +361,6 @@ int RecordStore::sources() const
     return n;
 }
 
-int RateCounter::add(const QByteArray &key, qint64 t, int n)
-{
-    if (t - m_pruned > 60000 && m_w.size() > 1000) {           // windows that ended say nothing any more
-        m_pruned = t;
-        m_w.removeIf([t](const auto &it) { return t - it.value().start >= 60000; });
-    }
-    W &w = m_w[key];
-    if (t - w.start >= 60000) w = W{t, 0};
-    w.n += n;
-    return w.n;
-}
-
 // ---------------------------------------------------------------- the table
 Kad::Kad(Node *n) : QObject(n), m_node(n)
 {
@@ -346,14 +368,20 @@ Kad::Kad(Node *n) : QObject(n), m_node(n)
     if (n->options().indexNode || n->options().router) {
         m_store = std::make_unique<RecordStore>(!n->options().network.isEmpty());
         if (!n->options().indexNode) {
-            m_store->maxRecords = 250000;
-            m_store->maxBytes = 160 * 1024 * 1024;
-            m_store->maxPerHost = 2000;
-            m_store->maxPerSite = 5000;
+            // a desktop router: the network has some hundreds of nodes, each target is kept by K=10 of them, so
+            // a router holds a few percent of all records; 32 MiB is room for about 30,000 (a record takes about
+            // 1.1 KiB in the heap, measured; see the status file)
+            m_store->maxRecords = 40000;
+            m_store->maxBytes = 32 * 1024 * 1024;
+            m_store->maxPerHost = 1000;
+            m_store->maxPerSite = 2500;
         } else {
             maxAnswers = 120000;
-            maxAnswerBytes = qint64(256) * 1024 * 1024;
+            maxRecordsPerHost = 6000;
+            maxVerifies = 30000;
         }
+        // signature checks of all hosts together, so no group of hosts keeps this thread busy
+        m_store->mayVerify = [this] { return m_rate.add(QByteArrayLiteral("v"), Node::now()) <= maxVerifies; };
     }
     connect(&m_timer, &QTimer::timeout, this, &Kad::maintain);
 }
@@ -750,6 +778,24 @@ void Kad::lookup(const KadRequestMsg &op, const Each &each, const Done &done, bo
 }
 
 // ---------------------------------------------------------------- answering
+// a fifth of the upload limit (an index node half of it), at least 256 KiB a minute; without a limit 4 MiB a
+// minute (about 0.5 Mbit/s) for a router, 256 MiB for an index node, which its operator chose to run
+qint64 Kad::answerBytesPerMinute() const
+{
+    if (maxAnswerBytes >= 0) return maxAnswerBytes;
+    const bool index = m_node->options().indexNode;
+    const qint64 limit = upLimit ? upLimit() : 0;
+    if (limit > 0) return qMax<qint64>(256 * 1024, limit * 60 / (index ? 2 : 5));
+    return index ? qint64(256) * 1024 * 1024 : 4 * 1024 * 1024;
+}
+
+// one host gets an eighth of it, so a few hosts cannot take all
+qint64 Kad::answerBytesPerHost() const
+{
+    if (maxAnswerBytesPerHost >= 0) return maxAnswerBytesPerHost;
+    return qMax<qint64>(64 * 1024, answerBytesPerMinute() / 8);
+}
+
 bool Kad::responsibleFor(const QByteArray &target) const
 {
     if (m_node->options().indexNode) return true;
@@ -769,14 +815,18 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     // every node answers a host a limited number of requests a minute; a storing node also a limited number
     // of all its answers and their bytes, so others' queries never take more than it can give
     if (m_rate.add("h" + host, now) > maxPerHost) return x->error(Err::Busy, 60);
-    m_load.removeIf([now](const QPair<qint64, qint64> &l) { return now - l.first >= kMin; });
-    qint64 bytes = 0;
-    for (const auto &l : std::as_const(m_load)) bytes += l.second;
-    if (m_store && (m_load.size() >= maxAnswers || bytes >= maxAnswerBytes)) return x->error(Err::Busy, 30);
+    while (!m_load.isEmpty() && now - m_load.first().first >= kMin) m_loadBytes -= m_load.takeFirst().second;
+    // records cost bytes, and stores a signature check each: bounded in all and per host (below); a request for
+    // contacts only (routing), or one this node is not responsible for, is answered whatever the records took
+    const bool records = m.search || m.store;
     ++m_answered;
     const auto send = [&](const KadAnswerMsg &a) {
         const QByteArray out = a.encode();
-        if (m_store) m_load << qMakePair(now, qint64(out.size()));
+        if (m_store) {
+            m_load << qMakePair(now, qint64(out.size()));
+            m_loadBytes += out.size();
+            if (records) m_rate.add("B" + host, now, out.size());
+        }
         x->send(Msg::KadAnswer, out, true);
     };
 
@@ -805,10 +855,14 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     const qint64 t = nowSec();
     if (kind == int(Kind::Keyword)) a.load = m_store->load(m.target);                // 10.8, every answer
     if (kept) a.spill = m_store->spill(m.target, kind, t);
-    if (kind == int(Kind::None) || (!m.search && !m.store)) return send(a);
+    if (kind == int(Kind::None) || !records) return send(a);
+    if (m_load.size() >= maxAnswers || m_loadBytes >= answerBytesPerMinute() || m_rate.count("B" + host, now) >= answerBytesPerHost())
+        return x->error(Err::Busy, 30);
     // requests per source host and kind: beyond, a store gets BUSY for every record, a search Error{BUSY}
-    const bool over = m_rate.add("k" + QByteArray::number(kind) + host, now) > maxPerKind;
+    bool over = m_rate.add("k" + QByteArray::number(kind) + host, now) > maxPerKind;
     if (over && m.search) return x->error(Err::Busy, 60);
+    // records, not requests: 256 in one Store count 256
+    if (m.store && m_rate.add("r" + host, now, qMax(1, m.store->records)) > maxRecordsPerHost) over = true;
     if (!kept) {                                       // 10.3 "Declining": a whole kind, by own policy
         if (m.search) return send(a);
         if (!m.store->records) return x->error(Err::Malformed);

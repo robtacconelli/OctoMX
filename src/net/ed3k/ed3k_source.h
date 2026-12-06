@@ -91,7 +91,10 @@ public:
     void turnCame();
     bool takeOffer(Exchange *x, QuicConn *c);
     bool hasStream() const { return bool(m_x); }
-    bool wantsTurn() const { return m_waitTurn && !m_yielded; }
+    // waits for the uploader and wants it: one that gave it away with nothing to ask wants it again after 30 s
+    // (the engine can give it ranges only once it has the uploader), so the holder, idle, hands it back
+    bool wantsTurn() const { return m_waitTurn && (!m_yielded || Node::now() - m_yieldedAt >= 30 * Node::second()); }
+    QByteArray root() const { return m_f->root; }
     qint64 comeBackIn() const;                       // ms until it asks the uploader again; -1 = no such wait
     bool waitsForValues() const { return m_hashFirst >= 0; }   // tests: a HashRequest is outstanding
 signals:
@@ -141,6 +144,7 @@ private:
     quint32 m_rank = 0, m_recheck = 0;
     bool m_known = false, m_slot = false, m_named = false, m_waitTurn = false, m_noHashes = false;
     bool m_yielded = false;                          // gave the uploader away with nothing to ask
+    qint64 m_yieldedAt = 0;
     QTimer m_watch;
     QTimer m_again;
     QTimer m_comeBack;                               // asks the uploader again at the time it said

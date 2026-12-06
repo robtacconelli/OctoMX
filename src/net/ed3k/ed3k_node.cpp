@@ -10,6 +10,7 @@ namespace mx::ed3k {
 
 namespace {
 constexpr qint64 kMin = 60 * 1000, kHour = 60 * kMin;
+constexpr int kProbeAsksPerHost = 20;          // reach tests one host may ask of us as B in a minute
 
 // how many of the times in l lie within the last `ms`; older ones are removed
 int recent(QList<qint64> *l, qint64 now, qint64 ms)
@@ -73,18 +74,15 @@ Node::Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent)
             c->close(CloseDenied);
             return;
         }
-        auto &mine = m_budget[c->peerId()];
-        mine << now();
-        if (recent(&mine, now(), kMin) > 10) {
+        if (m_rate.add("n" + c->peerId(), now()) > 10) {
             ban(c->peerId(), 24 * 3600);
             return c->close(CloseDenied);
         }
-        auto &hostBudget = m_budget[host];
-        hostBudget << now();
+        const qint64 fromHost = m_rate.add("c" + host, now());
         QList<Endpoint> open;
         for (const Session &s : std::as_const(m_sessions))
             if (s.conn) open << s.conn->remote();
-        if (!exempt && (recent(&hostBudget, now(), kMin) > 30 || openLimitReached(open, c->remote(), named()) || m_sessions.size() > 2000)) {
+        if (!exempt && (fromHost > 30 || openLimitReached(open, c->remote(), named()) || m_sessions.size() > 2000)) {
             c->close(CloseBusy);
             return;
         }
@@ -96,6 +94,7 @@ Node::Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent)
         addConn(c);
     });
     connect(m_quic, &QuicEndpoint::probe, this, [this](quint64 nonce, const Endpoint &from) {
+        if (m_dropProbes) return;
         if (m_testNonces.value(nonce, 0) > now()) {
             m_testNonces.remove(nonce);
             if (now() - m_sentTo.value(groupKey(from, Group::Host), 0) > kHour) {
@@ -548,7 +547,8 @@ void Node::askReachTest()
         t.nonce = QRandomGenerator::global()->generate64() | 1;
         m_testNonces.insert(t.nonce, now() + 15000);
         m_testSites.insert(t.nonce, site);
-        m_nextTest = now() + kHour;
+        // a router tests itself more often, so it does not claim ROUTER long after it lost an open port
+        m_nextTest = now() + (actsAsRouter() ? 20 * kMin : kHour);
         request(s.conn, Msg::ReachTest, t.encode(), 10000, [this, nonce = t.nonce](int type, const QByteArray &b) {
             ReachTestMsg a;
             if (type != int(Msg::ReachTest) || !a.parse(b) || !a.ok) {
@@ -561,6 +561,8 @@ void Node::askReachTest()
             QTimer::singleShot(5000, this, [this, nonce] {
                 if (!m_testNonces.remove(nonce)) return;              // the PROBE came
                 m_testSites.remove(nonce);
+                // no PROBE: another peer's test soon, so a second failure (no longer open) is known in minutes
+                m_nextTest = qMin(m_nextTest, now() + kMin);
                 if (++m_testsWithoutProbe >= 2) { m_probed.clear(); reclassify(); }
             });
         });
@@ -578,12 +580,16 @@ void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
         const Endpoint to = Endpoint::fromWire(t.targetEp);
         if (!actsAsRouter() || t.tcpPort || t.targetId.size() != 16 || !acceptable(to, named()))
             return x->send(Msg::ReachTest, a.encode(), true);
-        auto &perTarget = m_budget["b" + groupKey(to, Group::Host)];
-        auto &all = m_budget[QByteArrayLiteral("b")];
-        perTarget << now();
-        all << now();
-        // 2 a minute per target address, whichever A asks; and a bound on all, so no A makes us a prober for many
-        if (recent(&perTarget, now(), kMin) > 2 || recent(&all, now(), kMin) > 60) return x->error(Err::Busy, 60);
+        // the asking host first (every request counts, so one A flooding us is cut off at once); then 2 a minute
+        // per target address, whichever A asks, and 60 in all, so no A makes us a prober for many. The target and
+        // the total count only PROBEs sent: every key belongs to a connected host or a PROBE of this minute
+        const qint64 ms = now();
+        const QByteArray target = "b" + groupKey(to, Group::Host);
+        if (m_rate.add("a" + groupKey(c->remote(), Group::Host), ms) > kProbeAsksPerHost || m_rate.count(target, ms) >= 2
+            || m_rate.count(QByteArrayLiteral("b"), ms) >= 60)
+            return x->error(Err::Busy, 60);
+        m_rate.add(target, ms);
+        m_rate.add(QByteArrayLiteral("b"), ms);
         m_quic->sendProbe(t.targetId, to, t.nonce);
         m_sentTo.insert(groupKey(to, Group::Host), now());
         ++m_probes;
@@ -591,9 +597,8 @@ void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
         return x->send(Msg::ReachTest, a.encode(), true);
     }
     if (t.tcpPort) return x->send(Msg::ReachTest, a.encode(), true);
-    auto &l = m_budget["t" + groupKey(c->remote(), Group::Host)];
-    l << now();
-    if (recent(&l, now(), kMin) > 1 && !(named() && isPrivate(c->remote()))) return x->error(Err::Busy, 60);
+    if (m_rate.add("t" + groupKey(c->remote(), Group::Host), now()) > 1 && !(named() && isPrivate(c->remote())))
+        return x->error(Err::Busy, 60);
     const QList<PeerAddr> bs = m_kad->probersFor(c->peerId(), 3);
     if (bs.isEmpty()) return x->send(Msg::ReachTest, a.encode(), true);
     ReachTestMsg f;
@@ -666,11 +671,7 @@ void Node::wantRelays()
 
 void Node::onPunch(Exchange *x, QuicConn *c, const PunchMsg &p)
 {
-    const auto limited = [this](const QByteArray &key, int max) {
-        auto &l = m_punchBudget[key];
-        l << now();
-        return recent(&l, now(), kMin) > max;
-    };
+    const auto limited = [this](const QByteArray &key, int max) { return m_rate.add("p" + key, now()) > max; };
     if (p.seen == 0) {                                         // we are asked as a relay
         if (!m_opt.indexNode && !m_opt.router) return x->error(Err::Unsupported);
         QuicConn *leaf = nullptr;
@@ -769,8 +770,7 @@ void Node::sweep()
     static const auto old = [](QHash<QByteArray, qint64> *h, qint64 before) {
         for (auto it = h->begin(); it != h->end();) it = it.value() < before ? h->erase(it) : std::next(it);
     };
-    prune(&m_budget, kMin);
-    prune(&m_punchBudget, kMin);
+    m_rate.prune(t);
     prune(&m_failedDials, kHour);
     old(&m_sentTo, t - kHour);
     old(&m_unasked, t - kHour);
@@ -792,7 +792,7 @@ void Node::sweep()
         m_wasRouter = router;
         emit logLine(router ? QStringLiteral("ed3k: reachable from outside, acting as a router")
                             : QStringLiteral("ed3k: not reachable from outside, no longer a router"));
-        if (!router) emit addressChanged();
+        emit addressChanged();                               // its Peer record again, either way (10.4)
     }
     if (nat() != NatOpen) wantRelays();
     if (!named() && t > m_nextTest) askReachTest();

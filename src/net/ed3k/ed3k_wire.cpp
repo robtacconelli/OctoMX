@@ -724,7 +724,7 @@ bool signatureValid(const SignedMsg &s, Kind kind, QByteArrayView target, QByteA
 }
 
 bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QByteArrayView key, qint64 now, bool storing,
-                        RecordMsg *out)
+                        RecordMsg *out, bool signature)
 {
     RecordMsg rec;
     if (signedSize(s) > 1024 || !rec.parse(s.body) || !rec.file || rec.note) return false;
@@ -738,7 +738,7 @@ bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QB
     bool found = false;
     for (const QString &w : nameWords(f.name).keywords)
         if (keywordTarget(w, level) == target) { found = true; break; }
-    if (!found || !signatureValid(s, Kind::Keyword, target, key)) return false;
+    if (!found || (signature && !signatureValid(s, Kind::Keyword, target, key))) return false;
     if (out) *out = rec;
     return true;
 }

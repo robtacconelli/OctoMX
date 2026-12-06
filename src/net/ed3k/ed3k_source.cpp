@@ -149,7 +149,17 @@ void SourceHub::slotOffer(Exchange *x, QuicConn *c, const QByteArray &body)
         PeerAddr p;
         p.id = node;
         p.ep = c->remote();
-        emit offerWaits(download, p);
+        const QPointer<SourceHub> self(this);
+        emit offerWaits(download, p);                          // the engine opens the source now, or not at all
+        if (!self) return;
+        // not taken, and no source of that file waits for the uploader's turn: the engine will not open one
+        // (paused, parked, the user removed or banned, at its source limit): NOT_FOUND at once (12.5)
+        const auto it = m_parked.find(node);
+        if (it == m_parked.end() || it->x != px) return;
+        for (const QPointer<Ed3kSource> &s : m_turns.value(node))
+            if (s && s->root() == root) return;                // takes it when its turn comes, within 20 s
+        m_parked.erase(it);
+        if (px) px->error(Err::NotFound);
         return;
     }
     const bool queued = m_queued.value(node, 0) >= Node::now();
@@ -209,7 +219,8 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
             m_idleSince = 0;
             endStream();
             m_hub->leaveTurn(m_peer.id, this);
-            m_waitTurn = m_yielded = true;                   // behind them now, wanting nothing
+            m_waitTurn = m_yielded = true;                   // behind them now, wanting nothing for a while
+            m_yieldedAt = t;
             m_rank = 0;
             m_hub->takeTurn(m_peer.id, this);
             setState(Connecting, QStringLiteral("Waiting: another download asks this user first"));
@@ -300,6 +311,9 @@ void Ed3kSource::turnCame()
     m_waitTurn = m_yielded = false;
     if ((m_state != Queued && m_state != Connecting) || m_x) return;
     setState(Connecting, QStringLiteral("Connecting..."));
+    Exchange *offer = nullptr;
+    QuicConn *conn = nullptr;
+    if (m_hub && m_hub->takeParked(m_peer.id, m_f->root, &offer, &conn)) return startStream(conn, offer);   // waited for it
     connectNow();
 }
 

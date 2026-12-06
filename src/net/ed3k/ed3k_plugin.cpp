@@ -186,6 +186,8 @@ void Ed3kPlugin::start()
     m_node->quic()->traffic = [this](qint64 down, qint64 up) { m_wireDown += down; m_wireUp += up; };
     m_node->quic()->stray = [](const QByteArray &d) { consumeProbeDatagram(d); };    // the Connection Test's port check
     m_node->kad()->load(QDir(m_ctx.dataDir).filePath(QStringLiteral("contacts.dat")));
+    // what a router answers others in a minute follows the user's upload limit (bytes/s; 0 = none)
+    m_node->kad()->upLimit = [l = m_ctx.limiter] { return l ? l->limitBps(RateLimiter::Up) : 0; };
     connect(m_node->kad(), &Kad::changed, this, [this] { emit serversChanged(); });
     m_publish = std::make_unique<Publisher>(m_node.get(), m_share.get());
     m_uploads = std::make_unique<Uploads>(m_node.get(), m_share.get(), m_ctx);

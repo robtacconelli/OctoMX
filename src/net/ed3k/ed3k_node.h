@@ -110,6 +110,8 @@ public:
     // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
     void askReachTestForTests() { askReachTest(); }
     qint64 nextReachTestIn() const { return m_nextTest - now(); }
+    int rateKeysForTests() const { return m_rate.size(); }
+    void dropProbesForTests(bool drop) { m_dropProbes = drop; }   // as if a NAT dropped them
     qint64 testBackoff() const;                                // tests: the wait after a test that asked no prober
     int reachTestsForwarded() const { return m_forwarded; }   // tests: B asked as A
     static QString utf8Prefix(const QString &s, int bytes);   // the longest start of s in at most `bytes` of UTF-8
@@ -162,16 +164,16 @@ private:
     QHash<QByteArray, QPointer<QObject>> m_dials;              // node ID -> PeerDial
     QHash<QByteArray, qint64> m_unreachable;                   // node ID -> until
     QHash<QByteArray, qint64> m_bans;                          // node ID -> until
-    QHash<QByteArray, QList<qint64>> m_budget;                 // new connections, per node ID and host
+    // new connections per node ID and host, reach tests and PROBEs, punches: per key and minute, O(1) a request
+    RateCounter m_rate;
     QHash<QByteArray, QList<qint64>> m_failedDials;
-    QHash<QByteArray, QList<qint64>> m_punchBudget;
     QHash<QByteArray, Report> m_reports;                       // site -> what it sees as our address
     QHash<QByteArray, qint64> m_sentTo;                        // host -> last time we dialled it
     QHash<QByteArray, qint64> m_unasked;                       // site -> a connection we did not ask for
     QHash<quint64, qint64> m_testNonces;                       // reach tests of ours: nonce -> expires
     QHash<quint64, QByteArray> m_testSites;
     int m_testsWithoutProbe = 0, m_forwarded = 0, m_probes = 0;
-    bool m_wasRouter = false;
+    bool m_wasRouter = false, m_dropProbes = false;
     qint64 m_testBackoff = 30000;                              // 9.2: a test that asked no prober is retried after this
     QHash<QByteArray, qint64> m_testAsked;                     // site -> when a test was last asked there (in turn)
     QHash<QByteArray, qint64> m_probed;                        // site of the asked peer -> a PROBE arrived

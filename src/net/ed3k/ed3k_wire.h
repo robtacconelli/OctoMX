@@ -219,9 +219,10 @@ QByteArray signedInput(Kind kind, QByteArrayView target, QByteArrayView body);
 int signedSize(const SignedMsg &s);          // as its canonical form counts
 // the signature rules only; the caller checks target, time and content
 bool signatureValid(const SignedMsg &s, Kind kind, QByteArrayView target, QByteArrayView publicKey);
-// a KEYWORD record that may be stored or shown: signature, content, sizes and the keyword of the target
+// a KEYWORD record that may be stored or shown: signature, content, sizes and the keyword of the target;
+// signature false: all but the signature (a storing node checks it last, after its cheap bounds)
 bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QByteArrayView publicKey, qint64 now,
-                        bool storing, RecordMsg *out);
+                        bool storing, RecordMsg *out, bool signature = true);
 
 // ---------------------------------------------------------------- frames (5.1)
 QByteArray frame(Msg type, QByteArrayView body);

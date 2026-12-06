@@ -439,21 +439,64 @@ private slots:
         // the engine lets the source go; the download still wants the file
         c.reset();
         b.p->findSources("d", h, up.content.size(), "debian-test.iso");
+        // the engine opens a source when it is told of one, at once (Download::addSources), or never
         QSignalSpy found(b.p.get(), &NetworkPlugin::sourcesFound);
+        bool engineOpens = false;
+        std::unique_ptr<Client> again;
+        connect(b.p.get(), &NetworkPlugin::sourcesFound, this, [&](const QString &id, const QList<SearchSource> &l) {
+            if (!engineOpens || l.size() != 1) return;
+            again = std::make_unique<Client>(b.p->openSource(id, h, up.content.size(), l[0]), up.content.size());
+            again->s->open();
+        });
         QPointer<QuicConn> oc;
         up.n->reach(PeerAddr{b.p->node()->id(), b.p->node()->adopted(), {}}, [&](QuicConn *k) { oc = k; });
         QTRY_VERIFY_WITH_TIMEOUT(oc && oc->isReady(), 10000);
         up.conn = oc;
+        // review of fdcbe51, 5: the engine does not open it (paused, at its source limit...): NOT_FOUND at once,
+        // not an offer left open for 20 s
+        QElapsedTimer t;
+        t.start();
         QVERIFY(up.offer());
-        QTRY_COMPARE_WITH_TIMEOUT(found.size(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(up.errors, QList<int>({int(Err::NotFound)}), 5000);
+        QVERIFY(t.elapsed() < 3000);
+        QCOMPARE(found.size(), 1);
         QCOMPARE(found[0][0].toString(), QString("d"));
-        const auto l = found[0][1].value<QList<SearchSource>>();
-        QCOMPARE(l.size(), 1);
-        Client again(b.p->openSource("d", h, up.content.size(), l[0]), up.content.size());
-        again.s->open();
-        QTRY_VERIFY_WITH_TIMEOUT(again.ready(), 10000);   // on the offer's exchange
+        QCOMPARE(found[0][1].value<QList<SearchSource>>().size(), 1);
+        // it opens one: the offer is taken on its exchange
+        up.errors.clear();
+        engineOpens = true;
+        QVERIFY(up.offer());
+        QTRY_VERIFY_WITH_TIMEOUT(again && again->ready(), 10000);
         QVERIFY(up.errors.isEmpty());
         QCOMPARE(up.requests.last().root, up.root);
+    }
+
+    // review of fdcbe51, 4: a download that gave the uploader away with nothing to ask gets it back later
+    // (the engine can give it ranges only once it holds the uploader), from a holder that has nothing to ask
+    void yieldedDownloadGetsTheTurnBack()
+    {
+        Node::setSecondForTests(100);                  // 5 s are 0.5 s, 30 s are 3 s
+        User a, b;
+        const QByteArray one = randomBytes(2 * int(kBlock)), two = randomBytes(2 * int(kBlock));
+        a.p->setSharedFiles({a.lib.add("debian-one.iso", one), a.lib.add("debian-two.iso", two)});
+        a.p->start();
+        b.p->start();
+        const QByteArray r1 = mx::hash::Blake3::hash(one), r2 = mx::hash::Blake3::hash(two);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + r1.toHex()))
+                                 && QFile::exists(a.dir.filePath("ed3k/trees/" + r2.toHex())), 10000);
+        Client c1(b.p->openSource("d1", hashesOf(r1), one.size(), sourceOf(a)), one.size());
+        Client c2(b.p->openSource("d2", hashesOf(r2), two.size(), sourceOf(a)), two.size());
+        c1.s->open();
+        c2.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(c2.ready(), 10000);   // the first had nothing to ask: it gave the uploader away
+        QVERIFY(!c1.ready());
+        // the second asks nothing either; the first wants the uploader again and gets it back
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 15000);
+        c1.s->request(0, one.size());
+        QTRY_COMPARE_WITH_TIMEOUT(c1.done, one.size(), 10000);
+        QVERIFY(c1.got == one);
+        Node::setSecondForTests(1000);
     }
 
     // Bug 2: not used for 4 h after wrong data, also when the engine let the source go and after a restart

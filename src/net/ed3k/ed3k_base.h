@@ -3,6 +3,7 @@
 #pragma once
 
 #include <QtCore/QByteArray>
+#include <QtCore/QHash>
 #include <QtCore/QByteArrayView>
 #include <QtCore/QList>
 #include <QtCore/QString>
@@ -91,5 +92,19 @@ private:
 // Ed25519 with every choice fixed (10.7): canonical encodings, no small-order points, no cofactor
 bool verifyStrict(QByteArrayView publicKey, QByteArrayView data, QByteArrayView signature);
 QByteArray randomBytes(int n);
+
+// Counted per key in windows of one minute, in O(1) per call; a key whose window ended is forgotten, so many
+// keys never wipe the count of one that is over, and the map holds only keys of the current minute.
+class RateCounter {
+public:
+    qint64 add(const QByteArray &key, qint64 nowMs, qint64 n = 1);   // the count of the current window, n included
+    qint64 count(const QByteArray &key, qint64 nowMs) const;         // without adding
+    void prune(qint64 nowMs);
+    int size() const { return int(m_w.size()); }
+private:
+    struct W { qint64 start = 0; qint64 n = 0; };
+    QHash<QByteArray, W> m_w;
+    qint64 m_pruned = 0;
+};
 
 } // namespace mx::ed3k

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <QtCore/QHash>
+#include <QtCore/QMap>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
 #include <QtCore/QSet>
@@ -47,7 +48,10 @@ public:
     int files() const;
     int sources() const;
     int records() const { return m_records; }
-    qint64 bytes() const { return m_bytes; }                   // what the records take in memory, roughly
+    qint64 bytes() const { return m_bytes; }                   // what the records take in the heap
+    int verified() const { return m_verified; }                // signature checks made (tests)
+    // asked before each signature check; false: the record is answered BUSY (a bound over all hosts)
+    std::function<bool()> mayVerify;
     void setPageSaltForTests(const QByteArray &s) { newPageSalt(s); }
     // 11 "Limits over all targets": records held per publisher host and site, over all targets and kinds
     // (beyond: REJECTED, the node has room); and all records together, in number and bytes (beyond: BUSY).
@@ -59,10 +63,15 @@ public:
 private:
     struct Source { PeerRec p; QString name; QByteArray host, site, page; qint64 expires = 0; int bytes = 0; };
     struct Entry { SignedMsg s; RecordMsg rec; QByteArray key, host, site, page; qint64 stored = 0; int bytes = 0; };
-    struct Sources { QHash<QByteArray, Source> byNode; QHash<QByteArray, int> hosts, sites; };
+    // per target maps are QMap: a node per entry; a QHash takes room for dozens of entries with the first one,
+    // and most targets hold a few records (measured: 16 KiB per source target with QHash)
+    struct Sources { QMap<QByteArray, Source> byNode; QMap<QByteArray, int> hosts, sites; };
     // per file at most 3 records; a file counts for a key and a site while a kept record of it has them
-    struct Keyword { QHash<QByteArray, QList<Entry>> byRoot; QHash<QByteArray, int> keyFiles, siteFiles; };
+    struct Keyword { QMap<QByteArray, QList<Entry>> byRoot; QMap<QByteArray, int> keyFiles, siteFiles; };
     bool exempt(const Endpoint &from) const { return m_named && isPrivate(from); }
+    static int sourceBytes(const Source &s);
+    static int entryBytes(const Entry &e);
+    static constexpr int kTargetBytes = 420;                   // a target's own maps and its slot
     void count(const QByteArray &host, const QByteArray &site, int bytes, int d);
     void account(Keyword &k, const QList<Entry> &held, int d);
     QByteArray page(QByteArrayView a, QByteArrayView b = {}) const;
@@ -73,22 +82,11 @@ private:
     QHash<QByteArray, int> m_perHost, m_perSite;
     QByteArray m_pageSalt;                                     // paging order (10.3), replaced every 24 h
     qint64 m_pageSaltAt = 0;
-    int m_records = 0;
+    int m_records = 0, m_verified = 0;
     qint64 m_bytes = 0;
     bool m_named;
 };
 
-// Requests counted per key in windows of one minute; a key whose window ended is forgotten, so many keys
-// never wipe the count of one that is over.
-class RateCounter {
-public:
-    int add(const QByteArray &key, qint64 nowMs, int n = 1);   // the count of the current window, this one included
-    int size() const { return int(m_w.size()); }
-private:
-    struct W { qint64 start = 0; int n = 0; };
-    QHash<QByteArray, W> m_w;
-    qint64 m_pruned = 0;
-};
 
 class Lookup;
 
@@ -153,9 +151,17 @@ public:
     // contacts closer to the target than its own routing ID
     bool responsibleFor(const QByteArray &target) const;
     // what a storing node answers at most, so carrying others' queries stays within a router's means (local
-    // policy, 10.3): requests per source host and minute, per host and kind, answers and their bytes per minute
-    int maxPerHost = 600, maxPerKind = 300, maxAnswers = 12000;
-    qint64 maxAnswerBytes = 16 * 1024 * 1024;
+    // policy, 10.3): requests per source host and minute, per host and kind; records offered per host and
+    // minute (each may cost a signature check); signature checks per minute in all; answers per minute
+    int maxPerHost = 600, maxPerKind = 300, maxAnswers = 12000, maxRecordsPerHost = 600, maxVerifies = 3000;
+    // bytes of record answers (searches and stores) a minute, in all and per host: by default a part of the
+    // user's upload limit (`upLimit`, bytes/s, 0 = none) and a modest amount without one; answers with
+    // contacts only (routing) are never refused for it. -1: the default
+    qint64 maxAnswerBytes = -1, maxAnswerBytesPerHost = -1;
+    std::function<int()> upLimit;
+    qint64 answerBytesPerMinute() const;
+    qint64 answerBytesPerHost() const;
+    qint64 answeredBytes() const { return m_loadBytes; }      // in the last minute
 signals:
     void changed();
 private:
@@ -178,6 +184,7 @@ private:
     std::unique_ptr<RecordStore> m_store;
     RateCounter m_rate;                                        // requests per source host, and per host and kind
     QList<QPair<qint64, qint64>> m_load;                       // answers of the last minute: time, bytes
+    qint64 m_loadBytes = 0;                                    // their sum
     QTimer m_timer;
     QString m_file;
     qint64 m_nextSelf = 0, m_nextSeeds = 0, m_nextSave = 0;
