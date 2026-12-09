@@ -77,13 +77,29 @@ jobs:
             third_party/i2pd
           key: ${{ steps.deps.outputs.cache-primary-key }}
 
+      # Homebrew has no bottles for macOS on Intel any more (it compiled for over three hours there), so
+      # the two tools come from their own releases, on both kinds of Mac: tools/mac/build-tools.sh
+      - name: Restore build tools (ccache, bash 5)
+        id: tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/mac-tools
+          key: mac-tools-v1-${{ matrix.arch }}-${{ hashFiles('tools/mac/build-tools.sh') }}
+
       - name: Build tools (ccache, bash 5)
+        timeout-minutes: 20
         run: |
-          brew install ccache bash > /dev/null
-          ccache --version | head -n1; bash --version | head -n1
+          tools/mac/build-tools.sh
           echo "Qt floor / deployment target: $(source tools/mac/env.sh; echo "$MACOSX_DEPLOYMENT_TARGET")"
           echo "QtCore built for macOS $(otool -l toolchain/qt/*/macos/lib/QtCore.framework/QtCore | awk '/LC_BUILD_VERSION/ {f=1} f && $1 == "minos" {print $2; exit}') (minos)"
           grep -h -E 'freetype|QT_ARCHS' toolchain/qt/*/macos/mkspecs/qconfig.pri toolchain/qt/*/macos/mkspecs/modules/qt_lib_gui_private.pri 2>/dev/null | head -n 6 || true
+
+      - name: Save build tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/mac-tools
+          key: ${{ steps.tools.outputs.cache-primary-key }}
 
       - name: Restore compiler cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

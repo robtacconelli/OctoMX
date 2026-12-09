@@ -76,7 +76,8 @@ jobs:
         run: tools/mac/deps.sh
 
       - name: Build tools (ccache, bash 5)
-        run: brew install ccache bash > /dev/null
+        timeout-minutes: 20
+        run: tools/mac/build-tools.sh
 
       - name: Restore compiler cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
