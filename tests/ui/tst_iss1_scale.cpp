@@ -102,10 +102,11 @@ private slots:
         QCOMPARE(autoScaleFor(96, fhd, laptop, false, 1.0), 1.25);
         // macOS Retina (ratio 2) keeps its own rules: the desktop's scale only
         QCOMPARE(autoScaleFor(96, QSize(1440, 900), panel(13.3, QSize(2880, 1800)), true, 2.0), 1.0);
-        // the test platform (offscreen; Windows under wine) is neither X11 nor Wayland
-        QVERIFY2(QGuiApplication::platformName() == QLatin1String("offscreen") || QGuiApplication::platformName() == QLatin1String("windows"),
-                 qPrintable(QGuiApplication::platformName()));
-        QVERIFY(desktopTellsScale());
+        // only X11 and Wayland desktops leave the scale to the density (the tests run offscreen, on Windows
+        // under wine, and with the real macOS platform on the Mac test machines)
+        const QString platform = QGuiApplication::platformName();
+        const bool x11OrWayland = platform.startsWith(QLatin1String("xcb")) || platform.startsWith(QLatin1String("wayland"));
+        QVERIFY2(desktopTellsScale() == !x11OrWayland, qPrintable(platform));
     }
 
     // the classic 100 % face: the bundled Tahoma (the system has none here), 11 px whatever the logical
