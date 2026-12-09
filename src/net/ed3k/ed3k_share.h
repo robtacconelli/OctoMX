@@ -153,6 +153,7 @@ private:
     void streamEnded(const QByteArray &peer, bool connectionLost);
     void detach(Up *u);
     void finishBlock(Up &u);                            // the rest of a Block in writing, counted (detach, drop)
+    void countWritten(Up &u, qint64 n);                 // file bytes written outside pump(): traffic, file, slot
     void tick();
     void report(const Up &u, const QString &endText = {});
     // 12.2: a piece that could not be read (or not within 45 s) is cleared from `have` until it reads again

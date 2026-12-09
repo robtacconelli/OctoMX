@@ -956,15 +956,7 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
             // only kMaxSites count (lifted is cut there): more sites are not kept, so many sites cost no memory
             if (r.sites.contains(e.site) || (r.sites.size() < kMaxSites && roomForSite()))
                 r.sites[e.site] = qMax(r.sites.value(e.site, 0), e.end);
-            while (b.refused.size() > refusedPerTarget) {      // the one with fewest sites goes, the earliest remembered
-                auto worst = b.refused.begin();
-                for (auto it = b.refused.begin(); it != b.refused.end(); ++it)
-                    if (it.key() != e.group
-                        && (worst.key() == e.group || it->sites.size() < worst->sites.size()
-                            || (it->sites.size() == worst->sites.size() && it->since < worst->since)))
-                        worst = it;
-                b.refused.erase(worst);
-            }
+            trimRefused(b, e.group);
             charge(b);
         }
         return Full;
@@ -982,6 +974,7 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
         Refused &d = b.refused[displaced];
         d.sites = was;
         d.since = t;
+        trimRefused(b, displaced);                             // as many as on a refusal (second fix round, N3)
     }
     for (const QByteArray &g : std::as_const(goes)) drop(b, kind, g);
     add(bk, b, e.key + e.group, e);
@@ -1481,6 +1474,25 @@ int KindStore::sites(Kind kind, const QByteArray &target, const QByteArray &grou
 {
     const auto bt = m_buckets.constFind(bucketKey(int(kind), target));
     return bt == m_buckets.constEnd() ? 0 : siteCount(*bt, group, t);
+}
+
+void KindStore::trimRefused(Bucket &b, const QByteArray &keep) const
+{
+    while (b.refused.size() > refusedPerTarget) {              // the one with fewest sites goes, the earliest remembered
+        auto worst = b.refused.begin();
+        for (auto it = b.refused.begin(); it != b.refused.end(); ++it)
+            if (it.key() != keep
+                && (worst.key() == keep || it->sites.size() < worst->sites.size()
+                    || (it->sites.size() == worst->sites.size() && it->since < worst->since)))
+                worst = it;
+        b.refused.erase(worst);
+    }
+}
+
+int KindStore::refusedZones(Kind kind, const QByteArray &target) const
+{
+    const auto bt = m_buckets.constFind(bucketKey(int(kind), target));
+    return bt == m_buckets.constEnd() ? 0 : int(bt->refused.size());
 }
 
 int KindStore::refusedSites(Kind kind, const QByteArray &target, const QByteArray &group) const

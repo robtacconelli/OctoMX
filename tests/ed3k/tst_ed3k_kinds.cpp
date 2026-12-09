@@ -1134,6 +1134,26 @@ private slots:
         QCOMPARE(w.refusedSites(Kind::Claim, carol, QByteArray(32, 'y')), 255);
     }
 
+    // second fix round, N3: a zone that gives way to a new one is remembered as refused, and the refused zones
+    // of a target stay within refusedPerTarget as on a refusal; their sites count in the bytes
+    void displacedZonesTrimmed()
+    {
+        RecordStore rs(false);
+        KindStore &k = *rs.kinds();
+        k.groupsPerTarget = 1;
+        k.refusedPerTarget = 2;
+        const QByteArray dave = claimTarget("dave");
+        for (int i = 0; i < 10; ++i) {
+            const auto who = Identity::generate();
+            const QByteArray body = claimBody("dave", QByteArray(32, char('a' + i)), T + kH);
+            QCOMPARE(k.putSigned(Kind::Claim, dave, sign(*who, Kind::Claim, dave, body), who->publicKey(), at(200 + i), T), Stored);
+            QVERIFY2(k.refusedZones(Kind::Claim, dave) <= 2, qPrintable(QString::number(i)));
+        }
+        QCOMPARE(k.refusedZones(Kind::Claim, dave), 2);
+        QCOMPARE(k.refusedSites(Kind::Claim, dave, QByteArray(32, 'i')), 1);   // the last displaced is kept
+        QCOMPARE(rs.bytes(), k.heldBytesForTests());
+    }
+
     // hops.md 4.2 and 4.3: ANON: signer required, expires and nothing else, 4 a host and 8 a site, 64 a target;
     // returned in `anon` after `sources` of a SOURCE search, and of an ANON search
     void anonRules()

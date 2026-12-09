@@ -943,6 +943,44 @@ private slots:
         QCOMPARE(slow.sent, 4 * kBlock);
     }
 
+    // second fix round, N5: a downloader that asks for another file while a Block is on its way gets the rest of
+    // that Block on the old stream, counted like every other file byte (traffic, file bytes)
+    void switchingFilesFinishesTheBlock()
+    {
+        SlowUp slow;
+        User a;
+        a.limiter = &slow;
+        a.make();
+        const QByteArray one = randomBytes(int(2 * kBlock)), two = randomBytes(int(kBlock));
+        a.p->setSharedFiles({a.lib.add("debian-one.iso", one), a.lib.add("debian-two.iso", two)});
+        a.p->start();
+        QTRY_VERIFY_WITH_TIMEOUT(a.p->share()->files().size() == 2, 120000);
+        const QByteArray r1 = mx::hash::Blake3::hash(one), r2 = mx::hash::Blake3::hash(two);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + r1.toHex())), 10000);   // (one block: no tree)
+        qint64 fileUp = 0;
+        QObject::connect(a.p->uploads(), &Uploads::fileBytes, a.p->uploads(), [&](qint64 n) { fileUp += n; });
+        RawDown d;
+        QVERIFY(d.connectTo(a.p->node()));
+        d.open(r1);
+        QTRY_VERIFY_WITH_TIMEOUT(!d.in.isEmpty(), 10000);
+        d.ask({0});
+        QTRY_COMPARE_WITH_TIMEOUT(d.blocks(0), 1, 5000);          // the header: its payload is on its way
+        QuicStream *q2 = d.c->openStream();                       // another file, on a new stream
+        FileRequestMsg m;
+        m.root = r2;
+        q2->write(frame(Msg::FileRequest, m.encode()));
+        const auto rest = [&] {
+            for (const RawDown::In &i : std::as_const(d.in))
+                if (i.type == int(Msg::Block)) return i.raw.size();
+            return qsizetype(0);
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(rest(), qsizetype(kBlock), 10000);
+        for (const RawDown::In &i : std::as_const(d.in))
+            if (i.type == int(Msg::Block)) QVERIFY(i.raw == one.left(int(kBlock)));
+        QTRY_COMPARE_WITH_TIMEOUT(fileUp, kBlock, 5000);
+        QCOMPARE(slow.sent, kBlock);
+    }
+
     // second audit, bug 7 (12.2): a piece that could not be read is told to every peer of the file at once, and
     // so is its return after 10 min; 45 s count from the start of a read, not from its queueing behind others;
     // a read that hangs on a held slot (its stream closed) still counts as unreadable

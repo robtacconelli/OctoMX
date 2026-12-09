@@ -536,7 +536,10 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     });
     status(u, true, m.brief);
     if (old && old->stream()) {                                // closed only after the new one is answered
-        if (!unsent.isEmpty()) old->stream()->write(unsent);
+        if (!unsent.isEmpty()) {                               // counted as finishBlock does (second fix round, N5)
+            old->stream()->write(unsent);
+            countWritten(*u, unsent.size());
+        }
         old->holdFrames(false);
         old->stream()->leave();
     }
@@ -763,11 +766,16 @@ void Uploads::finishBlock(Up &u)
     if (!u.x || !u.x->stream() || !u.x->holding() || u.block.isEmpty() || u.at >= u.block.size()) return;
     const qint64 n = u.block.size() - u.at;
     u.x->stream()->write(u.block.mid(u.at));
+    countWritten(u, n);
+    u.at += n;
+}
+
+void Uploads::countWritten(Up &u, qint64 n)
+{
     RateLimiter *l = m_ctx.limiter;
     if (l && u.c && l->exempt(u.c->remote().address())) l->accountExempt(RateLimiter::Up, Net::Ed3k, n, n);
     else if (l) l->accountTraffic(RateLimiter::Up, Net::Ed3k, n, n);
     emit fileBytes(n);
-    u.at += n;
     u.slotBytes += n;
     u.total += n;
 }

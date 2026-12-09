@@ -172,6 +172,7 @@ public:
     int held(Kind kind, const QByteArray &target) const;                         // tests
     int sites(Kind kind, const QByteArray &target, const QByteArray &group, qint64 nowSec) const;   // tests
     int refusedSites(Kind kind, const QByteArray &target, const QByteArray &group) const;          // tests
+    int refusedZones(Kind kind, const QByteArray &target) const;                                   // tests
     qint64 heldBytesForTests() const;                   // counted afresh: targets, records, remembered sites
     // per target (initial values of the documents)
     int notesPerTarget = 64, peersPerTarget = 10000, partsPerTarget = 1024, friendsPerTarget = 32, anonPerTarget = 64,
@@ -212,6 +213,7 @@ private:
     bool busy(bool fresh, qint64 goes, qint64 bytes, bool newBucket) const;
     static qint64 siteBytesOf(const Bucket &b);         // the remembered sites (groupSites, refused) of a target
     void charge(Bucket &b);                             // their bytes into the store's, after a change
+    void trimRefused(Bucket &b, const QByteArray &keep) const;   // refusedPerTarget at most; `keep` stays
     bool roomForSite() const;                           // a further remembered site within the store's bytes
     StoreResult verify(const QByteArray &host, const std::function<bool()> &valid);
     void add(const QByteArray &bk, Bucket &b, const QByteArray &id, const Item &e);
