@@ -88,6 +88,7 @@ struct ServerSearch {
     int maxResults = 2000;
     int results = 0;
     int moreRequests = 0;
+    bool cutSent = false;          // [iss-2] "more exist" reported
     bool tcpSent = false, tcpDone = false, udpDone = false;
     QList<QPair<quint32, quint16>> udpTargets;   // server ip/port still to ask
     qint64 createdMs = 0, lastUdpMs = 0, tcpSentMs = 0;
@@ -133,6 +134,7 @@ signals:
     void connectedChanged();
     void searchHits(quint32 queryId, const QList<mx::SearchHit> &hits);
     void searchDone(quint32 queryId);
+    void searchCut(quint32 queryId, const mx::SearchCut &cut);   // [iss-2]
     void sourcesFound(const QByteArray &fileHash, const QList<mx::ed2k::PeerDescriptor> &sources, const QString &origin);
     void callbackRequested(quint32 ip, quint16 port, quint8 cryptOptions, const QByteArray &userHash);
     void log(const QString &text);

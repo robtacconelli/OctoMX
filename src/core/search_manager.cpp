@@ -40,6 +40,7 @@ struct SearchManager::Search {
     int autoFileLists = 0;            // [ui-f] file lists asked for to classify unknown bundles
     int innerFileLists = 0;           // [merge-1] file lists asked for because a plain file may be inside
     QSet<QString> fileListAsked;      // [merge-1] bundle keys asked once
+    QList<SearchCut> cuts;            // [iss-2] sources that had more than they delivered
 };
 
 namespace {
@@ -76,6 +77,7 @@ SearchManager::SearchManager(Settings *settings, NetworkManager *network, UserLi
             connect(p, &NetworkPlugin::searchHits, this,
                     [this, p](quint32 id, const QList<SearchHit> &hits) { onHits(p, id, hits); });
             connect(p, &NetworkPlugin::searchDone, this, [this, p](quint32 id) { onDone(p, id); });
+            connect(p, &NetworkPlugin::searchCut, this, [this, p](quint32 id, const SearchCut &c) { onCut(p, id, c); });
             connect(p, &NetworkPlugin::bundleFiles, this, &SearchManager::onBundleFiles);
             // [glue-2] search by hash: answers for our "search:<id>" pseudo downloads
             connect(p, &NetworkPlugin::sourcesFound, this,
@@ -281,7 +283,17 @@ void SearchManager::onHits(NetworkPlugin *p, quint32 id, const QList<SearchHit> 
         }
         const bool allowNew = s->merger->size() < s->q.maxResults;
         const SearchMerger::Result r = s->merger->add(h, allowNew);
-        if (r.index < 0) continue;
+        if (r.index < 0) {
+            if (!allowNew) {   // [iss-2] a new matching row the search limit (search/maxResults) refused
+                SearchCut c;
+                c.source = QStringLiteral("All networks");
+                c.reason = SearchCut::OurLimit;
+                c.limit = s->q.maxResults;
+                c.delivered = s->merger->size();
+                addCut(id, c);
+            }
+            continue;
+        }
         if (!r.removedKeys.isEmpty()) {
             for (const QString &k : r.removedKeys) s->dirty.remove(k);
             emit hitsRemoved(id, r.removedKeys);   // the survivor follows in the next hitsChanged
@@ -342,6 +354,53 @@ void SearchManager::onDone(NetworkPlugin *p, quint32 id)
     if (s->pending.isEmpty()) finish(id);
 }
 
+// [iss-2] "more exist"
+bool SearchManager::mergeCut(QList<SearchCut> &list, const SearchCut &cIn)
+{
+    for (SearchCut &e : list) {
+        if (e.net != cIn.net || e.source != cIn.source) continue;
+        SearchCut n = e;
+        if (cIn.total >= 0) n.total = cIn.total;
+        if (cIn.delivered >= 0) n.delivered = qMax(n.delivered, cIn.delivered);
+        if (cIn.limit >= 0) n.limit = cIn.limit;
+        if (int(cIn.reason) != int(n.reason)) {
+            // SourceTotal (0) > OurLimit (2) > FullPage (1)
+            auto rank = [](SearchCut::Reason r) { return r == SearchCut::SourceTotal ? 2 : r == SearchCut::OurLimit ? 1 : 0; };
+            if (rank(cIn.reason) > rank(n.reason)) n.reason = cIn.reason;
+        }
+        if (n.total == e.total && n.delivered == e.delivered && n.limit == e.limit && n.reason == e.reason) return false;
+        e = n;
+        return true;
+    }
+    list << cIn;
+    return true;
+}
+
+void SearchManager::addCut(quint32 id, const SearchCut &c)
+{
+    Search *s = m_searches.value(id);
+    if (!s || s->hashMode) return;
+    if (!mergeCut(s->cuts, c)) return;
+    emit searchCutsChanged(id);
+}
+
+void SearchManager::onCut(NetworkPlugin *p, quint32 id, const SearchCut &cut)
+{
+    // also while the search is being stopped: a plugin that is cancelled says what it did not fetch
+    SearchCut c = cut;
+    if (c.net == Net::Unknown && p) c.net = p->net();
+    if (c.source.isEmpty() && p) c.source = netName(p->net());
+    qCDebug(lcSearch) << "search" << id << "more exist at" << c.source << "reason" << int(c.reason) << "total" << c.total
+                      << "delivered" << c.delivered << "limit" << c.limit;
+    addCut(id, c);
+}
+
+QList<SearchCut> SearchManager::searchCuts(quint32 id) const
+{
+    const Search *s = m_searches.value(id);
+    return s ? s->cuts : QList<SearchCut>();
+}
+
 void SearchManager::flushNow()
 {
     m_flushTimer.stop();
@@ -388,6 +447,16 @@ void SearchManager::finish(quint32 id)
     for (const SearchHit &h : s->merger->hits()) {
         if (h.suspect.isEmpty() || ++examples > 8) continue;
         qCInfo(lcSearch).noquote() << "  suspect:" << h.fileName << "(" << h.size << "bytes ) -" << h.suspect;
+    }
+    if (!s->cuts.isEmpty()) {   // [iss-2]
+        QStringList cut;
+        for (const SearchCut &c : std::as_const(s->cuts))
+            cut << QStringLiteral("%1(%2%3)").arg(c.source).arg(c.reason == SearchCut::SourceTotal ? QStringLiteral("total ")
+                                                              : c.reason == SearchCut::OurLimit ? QStringLiteral("limit ")
+                                                                                                 : QStringLiteral("full page"))
+                                          .arg(c.reason == SearchCut::SourceTotal ? (c.total >= 0 ? QString::number(c.total) : QStringLiteral("?"))
+                                               : c.reason == SearchCut::OurLimit ? QString::number(c.limit) : QString());
+        qCInfo(lcSearch).noquote() << "search" << id << "more exist at:" << cut.join(QLatin1Char(' '));
     }
     if (s->hashMode) stopHashLookups(s);
     emit searchFinished(id);

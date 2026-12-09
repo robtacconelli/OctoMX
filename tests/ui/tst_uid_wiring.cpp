@@ -21,6 +21,7 @@
 #include "ui/dialogs/share_dialogs.h"
 #include "ui/dialogs/user_windows.h"
 #include "ui/kit/list_view.h"
+#include "ui/kit/scale.h"
 #include "ui/kit/status_bar.h"
 #include "ui/models/chat_models.h"
 #include "ui/kit/session.h"
@@ -205,6 +206,32 @@ private slots:
     }
 
     // ------------------------------------------------------------------ search
+    // [iss-2] the status line says when the list was cut, and its tool tip names the sources
+    void moreExistNotice()
+    {
+        SearchTab *t = runSearch(QStringLiteral("big buck bunny"));
+        QTRY_VERIFY(!t->isRunning());
+        t->flushPending();
+        const int n = t->model()->hitCount();
+        QVERIFY(n > 0);
+        QCOMPARE(t->statusFields().value(0), QStringLiteral("%1 results").arg(n));   // everything arrived: no notice
+        QVERIFY(t->statusFieldTips().isEmpty());
+        t = runSearch(QStringLiteral("ubuntu desktop"));
+        QTRY_VERIFY(!t->isRunning());
+        t->flushPending();
+        const int m = t->model()->hitCount();
+        QVERIFY(m > 0);
+        QCOMPARE(t->statusFields().value(0), QStringLiteral("%1 results, more exist: add a word to see others").arg(m));
+        const QString tip = t->statusFieldTips().value(0);
+        QVERIFY2(tip.contains(QStringLiteral("BitSearch: 1242 matches, 200 fetched")), qPrintable(tip));
+        QVERIFY2(tip.contains(QStringLiteral("Rats: the limit of 1000 results was reached")), qPrintable(tip));
+        // the main window's status bar shows the text and has the tip on that field
+        StatusBar *bar = m_app.mw->statusBar();
+        QTRY_COMPARE(bar->fields().value(0), t->statusFields().value(0));
+        QCOMPARE(bar->fieldTips().value(0), tip);
+        QCOMPARE(bar->fieldTipAt(QPoint(S(8), bar->height() / 2)), tip);
+    }
+
     void suspectHitsFlagged()
     {
         SearchTab *t = runSearch(QStringLiteral("big buck bunny"));

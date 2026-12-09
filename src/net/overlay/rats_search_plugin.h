@@ -75,6 +75,7 @@ private:
         QSet<QString> answeredBy;
         QList<SearchHit> pending;
         bool done = false;
+        bool capped = false;           // [iss-2] rats/maxResults refused matching hits
     };
 
     QVariant setting(const char *key, const QVariant &def) const;

@@ -256,7 +256,22 @@ void OverlayPlugin::onHits(const QString &nodeId, const QJsonObject &o)
     const UserRef who = userRefFor(uid);
     const QStringList words = queryWords(s.q.text + QLatin1Char(' ') + s.q.text2);
     QList<SearchHit> hits;
-    for (const QJsonValue &v : jArr(o, "items", kMaxAnswerHits)) {
+    const QJsonArray items = jArr(o, "items", kMaxAnswerHits);
+    // [iss-2] a full answer: this user probably shares more matching files than one answer holds;
+    // the search limit reached: answers are not taken any more
+    const bool full = items.size() >= kMaxAnswerHits;
+    const bool capped = s.emitted >= s.q.maxResults && !items.isEmpty();
+    if ((full || capped) && s.cutReason != SearchCut::OurLimit && (capped || s.cutReason < 0)) {
+        SearchCut c;
+        c.net = Net::Overlay;
+        c.source = netName(Net::Overlay);
+        c.reason = capped ? SearchCut::OurLimit : SearchCut::FullPage;
+        c.limit = capped ? s.q.maxResults : -1;
+        c.delivered = s.emitted;
+        s.cutReason = c.reason;
+        Q_EMIT searchCut(s.id, c);
+    }
+    for (const QJsonValue &v : items) {
         if (s.emitted + hits.size() >= s.q.maxResults) break;
         if (!v.isObject()) continue;
         const QJsonObject f = v.toObject();

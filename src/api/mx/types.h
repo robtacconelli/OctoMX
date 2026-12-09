@@ -146,6 +146,24 @@ struct BundleFile {                // a file inside a torrent bundle
     bool    wanted = true;         // [added by engine] downloads: selected for download
 };
 
+// [iss-2] A search source that had more matches than it delivered: an index that tells its own total
+// or that it has a next page, a last page that was full, or a limit of ours that dropped matching
+// results. Plugins report it with NetworkPlugin::searchCut, SearchService::searchCuts() collects one
+// entry per source; the Search page says "more exist" when the list is not complete.
+struct SearchCut {
+    enum Reason {
+        SourceTotal = 0,   // the source says how many it has (`total`) or that a next page exists
+        FullPage    = 1,   // the last page / answer we took was full: probably more
+        OurLimit    = 2,   // a limit of ours (`limit`) dropped or stopped matching results
+    };
+    Net     net = Net::Unknown;   // Unknown = the search as a whole (search/maxResults)
+    QString source;               // display name: "BitSearch", "Rats", "eD2k server", ...
+    Reason  reason = FullPage;
+    qint64  total = -1;           // matches the source says it has (-1 = it does not say)
+    int     delivered = -1;       // results it gave (-1 = unknown)
+    int     limit = -1;           // OurLimit: the limit that was reached
+};
+
 struct SearchHit {
     quint32   queryId = 0;
     QString   key;                 // grouping key: equal key == same file (set by SearchService merge)
@@ -616,6 +634,7 @@ Q_DECLARE_METATYPE(mx::FileHashes)
 Q_DECLARE_METATYPE(mx::UserRef)
 Q_DECLARE_METATYPE(mx::SearchQuery)
 Q_DECLARE_METATYPE(mx::SearchSource)
+Q_DECLARE_METATYPE(mx::SearchCut)
 Q_DECLARE_METATYPE(mx::SearchHit)
 Q_DECLARE_METATYPE(mx::TransferInfo)
 Q_DECLARE_METATYPE(mx::TransferSource)

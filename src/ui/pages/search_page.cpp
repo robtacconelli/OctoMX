@@ -153,6 +153,11 @@ SearchTab::SearchTab(mx::Core *core, MainWindow *mw, QWidget *parent) : QWidget(
     connect(s, &SearchService::hitsChanged, this, &SearchTab::onHits);
     connect(s, &SearchService::searchFinished, this, &SearchTab::onFinished);
     connect(s, &SearchService::hitsRemoved, this, &SearchTab::onRemoved);
+    // [iss-2] a source had more than the list holds: the status line says so
+    connect(s, &SearchService::searchCutsChanged, this, [this](quint32 id) {
+        if (id && id == m_id)
+            emit statusChanged();
+    });
     // [qa-1] a download action must create a Transfers row or say why not: when the file list of a
     // bundle (e.g. an index-only torrent from a web index) cannot be fetched, download every file
     m_bundleTimer = new QTimer(this);
@@ -761,7 +766,12 @@ QStringList SearchTab::statusFields() const
         out.prepend(tr("%1 of %2 results shown (Filter results: %3)").arg(shown).arg(n).arg(m_list->filterText()));
     } else if (m_running && n == 0)
         out.prepend(tr("Waiting for results..."));
-    else if (!m_running && m_stopped)
+    else if (moreExist() && n > 0) {
+        // [iss-2] the list is not all there is: say it, and what helps
+        const QString count = n == 1 ? tr("1 result") : tr("%1 results").arg(n);
+        out.prepend(!m_running && m_stopped ? tr("Search stopped - %1, more exist: add a word to see others").arg(count)
+                                            : tr("%1, more exist: add a word to see others").arg(count));
+    } else if (!m_running && m_stopped)
         out.prepend(n == 1 ? tr("Search stopped - 1 result") : tr("Search stopped - %1 results").arg(n));   // [qa-1] the original WinMX: "164 results"
     else
         out.prepend(n == 1 ? tr("1 result") : tr("%1 results").arg(n));
@@ -777,6 +787,49 @@ QStringList SearchTab::statusFields() const
         }
     }
     return out;
+}
+
+bool SearchTab::moreExist() const
+{
+    return m_id && !m_isHashSearch && !m_core->search()->searchCuts(m_id).isEmpty();
+}
+
+QStringList SearchTab::statusFieldTips() const
+{
+    // the result count is the first field (statusFields() prepends it)
+    const QStringList f = statusFields();
+    if (f.isEmpty() || !moreExist() || (m_list && !m_list->filterText().isEmpty()))
+        return {};
+    return {cutsToolTip(m_core->search()->searchCuts(m_id))};
+}
+
+QString SearchTab::cutsToolTip(const QList<SearchCut> &cuts)
+{
+    QStringList lines;
+    lines << tr("The list holds the first results of each source. These sources had more:");
+    for (const SearchCut &c : cuts) {
+        const QString who = c.source.isEmpty() ? netName(c.net) : c.source;
+        QString what;
+        switch (c.reason) {
+        case SearchCut::SourceTotal:
+            if (c.total >= 0 && c.delivered >= 0)
+                what = tr("%1 matches, %2 fetched").arg(c.total).arg(c.delivered);
+            else if (c.total >= 0)
+                what = tr("%1 matches").arg(c.total);
+            else
+                what = tr("more pages than were fetched");
+            break;
+        case SearchCut::FullPage:
+            what = tr("the last page fetched was full");
+            break;
+        case SearchCut::OurLimit:
+            what = c.limit > 0 ? tr("the limit of %1 results was reached").arg(c.limit) : tr("a result limit was reached");
+            break;
+        }
+        lines << tr("%1: %2").arg(who, what);
+    }
+    lines << tr("A narrower search (one more word) shows others. The limits are in Settings: Search, Web Search and Rats Search.");
+    return lines.join(QLatin1Char('\n'));
 }
 
 void SearchTab::setResumeFile(const QString &path)
@@ -1476,6 +1529,12 @@ QStringList SearchPage::statusFields() const
 {
     SearchTab *t = currentTab();
     return t ? t->statusFields() : QStringList();
+}
+
+QStringList SearchPage::statusFieldTips() const
+{
+    SearchTab *t = currentTab();
+    return t ? t->statusFieldTips() : QStringList();
 }
 
 void SearchPage::activated()

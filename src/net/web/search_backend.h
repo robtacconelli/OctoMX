@@ -84,6 +84,9 @@ public:
     virtual void search(const BackendQuery &q) = 0;
     virtual void cancel(quint32 searchId) = 0;
     virtual void cancelAll() = 0;
+    // [iss-2] the search takes no more results from this backend (its share of web/maxResults is
+    // used up): fetch no further page for it; the backend then reports a cut (OurLimit)
+    virtual void stopPaging(quint32 searchId, int limit) { Q_UNUSED(searchId) Q_UNUSED(limit) }
     // Cheap liveness check (a small query); updates health(). Optional.
     virtual void probe() {}
 
@@ -95,6 +98,9 @@ public:
 signals:
     void results(quint32 searchId, const QList<mx::web::TorrentRecord> &records);
     void finished(quint32 searchId, bool ok, const QString &error);
+    // [iss-2] this backend had more matches than it delivered (also emitted from cancel()); the
+    // plugin fills in net and source
+    void cut(quint32 searchId, const mx::SearchCut &cut);
     void healthChanged();
 
 protected:

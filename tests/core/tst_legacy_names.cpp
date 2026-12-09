@@ -209,6 +209,39 @@ private slots:
         QVERIFY(!legacy::migrateSettings(&fresh).contains(QString(keys::i2p::Trackers)));
         QCOMPARE(fresh.sl(keys::i2p::Trackers), now);
     }
+
+    // [iss-2] the result limits of 5.12 (web 200, rats 500) stored unchanged follow the new defaults
+    void storedLimitsFollow()
+    {
+        SimpleSettings s;
+        QCOMPARE(s.i(keys::web::MaxResults), 1000);
+        QCOMPARE(s.i(keys::rats::MaxResults), 1000);
+        s.setValue(QString(keys::web::MaxResults), legacy::kLegacyWebMaxResults);
+        s.setValue(QString(keys::rats::MaxResults), legacy::kLegacyRatsMaxResults);
+        s.setValue(QString(keys::internal::LastVersion), QStringLiteral("5.12"));
+        QCOMPARE(legacy::migrateSettings(&s), (QStringList{QString(keys::web::MaxResults), QString(keys::rats::MaxResults)}));
+        QCOMPARE(s.i(keys::web::MaxResults), 1000);
+        QCOMPARE(s.i(keys::rats::MaxResults), 1000);
+        QVERIFY(!s.contains(QString(keys::web::MaxResults)));
+        // a profile without a last version (older than that key) too
+        SimpleSettings o;
+        o.setValue(QString(keys::web::MaxResults), 200);
+        QCOMPARE(legacy::migrateSettings(&o), QStringList{QString(keys::web::MaxResults)});
+        // a value the user chose stays
+        SimpleSettings u;
+        u.setValue(QString(keys::web::MaxResults), 300);
+        u.setValue(QString(keys::rats::MaxResults), 50);
+        u.setValue(QString(keys::internal::LastVersion), QStringLiteral("5.11"));
+        QVERIFY(legacy::migrateSettings(&u).isEmpty());
+        QCOMPARE(u.i(keys::web::MaxResults), 300);
+        QCOMPARE(u.i(keys::rats::MaxResults), 50);
+        // 200 set again after a newer version has run: the user's choice
+        SimpleSettings n;
+        n.setValue(QString(keys::web::MaxResults), 200);
+        n.setValue(QString(keys::internal::LastVersion), QStringLiteral("5.13"));
+        QVERIFY(legacy::migrateSettings(&n).isEmpty());
+        QCOMPARE(n.i(keys::web::MaxResults), 200);
+    }
 };
 
 QTEST_MAIN(TstLegacyNames)

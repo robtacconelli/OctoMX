@@ -19,6 +19,7 @@ void registerMetaTypes()
     qRegisterMetaType<mx::SearchQuery>("mx::SearchQuery");
     qRegisterMetaType<mx::SearchSource>("mx::SearchSource");
     qRegisterMetaType<mx::SearchHit>("mx::SearchHit");
+    qRegisterMetaType<mx::SearchCut>("mx::SearchCut");   // [iss-2]
     qRegisterMetaType<QList<mx::SearchHit>>("QList<mx::SearchHit>");
     qRegisterMetaType<QList<mx::SearchSource>>("QList<mx::SearchSource>");
     qRegisterMetaType<mx::TransferInfo>("mx::TransferInfo");

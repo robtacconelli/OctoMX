@@ -193,6 +193,7 @@ signals:
     void serversChanged();
     void searchHits(quint32 queryId, const QList<mx::SearchHit> &hits);
     void searchDone(quint32 queryId);
+    void searchCut(quint32 queryId, const mx::SearchCut &cut);   // [iss-2]
     void sourcesFound(const QString &downloadId, const QList<mx::SearchSource> &sources);
     void hashesLearned(const QString &downloadId, const mx::FileHashes &more);
     void hashSetLearned(const QString &downloadId, const QString &kind, qint64 unitSize, const QList<QByteArray> &hashes);

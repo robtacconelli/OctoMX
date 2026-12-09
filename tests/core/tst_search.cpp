@@ -613,6 +613,100 @@ private slots:
         QVERIFY(sm.hits(id).isEmpty());
     }
 
+    // [iss-2] "more exist": what the networks say they did not deliver, and our own limit
+    void searchCuts()
+    {
+        {   // one entry per source; a total stays known, "has more" outranks "our limit" and "full page"
+            QList<SearchCut> l;
+            SearchCut c;
+            c.net = Net::Web;
+            c.source = QStringLiteral("BitSearch");
+            c.reason = SearchCut::FullPage;
+            QVERIFY(SearchManager::mergeCut(l, c));
+            QVERIFY(!SearchManager::mergeCut(l, c));
+            c.reason = SearchCut::SourceTotal;
+            c.total = 1242;
+            c.delivered = 200;
+            QVERIFY(SearchManager::mergeCut(l, c));
+            SearchCut lim = c;
+            lim.reason = SearchCut::OurLimit;
+            lim.total = -1;
+            lim.limit = 1000;
+            QVERIFY(SearchManager::mergeCut(l, lim));
+            QCOMPARE(l.size(), 1);
+            QCOMPARE(int(l.first().reason), int(SearchCut::SourceTotal));
+            QCOMPARE(l.first().total, qint64(1242));
+            QCOMPARE(l.first().limit, 1000);
+            SearchCut other = c;
+            other.source = QStringLiteral("Knaben");
+            QVERIFY(SearchManager::mergeCut(l, other));
+            QCOMPARE(l.size(), 2);
+        }
+        SimpleSettings settings;
+        auto *web = new FakePlugin(Net::Web, NetworkPlugin::CanSearch);
+        web->autoRespond = false;
+        auto *ed = new FakePlugin(Net::ED2K, NetworkPlugin::CanSearch);
+        for (int i = 0; i < 5; ++i)
+            ed->cannedHits << FakePlugin::makeHit(QStringLiteral("ubuntu desktop %1.iso").arg(i), 2 * MB + i, ed2k(char('a' + i)), Net::ED2K, QStringLiteral("u"));
+        NetworkManager net(&settings, {web, ed});
+        net.initPlugins(QString(), nullptr, nullptr);
+        net.connectAll();
+        SearchManager sm(&settings, &net, nullptr);
+        sm.setFlushInterval(10);
+        QSignalSpy doneSpy(&sm, &SearchService::searchFinished);
+        QSignalSpy cutSpy(&sm, &SearchService::searchCutsChanged);
+        SearchQuery q;
+        q.text = QStringLiteral("ubuntu desktop");
+        // everything arrived: no notice
+        quint32 id = sm.startSearch(q);
+        QTRY_COMPARE_WITH_TIMEOUT(web->searches.size(), 1, 1000);
+        web->emitDone(id);
+        QVERIFY(doneSpy.wait(3000));
+        QCOMPARE(sm.hits(id).size(), 5);
+        QVERIFY(sm.searchCuts(id).isEmpty());
+        QCOMPARE(cutSpy.count(), 0);
+        sm.closeSearch(id);
+
+        // a source says it has more; then the search is stopped: the notice stays
+        id = sm.startSearch(q);
+        QTRY_COMPARE_WITH_TIMEOUT(web->searches.size(), 2, 1000);
+        SearchCut c;
+        c.source = QStringLiteral("BitSearch");
+        c.reason = SearchCut::SourceTotal;
+        c.total = 1242;
+        c.delivered = 200;
+        emit web->searchCut(id, c);
+        QCOMPARE(cutSpy.count(), 1);
+        QCOMPARE(cutSpy.first().first().toUInt(), id);
+        sm.stopSearch(id);
+        const QList<SearchCut> kept = sm.searchCuts(id);
+        QCOMPARE(kept.size(), 1);
+        QCOMPARE(kept.first().net, Net::Web);   // filled in from the plugin
+        QCOMPARE(kept.first().total, qint64(1242));
+        sm.closeSearch(id);
+        QVERIFY(sm.searchCuts(id).isEmpty());
+
+        // our own limit (search/maxResults) refused matching rows
+        settings.setValue(keys::search::MaxResults, 50);
+        auto many = QList<SearchHit>();
+        for (int i = 0; i < 60; ++i)
+            many << FakePlugin::makeHit(QStringLiteral("ubuntu desktop part %1.iso").arg(i), 3 * MB + i, ed2k(char(i + 1)), Net::Web, QStringLiteral("w"));
+        cutSpy.clear();
+        doneSpy.clear();
+        id = sm.startSearch(q);
+        QTRY_COMPARE_WITH_TIMEOUT(web->searches.size(), 3, 1000);
+        web->emitHits(id, many);
+        web->emitDone(id);
+        QVERIFY(doneSpy.wait(3000));
+        QCOMPARE(sm.hits(id).size(), 50);
+        const QList<SearchCut> lim = sm.searchCuts(id);
+        QCOMPARE(lim.size(), 1);
+        QCOMPARE(int(lim.first().reason), int(SearchCut::OurLimit));
+        QCOMPARE(lim.first().limit, 50);
+        QCOMPARE(lim.first().net, Net::Unknown);
+        QCOMPARE(cutSpy.count(), 1);   // said once, not for every refused row
+    }
+
     void timeoutAndLateHits()
     {
         SimpleSettings settings;

@@ -417,7 +417,7 @@ QList<SettingDef> buildSchema()
     // ---- web search
     B.b(web::Enabled, true, "Enable web torrent search");
     B.sl(web::Sources, L({"rats", "dht-index"}), "Web search back-ends"); B.hide();   // [ui-h] nothing reads it: off the UI
-    B.i(web::MaxResults, 200, 10, 5000, "Maximum web results per search");
+    B.i(web::MaxResults, 1000, 10, 5000, "Maximum web results per search");
     B.b(web::LocalIndex, true, "Keep a local torrent index"); B.hide();   // [ui-h] nothing reads it: off the UI
     B.s(web::UserAgent, QString(), "Web search user agent (empty = built-in)");
     B.map(web::ProviderEnabled, "Enabled web indexes (per provider)");
@@ -434,7 +434,7 @@ QList<SettingDef> buildSchema()
     B.b(rats::SafeSearch, true, "rats-search safe search");
     B.i(rats::MaxPeers, 30, 1, 1000, "Maximum rats-search peers");
     B.sl(rats::BootstrapPeers, QStringList(), "rats-search bootstrap peers");
-    B.i(rats::MaxResults, 500, 10, 5000, "Maximum rats-search results per search");
+    B.i(rats::MaxResults, 1000, 10, 5000, "Maximum rats-search results per search");
 
     // ---- [str-1] the local streaming API
     B.b(api::Enabled, false, "Switch on the local API");

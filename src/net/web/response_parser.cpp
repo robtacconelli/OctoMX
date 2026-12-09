@@ -434,6 +434,20 @@ ParseResult parseResponse(const ProviderDef &def, const QByteArray &body)
         QString path = def.items;
         if (path == QLatin1String("[]")) path.clear();
         collectJsonItems(root, path, &items);
+        // [iss-2] what the index says about the rest of its list
+        if (!def.totalPath.isEmpty()) {
+            bool ok = false;
+            const qint64 t = variantText(resolvePath(ItemContext{root}, def.totalPath)).trimmed().toLongLong(&ok);
+            if (ok && t >= 0) res.total = t;
+        }
+        if (!def.hasNextPath.isEmpty()) {
+            const QVariant v = resolvePath(ItemContext{root}, def.hasNextPath);
+            if (v.isValid() && !v.isNull()) {
+                const QString t = variantText(v).trimmed().toLower();
+                if (t == QLatin1String("true") || t == QLatin1String("1")) res.hasNext = 1;
+                else if (t == QLatin1String("false") || t == QLatin1String("0")) res.hasNext = 0;
+            }
+        }
     } else if (def.format == QLatin1String("rss") || def.format == QLatin1String("xml")) {
         QString err;
         items = collectXmlItems(body, def.items, &err);

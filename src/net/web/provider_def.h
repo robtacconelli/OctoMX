@@ -76,6 +76,11 @@ struct ProviderDef {
     QString format = QStringLiteral("json");  // json | rss | xml | regex
     QString items;           // json: path with [] ; rss/xml: element name ("item"); regex: pattern
     bool    decimalUnits = false;
+    // [iss-2] json only: paths in the whole document to the number of matches the index has for the
+    // query ("pagination.total") and to "a next page exists" ("pagination.hasNext"); either tells
+    // whether to fetch the next page and whether the list was cut
+    QString totalPath;
+    QString hasNextPath;
     QHash<QString, FieldSpec> fields;   // name infoHash size seeders leechers numFiles published category
                                         // magnet torrentUrl httpUrl detailsUrl
     FilesSpec files;

@@ -32,8 +32,11 @@ class StatusBar : public QWidget {
     Q_OBJECT
 public:
     explicit StatusBar(QWidget *parent = nullptr);
-    void setFields(const QStringList &fields);
+    // tips: [iss-2] the tool tip of each field, by position (missing or empty = none)
+    void setFields(const QStringList &fields, const QStringList &tips = QStringList());
     QStringList fields() const { return m_fields; }
+    QStringList fieldTips() const { return m_fieldTips; }
+    QString fieldTipAt(const QPoint &pos) const;   // [iss-2] the tip of the field under pos
     QString text() const { return m_fields.join(QStringLiteral("  ")); }
     // [ui-l] one more text at the right end, in the room the fields leave: the first of `variants` (longest
     // first) that fits, else none. The fields always come first.
@@ -51,6 +54,7 @@ protected:
 private:
     QRect summaryRect(QString *text) const;
     QStringList m_fields;
+    QStringList m_fieldTips;
     QStringList m_summary;
     QString m_summaryTip;
     FloatTab *m_float;

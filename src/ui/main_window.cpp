@@ -666,9 +666,13 @@ void MainWindow::updateStatus()
     if (!p)
         return;
     QStringList f = isFloating(m_current) ? QStringList() : p->statusFields();
-    if (!m_notice.isEmpty())
+    QStringList tips = isFloating(m_current) ? QStringList() : p->statusFieldTips();   // [iss-2]
+    if (!m_notice.isEmpty()) {
+        while (tips.size() < f.size())
+            tips << QString();
         f << m_notice;
-    m_status->setFields(f);
+    }
+    m_status->setFields(f, tips);
 }
 
 void MainWindow::resizeEvent(QResizeEvent *)
@@ -980,7 +984,7 @@ Page *FloatWindow::takePage()
 void FloatWindow::updateStatus()
 {
     if (m_page)
-        m_status->setFields(m_page->statusFields());
+        m_status->setFields(m_page->statusFields(), m_page->statusFieldTips());
 }
 
 void FloatWindow::closeEvent(QCloseEvent *e)

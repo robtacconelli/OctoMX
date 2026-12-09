@@ -435,6 +435,12 @@ void TstNetSettingsOvl::ratsSafeSearchAndMaxResults()
     QTest::qWait(500);   // the plugin has seen the link
     QSignalSpy hits(c.plugin, &mx::NetworkPlugin::searchHits);
     QSignalSpy done(c.plugin, &mx::NetworkPlugin::searchDone);
+    QSignalSpy cuts(c.plugin, &mx::NetworkPlugin::searchCut);   // [iss-2]
+    auto cutFor = [&](quint32 id) {
+        for (const auto &a : cuts)
+            if (a.at(0).toUInt() == id) return a.at(1).value<mx::SearchCut>();
+        return mx::SearchCut{};
+    };
     auto run = [&](quint32 id) {
         const int before = int(fake.queries.size());
         c.plugin->search(bunnyQuery(id));
@@ -462,10 +468,16 @@ void TstNetSettingsOvl::ratsSafeSearchAndMaxResults()
     bool finished = false;
     for (const auto &a : done) finished |= a.at(0).toUInt() == 3;
     QVERIFY(finished);
+    // [iss-2] the cap cut the list: the search is told (our limit, 10)
+    QCOMPARE(cutFor(3).source, QStringLiteral("Rats"));
+    QCOMPARE(int(cutFor(3).reason), int(mx::SearchCut::OurLimit));
+    QCOMPARE(cutFor(3).limit, 10);
+    QVERIFY(cutFor(1).source.isEmpty());   // everything arrived: nothing said
     // a cap above what the peer has: all of them
     c.settings.setValue(QStringLiteral("rats/maxResults"), 500);
     run(4);
     QCOMPARE(hitNames(hits, 4).size(), 31);
+    QVERIFY(cutFor(4).source.isEmpty());
 }
 
 // rats/maxPeers: rats-search peers that dial us, at most that many; the default 30 takes all four

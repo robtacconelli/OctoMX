@@ -9,6 +9,7 @@
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
+#include "mx/update_check.h"
 
 namespace mx::legacy {
 
@@ -128,6 +129,20 @@ QStringList migrateSettings(Settings *s)
         if (v.startsWith(QLatin1String(kLegacyFontFamily), Qt::CaseInsensitive)) {
             s->setValue(key, QStringLiteral("Tahoma") + v.mid(int(qstrlen(kLegacyFontFamily))));
             changed << key;
+        }
+    }
+    // [iss-2] the result limits of 5.12 and older, stored unchanged, follow the new defaults; a profile
+    // a newer version has run keeps whatever it holds (from then on 200 / 500 are the user's choice)
+    const QString last = s->s(internal::LastVersion);
+    if (last.isEmpty() || compareVersions(last, QLatin1String(kLegacyLimitsVersion)) <= 0) {
+        const std::pair<K, int> limits[] = {{web::MaxResults, kLegacyWebMaxResults}, {rats::MaxResults, kLegacyRatsMaxResults}};
+        for (const auto &[k, old] : limits) {
+            const QString key(k);
+            const QVariant v = s->value(key);
+            if (v.isValid() && v.toInt() == old && s->defaultValue(key).toInt() != old) {
+                s->setValue(key, QVariant());
+                changed << key;
+            }
         }
     }
     return changed;

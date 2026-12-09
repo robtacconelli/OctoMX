@@ -408,7 +408,7 @@ void RatsSearchPlugin::search(const SearchQuery &q)
     ActiveSearch s;
     s.q = q;
     // [ui-h] Settings > Rats Search "Maximum results": a cap of its own below the search's limit
-    const int cap = setting("rats/maxResults", 500).toInt();
+    const int cap = setting("rats/maxResults", 1000).toInt();
     if (cap > 0 && (s.q.maxResults <= 0 || s.q.maxResults > cap))
         s.q.maxResults = cap;
     s.text = text;
@@ -453,6 +453,15 @@ void RatsSearchPlugin::finish(quint32 qid)
     }
     qCInfo(lcRats) << "search" << qid << "done:" << it->emitted << "hits from" << it->peersAnswered << "peers,"
                    << it->replies << "raw replies in" << it->started.elapsed() << "ms";
+    if (it->capped) {   // [iss-2] our limit cut the list: the search page says that more exist
+        SearchCut c;
+        c.net = Net::Rats;
+        c.source = QStringLiteral("Rats");
+        c.reason = SearchCut::OurLimit;
+        c.limit = it->q.maxResults;
+        c.delivered = it->emitted;
+        Q_EMIT searchCut(qid, c);
+    }
     m_searches.erase(it);
     Q_EMIT searchDone(qid);
 }
@@ -568,7 +577,7 @@ void RatsSearchPlugin::onHit(const QString &peerId, bool filesHit, const QJsonOb
             }
         }
         if (s.seen.contains(btih)) continue;
-        if (s.emitted + s.pending.size() >= s.q.maxResults) continue;
+        if (s.emitted + s.pending.size() >= s.q.maxResults) { s.capped = true; continue; }
         s.seen.insert(btih);
         if (!s.answeredBy.contains(peerId)) { s.answeredBy.insert(peerId); ++s.peersAnswered; }
         s.lastHitMs = s.started.elapsed();
@@ -611,7 +620,10 @@ void RatsSearchPlugin::flush()
         it->emitted += it->pending.size();
         Q_EMIT searchHits(it.key(), it->pending);
         it->pending.clear();
-        if (it->emitted >= it->q.maxResults) full << it.key();
+        if (it->emitted >= it->q.maxResults) {
+            it->capped = true;   // [iss-2] the search stops listening: later answers are not taken
+            full << it.key();
+        }
     }
     for (quint32 id : full) finish(id);
 }

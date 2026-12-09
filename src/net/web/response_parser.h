@@ -20,6 +20,8 @@ struct ParseResult {
     QString error;
     int rawItems = 0;              // items found in the document
     int skipped = 0;               // items dropped (malformed / no hash / no name)
+    qint64 total = -1;             // [iss-2] matches the index says it has (response.total), -1 = not said
+    int hasNext = -1;              // [iss-2] response.hasNext: 1 / 0, -1 = not said
     QList<TorrentRecord> records;
     QList<ItemContext> contexts;   // parallel to records (for a details request)
 };

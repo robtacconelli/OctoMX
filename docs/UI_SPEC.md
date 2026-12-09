@@ -812,6 +812,19 @@ Controls & behaviour:
 * Dangerous types (exe/zip/scr...) trigger the warning dialog (§5.8).
 * Status bar: `Waiting for results...` (searching, 0 results) [obs], `<n> results` [obs],
   `Search stopped - <n> results` (reconstructed).
+* [iss-2] When a source had more matches than the list holds (an index tells its own total or that
+  it has a next page, the last page fetched was full, or a limit of ours dropped matching results:
+  `search/maxResults`, `web/maxResults` and each index's share of it, `rats/maxResults`, the pages
+  asked of an index), the count reads `<n> results, more exist: add a word to see others`
+  (`Search stopped - <n> results, more exist: add a word to see others` after Stop). The tool tip
+  of that field names the sources, one per line, after `The list holds the first results of each
+  source. These sources had more:`, e.g. `BitSearch: 1242 matches, 200 fetched`, `Knaben: more
+  pages than were fetched`, `LimeTorrents: the last page fetched was full`, `Rats: the limit of 1000
+  results was reached`, `All networks: the limit of 2000 results was reached`; last line `A
+  narrower search (one more word) shows others. The limits are in Settings: Search, Web Search and
+  Rats Search.` No notice when everything that matched arrived, for a search by hash, or while the
+  results filter is in use. Search tabs are not kept between sessions, so there is no restored tab
+  to carry it.
 
 ### 3.5 Hotlist [obs: web/hotlist_temporary_and_button.png, web/hotlist_temporary_offline.png,
 web/hotlist_temporary_online.png, web/menu_hotlist_*.png, dialogs]

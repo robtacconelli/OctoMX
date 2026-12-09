@@ -63,12 +63,27 @@ StatusBar::StatusBar(QWidget *parent) : QWidget(parent)
     m_grip->setFixedSize(SS(13, 13));
 }
 
-void StatusBar::setFields(const QStringList &fields)
+void StatusBar::setFields(const QStringList &fields, const QStringList &tips)
 {
+    m_fieldTips = tips;
     if (m_fields == fields)
         return;
     m_fields = fields;
     update();
+}
+
+QString StatusBar::fieldTipAt(const QPoint &pos) const
+{
+    const QFontMetrics fm(normalFont());
+    int x = S(5);
+    const int limit = m_float->x() - S(4);
+    for (int i = 0; i < m_fields.size() && x < limit; ++i) {
+        const int w = fm.horizontalAdvance(m_fields.at(i));
+        if (pos.x() >= x && pos.x() < qMin(limit, x + w + S(11)))
+            return m_fieldTips.value(i);
+        x += w + S(11);
+    }
+    return QString();
 }
 
 void StatusBar::setSummary(const QStringList &variants, const QString &toolTip)
@@ -112,6 +127,11 @@ bool StatusBar::event(QEvent *e)
         const QRect r = summaryRect(&text);
         if (r.contains(h->pos()) && !m_summaryTip.isEmpty()) {
             QToolTip::showText(h->globalPos(), m_summaryTip, this, r);
+            return true;
+        }
+        const QString tip = fieldTipAt(h->pos());   // [iss-2]
+        if (!tip.isEmpty()) {
+            QToolTip::showText(h->globalPos(), tip, this);
             return true;
         }
     }

@@ -863,7 +863,19 @@ void ServerManager::emitHits(ServerSearch &s, const QList<SearchResultEntry> &r)
 {
     QList<mx::SearchHit> hits;
     for (const SearchResultEntry &e : r) {
-        if (s.results >= s.maxResults) break;
+        if (s.results >= s.maxResults) {
+            if (!s.seen.contains(e.hash) && !s.cutSent) {   // [iss-2] the search's limit refused results
+                s.cutSent = true;
+                mx::SearchCut c;
+                c.net = mx::Net::ED2K;
+                c.source = QStringLiteral("eD2k servers");
+                c.reason = mx::SearchCut::OurLimit;
+                c.limit = s.maxResults;
+                c.delivered = s.results;
+                emit searchCut(s.queryId, c);
+            }
+            break;
+        }
         if (s.seen.contains(e.hash)) continue;
         s.seen.insert(e.hash);
         hits.append(toSearchHit(e, s.queryId));
@@ -885,6 +897,17 @@ void ServerManager::onSearchResults(const QList<SearchResultEntry> &r, bool more
         it->tcpSentMs = m_clock.elapsed();
         c->sendQueryMore();
         return;
+    }
+    if (more && !it->cutSent) {
+        // [iss-2] the server still has more after the pages we ask for (or after our limit)
+        it->cutSent = true;
+        mx::SearchCut cut;
+        cut.net = mx::Net::ED2K;
+        cut.source = QStringLiteral("eD2k servers");
+        cut.reason = it->results >= it->maxResults ? mx::SearchCut::OurLimit : mx::SearchCut::SourceTotal;
+        cut.limit = it->results >= it->maxResults ? it->maxResults : -1;
+        cut.delivered = it->results;
+        emit searchCut(it->queryId, cut);
     }
     finishTcpSearch(m_tcpActive);
 }

@@ -81,7 +81,7 @@ int main(int argc, char **argv)
     q.text2 = p.value(QStringLiteral("text2"));
     q.type = web::mediaTypeFromKey(p.value(QStringLiteral("type")));
     q.extension = p.value(QStringLiteral("ext"));
-    q.maxResults = 500;
+    q.maxResults = 2000;   // [iss-2] as the Search page asks (search/maxResults); web/maxResults caps it
 
     QHash<QString, SearchHit> hits;
     QStringList order;
@@ -96,6 +96,13 @@ int main(int argc, char **argv)
             hits.insert(k, h);
         }
         out(QStringLiteral("  [%1 ms] batch %2: %3 hits (total %4)").arg(t.elapsed()).arg(batches).arg(list.size()).arg(hits.size()));
+    });
+    // [iss-2] what the indexes had beyond the rows taken
+    QObject::connect(plugin, &NetworkPlugin::searchCut, [&](quint32, const SearchCut &c) {
+        const char *why[] = {"index has more", "last page full", "our limit"};
+        out(QStringLiteral("  [%1 ms] more exist at %2: %3, total %4, delivered %5, limit %6")
+                .arg(t.elapsed()).arg(c.source).arg(QLatin1String(why[qBound(0, int(c.reason), 2)]))
+                .arg(c.total).arg(c.delivered).arg(c.limit));
     });
     QObject::connect(plugin, &NetworkPlugin::searchDone, [&](quint32) {
         out(QStringLiteral("searchDone after %1 ms, %2 batches, %3 distinct hits").arg(t.elapsed()).arg(batches).arg(hits.size()));

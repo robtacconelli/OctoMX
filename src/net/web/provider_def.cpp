@@ -138,6 +138,8 @@ bool parseProviderDef(const QJsonObject &o, ProviderDef *out, QString *error)
         if (!compileRegex(d.items, &probe, error, d.id + QStringLiteral(".items"), true)) return false;
     }
     d.decimalUnits = rs.value(QLatin1String("decimalUnits")).toBool(false);
+    d.totalPath = rs.value(QLatin1String("total")).toString();       // [iss-2]
+    d.hasNextPath = rs.value(QLatin1String("hasNext")).toString();
     const QJsonObject fields = rs.value(QLatin1String("fields")).toObject();
     for (auto it = fields.begin(); it != fields.end(); ++it) {
         FieldSpec f;

@@ -346,6 +346,9 @@ signals:
     void serversChanged();
     void searchHits(quint32 queryId, const QList<mx::SearchHit> &hits);
     void searchDone(quint32 queryId);
+    // [iss-2] this search had more matches here than were delivered (see mx::SearchCut); may come
+    // several times per search (later ones carry newer figures), also while the search is cancelled
+    void searchCut(quint32 queryId, const mx::SearchCut &cut);
     void sourcesFound(const QString &downloadId, const QList<mx::SearchSource> &sources);
     // More hashes of the same file (e.g. AICH from an eD2k peer, TTH from a Gnutella hit).
     void hashesLearned(const QString &downloadId, const mx::FileHashes &more);

@@ -78,8 +78,10 @@ its name. An unknown profile name logs a warning and enables everything.
     "probeQuery": "ubuntu"              // small query used for the health check
   },
   "paging": { "first": 1, "maxPages": 1, "pageSize": 0 },
-      // {page} starts at `first`; {offset} = (page-first)*pageSize. The next page is fetched only while
-      // the page was full (>= pageSize items; any item when pageSize is 0) and maxResults is not reached.
+      // {page} starts at `first`; {offset} = (page-first)*pageSize; {pageSize} = pageSize. Pages are
+      // fetched one after the other. The next one only while the index says it has more (response
+      // "hasNext", else "total" above the rows taken, else a full page: >= pageSize items; any item when
+      // pageSize is 0), maxResults is not reached and the search still takes rows from this index.
   "limits": { "minIntervalMs": 1000, "timeoutMs": 10000, "maxBytes": 4194304 },
       // minimum delay between two requests to this provider; per-request timeout (1-60 s);
       // response size cap (at most 4 MB; bigger responses are aborted)
@@ -87,13 +89,16 @@ its name. An unknown profile name logs a warning and enables everything.
     "format": "json",                   // json | rss | xml | regex (alias html)
     "items": "data.movies[].torrents[]",// where the result rows are, see below
     "decimalUnits": false,              // "1.4 GB" = 1.4*1024^3 unless true
+    "total": "pagination.total",        // json, optional: path (from the document root) to the index's
+                                        // number of matches; with it the search knows that more exist
+    "hasNext": "pagination.hasNext",    // json, optional: path to "a next page exists" (true / false)
     "fields": { ... },                  // see "Fields"
     "files": { ... }                    // optional file list, see "Files"
   },
   "details": {                          // optional second request per row (JSON), e.g. a file list
     "url": "https://archive.org/metadata/{identifier|urlencode}/files",
     "key": "details",                   // the parsed document is stored in the row under this key
-    "maxItems": 8,                      // only for the first N rows of each page
+    "maxItems": 8,                      // only for the first N rows of the first page
     "timeoutMs": 8000
   },
   "categoryTypes": [ { "match": "^2\\d\\d$", "type": "video" } ],  // regex on `category` → MediaType
@@ -213,6 +218,13 @@ Without filter/exclude, the list counts as complete. Then `numFiles` comes from 
   finished or failed, or at the deadline (`web/timeoutSec`, default 25 s, at most
   `search/timeoutSec`).
 * `cancelSearch` aborts the requests. No `searchDone` follows.
+* [iss-2] "More exist": a provider emits `SearchBackend::cut` when it stops while the index has more
+  (its total or `hasNext`, or a full last page): after `maxPages`, at `maxResults`, when the search
+  takes no more rows from it (`stopPaging`), when a later page fails, or when the search is stopped,
+  closed or out of time while a next page was due. The plugin also reports rows that
+  `web/maxResults` (or an index's share of it) refused. Both reach the core as
+  `NetworkPlugin::searchCut`; the Search page says `<n> results, more exist: add a word to see others`
+  and names the indexes in the tool tip.
 * Health: each answer records the latency (shown as the Networks-page ping). After a failure (HTTP
   error, timeout, unparsable body, too large) the provider is skipped for 30 s, then 1 min, 2 min,
   and so on up to 30 min.

@@ -54,6 +54,10 @@ public:
 
     QString label() const;                       // "\"velorine\" \"\""
     QStringList statusFields() const;
+    QStringList statusFieldTips() const;          // [iss-2] the first field: which sources had more
+    // [iss-2] the search had more matches than the list holds (SearchService::searchCuts)
+    bool moreExist() const;
+    static QString cutsToolTip(const QList<mx::SearchCut> &cuts);
     MxListView *list() const { return m_list; }
     SearchModel *model() const { return m_model; }
     SearchProxy *proxy() const { return m_proxy; }
@@ -195,6 +199,7 @@ class SearchPage : public Page {
 public:
     SearchPage(mx::Core *core, MainWindow *mw, QWidget *parent = nullptr);
     QStringList statusFields() const override;
+    QStringList statusFieldTips() const override;   // [iss-2]
     void activated() override;
     bool selectSubTab(const QString &name) override;
 

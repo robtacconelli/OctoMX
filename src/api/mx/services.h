@@ -132,7 +132,12 @@ public:
     // [added by glue-2] Ping the sources of these hits; every answer updates SearchSource::pingMs
     // (-1 = unreachable) and sets extra["pinged"]=true, delivered through hitsChanged.
     virtual void pingHits(quint32 id, const QStringList &hitKeys) { Q_UNUSED(id) Q_UNUSED(hitKeys) }
+    // [iss-2] the sources of this search that had more matches than they delivered, one entry per
+    // source (empty = everything that matched arrived, as far as the sources tell). Kept while the
+    // search is open, also after stopSearch().
+    virtual QList<SearchCut> searchCuts(quint32 id) const { Q_UNUSED(id) return {}; }
 signals:
+    void searchCutsChanged(quint32 id);                      // [iss-2] searchCuts(id) changed
     // A hit is new or was updated (more sources merged in). Identified by (queryId, key).
     void hitsChanged(quint32 id, const QList<mx::SearchHit> &addedOrUpdated);
     void searchProgress(quint32 id, mx::Net net, const QString &text); // "Kad: 37 results"

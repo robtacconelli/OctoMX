@@ -75,6 +75,7 @@ private:
         QElapsedTimer started;
         QHash<QString, int> perBackend;   // results accepted per backend
         QHash<SearchBackend *, int> newHits;  // distinct new hits contributed per backend
+        QHash<SearchBackend *, int> dropped;  // [iss-2] matching rows the limit refused, per backend
         int backendCount = 1;
     };
 

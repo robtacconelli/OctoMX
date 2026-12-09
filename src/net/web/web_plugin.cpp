@@ -152,6 +152,13 @@ void WebSearchPlugin::wireBackend(SearchBackend *b)
     connect(b, &SearchBackend::results, this, [this, b](quint32 id, const QList<TorrentRecord> &recs) { onResults(b, id, recs); });
     connect(b, &SearchBackend::finished, this, [this, b](quint32 id, bool ok, const QString &err) { onFinished(b, id, ok, err); });
     connect(b, &SearchBackend::healthChanged, this, [this] { m_statusTimer.start(); });
+    // [iss-2] "this index had more": the search page names it in the tool tip of its status line
+    connect(b, &SearchBackend::cut, this, [this, b](quint32 id, const SearchCut &cut) {
+        SearchCut c = cut;
+        c.net = Net::Web;
+        if (c.source.isEmpty()) c.source = b->displayName();
+        emit searchCut(id, c);
+    });
 }
 
 void WebSearchPlugin::addBackend(SearchBackend *b)
@@ -542,6 +549,7 @@ void WebSearchPlugin::onResults(SearchBackend *b, quint32 searchId, const QList<
     QList<TorrentRecord> sorted = records;
     std::stable_sort(sorted.begin(), sorted.end(), [](const TorrentRecord &x, const TorrentRecord &y) { return x.seeders > y.seeders; });
     const int quota = qMax(10, s->merger->maxHits() / qMax(1, s->backendCount));
+    int dropped = 0;   // [iss-2] matching rows our limit did not take
     for (const TorrentRecord &r : std::as_const(sorted)) {
         if (!recordMatches(r, s->q, opt)) continue;
         const bool isNew = !s->merger->contains(HitMerger::keyFor(r));
@@ -550,15 +558,33 @@ void WebSearchPlugin::onResults(SearchBackend *b, quint32 searchId, const QList<
             int reserved = 0;
             for (SearchBackend *o : std::as_const(s->pending))
                 if (o != b) reserved += qMax(0, quota - s->newHits.value(o));
-            if (s->merger->size() + reserved >= s->merger->maxHits()) continue;
+            if (s->merger->size() + reserved >= s->merger->maxHits()) { ++dropped; continue; }
         }
         const int idx = s->merger->add(r, searchId, b->displayName(), tr);
-        if (idx < 0) continue;
+        if (idx < 0) {
+            if (isNew && s->merger->isFull()) ++dropped;
+            continue;
+        }
         if (isNew) ++mine;
         ++accepted;
         if (!changed.contains(idx)) changed << idx;
     }
     s->perBackend[b->id()] += accepted;
+    if (dropped > 0) {
+        // [iss-2] web/maxResults (or this index's share of it while others still answer) dropped rows
+        s->dropped[b] += dropped;
+        SearchCut c;
+        c.net = Net::Web;
+        c.source = b->displayName();
+        c.reason = SearchCut::OurLimit;
+        c.limit = s->merger->maxHits();
+        c.delivered = s->newHits.value(b);
+        qCInfo(lcWeb) << "search" << searchId << b->id() << "rows over the limit:" << s->dropped.value(b);
+        emit searchCut(searchId, c);
+        // the list is full: no further page of any index can add a row
+        if (s->merger->isFull())
+            for (SearchBackend *o : std::as_const(s->pending)) o->stopPaging(searchId, s->merger->maxHits());
+    }
     if (changed.isEmpty()) return;
     QList<SearchHit> hits;
     hits.reserve(changed.size());

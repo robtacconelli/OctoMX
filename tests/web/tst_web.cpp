@@ -13,6 +13,10 @@
 #include <QtNetwork/QNetworkProxy>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QUrlQuery>
+
+#include <functional>
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
 
@@ -58,6 +62,8 @@ class FakeHttp : public QObject {
 public:
     struct Route { int status = 200; QByteArray type = "application/json"; QByteArray body; int delayMs = 0; };
     QHash<QString, Route> routes;   // path (without query) → response
+    // [iss-2] answers that depend on the query (pages): true = handled, *r filled
+    std::function<bool(const QString &target, Route *r)> handler;
     QStringList requests;           // "METHOD /path?query"
     QList<QByteArray> heads;        // raw request heads
     QTcpServer server;
@@ -82,8 +88,9 @@ public:
                     const QString target = QString::fromLatin1(first.value(1));
                     requests << QString::fromLatin1(first.value(0)) + QLatin1Char(' ') + target;
                     heads << head;
-                    const Route r = routes.value(target.section(QLatin1Char('?'), 0, 0),
-                                                 Route{404, "text/plain", "not found", 0});
+                    Route r = routes.value(target.section(QLatin1Char('?'), 0, 0),
+                                           Route{404, "text/plain", "not found", 0});
+                    if (handler) handler(target, &r);
                     buf->clear();
                     QPointer<QTcpSocket> ps(s);
                     QTimer::singleShot(r.delayMs, s, [ps, r] {
@@ -99,6 +106,107 @@ public:
         });
     }
     QString base() const { return QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()); }
+};
+
+// ---------------------------------------------------------------- [iss-2] a paged index
+// `matches` rows for "ubuntu desktop", best seeded first; row 70 (page 4 of 20) is the box set the
+// wide search used to miss. withTotal: the answer says how many it has ("total").
+static QByteArray pagedHash(int i)
+{
+    return QCryptographicHash::hash(QByteArray("paged") + QByteArray::number(i), QCryptographicHash::Sha1).toHex();
+}
+static QString pagedName(const QString &prefix, int i)
+{
+    return i == 70 ? prefix + QStringLiteral(" 24.04 Desktop Boxset 1080p") : prefix + QStringLiteral(" 24.04 Desktop amd64 build %1").arg(i);
+}
+static QByteArray pagedPage(const QString &target, int matches, bool withTotal, const QString &prefix = QStringLiteral("Ubuntu"),
+                            const QByteArray &salt = QByteArray())
+{
+    const QUrlQuery uq(QUrl(QStringLiteral("http://x") + target));
+    const int page = uq.queryItemValue(QStringLiteral("page")).toInt();
+    const int size = uq.queryItemValue(QStringLiteral("limit")).toInt();
+    QJsonArray rows;
+    for (int i = (page - 1) * size; i < qMin(matches, page * size); ++i) {
+        const QByteArray h = salt.isEmpty() ? pagedHash(i)
+                                            : QCryptographicHash::hash(salt + QByteArray::number(i), QCryptographicHash::Sha1).toHex();
+        rows.append(QJsonObject{{QStringLiteral("title"), pagedName(prefix, i)},
+                                {QStringLiteral("hash"), QString::fromLatin1(h)},
+                                {QStringLiteral("seeders"), 10000 - i}});
+    }
+    QJsonObject o{{QStringLiteral("results"), rows}};
+    if (withTotal) o.insert(QStringLiteral("total"), matches);
+    return QJsonDocument(o).toJson(QJsonDocument::Compact);
+}
+static QJsonObject pagedDef(const QString &base, const QString &id, int maxPages, int pageSize, bool withTotal)
+{
+    QJsonObject resp{{QStringLiteral("format"), QStringLiteral("json")}, {QStringLiteral("items"), QStringLiteral("results[]")},
+                     {QStringLiteral("fields"), QJsonObject{{QStringLiteral("name"), QStringLiteral("title")},
+                                                            {QStringLiteral("infoHash"), QStringLiteral("hash")},
+                                                            {QStringLiteral("seeders"), QStringLiteral("seeders")}}}};
+    if (withTotal) resp.insert(QStringLiteral("total"), QStringLiteral("total"));
+    return QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("name"), id + QStringLiteral(" idx")},
+                       {QStringLiteral("request"), QJsonObject{{QStringLiteral("url"), base + QStringLiteral("/") + id
+                                                                     + QStringLiteral("?q={query}&page={page}&limit={pageSize}")}}},
+                       {QStringLiteral("paging"), QJsonObject{{QStringLiteral("first"), 1}, {QStringLiteral("maxPages"), maxPages},
+                                                              {QStringLiteral("pageSize"), pageSize}}},
+                       {QStringLiteral("limits"), QJsonObject{{QStringLiteral("minIntervalMs"), 0}}},
+                       {QStringLiteral("response"), resp}};
+}
+static QByteArray defsOf(const QList<QJsonObject> &defs)
+{
+    QJsonArray a;
+    for (const QJsonObject &d : defs) a.append(d);
+    return QJsonDocument(QJsonObject{{QStringLiteral("providers"), a}}).toJson();
+}
+static QStringList pagesAsked(const QStringList &requests)
+{
+    QStringList out;
+    for (const QString &r : requests) out << QUrlQuery(QUrl(QStringLiteral("http://x") + r.section(QLatin1Char(' '), 1))).queryItemValue(QStringLiteral("page"));
+    return out;
+}
+
+// One plugin, its settings and the results of one search.
+struct PagedRun {
+    QTemporaryDir dir;
+    SimpleSettings settings;
+    PluginContext ctx;
+    WebSearchPlugin plugin;
+    QList<SearchHit> hits;
+    QList<SearchCut> cuts;
+    int done = 0;
+    explicit PagedRun(const QByteArray &defs, int webMax = 0)
+    {
+        settings.setValue(wkeys::ProbeOnStart, false);
+        if (webMax > 0) settings.setValue(keys::web::MaxResults, webMax);
+        ctx.settings = &settings;
+        ctx.dataDir = dir.path();
+        plugin.setBuiltinProviders(defs);
+        plugin.init(ctx);
+        plugin.start();
+        QObject::connect(&plugin, &NetworkPlugin::searchHits, &plugin, [this](quint32, const QList<SearchHit> &h) { hits << h; });
+        QObject::connect(&plugin, &NetworkPlugin::searchCut, &plugin, [this](quint32, const SearchCut &c) { cuts << c; });
+        QObject::connect(&plugin, &NetworkPlugin::searchDone, &plugin, [this](quint32) { ++done; });
+    }
+    void search(quint32 id, const QString &text = QStringLiteral("ubuntu desktop"))
+    {
+        SearchQuery q;
+        q.id = id;
+        q.text = text;
+        plugin.search(q);
+    }
+    bool has(const QString &name) const
+    {
+        for (const SearchHit &h : hits) if (h.fileName == name) return true;
+        return false;
+    }
+    int from(const QString &provider) const
+    {
+        QSet<QString> keys;
+        for (const SearchHit &h : hits)
+            for (const SearchSource &s : h.sources)
+                if (s.extra.value(QStringLiteral("provider")).toString() == provider) keys.insert(QString::fromLatin1(h.hashes.btih.toHex()));
+        return int(keys.size());
+    }
 };
 
 class TestWeb : public QObject {
@@ -281,7 +389,7 @@ private slots:
         const QJsonObject o = QJsonDocument::fromJson(body).object();
         QVERIFY2(!o.isEmpty(), body.constData());
         QCOMPARE(o.value(QLatin1String("query")).toString(), q.text);
-        QCOMPARE(o.value(QLatin1String("from")).toInt(), 50);
+        QCOMPARE(o.value(QLatin1String("from")).toInt(), 150);   // [iss-2] pages of 150
         QCOMPARE(o.value(QLatin1String("hide_xxx")).toBool(), true);
         QCOMPARE(o.value(QLatin1String("categories")).toArray().size(), 3);
         q.type = MediaType::Any;
@@ -294,7 +402,7 @@ private slots:
         q.type = MediaType::Archive;   // not mapped → "any"
         QCOMPARE(HttpIndexProvider::expandRequest(a.url, a, q, 1, true), QStringLiteral("https://apibay.org/q.php?q=debian%20netinst&cat=0"));
         ProviderDef b = builtin(QStringLiteral("bitsearch"));
-        QCOMPARE(HttpIndexProvider::expandRequest(b.url, b, q, 2, true), QStringLiteral("https://bitsearch.eu/api/v1/search?q=debian+netinst&page=2"));
+        QCOMPARE(HttpIndexProvider::expandRequest(b.url, b, q, 2, true), QStringLiteral("https://bitsearch.eu/api/v1/search?q=debian+netinst&page=2&limit=100"));
 
         // strict categories: YTS only answers Any / Video
         HttpEnvironment env;
@@ -739,6 +847,200 @@ private slots:
         QCOMPARE(m.add(c2, 9, QStringLiteral("Z"), trackers), 1);
         QVERIFY(!m.hit(1).isBundle);
         QCOMPARE(m.hit(1).fileName, QStringLiteral("other"));
+    }
+
+
+    // ------------------------------------------------------------ [iss-2] paging and "more exist"
+    void pagingFetchesPagesInOrder()
+    {
+        FakeHttp http;
+        http.handler = [](const QString &t, FakeHttp::Route *r) {
+            if (!t.startsWith(QLatin1String("/paged?"))) return false;
+            *r = {200, "application/json", pagedPage(t, 300, true), 0};
+            return true;
+        };
+        const QString box = pagedName(QStringLiteral("Ubuntu"), 70);
+        {   // the page count of 5.12 (2 pages): the box set on page 4 is not found
+            PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("paged"), 2, 20, true)}));
+            run.search(1);
+            QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 8000);
+            QCOMPARE(pagesAsked(http.requests), QStringList({QStringLiteral("1"), QStringLiteral("2")}));
+            QVERIFY(!run.has(box));
+        }
+        http.requests.clear();
+        PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("paged"), 5, 20, true)}));
+        run.search(2);
+        QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 8000);
+        // one after the other, in order, each only after the one before was full
+        QCOMPARE(pagesAsked(http.requests), QStringList({QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3"),
+                                                         QStringLiteral("4"), QStringLiteral("5")}));
+        QCOMPARE(http.requests.first(), QStringLiteral("GET /paged?q=ubuntu%20desktop&page=1&limit=20"));
+        QVERIFY2(run.has(box), "the entry on page 4 is found by the wide search");
+        QCOMPARE(run.hits.size(), 100);
+        // the index said it has 300: the search is told that more exist
+        QCOMPARE(run.cuts.size(), 1);
+        QCOMPARE(run.cuts.first().net, Net::Web);
+        QCOMPARE(run.cuts.first().source, QStringLiteral("paged idx"));
+        QCOMPARE(int(run.cuts.first().reason), int(SearchCut::SourceTotal));
+        QCOMPARE(run.cuts.first().total, qint64(300));
+        QCOMPARE(run.cuts.first().delivered, 100);
+    }
+
+    void pagingStopsOnShortPage()
+    {
+        FakeHttp http;
+        int matches = 45;
+        bool total = false;
+        http.handler = [&](const QString &t, FakeHttp::Route *r) {
+            *r = {200, "application/json", pagedPage(t, matches, total), 0};
+            return true;
+        };
+        {   // 20 + 20 + 5: the short third page ends it, nothing is missing
+            PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("paged"), 5, 20, false)}));
+            run.search(1);
+            QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 8000);
+            QCOMPARE(pagesAsked(http.requests), QStringList({QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")}));
+            QCOMPARE(run.hits.size(), 45);
+            QVERIFY(run.cuts.isEmpty());
+        }
+        {   // the index says 40: two full pages are all of it, no third request
+            http.requests.clear();
+            matches = 40;
+            total = true;
+            PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("paged"), 5, 20, true)}));
+            run.search(2);
+            QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 8000);
+            QCOMPARE(pagesAsked(http.requests), QStringList({QStringLiteral("1"), QStringLiteral("2")}));
+            QVERIFY(run.cuts.isEmpty());
+        }
+        {   // no total, every page full up to the last one we ask for: probably more
+            http.requests.clear();
+            matches = 300;
+            total = false;
+            PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("paged"), 3, 20, false)}));
+            run.search(3);
+            QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 8000);
+            QCOMPARE(http.requests.size(), 3);
+            QCOMPARE(run.cuts.size(), 1);
+            QCOMPARE(int(run.cuts.first().reason), int(SearchCut::FullPage));
+            QCOMPARE(run.cuts.first().total, qint64(-1));
+        }
+    }
+
+    void pagingStopsAtTheLimit()
+    {
+        FakeHttp http;
+        http.handler = [](const QString &t, FakeHttp::Route *r) {
+            *r = {200, "application/json", pagedPage(t, 300, true), 0};
+            return true;
+        };
+        // web/maxResults 50: the third page fills the list, no fourth is asked for
+        PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("paged"), 10, 20, true)}), 50);
+        run.search(1);
+        QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 8000);
+        QCOMPARE(pagesAsked(http.requests), QStringList({QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")}));
+        QCOMPARE(run.hits.size(), 50);
+        QVERIFY(!run.cuts.isEmpty());
+        bool limit = false;
+        for (const SearchCut &c : std::as_const(run.cuts))
+            limit = limit || (c.reason == SearchCut::OurLimit && c.limit == 50 && c.source == QStringLiteral("paged idx"));
+        QVERIFY2(limit, "our limit dropped matching rows: reported");
+    }
+
+    void pagingStopsOnStop()
+    {
+        FakeHttp http;
+        http.handler = [](const QString &t, FakeHttp::Route *r) {
+            const bool first = t.contains(QLatin1String("page=1&"));
+            *r = {200, "application/json", pagedPage(t, 300, false), first ? 0 : 800};
+            return true;
+        };
+        PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("paged"), 5, 20, false)}));
+        run.search(1);
+        QTRY_COMPARE_WITH_TIMEOUT(http.requests.size(), 2, 5000);   // page 2 is on its way
+        QCOMPARE(run.hits.size(), 20);
+        run.plugin.cancelSearch(1);                                  // the user stops (or closes) the search
+        QTest::qWait(1500);
+        QCOMPARE(http.requests.size(), 2);                           // nothing after the stop
+        QCOMPARE(run.hits.size(), 20);
+        QCOMPARE(run.done, 0);
+        // the page that was not fetched any more: "more exist" (said while the search is cancelled)
+        QCOMPARE(run.cuts.size(), 1);
+        QCOMPARE(int(run.cuts.first().reason), int(SearchCut::FullPage));
+        // the same when the web search's time limit ends it
+        http.requests.clear();
+        run.settings.setValue(wkeys::TimeoutSec, 3);
+        run.cuts.clear();
+        http.handler = [](const QString &t, FakeHttp::Route *r) {
+            const bool first = t.contains(QLatin1String("page=1&"));
+            *r = {200, "application/json", pagedPage(t, 300, true), first ? 0 : 10000};
+            return true;
+        };
+        run.search(2);
+        QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 8000);
+        QCOMPARE(http.requests.size(), 2);
+        QCOMPARE(run.cuts.size(), 1);
+        QCOMPARE(int(run.cuts.first().reason), int(SearchCut::FullPage));   // this index tells no total
+        QCOMPARE(run.cuts.first().total, qint64(-1));
+    }
+
+    void quotaHoldsWithTheHigherLimit()
+    {
+        // one fast index with 900 rows in pages of 300, one slow one: the fast one does not fill the
+        // list of 1000 alone, the slow one still gets its share
+        FakeHttp http;
+        http.handler = [](const QString &t, FakeHttp::Route *r) {
+            if (t.startsWith(QLatin1String("/fast?"))) *r = {200, "application/json", pagedPage(t, 900, true), 0};
+            else *r = {200, "application/json", pagedPage(t, 600, true, QStringLiteral("Ubuntu"), "slow"), 1500};
+            return true;
+        };
+        PagedRun run(defsOf({pagedDef(http.base(), QStringLiteral("fast"), 3, 300, true),
+                             pagedDef(http.base(), QStringLiteral("slow"), 1, 600, true)}));
+        QCOMPARE(run.settings.i(keys::web::MaxResults), 1000);   // the new default
+        run.search(1);
+        QTRY_COMPARE_WITH_TIMEOUT(run.done, 1, 10000);
+        QCOMPARE(run.hits.size(), 1000);
+        QCOMPARE(run.from(QStringLiteral("fast")), 500);
+        QCOMPARE(run.from(QStringLiteral("slow")), 500);
+        QSet<QString> cutAt;
+        for (const SearchCut &c : std::as_const(run.cuts)) cutAt.insert(c.source);
+        QCOMPARE(cutAt, QSet<QString>({QStringLiteral("fast idx"), QStringLiteral("slow idx")}));
+    }
+
+    void builtinPaging()
+    {
+        // [iss-2] more per index, no more requests at the ones with a daily quota
+        const ProviderDef bs = builtin(QStringLiteral("bitsearch"));
+        QCOMPARE(bs.maxPages, 2);
+        QCOMPARE(bs.pageSize, 100);
+        QCOMPARE(bs.totalPath, QStringLiteral("pagination.total"));
+        QCOMPARE(bs.hasNextPath, QStringLiteral("pagination.hasNext"));
+        const ProviderDef kn = builtin(QStringLiteral("knaben"));
+        QCOMPARE(kn.maxPages, 2);
+        QCOMPARE(kn.pageSize, 150);
+        QCOMPARE(kn.totalPath, QStringLiteral("total.value"));
+        const ProviderDef ia = builtin(QStringLiteral("internet-archive"));
+        QCOMPARE(ia.maxPages, 2);
+        QCOMPARE(ia.pageSize, 100);
+        QCOMPARE(ia.totalPath, QStringLiteral("response.numFound"));
+        QCOMPARE(builtin(QStringLiteral("apibay")).pageSize, 100);
+        QCOMPARE(builtin(QStringLiteral("apibay")).maxPages, 1);
+        // the page size goes into the request
+        BackendQuery q;
+        q.text = QStringLiteral("debian netinst");
+        QVERIFY(HttpIndexProvider::expandRequest(ia.url, ia, q, 2, true).contains(QLatin1String("&rows=100&page=2&")));
+        const QJsonObject kb = QJsonDocument::fromJson(HttpIndexProvider::expandRequest(kn.body, kn, q, 2, false).toUtf8()).object();
+        QCOMPARE(kb.value(QLatin1String("size")).toInt(), 150);
+        QCOMPARE(kb.value(QLatin1String("from")).toInt(), 150);
+        // what the answers say about the rest
+        const ParseResult b = parseResponse(bs, QByteArray(kData13));
+        QCOMPARE(b.total, qint64(1242));
+        QCOMPARE(b.hasNext, 1);
+        const ParseResult k = parseResponse(kn, QByteArray(kData14));
+        QCOMPARE(k.total, qint64(810));
+        QCOMPARE(k.hasNext, -1);
+        const ParseResult a = parseResponse(ia, QByteArray(kData15));
+        QCOMPARE(a.total, qint64(305));
     }
 
     // ------------------------------------------------------------ the plugin end to end (local server)

@@ -48,3 +48,9 @@ static const char kData11[] = R"({"id":"apibay","name":"TPB renamed"})";
 
 static const char kData12[] = R"([{"id":"yts","enabled":false}])";
 
+
+static const char kData13[] = R"({"results":[],"pagination":{"page":1,"perPage":100,"total":1242,"hasNext":true}})";   // [iss-2]
+
+static const char kData14[] = R"({"hits":[],"total":{"relation":"eq","value":810}})";   // [iss-2]
+
+static const char kData15[] = R"({"response":{"numFound":305,"docs":[]}})";   // [iss-2]

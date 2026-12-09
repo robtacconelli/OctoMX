@@ -30,6 +30,8 @@ public:
 
     // Status-bar fields (drawn left to right, separated like the original WinMX's borderless panes).
     virtual QStringList statusFields() const { return {}; }
+    // [iss-2] tool tips of those fields, by position (missing or empty = none)
+    virtual QStringList statusFieldTips() const { return {}; }
     // Called when the page becomes the visible page (also after docking back).
     virtual void activated() {}
     // Persist list columns / splitters etc. (called on close and by MainWindow::saveState()).

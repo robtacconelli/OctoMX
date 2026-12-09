@@ -479,6 +479,24 @@ public:
         Search s;
         s.query = q;
         s.running = true;
+        // [iss-2] a wide search ("ubuntu desktop") had more at an index than it fetched (the Search page
+        // says "more exist"); the others arrive complete
+        if ((q.text + QLatin1Char(' ') + q.text2).simplified().toLower() == QLatin1String("ubuntu desktop")) {
+            SearchCut c;
+            c.net = Net::Web;
+            c.source = QStringLiteral("BitSearch");
+            c.reason = SearchCut::SourceTotal;
+            c.total = 1242;
+            c.delivered = 200;
+            s.cuts << c;
+            c = SearchCut();
+            c.net = Net::Rats;
+            c.source = QStringLiteral("Rats");
+            c.reason = SearchCut::OurLimit;
+            c.limit = 1000;
+            c.delivered = 1000;
+            s.cuts << c;
+        }
         m_searches.insert(q.id, s);
         const QString text = q.text.simplified();
         if (!text.isEmpty()) {
@@ -536,8 +554,16 @@ public:
         emit searchProgress(id, Net::Overlay, tr("%1 results").arg(it->hits.size()));
         if (last) {
             it->running = false;
+            if (!it->cuts.isEmpty())
+                emit searchCutsChanged(id);
             emit searchFinished(id);
         }
+    }
+    QList<SearchCut> searchCuts(quint32 id) const override
+    {
+        // [iss-2] known once the search has answered
+        const auto it = m_searches.constFind(id);
+        return it == m_searches.constEnd() || it->running ? QList<SearchCut>() : it->cuts;
     }
     void requestBundleFiles(quint32 id, const QString &hitKey) override
     {
@@ -702,6 +728,7 @@ private:
         SearchQuery query;
         QList<SearchHit> hits;
         bool running = false;
+        QList<SearchCut> cuts;   // [iss-2]
     };
     Settings *m_settings;
     bool m_frozen;

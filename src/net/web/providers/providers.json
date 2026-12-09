@@ -15,6 +15,7 @@
         "headers": { "Accept": "application/json" },
         "categories": { "any": "0", "audio": "100", "video": "200", "software": "300", "document": "601", "image": "603", "other": "600" }
       },
+      "paging": { "first": 1, "maxPages": 1, "pageSize": 100 },
       "limits": { "minIntervalMs": 1000, "timeoutMs": 12000 },
       "response": {
         "format": "json",
@@ -48,14 +49,15 @@
         "url": "https://api.knaben.org/v1",
         "method": "POST",
         "contentType": "application/json",
-        "body": "{\"search_type\":\"100%\",\"search_field\":\"title\",\"query\":{query_json},\"order_by\":\"seeders\",\"order_direction\":\"desc\",\"from\":{offset},\"size\":50,\"hide_unsafe\":true,\"hide_xxx\":{adult_hide}{category}}",
+        "body": "{\"search_type\":\"100%\",\"search_field\":\"title\",\"query\":{query_json},\"order_by\":\"seeders\",\"order_direction\":\"desc\",\"from\":{offset},\"size\":{pageSize},\"hide_unsafe\":true,\"hide_xxx\":{adult_hide}{category}}",
         "categories": { "any": "", "video": ",\"categories\":[2000000,3000000,6000000]", "audio": ",\"categories\":[1000000]", "software": ",\"categories\":[4000000]" }
       },
-      "paging": { "first": 1, "maxPages": 2, "pageSize": 50 },
+      "paging": { "first": 1, "maxPages": 2, "pageSize": 150 },
       "limits": { "minIntervalMs": 1000, "timeoutMs": 12000 },
       "response": {
         "format": "json",
         "items": "hits[]",
+        "total": "total.value",
         "fields": {
           "name": "title",
           "infoHash": "hash",
@@ -81,7 +83,8 @@
       "id": "torrents-csv",
       "name": "Torrents-CSV",
       "homepage": "https://torrents-csv.com/",
-      "request": { "url": "https://torrents-csv.com/service/search?q={query}&size=50" },
+      "request": { "url": "https://torrents-csv.com/service/search?q={query}&size={pageSize}" },
+      "paging": { "first": 1, "maxPages": 1, "pageSize": 50 },
       "limits": { "minIntervalMs": 1000, "timeoutMs": 12000 },
       "response": {
         "format": "json",
@@ -100,12 +103,15 @@
       "id": "bitsearch",
       "name": "BitSearch",
       "homepage": "https://bitsearch.eu/",
-      "request": { "url": "https://bitsearch.eu/api/v1/search?q={query}&page={page}", "spaceAs": "+" },
-      "paging": { "first": 1, "maxPages": 2, "pageSize": 20 },
+      "request": { "url": "https://bitsearch.eu/api/v1/search?q={query}&page={page}&limit={pageSize}", "spaceAs": "+" },
+      "notes": "The free API allows 200 requests a day per address (x-ratelimit-limit) and up to 100 rows a page: 2 pages of 100.",
+      "paging": { "first": 1, "maxPages": 2, "pageSize": 100 },
       "limits": { "minIntervalMs": 1000, "timeoutMs": 12000 },
       "response": {
         "format": "json",
         "items": "results[]",
+        "total": "pagination.total",
+        "hasNext": "pagination.hasNext",
         "fields": {
           "name": "title",
           "infoHash": "infohash",
@@ -157,6 +163,7 @@
         "categories": { "any": "0_0", "video": "1_0", "audio": "2_0", "document": "3_0", "image": "5_0", "software": "6_0" },
         "probeQuery": "one piece"
       },
+      "paging": { "first": 1, "maxPages": 1, "pageSize": 75 },
       "limits": { "minIntervalMs": 1500, "timeoutMs": 12000 },
       "response": {
         "format": "rss",
@@ -187,6 +194,7 @@
       "name": "BT4G",
       "homepage": "https://bt4gprx.com/",
       "request": { "url": "https://bt4gprx.com/search?q={query}&page=rss", "spaceAs": "+" },
+      "paging": { "first": 1, "maxPages": 1, "pageSize": 15 },
       "limits": { "minIntervalMs": 2000, "timeoutMs": 12000 },
       "response": {
         "format": "rss",
@@ -215,6 +223,7 @@
       "name": "LimeTorrents",
       "homepage": "https://www.limetorrents.fun/",
       "request": { "url": "https://www.limetorrents.fun/searchrss/{query}/" },
+      "paging": { "first": 1, "maxPages": 1, "pageSize": 40 },
       "limits": { "minIntervalMs": 2000, "timeoutMs": 12000 },
       "response": {
         "format": "rss",
@@ -246,7 +255,7 @@
       "homepage": "https://archive.org/",
       "notes": "Legal content. Every item has an archive.org-seeded torrent and plain HTTP file URLs.",
       "request": {
-        "url": "https://archive.org/advancedsearch.php?q=title%3A%28{query}%29%20AND%20btih%3A*{category}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=btih&fl%5B%5D=item_size&fl%5B%5D=files_count&fl%5B%5D=mediatype&fl%5B%5D=publicdate&rows=50&page={page}&output=json&sort%5B%5D=downloads%20desc",
+        "url": "https://archive.org/advancedsearch.php?q=title%3A%28{query}%29%20AND%20btih%3A*{category}&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=btih&fl%5B%5D=item_size&fl%5B%5D=files_count&fl%5B%5D=mediatype&fl%5B%5D=publicdate&rows={pageSize}&page={page}&output=json&sort%5B%5D=downloads%20desc",
         "categories": {
           "any": "",
           "video": "%20AND%20mediatype%3Amovies",
@@ -257,11 +266,12 @@
         },
         "probeQuery": "big buck bunny"
       },
-      "paging": { "first": 1, "maxPages": 1, "pageSize": 50 },
+      "paging": { "first": 1, "maxPages": 2, "pageSize": 100 },
       "limits": { "minIntervalMs": 1000, "timeoutMs": 15000 },
       "response": {
         "format": "json",
         "items": "response.docs[]",
+        "total": "response.numFound",
         "fields": {
           "name": "title",
           "infoHash": "btih",
@@ -298,6 +308,7 @@
       "homepage": "https://linuxtracker.org/",
       "notes": "No API or working RSS search; parsed from the HTML result table (regex format).",
       "request": { "url": "https://linuxtracker.org/torrents/?q={query}", "spaceAs": "+", "probeQuery": "debian" },
+      "paging": { "first": 1, "maxPages": 1, "pageSize": 25 },
       "limits": { "minIntervalMs": 2000, "timeoutMs": 12000 },
       "response": {
         "format": "regex",

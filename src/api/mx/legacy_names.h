@@ -26,6 +26,12 @@ inline constexpr const char *kLegacyNetName = "WinMX";              // the legac
 // [iss-1] the default of i2p/trackers until 5.12 (issue 26): a stored copy of it follows the current default
 inline constexpr const char *kLegacyI2pTrackers[] = {"http://w7tpbzncbcocrqtwwm3nezhnnsw4ozadvi2hmvzdhrqzfxfum7wa.b32.i2p/a",
                                                      "http://2rv2kch37xsn2fqdz6huyevq76njop4inumscnspklh3ufo7mkwa.b32.i2p/a"};
+// [iss-2] result limits of 5.12 and older: a profile last run by such a version that holds exactly
+// these values (the Settings window stores a value only when it is changed; the arrows can bring it
+// back to the old default) follows the new defaults
+inline constexpr int kLegacyWebMaxResults = 200;        // web/maxResults
+inline constexpr int kLegacyRatsMaxResults = 500;       // rats/maxResults
+inline constexpr const char *kLegacyLimitsVersion = "5.12";   // the last version with these defaults
 // current names
 inline constexpr const char *kDatabase = "octomx.db";
 inline constexpr const char *kDownloadFolder = "OctoMX";
@@ -51,8 +57,9 @@ QString defaultIncomingDir(const QString &downloadsDir);
 
 // Stored settings that hold a legacy default follow the current one: updates/url equal to
 // kLegacyUpdateUrl, an http/userAgent of the form kLegacyUserAgentPrefix + <version>, kLegacyNetName
-// in search/networks, kLegacyFontFamily in ui/font*. Values the user chose stay. Returns the keys it
-// changed (for the log).
+// in search/networks, kLegacyFontFamily in ui/font*, and (internal/lastVersion empty or at most
+// kLegacyLimitsVersion) web/maxResults == kLegacyWebMaxResults, rats/maxResults == kLegacyRatsMaxResults.
+// Values the user chose stay. Returns the keys it changed (for the log).
 QStringList migrateSettings(Settings *s);
 
 } // namespace mx::legacy

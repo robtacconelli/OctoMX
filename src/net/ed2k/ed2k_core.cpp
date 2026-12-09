@@ -69,6 +69,7 @@ void Ed2kCore::init(const mx::PluginContext &ctx)
         });
         connect(m_servers, &ServerManager::searchHits, this, &Ed2kCore::searchHits);
         connect(m_servers, &ServerManager::searchDone, this, &Ed2kCore::searchDone);
+        connect(m_servers, &ServerManager::searchCut, this, &Ed2kCore::searchCut);   // [iss-2]
         connect(m_servers, &ServerManager::sourcesFound, this,
                 [this](const QByteArray &h, const QList<PeerDescriptor> &l, const QString &o) { addSources(h, l, o); });
         connect(m_servers, &ServerManager::callbackRequested, this, &Ed2kCore::onCallbackRequested);

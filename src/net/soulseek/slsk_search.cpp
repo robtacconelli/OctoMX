@@ -87,7 +87,19 @@ void SoulseekPlugin::onSearchResponse(PeerLink *l, const QByteArray &d)
     const QString key = l->user() + QLatin1Char('|') + QString::number(l->peerIp());
     if (!s || s->sentAt < 0 || s->seen.contains(key) || s->seen.size() > 20000) return;
     const int perHost = lanIp(l->peerIp()) ? kHitsPerHost * 50 : kHitsPerHost;   // a router can stand for everybody
-    if (s->hits >= qMax(1, s->q.maxResults) * 2 || s->perHost.value(l->peerIp()) >= perHost) return;
+    if (s->hits >= qMax(1, s->q.maxResults) * 2 || s->perHost.value(l->peerIp()) >= perHost) {
+        if (s->hits >= qMax(1, s->q.maxResults) * 2 && !s->cutSent) {   // [iss-2] our limit: answers not taken
+            s->cutSent = true;
+            mx::SearchCut c;
+            c.net = mx::Net::Soulseek;
+            c.source = QStringLiteral("Soulseek");
+            c.reason = mx::SearchCut::OurLimit;
+            c.limit = qMax(1, s->q.maxResults) * 2;
+            c.delivered = s->hits;
+            emit searchCut(s->q.id, c);
+        }
+        return;
+    }
     s->seen.insert(key);
     s->perHost[l->peerIp()] += 5;   // an answer without a fitting file was work, too
     const Address known = m_addr.value(l->user());
@@ -96,7 +108,9 @@ void SoulseekPlugin::onSearchResponse(PeerLink *l, const QByteArray &d)
     SearchResponse a;
     if (!parseSearchResponse(d, &a)) return l->drop();
     int mine = 0;
+    int left = int(a.files.size());
     for (const File &f : std::as_const(a.files)) {
+        --left;
         const QString name = baseName(f.path);
         if (name.isEmpty() || f.size <= 0) continue;
         if (s->q.minSize > 0 && f.size < s->q.minSize) continue;
@@ -124,7 +138,19 @@ void SoulseekPlugin::onSearchResponse(PeerLink *l, const QByteArray &d)
         h.sources << src;
         s->pending << h;
         ++s->hits;
-        if (++mine >= kHitsPerUser || ++s->perHost[l->peerIp()] >= perHost) break;
+        if (++mine >= kHitsPerUser || ++s->perHost[l->peerIp()] >= perHost) {
+            if (left > 0 && !s->cutSent) {   // [iss-2] files of this answer our per-user limit did not take
+                s->cutSent = true;
+                mx::SearchCut c;
+                c.net = mx::Net::Soulseek;
+                c.source = QStringLiteral("Soulseek");
+                c.reason = mx::SearchCut::OurLimit;
+                c.limit = mine >= kHitsPerUser ? kHitsPerUser : perHost;
+                c.delivered = s->hits;
+                emit searchCut(s->q.id, c);
+            }
+            break;
+        }
     }
     if (!s->pending.isEmpty() && !m_flush.isActive()) m_flush.start();
 }

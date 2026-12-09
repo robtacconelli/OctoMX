@@ -63,6 +63,12 @@ public:
     // [glue-2] search by hash (magnet / ed2k link / raw hash); pings
     quint32 searchHash(const QString &linkOrHash) override;
     void pingHits(quint32 id, const QStringList &hitKeys) override;
+    // [iss-2] sources that had more matches than they delivered (one entry per source)
+    QList<SearchCut> searchCuts(quint32 id) const override;
+    // Adds `c` to `list`: one entry per (net, source), the newest figures win, a known total is kept,
+    // and "the source has more" (SourceTotal) outranks "our limit", which outranks "a full page".
+    // Returns whether the list changed.
+    static bool mergeCut(QList<SearchCut> &list, const SearchCut &c);
     void setPinger(Pinger *p) { m_pinger = p; }
     // Parses a pasted link / hash into a hash query (hashes, fileSize, text = name). *linkSource
     // (optional) receives a source for the link itself (magnet → BitTorrent, ed2k:// → eD2k) when
@@ -81,6 +87,8 @@ private:
     struct Search;
     void onHits(NetworkPlugin *p, quint32 id, const QList<SearchHit> &hits);
     void onDone(NetworkPlugin *p, quint32 id);
+    void onCut(NetworkPlugin *p, quint32 id, const SearchCut &cut);   // [iss-2]
+    void addCut(quint32 id, const SearchCut &cut);
     void onBundleFiles(const FileHashes &h, const QList<BundleFile> &files);
     void finish(quint32 id);
     void progress(Search *s, NetworkPlugin *p, bool done);

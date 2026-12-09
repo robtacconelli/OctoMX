@@ -212,6 +212,7 @@ private:
         qint64 sentAt = -1;                        // -1: waits for its turn
         bool done = false;
         int hits = 0;
+        bool cutSent = false;                      // [iss-2] "more exist" reported
         QSet<QString> seen;                        // who answered (user and address)
         QHash<quint32, int> perHost;               // results by address
         QList<mx::SearchHit> pending;

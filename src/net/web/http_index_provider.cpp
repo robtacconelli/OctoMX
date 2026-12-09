@@ -168,6 +168,8 @@ void HttpIndexProvider::cancel(quint32 searchId)
     for (Job *j : jobs) {
         if (j->probe || j->searchId != searchId) continue;
         m_jobs.remove(j->serial);
+        // [iss-2] stopped, closed or out of time while the index had more: say so
+        if (j->nextWanted) reportCut(j, j->total >= 0 || j->lastHasNext == 1 ? SearchCut::SourceTotal : SearchCut::FullPage);
         if (j->reply) j->reply->abort();
         for (const auto &r : std::as_const(j->detailReplies)) if (r) r->abort();
         delete j;
@@ -184,6 +186,26 @@ void HttpIndexProvider::cancelAll()
         for (const auto &r : std::as_const(j->detailReplies)) if (r) r->abort();
         delete j;
     }
+}
+
+void HttpIndexProvider::stopPaging(quint32 searchId, int limit)
+{
+    for (Job *j : std::as_const(m_jobs))
+        if (!j->probe && j->searchId == searchId) j->stoppedByLimit = limit;
+}
+
+void HttpIndexProvider::reportCut(Job *j, SearchCut::Reason reason, int limit)
+{
+    if (j->probe || j->cutSent) return;
+    j->cutSent = true;
+    SearchCut c;
+    c.reason = reason;
+    c.total = j->total;
+    c.delivered = j->delivered;
+    c.limit = limit;
+    qCInfo(lcWeb) << m_def.id << "search" << j->searchId << "more exist: reason" << int(reason) << "total" << j->total
+                  << "delivered" << j->delivered << "pages" << j->pagesDone;
+    emit cut(j->searchId, c);
 }
 
 void HttpIndexProvider::enqueue(quint64 serial, std::function<void()> fn)
@@ -248,6 +270,12 @@ QNetworkReply *HttpIndexProvider::send(const QNetworkRequest &reqIn, const QStri
 
 void HttpIndexProvider::startPage(Job *j)
 {
+    if (j->stoppedByLimit >= 0 && j->pagesDone > 0) {   // [iss-2] the search takes no more from us
+        j->nextWanted = false;
+        reportCut(j, SearchCut::OurLimit, j->stoppedByLimit);
+        finishJob(j, true, QString());
+        return;
+    }
     const QString url = expandRequest(j->def.url, j->def, j->q, j->page, true);
     QNetworkRequest req{QUrl(url, QUrl::TolerantMode)};
     if (!req.url().isValid()) { finishJob(j, false, QStringLiteral("invalid URL")); return; }
@@ -318,17 +346,20 @@ void HttpIndexProvider::parsed(quint64 serial, const ParseResult &res, qint64 la
         return;
     }
     j->anyOk = true;
+    if (res.total >= 0) j->total = res.total;   // [iss-2]
     markOk(int(latency), res.records.size());
     if (res.skipped > 0) qCDebug(lcWeb) << m_def.id << "skipped" << res.skipped << "of" << res.rawItems << "rows";
     if (j->probe) { finishJob(j, true, QString()); return; }
-    if (j->def.details.valid() && !res.records.isEmpty() && j->def.details.maxItems > 0) {
-        runDetails(serial, res.records, res.contexts, res.rawItems);
+    // [iss-2] the details requests (one per item) only for the first page: later pages cost the index
+    // one request each, not one per row
+    if (j->def.details.valid() && !res.records.isEmpty() && j->def.details.maxItems > 0 && j->pagesDone == 0) {
+        runDetails(serial, res.records, res.contexts, res.rawItems, res.hasNext);
         return;
     }
-    deliver(j, res.records, res.rawItems);
+    deliver(j, res.records, res.rawItems, res.hasNext);
 }
 
-void HttpIndexProvider::runDetails(quint64 serial, QList<TorrentRecord> records, QList<ItemContext> contexts, int rawItems)
+void HttpIndexProvider::runDetails(quint64 serial, QList<TorrentRecord> records, QList<ItemContext> contexts, int rawItems, int hasNext)
 {
     Job *j = job(serial);
     if (!j) return;
@@ -336,10 +367,12 @@ void HttpIndexProvider::runDetails(quint64 serial, QList<TorrentRecord> records,
         QList<TorrentRecord> records;
         int pending = 0;
         int rawItems = 0;
+        int hasNext = -1;
     };
     auto st = std::make_shared<State>();
     st->records = records;
     st->rawItems = rawItems;
+    st->hasNext = hasNext;
     const int n = qMin(j->def.details.maxItems, records.size());
     for (int i = 0; i < n; ++i) {
         const QString url = expandTemplate(j->def.details.url, contexts.at(i));
@@ -357,34 +390,60 @@ void HttpIndexProvider::runDetails(quint64 serial, QList<TorrentRecord> records,
                 if (applyDetails(def, ctx, body, &rec)) st->records[i] = rec;
             }
             if (--st->pending == 0)
-                if (Job *jb = job(serial)) deliver(jb, st->records, st->rawItems);
+                if (Job *jb = job(serial)) deliver(jb, st->records, st->rawItems, st->hasNext);
         });
     }
-    if (st->pending == 0) deliver(j, st->records, st->rawItems);
+    if (st->pending == 0) deliver(j, st->records, st->rawItems, st->hasNext);
 }
 
-void HttpIndexProvider::deliver(Job *j, const QList<TorrentRecord> &records, int rawItems)
+bool HttpIndexProvider::hasMoreRows(const Job *j, int rawItems, int hasNext)
+{
+    // [iss-2] the index's own word first (bitsearch "hasNext", Knaben / Internet Archive totals), else
+    // a full last page; a page of unknown size says nothing
+    if (hasNext >= 0) return hasNext == 1;
+    if (j->total >= 0) return j->total > j->rawFetched;
+    return j->def.pageSize > 0 && rawItems >= j->def.pageSize;
+}
+
+void HttpIndexProvider::deliver(Job *j, const QList<TorrentRecord> &records, int rawItems, int hasNext)
 {
     j->detailReplies.clear();
     j->pagesDone++;
     j->delivered += records.size();
+    j->rawFetched += rawItems;
+    j->lastHasNext = hasNext;
+    j->nextWanted = false;
+    // emitting may make the plugin call stopPaging() for this search
+    const quint64 serial = j->serial;
     if (!records.isEmpty()) {
         QList<TorrentRecord> tagged = records;
         tagQueryCategory(j->def, j->q, &tagged);   // [ui-f]
         emit results(j->searchId, tagged);
+        j = job(serial);
+        if (!j) return;
     }
-    const bool pageFull = j->def.pageSize > 0 ? rawItems >= j->def.pageSize : rawItems > 0;
-    if (j->pagesDone < j->def.maxPages && pageFull && j->delivered < j->q.maxResults) {
+    // a page of unknown size: the next one is asked for while pages have rows (as before)
+    const bool more = hasMoreRows(j, rawItems, hasNext);
+    const bool tryNext = more || (hasNext < 0 && j->total < 0 && j->def.pageSize <= 0 && rawItems > 0);
+    const bool limitReached = j->delivered >= j->q.maxResults;
+    if (tryNext && j->pagesDone < j->def.maxPages && !limitReached && j->stoppedByLimit < 0) {
         j->page++;
-        const quint64 serial = j->serial;
+        j->nextWanted = true;
         enqueue(serial, [this, serial] { if (Job *jb = job(serial)) startPage(jb); });
         return;
+    }
+    if (more) {   // [iss-2] the index has more than we take
+        if (j->stoppedByLimit >= 0) reportCut(j, SearchCut::OurLimit, j->stoppedByLimit);
+        else if (limitReached) reportCut(j, SearchCut::OurLimit, j->q.maxResults);
+        else reportCut(j, j->total >= 0 || hasNext == 1 ? SearchCut::SourceTotal : SearchCut::FullPage);
     }
     finishJob(j, true, QString());
 }
 
 void HttpIndexProvider::finishJob(Job *j, bool ok, const QString &error)
 {
+    // [iss-2] a later page failed (HTTP error, 429, time-out of the page): the rows it would have had are missing
+    if (j->nextWanted) reportCut(j, j->total >= 0 || j->lastHasNext == 1 ? SearchCut::SourceTotal : SearchCut::FullPage);
     m_jobs.remove(j->serial);
     const bool probe = j->probe;
     const quint32 id = j->searchId;

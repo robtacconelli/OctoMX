@@ -493,7 +493,7 @@ private:
     QStringList m_sharedLower;                // lower-case names, same order as m_shared
     bool m_haveSharedList = false;
     struct OvSearch { quint32 id = 0; SearchQuery q; QElapsedTimer started; qint64 lastHitMs = 0; int emitted = 0;
-                      QSet<QString> seen; };
+                      QSet<QString> seen; int cutReason = -1; };   // [iss-2] the SearchCut reason reported (-1 none)
     QHash<QString, OvSearch> m_searches;      // qid string → search
     struct FindReq { QString downloadId; FileHashes h; qint64 size = 0; QString name; QString qid; qint64 lastAskMs = 0;
                      QSet<QString> reported; };

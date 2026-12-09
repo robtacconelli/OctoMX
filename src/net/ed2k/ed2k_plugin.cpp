@@ -36,6 +36,7 @@ void Ed2kPlugin::wire()
     connect(c, &Ed2kCore::serversChanged, this, &NetworkPlugin::serversChanged);
     connect(c, &Ed2kCore::searchHits, this, &NetworkPlugin::searchHits);
     connect(c, &Ed2kCore::searchDone, this, &NetworkPlugin::searchDone);
+    connect(c, &Ed2kCore::searchCut, this, &NetworkPlugin::searchCut);   // [iss-2]
     connect(c, &Ed2kCore::sourcesFound, this, [this](const QString &id, const QList<mx::SearchSource> &list) {
         QList<mx::SearchSource> mine;
         for (const mx::SearchSource &s : list) if (s.net != mx::Net::Kad) mine << s;   // Kad sources go via the Kad plugin

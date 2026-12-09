@@ -51,6 +51,7 @@ public:
     void search(const BackendQuery &q) override;
     void cancel(quint32 searchId) override;
     void cancelAll() override;
+    void stopPaging(quint32 searchId, int limit) override;   // [iss-2]
     void probe() override;
 
     // Request building (exposed for tests).
@@ -76,15 +77,25 @@ private:
         QElapsedTimer started;
         bool anyOk = false;
         QString lastError;
+        // [iss-2] what the index said about the rest of its list
+        qint64 total = -1;          // its own number of matches (-1 = not said)
+        int rawFetched = 0;         // rows of all pages taken so far
+        int lastHasNext = -1;       // the last page's "has next" (-1 = not said)
+        bool nextWanted = false;    // a next page is queued / on its way
+        int stoppedByLimit = -1;    // stopPaging(): the plugin's limit (else -1)
+        bool cutSent = false;
     };
+    // [iss-2] whether the index has rows beyond the pages taken, after page `res`
+    static bool hasMoreRows(const Job *j, int rawItems, int hasNext);
+    void reportCut(Job *j, mx::SearchCut::Reason reason, int limit = -1);
 
     void enqueue(quint64 serial, std::function<void()> fn);
     void pumpQueue();
     void startPage(Job *job);
     void pageFinished(quint64 serial, QNetworkReply *reply, bool tooLarge, qint64 latency);
     void parsed(quint64 serial, const ParseResult &res, qint64 latency);
-    void runDetails(quint64 serial, QList<TorrentRecord> records, QList<ItemContext> contexts, int rawItems);
-    void deliver(Job *job, const QList<TorrentRecord> &records, int rawItems);
+    void runDetails(quint64 serial, QList<TorrentRecord> records, QList<ItemContext> contexts, int rawItems, int hasNext);
+    void deliver(Job *job, const QList<TorrentRecord> &records, int rawItems, int hasNext);
     void finishJob(Job *job, bool ok, const QString &error);
     QNetworkReply *send(const QNetworkRequest &req, const QString &method, const QByteArray &body, int maxBytes,
                         std::function<void(QNetworkReply *, bool tooLarge)> done);
