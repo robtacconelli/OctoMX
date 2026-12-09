@@ -325,17 +325,29 @@ private slots:
         QMenu *m = rightClick(l, l->visibleRow(4));
         QVERIFY(find(m, QStringLiteral("High"))->isChecked());
         uib::closeMenus();
-        // Pause: every running one; then Resume is offered for them
+        // Pause: every running one, [iss-5] and the finished torrent that seeds (it stops seeding, stays
+        // Complete); then Resume is offered for them
         t = choose(QStringLiteral("Pause"));
         QVERIFY(t.size() >= 2);
+        int seeds = 0;
         for (const TransferInfo &x : downloads())
-            if (t.contains(x.id))
-                QCOMPARE(x.state, TransferState::Paused);
+            if (t.contains(x.id)) {
+                if (x.state == TransferState::Completed) {
+                    ++seeds;
+                    QCOMPARE(x.sharing, 0);
+                    QCOMPARE(x.statusText, QStringLiteral("Complete, paused"));
+                } else {
+                    QCOMPARE(x.state, TransferState::Paused);
+                }
+            }
+        QCOMPARE(seeds, 1);
         t = choose(QStringLiteral("Resume"));
         QVERIFY(t.size() >= 2);
         for (const TransferInfo &x : downloads())
-            if (t.contains(x.id))
+            if (t.contains(x.id)) {
                 QVERIFY(x.state != TransferState::Paused);
+                QVERIFY(x.sharing != 0);
+            }
         // AFS > Every 25 min
         t = choose(QStringLiteral("Every 25 min"));
         for (const TransferInfo &x : downloads())

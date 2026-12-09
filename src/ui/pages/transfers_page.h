@@ -8,6 +8,8 @@
 
 #include <functional>
 
+#include <QtCore/QModelIndex>
+
 #include "mx/types.h"
 #include "ui/pages/page.h"
 
@@ -23,6 +25,7 @@ class MxListView;
 class PushButton;
 class TransferModel;
 class StaticText;
+class FilterRow;
 class LoadIncompleteDialog;
 class AddLinkDialog;
 
@@ -36,6 +39,7 @@ public:
 
     MxListView *downloadList() const { return m_down; }
     MxListView *uploadList() const { return m_up; }
+    FilterRow *filterRow() const { return m_filter; }   // [iss-5] the filter of both lists (issue #30)
     TransferModel *downloadModel() const { return m_downModel; }
     TransferModel *uploadModel() const { return m_upModel; }
     void showDownloadMenu(const QModelIndex &viewIndex, const QPoint &globalPos);
@@ -68,6 +72,9 @@ private:
     QList<mx::TransferInfo> menuDownloads(const QModelIndex &viewIndex) const;   // what a menu entry acts on
     void showSourceMenu(QMenu *menu, const QModelIndex &viewIndex, bool clickedSelected);
     QList<mx::TransferInfo> selectedUploads() const;
+    // [iss-5] the selected rows the filter shows (source model indexes): what the buttons and the menus act on
+    static QModelIndexList shownSelection(const MxListView *list);
+    QString filterNote(const MxListView *list, bool uploads) const;   // "3 of 31 downloads shown"; empty: no filter
     void addAfsAeqMenus(QMenu *menu, const QList<mx::TransferInfo> &sel);   // [qa-1] per download
     // [dl-1] download order flags and Preview
     void addOrderEntries(QMenu *menu, const QList<mx::TransferInfo> &sel);
@@ -123,6 +130,7 @@ private:
     TransferModel *m_downModel;
     TransferModel *m_upModel;
     StaticText *m_summary;
+    FilterRow *m_filter = nullptr;             // [iss-5]
     QTimer *m_summaryTimer;
     QString m_notice;                          // transient status-bar note (8 s)
     QStringList m_noticeBatch;                 // [ver-1] downloadNotice texts arriving together

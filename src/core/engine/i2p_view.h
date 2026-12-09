@@ -83,6 +83,7 @@ private:
     void removeTorrent(const QString &id, bool deleteFiles) override { if (sees(id)) be()->removeTorrent(id, deleteFiles); }
     void pauseTorrent(const QString &id) override { if (sees(id)) be()->pauseTorrent(id); }
     void resumeTorrent(const QString &id) override { if (sees(id)) be()->resumeTorrent(id); }
+    bool setSeedingPaused(const QString &id, bool p) override { return sees(id) && be()->setSeedingPaused(id, p); }   // [iss-5]
     void setWantedFiles(const QString &id, const QList<int> &i) override { if (sees(id)) be()->setWantedFiles(id, i); }
     void setTorrentPriority(const QString &id, int p) override { if (sees(id)) be()->setTorrentPriority(id, p); }
     void recheck(const QString &id) override { if (sees(id)) be()->recheck(id); }

@@ -60,6 +60,9 @@ if(TARGET mxnet_bt)
     target_link_libraries(tst_engine_bt PRIVATE mxnet_bt)
     mx_engine_test(tst_engine_hashonce bt_node.h)   # [hash-1] a hashed file gets a torrent: not hashed again
     target_link_libraries(tst_engine_hashonce PRIVATE mxnet_bt)
+    mx_engine_test(tst_engine_seedpause bt_node.h)   # [iss-5] Pause of a finished torrent (#31), Verify File of finished torrents (#29)
+    find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)   # the test makes its .torrent files (with a tracker)
+    target_link_libraries(tst_engine_seedpause PRIVATE mxnet_bt Qt6::Network LibtorrentRasterbar::torrent-rasterbar)
     # [safe-1] closing, kills and power cuts on every store: crash_child is the program that is
     # stopped; one ctest per way of stopping and store (each fits the 900 s timeout)
     add_executable(crash_child crash_child.cpp engine_fakes.h bt_node.h ${CMAKE_SOURCE_DIR}/tests/core/fake_plugin.h)

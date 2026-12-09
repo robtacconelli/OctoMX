@@ -421,6 +421,11 @@ struct TorrentSnapshot {
     // 0 ... 1000000 (-1 = not reported)
     int       checksDone = 0;
     int       checkPpm = -1;
+    // [iss-5] a finished torrent that does not seed: seedPaused = the user paused its seeding
+    // (TorrentBackend::setSeedingPaused); notSeeding = why it does not seed otherwise, in plain words
+    // ("the seed limit was reached", "no longer shared"); empty while it seeds (or may)
+    bool      seedPaused = false;
+    QString   notSeeding;
 };
 
 // [diag-1] per-torrent connection counters for "why is this download slow" (cheap, cached).
@@ -486,6 +491,11 @@ public:
     virtual void removeTorrent(const QString &id, bool deleteFiles) = 0;
     virtual void pauseTorrent(const QString &id) = 0;
     virtual void resumeTorrent(const QString &id) = 0;
+    // [iss-5] The seeding of a finished torrent, paused by the user (no uploads, no announces, its peers let
+    // go) or let go on again. Kept by the backend over a restart (TorrentSnapshot::seedPaused); the seeding
+    // limits and the shared-files rule never resume a torrent paused like this. false = unsupported or not
+    // known (the caller then uses pauseTorrent / resumeTorrent).
+    virtual bool setSeedingPaused(const QString &id, bool paused) { Q_UNUSED(id) Q_UNUSED(paused) return false; }
     virtual void setWantedFiles(const QString &id, const QList<int> &indexes) = 0;
     virtual void setTorrentPriority(const QString &id, int priority) = 0;
     // Check every piece on disk again. [ver-1] A paused torrent is checked too and stays paused

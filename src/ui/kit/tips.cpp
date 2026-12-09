@@ -5,6 +5,7 @@
 
 #include <QtCore/QCoreApplication>
 #include <QtGui/QHelpEvent>
+#include <QtGui/QMouseEvent>
 #include <QtGui/QTextDocument>
 #include <QtWidgets/QToolTip>
 #include <QtWidgets/QWidget>
@@ -16,6 +17,31 @@ namespace mx::ui::tips {
 
 namespace {
 const char *const kCtx = "MenuTips";
+
+// [iss-5] see explainMenu()
+class DisabledHover : public QObject {
+public:
+    explicit DisabledHover(QMenu *menu) : QObject(menu), m_menu(menu) {}
+    bool eventFilter(QObject *o, QEvent *e) override
+    {
+        if (o == m_menu && e->type() == QEvent::MouseMove) {
+            QAction *a = m_menu->actionAt(static_cast<QMouseEvent *>(e)->position().toPoint());
+            if (a != m_last) {
+                m_last = a;
+                QWidget *target = m_menu->parentWidget();
+                if (a && !a->isEnabled() && !a->isSeparator() && !a->statusTip().isEmpty() && target) {
+                    QStatusTipEvent tip(a->statusTip());
+                    QCoreApplication::sendEvent(target, &tip);
+                }
+            }
+        }
+        return false;
+    }
+
+private:
+    QMenu *m_menu;
+    QAction *m_last = nullptr;
+};
 
 struct Entry { const char *text; const char *tip; };
 // read from the code behind each entry (Transfers, Search, Shared Files, Hotlist, Chat, Networks)
@@ -126,6 +152,10 @@ void explainMenu(QMenu *menu, const QHash<QString, QString> &extra)
             QStatusTipEvent tip(a->statusTip());
             QCoreApplication::sendEvent(target, &tip);
         });
+        // [iss-5] a greyed entry is never highlighted (the classic style), so QMenu::hovered does not come for
+        // it: its reason ("Cannot be verified now: ...") reaches the status bar when the mouse comes onto it
+        menu->setMouseTracking(true);
+        menu->installEventFilter(new DisabledHover(menu));
     }
     for (QAction *a : menu->actions()) {
         if (a->isSeparator())

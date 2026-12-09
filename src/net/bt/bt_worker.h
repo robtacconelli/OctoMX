@@ -117,6 +117,8 @@ public:
     void applySharing(const QSet<QString> &sharedPaths);
     void pauseTorrent(const QString &id);
     void resumeTorrent(const QString &id);
+    // [iss-5] the user pauses the seeding of a finished torrent, or lets it seed again (Record::seedPaused)
+    void setSeedingPaused(const QString &id, bool paused);
     void setWantedFiles(const QString &id, const QList<int> &indexes);
     void setPriority(const QString &id, int priority);
     void recheck(const QString &id);
@@ -174,6 +176,7 @@ private:
         // [lt-1] libtorrent 2.1 verifies a piece in its memory and writes it afterwards: a verified piece is
         // told (finished, have, the download is finished) only once the files hold it, whoever is told reads them
         std::set<int> unwritten;
+        bool checkRunning = false;       // [iss-5] a check runs: the pieces it finds were read from the files
         std::set<int> fenced;            // of them: written when flush number fenceAt is done
         int flushesAsked = 0, flushesDone = 0, fenceAt = 0;
         qint64 fenceMs = 0;

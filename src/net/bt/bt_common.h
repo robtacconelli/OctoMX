@@ -93,6 +93,9 @@ struct Record {
     // seeding (notShared) until every such file is shared again
     QStringList sharedFiles;
     bool notShared = false;
+    // [iss-5] the user paused the seeding of this finished torrent: it stays paused (also over a restart, also without
+    // resume data) until the user resumes it; neither the shared-files rule nor the seeding limits resume it
+    bool seedPaused = false;
     TrackerEdit trackers;   // [trk-1] the user changed the tracker list
     int i2p = 0;                    // [i2p-1] 1: also over I2P
     qint64 startAfter = 0;          // [i2p-1] moved to or from "only": not in the session before (ms since 1970)

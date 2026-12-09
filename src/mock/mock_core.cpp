@@ -915,9 +915,28 @@ public:
             emit transferChanged(*t);
         }
     }
-    void pause(const QString &id) override { setState(id, TransferState::Paused, QStringLiteral("Paused")); }
+    void pause(const QString &id) override
+    {
+        if (TransferInfo *t = find(id); t && transfersFinished(*t)) {   // [iss-5] a finished torrent: its seeding
+            if (t->sharing == 1) {
+                t->sharing = 0;
+                t->statusText = QStringLiteral("Complete, paused");
+                emit transferChanged(*t);
+            }
+            return;
+        }
+        setState(id, TransferState::Paused, QStringLiteral("Paused"));
+    }
     void resume(const QString &id) override
     {
+        if (TransferInfo *t = find(id); t && transfersFinished(*t)) {   // [iss-5]
+            if (t->sharing == 0) {
+                t->sharing = 1;
+                t->statusText = QStringLiteral("Complete");
+                emit transferChanged(*t);
+            }
+            return;
+        }
         if (TransferInfo *t = find(id)) {
             if (t->state != TransferState::Paused && t->state != TransferState::Error && t->state != TransferState::TimedOut)
                 return;
@@ -930,13 +949,13 @@ public:
     void pauseAll() override
     {
         for (const TransferInfo &t : m_downloads)
-            if (t.state == TransferState::Transferring || t.state == TransferState::Queued)
+            if (t.state == TransferState::Transferring || t.state == TransferState::Queued || t.sharing == 1)
                 pause(t.id);
     }
     void resumeAll() override
     {
         for (const TransferInfo &t : m_downloads)
-            if (t.state == TransferState::Paused)
+            if (t.state == TransferState::Paused || t.sharing == 0)
                 resume(t.id);
     }
     void cancel(const QString &id, bool deleteData) override

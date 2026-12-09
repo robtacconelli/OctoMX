@@ -22,6 +22,7 @@
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QHeaderView>
 #include <QtWidgets/QLabel>
+#include <QtWidgets/QLineEdit>
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QSplitter>
@@ -38,6 +39,7 @@
 #include "ui/dialogs/simple_dialogs.h"
 #include "ui/dialogs/trackers_dialog.h"
 #include "ui/kit/tips.h"
+#include "ui/kit/text_filter.h"
 #include "ui/kit/selection_menu.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
@@ -157,6 +159,19 @@ TransfersPage::TransfersPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     m_split->setChildrenCollapsible(false);
     m_downHalf = buildDownloadHalf();
     m_upHalf = buildUploadHalf();
+    // [iss-5] issue #30: one filter for both lists ("words, -exclude, "a phrase"", as the search results), on the
+    // line under the downloads beside their summary; it looks at what a row shows: name, user, network, status.
+    // The buttons and menus act on the selected rows it shows; Clear Complete, Pause All and the like on all rows.
+    m_filter = new FilterRow(tr("Filter:"), QStringLiteral("transfersFilter"), m_downHalf);
+    m_filter->setCountShown(false);   // the summary line says how many are shown
+    m_filter->edit()->setToolTip(tr("Show only the downloads and uploads whose name, user, network or status contains every word "
+                                    "typed here. -word hides the rows with that word, \"two words\" finds a phrase. Esc or Clear "
+                                    "shows every row again; Ctrl+F comes here. Clear Complete, Pause All and Resume All still act on "
+                                    "every row."));
+    m_down->setFilterColumns({transfers::DFile, transfers::DUser, transfers::DSpeed, transfers::DStatus});
+    m_up->setFilterColumns({transfers::UFile, transfers::UUser, transfers::USpeed, transfers::UStatus});
+    m_filter->attach(m_down);
+    m_up->setFilterEdit(m_filter->edit(), false);
     m_split->addWidget(m_downHalf);
     m_split->addWidget(m_upHalf);
     m_downHalf->installEventFilter(this);
@@ -192,6 +207,8 @@ TransfersPage::TransfersPage(mx::Core *core, MainWindow *mw, QWidget *parent)
         }
     });
     connect(core->transfers(), &TransferService::transferRemoved, this, kick);
+    connect(m_down, &MxListView::filterApplied, this, kick);   // [iss-5] "3 of 31 downloads shown"
+    connect(m_up, &MxListView::filterApplied, this, kick);
     // [ui-j] what happened to the files of removed downloads
     m_deleteReport = new QTimer(this);
     m_deleteReport->setSingleShot(true);
@@ -285,12 +302,13 @@ QWidget *TransfersPage::buildDownloadHalf()
     });
 
     // [ui-g] what each button does
-    m_rowC[0]->setToolTip(tr("Remove the finished downloads from the list; their files stay on your disk (nothing is deleted, "
-                             "no question)"));
+    m_rowC[0]->setToolTip(tr("Remove the finished downloads from the list, also those the filter hides; their files stay on your "
+                             "disk (nothing is deleted, no question)"));
     m_rowC[1]->setToolTip(tr("Continue a download from an earlier session: pick a partial file from the incomplete folder "
                              "and OctoMX looks for sources again."));
     m_rowC[2]->setToolTip(tr("Reconnect at once to every source of the downloads that failed, timed out or are queued "
-                             "remotely, instead of waiting for the next try. Use it after your connection came back."));
+                             "remotely (also those the filter hides), instead of waiting for the next try. Use it after your "
+                             "connection came back."));
     m_rowC[3]->setToolTip(tr("Settings for how many downloads and uploads run at the same time and how queues work"));
     m_rowC[4]->setToolTip(tr("Settings for downloads: folders, what happens when a download finishes, limits"));
     m_rowC[5]->setToolTip(tr("Open the folder where finished downloads are saved"));
@@ -405,8 +423,9 @@ QWidget *TransfersPage::buildUploadHalf()
         for (const TransferInfo &t : selectedUploads())
             core()->transfers()->clearUpload(t.id);
     });
-    m_upRow[0]->setToolTip(tr("Remove the finished uploads from the list"));
-    m_upRow[1]->setToolTip(tr("Remove the uploads that were cancelled, timed out or failed from the list"));
+    m_upRow[0]->setToolTip(tr("Remove the finished uploads from the list, also those the filter hides"));
+    m_upRow[1]->setToolTip(tr("Remove the uploads that were cancelled, timed out or failed from the list, also those the filter "
+                              "hides"));
     m_upRow[2]->setToolTip(tr("Stop sending to the selected users"));
     m_upRow[3]->setToolTip(tr("Remove the selected uploads from the list (a running one is stopped)"));
     m_upRow[4]->setToolTip(tr("Settings for upload slots and how the queue of waiting users works"));
@@ -487,7 +506,11 @@ void TransfersPage::layoutDownloadHalf()
     const int listTop = S(48);
     const int summaryH = S(20);
     m_down->setGeometry(0, listTop, w, qMax(S(40), m_downHalf->height() - listTop - summaryH));
-    m_summary->setGeometry(S(5), m_downHalf->height() - summaryH, w - S(10), summaryH);
+    // [iss-5] the filter at the right end of the summary line (it never moves the buttons)
+    const int fw = m_filter ? qMin(m_filter->preferredWidth(), qMax(m_filter->minimumRowWidth(), w / 2)) : 0;
+    m_summary->setGeometry(S(5), m_downHalf->height() - summaryH, qMax(0, w - S(10) - (fw > 0 ? fw + S(8) : 0)), summaryH);
+    if (m_filter)
+        m_filter->setGeometry(w - S(5) - fw, m_downHalf->height() - summaryH, fw, summaryH);
 }
 
 void TransfersPage::layoutUploadHalf()
@@ -497,9 +520,29 @@ void TransfersPage::layoutUploadHalf()
     m_up->setGeometry(0, S(26), w, qMax(S(30), m_upHalf->height() - S(26)));
 }
 
+QString TransfersPage::filterNote(const MxListView *list, bool uploads) const
+{
+    if (!list || list->filterText().isEmpty())
+        return QString();
+    return uploads ? tr("%1 of %2 uploads shown").arg(list->filterMatches()).arg(list->filterTotal())
+                   : tr("%1 of %2 downloads shown").arg(list->filterMatches()).arg(list->filterTotal());
+}
+
+QModelIndexList TransfersPage::shownSelection(const MxListView *list)
+{
+    QModelIndexList out;
+    if (!list->selectionModel())
+        return out;
+    for (const QModelIndex &i : list->selectionModel()->selectedRows(0))
+        if (!list->isFilteredOut(i))   // [iss-5] what the filter hides is never acted on
+            out << list->mapToSource(i);
+    return out;
+}
+
 QStringList TransfersPage::statusFields() const
 {
-    QStringList out{m_upModel->summaryText()};
+    const QString upNote = filterNote(m_up, true);   // [iss-5]
+    QStringList out{upNote.isEmpty() ? m_upModel->summaryText() : upNote + QStringLiteral("; ") + m_upModel->summaryText()};
     if (!m_notice.isEmpty())
         out << m_notice;
     return out;
@@ -507,14 +550,15 @@ QStringList TransfersPage::statusFields() const
 
 void TransfersPage::updateSummary()
 {
-    m_summary->setText(m_downModel->summaryText());
+    const QString note = filterNote(m_down, false);   // [iss-5]
+    m_summary->setText(note.isEmpty() ? m_downModel->summaryText() : note + QStringLiteral("; ") + m_downModel->summaryText());
     emit statusChanged();
 }
 
 void TransfersPage::updateButtons()
 {
     bool userRow = false;
-    const QModelIndexList sel = m_down->selectedSourceRows();
+    const QModelIndexList sel = shownSelection(m_down);
     for (const QModelIndex &i : sel)
         if (m_downModel->isSourceRow(i))
             userRow = true;
@@ -547,7 +591,7 @@ QList<TransferInfo> TransfersPage::selectedDownloads() const
     // downloads (Retry, Find Sources Now of a source row).
     QList<TransferInfo> files, parents;
     QStringList seenFiles, seenParents;
-    for (const QModelIndex &i : m_down->selectedSourceRows()) {
+    for (const QModelIndex &i : shownSelection(m_down)) {
         const TransferInfo t = m_downModel->transferFor(i);
         if (t.id.isEmpty())
             continue;
@@ -563,7 +607,7 @@ QList<TransferInfo> TransfersPage::selectedDownloads() const
 
 bool TransfersPage::fileRowSelected() const
 {
-    for (const QModelIndex &i : m_down->selectedSourceRows())
+    for (const QModelIndex &i : shownSelection(m_down))
         if (!m_downModel->isSourceRow(i))
             return true;
     return false;
@@ -586,7 +630,7 @@ QList<TransferInfo> TransfersPage::menuDownloads(const QModelIndex &viewIndex) c
 QList<TransferInfo> TransfersPage::selectedUploads() const
 {
     QList<TransferInfo> out;
-    for (const QModelIndex &i : m_up->selectedSourceRows()) {
+    for (const QModelIndex &i : shownSelection(m_up)) {
         const TransferInfo t = m_upModel->transferFor(i);
         if (!t.id.isEmpty())
             out << t;
@@ -597,7 +641,7 @@ QList<TransferInfo> TransfersPage::selectedUploads() const
 bool TransfersPage::cancelSelectedSources()
 {
     // user rows selected (and not their file row): Cancel / Clear drop just those sources
-    const QModelIndexList rows = m_down->selectedSourceRows();
+    const QModelIndexList rows = shownSelection(m_down);
     QList<QPair<QString, QString>> victims;
     bool fileRow = false;
     for (const QModelIndex &i : rows) {
@@ -1137,8 +1181,16 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
         if (to)
             selmenu::notRows(to->menuAction());
         menu->addSeparator();
-        selmenu::notRows(menu->addAction(tr("Pause All"), ts, &TransferService::pauseAll));
-        selmenu::notRows(menu->addAction(tr("Resume All"), ts, &TransferService::resumeAll));
+        // [iss-5] as in qBittorrent: every download, and the seeding of every finished torrent (the filter does not limit them)
+        QAction *pa = menu->addAction(tr("Pause All"), ts, &TransferService::pauseAll);
+        pa->setObjectName(QStringLiteral("actPauseAll"));
+        pa->setToolTip(tr("Pause every download, and the seeding of every finished torrent, also the rows the filter hides"));
+        selmenu::notRows(pa);
+        QAction *ra = menu->addAction(tr("Resume All"), ts, &TransferService::resumeAll);
+        ra->setObjectName(QStringLiteral("actResumeAll"));
+        ra->setToolTip(tr("Go on with every paused download, and let every paused finished torrent seed again, also the rows the "
+                          "filter hides"));
+        selmenu::notRows(ra);
         tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
         menu->popup(globalPos);
         return;
@@ -1160,8 +1212,14 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     QStringList ids, unfinished, errored, paused, pausable;
     for (const TransferInfo &x : sel) {
         ids << x.id;
-        if (transfers::isFinished(x))
+        if (transfers::isFinished(x)) {
+            // [iss-5] a finished torrent: Pause / Resume its seeding
+            if (x.sharing == 1)
+                pausable << x.id;
+            else if (x.sharing == 0)
+                paused << x.id;
             continue;
+        }
         unfinished << x.id;
         if (x.state == TransferState::Paused)
             paused << x.id;
@@ -1220,18 +1278,36 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     menu->addSeparator();
     // OctoMX additions: pause / resume / priority / bundles / links. [iss-3] A selection with paused and
     // running downloads offers both, each for the downloads it fits.
-    if (!paused.isEmpty())
-        selmenu::targets(menu->addAction(tr("Resume"), this, [ts, paused] {
+    if (!paused.isEmpty()) {
+        QAction *r = menu->addAction(tr("Resume"), this, [ts, paused] {
             for (const QString &id : paused)
                 ts->resume(id);
-        }), paused);
+        });
+        r->setObjectName(QStringLiteral("actResume"));
+        selmenu::targets(r, paused);
+        r->setToolTip(tr("Go on with the download; a finished torrent seeds again"));
+    }
     if (!pausable.isEmpty() || paused.isEmpty()) {
         QAction *p = menu->addAction(tr("Pause"), this, [ts, pausable] {
             for (const QString &id : pausable)
                 ts->pause(id);
         });
+        p->setObjectName(QStringLiteral("actPause"));
         p->setEnabled(!pausable.isEmpty());
         selmenu::targets(p, pausable);
+        // [iss-5] issue #31: a finished torrent is paused too (it stops seeding); what cannot be paused says why
+        QString whyNot;
+        if (pausable.isEmpty())
+            for (const TransferInfo &x : sel)
+                if (transfers::isFinished(x) && x.state != TransferState::Cancelled) {
+                    whyNot = x.i2pMode < 0 ? tr("Nothing to pause: a finished file of eD2k, Gnutella, OctoMX or Soulseek is offered from "
+                                                "Shared Files (stop sharing it there); only a torrent that seeds can be paused here.")
+                                           : tr("Nothing to pause: the torrent does not seed now (%1).").arg(x.statusText);
+                    break;
+                }
+        p->setToolTip(!whyNot.isEmpty() ? whyNot
+                                        : tr("Stop the download for now (Resume goes on); a finished torrent stops seeding: no uploads, "
+                                             "no announces, until you resume it, also after a restart"));
     }
     addVerifyEntries(menu, sel);   // [ver-1] Verify File / Restart Download...
     QMenu *prio = menu->addMenu(tr("Priority"));
@@ -1349,7 +1425,7 @@ void TransfersPage::showSourceMenu(QMenu *menu, const QModelIndex &viewIndex, bo
     const bool finished = transfers::isFinished(t);
     struct Src { QString tid; TransferSource s; bool finished; };
     QList<Src> srcs;
-    const QModelIndexList rows = clickedSelected ? m_down->selectedSourceRows() : QModelIndexList{i};
+    const QModelIndexList rows = clickedSelected ? shownSelection(m_down) : QModelIndexList{i};
     for (const QModelIndex &r : rows)
         if (m_downModel->isSourceRow(r))
             srcs << Src{m_downModel->transferFor(r).id, m_downModel->sourceFor(r), transfers::isFinished(m_downModel->transferFor(r))};

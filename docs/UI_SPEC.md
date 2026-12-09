@@ -910,6 +910,16 @@ web/transfers_uploads_header_354b4.png, menus, help pages]
     Network Reply)`).
   * Inactive (no-source/failed) file rows red [obs].
 * Status line under downloads: `<n> downloads from <u> users at <b> bytes per second total` [obs].
+* **Filter** [iss-5] (#30): one `Filter:` field with a `Clear` button at the right end of the status line
+  under the downloads (the two button rows do not move; at 1024 px the field takes at most half the line).
+  It filters both lists with the search page's rules (words, `-word` leaves out, `"a phrase"`), on the
+  name, user, network (Speed column) and status. While it hides rows the status line starts `<x> of <y>
+  downloads shown; ` and the uploads' status field `<x> of <y> uploads shown; `. `Esc` in the field and
+  `Clear` empty it, `Ctrl+F` in Transfers puts the cursor in it, the text is not kept over a restart (no
+  setting). The buttons and menu entries that act on the selected rows act only on the rows shown (Select
+  All selects the shown rows, a hidden row is never acted on); the buttons and entries for all rows
+  (`Clear Complete`, `Clear Incomplete`, `Purge Users`, `Pause All`, `Resume All`) still act on every row,
+  hidden or not, and their tool tips say so.
 * Upload list columns [measured]: `File` (~230) · `User` (~90) · `Speed` (~46) · `Bytes` (~104,
   `583,408 of 6,110,...`) · `Status` (~80, progress bar or text) · `K/s` (~50) · `Time Left` (~65).
 * Download file-row menu [obs: web/menu_transfers_download_file*.png]:
@@ -1723,6 +1733,23 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   disk`). Yes: the same row (same id, sources, folder, name, priority, wanted files, order flags, AFS / AEQ)
   starts from zero, running even if it was paused; the notice `'name' starts again from zero: its old data
   went to the trash.` Script driver: `verify-file <name part>`, `restart-download <name part> [yes|no]`.
+  [iss-5] (#29) A finished torrent whose torrent left the BitTorrent session (Settings, Torrent Seeding,
+  "remove" when the seed limit is reached) is verified all the same: with the checksums of the whole file
+  when they are known (a single file the library hashed), else the torrent comes back paused from its
+  .torrent file for the check and leaves the session again when the file is intact (damage: it stays and
+  fetches the damaged pieces). Only with neither is `Verify File` greyed: `The torrent is no longer in the
+  BitTorrent session, its .torrent file is not on this computer and no checksum of the whole file is known;
+  Restart Download fetches it again.` The reason of a greyed entry shows in the status bar as soon as the
+  mouse is on it (a greyed entry is never highlighted, so this does not wait for its tool tip).
+* **Pause of a finished torrent** [iss-5] (#31): `Pause` in the download menu also pauses the seeding of a
+  finished torrent: no uploads (its upload rows end), no announces (the trackers hear `stopped`), its peers
+  are let go; the row says `Complete, paused` at once, and the pause holds over a restart. `Resume` lets it
+  seed again. `Pause All` / `Resume All` (menu of the empty list area) include the finished torrents, as
+  qBittorrent does. A torrent the seeding limits stopped says `Complete, not seeding: the seed limit was
+  reached (Settings, Torrent Seeding)` (or `seeding of finished torrents is off ...`, `no longer
+  shared`); there is nothing to pause, and the limits never resume a torrent the user paused. A finished
+  eD2k, Gnutella, OctoMX or Soulseek download is offered from Shared Files: Pause is greyed for it and its
+  tool tip says so (unsharing the folder in Shared Files stops it).
 * **Edit Trackers** [trk-1] (issues #12, #13): `Edit Trackers...` after `Restart Download...` in the download
   file-row menu, for every selected download that is a torrent or has one among its sources (greyed with the reason
   in the tool tip otherwise). One torrent: a list (`Address`, `Tier`, `State`, `Seeds`, `Peers`, `Message`, the

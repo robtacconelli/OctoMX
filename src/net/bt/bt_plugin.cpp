@@ -713,6 +713,27 @@ void BtPlugin::resumeTorrent(const QString &id)
     toWorker([w, id] { w->resumeTorrent(id); });
 }
 
+// [iss-5] see TorrentBackend::setSeedingPaused (the snapshot shows it at once, the worker applies it)
+bool BtPlugin::setSeedingPaused(const QString &id, bool paused)
+{
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->setSeedingPaused(id, paused);
+    auto it = m_snap.find(id);
+    if (it == m_snap.end())
+        return false;
+    it->seedPaused = paused;
+    if (paused) {
+        it->paused = true;
+        it->rateDownBps = it->rateUpBps = 0;
+        if (it->finished)
+            it->statusText = QStringLiteral("Completed, paused");
+    }
+    noteChanged(id);
+    Worker *w = m_worker;
+    toWorker([w, id, paused] { w->setSeedingPaused(id, paused); });
+    return true;
+}
+
 void BtPlugin::setWantedFiles(const QString &id, const QList<int> &indexes)
 {
     if (BtPlugin *h = hiddenSide(id))   // [i2p-1]

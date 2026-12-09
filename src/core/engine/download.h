@@ -97,7 +97,13 @@ public:
     // ---- control (called by the engine)
     void activate();
     void deactivate();                // → Locally Queued (engine decides)
-    void setUserPaused(bool paused);
+    void setUserPaused(bool paused);   // [iss-5] of a finished torrent: its seeding (setSharePaused)
+    // [iss-5] Pause / Resume of a finished download that a network shares again by itself: a torrent that
+    // seeds. The other networks offer finished files from the Library (Shared Files), not per download.
+    // sharing(): TransferInfo::sharing (1 shared now, 0 paused by the user, -1 nothing to pause)
+    bool canPauseSharing(QString *why) const;
+    bool sharePaused() const { return m_sharePaused; }
+    int sharing() const;
     void retry();
     void cancel(bool deleteData);
     // [ui-j] what the download has on disk (what deleting it would remove, what always stays)
@@ -433,6 +439,7 @@ private:
         QBitArray haveBefore;          // torrent: the pieces before the recheck
         int checksBefore = 0;
         qint64 startedMs = 0;
+        bool readded = false;          // [iss-5] the torrent had left the session: taken back paused for the check
     };
     void beginPartCheck();
     void beginFileCheck();
@@ -443,6 +450,12 @@ private:
     void endVerify(const QString &text, const QString &status);
     void stopVerify();
     bool startTorrentVerify();
+    // [iss-5] a finished torrent no longer in the BitTorrent session (the seed limit removed it, ...): its file
+    // is checked with the checksums of the whole file, or the torrent is taken back paused from its .torrent
+    bool wholeFileCheckable() const;
+    QString keptTorrentFile() const;
+    bool startReaddedVerify();
+    void dropReadded();
     void pollTorrentVerify();
     void finishTorrentVerify(bool stopped);
     void enterRepair(const RangeSet &bad, const RangeSet &good, bool paused, bool awaitSets);
@@ -462,6 +475,9 @@ private:
     void setState(TransferState st, const QString &text);
     void setError(const QString &text, bool pauseIt);
     void markDirty(bool important = false);
+    void setSharePaused(bool paused);   // [iss-5]
+    void syncSharePause();              // [iss-5] the backend follows the user's choice (a restart without resume data ...)
+    bool m_sharePaused = false;         // [iss-5] the user paused the seeding of this finished torrent (persisted)
 
     std::unique_ptr<HostView> m_view;   // [i2p-1] before everything that uses it
     EngineHost *m_host;                 // the view

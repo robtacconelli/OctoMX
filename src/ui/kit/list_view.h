@@ -129,7 +129,8 @@ public:
     // [ui-g] an always visible filter field outside the list (FilterRow, kit/text_filter.h) instead of
     // the Ctrl+F bar: the list filters as it is typed, Esc clears it, showFilter() focuses it.
     // Rules: TextFilter (all words, -word excludes, "a phrase", any case)
-    void setFilterEdit(QLineEdit *edit);
+    // [iss-5] owner = false: a second list filtered by the same field (Esc and Enter stay with the first)
+    void setFilterEdit(QLineEdit *edit, bool owner = true);
     QLineEdit *filterEdit() const { return m_filterEdit; }
     bool hasExternalFilter() const { return m_externalFilter; }
     // [ui-g] the columns the filter looks at (default: every column)

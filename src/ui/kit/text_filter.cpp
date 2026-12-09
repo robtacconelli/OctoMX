@@ -121,8 +121,15 @@ int FilterRow::minimumRowWidth() const
 int FilterRow::preferredWidth() const
 {
     const QFontMetrics fm(normalFont());
-    return fm.horizontalAdvance(m_label->text()) + S(6) + S(220) + S(4) + S(45) + S(8) +
-           fm.horizontalAdvance(tr("%1 of %2 shown").arg(fmt::number(9999), fmt::number(9999))) + S(4);
+    return fm.horizontalAdvance(m_label->text()) + S(6) + S(220) + S(4) + S(45) +
+           (m_countShown ? S(8) + fm.horizontalAdvance(tr("%1 of %2 shown").arg(fmt::number(9999), fmt::number(9999))) + S(4) : S(4));
+}
+
+void FilterRow::setCountShown(bool on)
+{
+    m_countShown = on;
+    m_count->setVisible(on);
+    resizeEvent(nullptr);
 }
 
 void FilterRow::resizeEvent(QResizeEvent *)
@@ -132,9 +139,9 @@ void FilterRow::resizeEvent(QResizeEvent *)
     const int h = height(), fieldH = qMin(h, S(21)), y = (h - fieldH) / 2;
     const int lw = fm.horizontalAdvance(m_label->text()) + S(2);
     m_label->setGeometry(0, y + (fieldH - S(14)) / 2, lw, S(14));
-    const int countW = fm.horizontalAdvance(tr("%1 of %2 shown").arg(fmt::number(9999), fmt::number(9999))) + S(4);
+    const int countW = m_countShown ? fm.horizontalAdvance(tr("%1 of %2 shown").arg(fmt::number(9999), fmt::number(9999))) + S(4) : 0;
     const int x0 = lw + S(4);
-    int editW = width() - x0 - S(4) - S(45) - S(8) - countW;
+    int editW = width() - x0 - S(4) - S(45) - (m_countShown ? S(8) : 0) - countW;
     editW = qBound(S(100), editW, S(320));
     m_edit->setGeometry(x0, y, editW, fieldH);
     m_clear->setGeometry(x0 + editW + S(4), y, S(45), fieldH);

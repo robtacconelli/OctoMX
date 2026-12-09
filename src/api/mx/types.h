@@ -310,6 +310,10 @@ struct TransferInfo {
     // [i2p-1] torrents: int(mx::I2pMode), 0 = normal; -1 = not a torrent (it cannot use I2P)
     int       i2pMode = -1;
     bool      i2pOnlyClosed = false;   // [i2p-1] it ran openly, or its files were on the disk before it: it cannot become "only"
+    // [iss-5] downloads: a finished file that a network shares again by itself (a torrent that seeds):
+    // 1 = shared now (Pause stops that), 0 = paused by the user (Resume shares it again), -1 = nothing to
+    // pause (not finished, not a torrent, or it does not seed for another reason, said in statusText)
+    int       sharing = -1;
 };
 
 // [ui-l] What moves for the file of a transfer row now and what was uploaded of it, over every network

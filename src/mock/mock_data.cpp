@@ -786,6 +786,8 @@ QList<TransferInfo> downloads()
         TransferInfo t = mk(QStringLiteral("d5"), QStringLiteral("Big Buck Bunny 1080p.mkv"), 928670754, 928670754,
                             TransferState::Completed, QStringLiteral("Complete"));
         t.completed = base.addSecs(1800);
+        t.sharing = 1;   // [iss-5] a finished torrent that seeds: Pause stops its seeding
+        t.i2pMode = 0;
         l << t;
     }
     {

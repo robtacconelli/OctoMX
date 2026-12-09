@@ -128,6 +128,8 @@ QVariantMap Record::toVariant() const
         m.insert(QStringLiteral("sharedFiles"), sharedFiles);
     if (notShared)
         m.insert(QStringLiteral("notShared"), true);
+    if (seedPaused)   // [iss-5]
+        m.insert(QStringLiteral("seedPaused"), true);
     if (!trackers.isEmpty())
         m.insert(QStringLiteral("trackers"), trackers.toVariant());   // [trk-1]
     if (i2p)
@@ -154,6 +156,7 @@ Record Record::fromVariant(const QVariantMap &m)
     r.seedLimitReached = m.value(QStringLiteral("seedLimitReached")).toBool();
     r.sharedFiles = m.value(QStringLiteral("sharedFiles")).toStringList();
     r.notShared = m.value(QStringLiteral("notShared")).toBool();
+    r.seedPaused = m.value(QStringLiteral("seedPaused")).toBool();   // [iss-5]
     r.trackers = TrackerEdit::fromVariant(m.value(QStringLiteral("trackers")).toMap());   // [trk-1]
     r.i2p = m.value(QStringLiteral("i2p")).toInt();
     r.startAfter = m.value(QStringLiteral("startAfter")).toLongLong();

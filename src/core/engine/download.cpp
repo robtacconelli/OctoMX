@@ -220,6 +220,7 @@ void Download::restoreState(const QByteArray &blob)
     const QVariantMap vbn = m.value(QStringLiteral("verifiedByNet")).toMap();
     for (auto it = vbn.constBegin(); it != vbn.constEnd(); ++it) m_verifiedByNet.insert(it.key().toInt(), it.value().toLongLong());
     if (m.value(QStringLiteral("errorPaused")).toBool()) m_userPaused = true;
+    m_sharePaused = m.value(QStringLiteral("sharePaused")).toBool() && isFinished();   // [iss-5]
     // [engine-4] per-download AFS / AEQ
     m_afs = m.contains(QStringLiteral("afs")) ? qBound(-1, m.value(QStringLiteral("afs")).toInt(), 1440) : -1;
     m_aeq = m.contains(QStringLiteral("aeq")) ? qBound(-1, m.value(QStringLiteral("aeq")).toInt(), 100000) : -1;
@@ -342,6 +343,7 @@ QByteArray Download::saveState() const
     for (auto it = m_verifiedByNet.constBegin(); it != m_verifiedByNet.constEnd(); ++it) vbn.insert(QString::number(it.key()), it.value());
     if (!vbn.isEmpty()) m.insert(QStringLiteral("verifiedByNet"), vbn);
     if (m_userPaused && !m_rec.errorText.isEmpty()) m.insert(QStringLiteral("errorPaused"), true);
+    if (m_sharePaused && isFinished()) m.insert(QStringLiteral("sharePaused"), true);   // [iss-5]
     if (m_afs >= 0) m.insert(QStringLiteral("afs"), m_afs);
     if (m_aeq >= 0) m.insert(QStringLiteral("aeq"), m_aeq);
     if (m_seq) m.insert(QStringLiteral("seq"), true);          // [dl-1]
@@ -675,7 +677,10 @@ void Download::setUserPaused(bool paused)
         if (isFinished()) return;
     }
     if (paused) m_awaitSetsUntil = 0;   // [ver-1] the wait for block hashes starts again on resume
-    if (isFinished()) return;
+    if (isFinished()) {
+        setSharePaused(paused);   // [iss-5] a finished torrent: its seeding
+        return;
+    }
     if (paused == m_userPaused && !(!paused && !m_rec.errorText.isEmpty())) return;
     m_userPaused = paused;
     if (!paused) {
@@ -687,6 +692,72 @@ void Download::setUserPaused(bool paused)
     if (paused) deactivate();
     updateStatus();
     persist(true);
+}
+
+static bool torrentData(bool hasTorrentStore, bool hasPart, const QString &partPath, const QString &torrentId);
+
+// [iss-5] ---- Pause / Resume of a finished torrent's seeding
+bool Download::canPauseSharing(QString *why) const
+{
+    auto no = [why](const QString &t) {
+        if (why) *why = t;
+        return false;
+    };
+    if (!isFinished() || TransferState(m_rec.state) == TransferState::Cancelled) return no(QStringLiteral("It is not finished."));
+    if (!torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId))
+        return no(QStringLiteral("Its file is offered from Shared Files (eD2k, Gnutella, OctoMX and Soulseek share what is there); only the "
+                                 "seeding of a finished torrent is paused here."));
+    if (m_verify.running) return no(QStringLiteral("It is being verified now."));
+    TorrentBackend *be = m_host->backend();
+    const TorrentSnapshot sn = be ? be->snapshot(m_torrentId) : TorrentSnapshot();
+    if (sn.id.isEmpty()) return no(QStringLiteral("The torrent is no longer in the BitTorrent session."));
+    if (!sn.notSeeding.isEmpty()) return no(QStringLiteral("It does not seed: %1.").arg(sn.notSeeding));
+    return true;
+}
+
+int Download::sharing() const
+{
+    if (!isFinished() || !torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) return -1;
+    if (m_sharePaused) return 0;
+    return canPauseSharing(nullptr) ? 1 : -1;
+}
+
+void Download::setSharePaused(bool paused)
+{
+    if (paused == m_sharePaused) return;
+    if (paused && !canPauseSharing(nullptr)) return;
+    m_sharePaused = paused;
+    if (TorrentBackend *be = m_host->backend()) {
+        if (!be->setSeedingPaused(m_torrentId, paused)) {   // a backend without it: plain pause / resume
+            const bool seed = !m_host->settings() || m_host->settings()->b(keys::bt::SeedCompleted);
+            if (paused) be->pauseTorrent(m_torrentId);
+            else if (seed) be->resumeTorrent(m_torrentId);
+        }
+    }
+    qCInfo(lcEngine) << m_rec.id << (paused ? "seeding paused by the user" : "seeding resumed by the user") << m_torrentId.left(8);
+    persist(true);
+    markDirty(true);
+}
+
+void Download::syncSharePause()
+{
+    if (!isFinished()) {
+        m_sharePaused = false;   // downloads again (a damaged piece, a restart): it runs, the backend was told
+        return;
+    }
+    if (m_verify.running) return;
+    TorrentBackend *be = m_host->backend();
+    if (!be || m_torrentId.isEmpty()) return;
+    const TorrentSnapshot sn = be->snapshot(m_torrentId);
+    if (sn.id.isEmpty() || !sn.finished || sn.state == TransferState::Verifying) return;
+    if (m_sharePaused && !sn.seedPaused) {
+        qCInfo(lcEngine) << m_rec.id << "the torrent backend does not hold the pause of its seeding: paused again";
+        be->setSeedingPaused(m_torrentId, true);
+    } else if (!m_sharePaused && sn.seedPaused) {
+        m_sharePaused = true;   // the backend's record is newer (a crash between the two writes): what it does is shown
+        persist(true);
+        markDirty(true);
+    }
 }
 
 void Download::resetBrokenStore()
@@ -1052,8 +1123,6 @@ void Download::setCheckFirst(bool on)
                                         : "checked: its data is trusted again");
     markDirty(true);
 }
-
-static bool torrentData(bool hasTorrentStore, bool hasPart, const QString &partPath, const QString &torrentId);
 
 bool Download::startCheckFirst()
 {
@@ -3859,6 +3928,7 @@ void Download::onUrlTorrentFailed(const QString &url, const QString &error)
 
 void Download::tick(qint64 now)
 {
+    if (m_sharePaused || (isFinished() && !m_torrentId.isEmpty() && (now / 1000) % 10 == 0)) syncSharePause();   // [iss-5]
     if (m_errorState && !(m_deadEnd && m_deadEndBanned) && !isFinished() && m_host->settings() && m_host->settings()->b(keys::transfers::AutoRetry)) {
         const qint64 interval = qint64(qMax(5, m_host->settings()->i(keys::transfers::RetryIntervalSec))) * 1000;
         const int maxAttempts = m_host->settings()->i(keys::transfers::RetryMaxAttempts);
@@ -4275,6 +4345,15 @@ TransferInfo Download::info() const
     if (!isFinished()) {   // [diag-1]
         t.diagnosis = m_diagnosis;
         t.diagnosisLevel = m_diagnosisLevel;
+    }
+    if (isFinished() && torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) {   // [iss-5] its seeding
+        t.sharing = sharing();
+        if (m_sharePaused) {
+            t.statusText = QStringLiteral("%1, paused").arg(transferStateText(TransferState::Completed));
+        } else if (TorrentBackend *be = m_host->backend()) {
+            const QString why = be->snapshot(m_torrentId).notSeeding;
+            if (!why.isEmpty()) t.statusText = QStringLiteral("%1, not seeding: %2").arg(transferStateText(TransferState::Completed), why);
+        }
     }
     if (!m_verify.running && !m_verifyNote.isEmpty() && m_verifyNoteUntilMs > now && !isFinished() && !m_userPaused)
         t.statusText += QStringLiteral(" (verified: %1)").arg(m_verifyNote);   // [ver-1] the check's outcome, a moment
@@ -6125,8 +6204,15 @@ bool Download::canVerify(QString *why) const
     if (m_repairWhole && m_awaitSetsUntil) return no(QStringLiteral("It is damaged and waits for block hashes from the networks to find the damage."));
     if (torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) {
         TorrentBackend *be = m_host->backend();
-        if (!be || !be->torrents().contains(m_torrentId))
+        if (!be || !be->torrents().contains(m_torrentId)) {
+            // [iss-5] the data is on disk: checked without the session, or with the torrent taken back paused
+            if (be && isFinished()) {
+                if (wholeFileCheckable() || !keptTorrentFile().isEmpty()) return true;
+                return no(QStringLiteral("The torrent is no longer in the BitTorrent session, its .torrent file is not on this computer and no "
+                                         "checksum of the whole file is known; Restart Download fetches it again."));
+            }
             return no(QStringLiteral("The torrent is no longer in the BitTorrent session; Restart Download fetches it again."));
+        }
         const TorrentSnapshot sn = m_torrent ? m_torrent->snap() : be->snapshot(m_torrentId);
         if (!sn.hasMetadata) return no(QStringLiteral("Its file list (with the piece hashes) has not arrived yet."));
         if (sn.state == TransferState::Verifying) return no(QStringLiteral("BitTorrent is checking it now."));
@@ -6189,7 +6275,13 @@ bool Download::startVerify()
         markDirty(true);
         return true;
     };
-    if (torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) return startTorrentVerify();
+    if (torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) {
+        TorrentBackend *be = m_host->backend();
+        if (be && be->torrents().contains(m_torrentId)) return startTorrentVerify();
+        // [iss-5] it left the session: the checksums of the whole file judge it, else the torrent comes back paused
+        if (!wholeFileCheckable()) return startReaddedVerify();
+        qCInfo(lcEngine) << m_rec.id << "Verify File: the torrent is no longer in the BitTorrent session; the whole file is checked";
+    }
     if (isFinished()) {
         const QString path = m_rec.savePath;
         const QFileInfo fi(path);
@@ -6497,10 +6589,97 @@ void Download::endVerify(const QString &text, const QString &status)
     markDirty(true);
 }
 
+bool Download::wholeFileCheckable() const
+{
+    return isFinished() && !m_rec.isBundle && !m_noChecksum && (anyChecksum(m_rec.hashes) || !m_ed2kParts.isEmpty() || !m_tthLeaves.isEmpty());
+}
+
+QString Download::keptTorrentFile() const
+{
+    QString uri = m_rec.uri.trimmed();
+    if (uri.startsWith(QLatin1String("file:"), Qt::CaseInsensitive)) uri = QUrl(uri).toLocalFile();
+    if (uri.contains(QLatin1String("://")) || !uri.endsWith(QLatin1String(".torrent"), Qt::CaseInsensitive)) return QString();
+    return QFileInfo(uri).isFile() ? uri : QString();
+}
+
+bool Download::startReaddedVerify()
+{
+    TorrentBackend *be = m_host->backend();
+    const QString file = keptTorrentFile();
+    if (!be || file.isEmpty()) return false;
+    const QString n = quotedName(m_rec.name);
+    QString err;
+    const QString saveDir = m_rec.saveDir.isEmpty() ? m_host->incomingDir() : m_rec.saveDir;
+    const QString id = be->addTorrent(file, QByteArray(), saveDir, true, m_rec.wantedFiles, &err);
+    if (id != m_torrentId) {
+        if (!id.isEmpty()) be->removeTorrent(id, false);   // another torrent: not ours to keep
+        qCWarning(lcEngine) << m_rec.id << "Verify File: the .torrent file" << file << "did not give the torrent back:" << (id.isEmpty() ? err : id);
+        m_host->notice(this, QStringLiteral("Cannot verify %1: the torrent is no longer in the BitTorrent session and its .torrent file (%2) "
+                                            "does not give it back. Nothing was changed.").arg(n, QDir::toNativeSeparators(file)));
+        return true;
+    }
+    qCInfo(lcEngine) << m_rec.id << "Verify File: the torrent is no longer in the BitTorrent session; taken back paused from" << file;
+    m_verify.running = true;
+    m_verify.readded = true;
+    m_verify.finishedFile = true;
+    // the check starts when the backend has the torrent (its file list comes from the .torrent at once)
+    auto tries = std::make_shared<int>(0);
+    auto poll = std::make_shared<std::function<void()>>();
+    *poll = [this, tries, poll] {
+        if (!m_verify.running || !m_verify.readded || m_verify.torrent) return;
+        TorrentBackend *b = m_host->backend();
+        const TorrentSnapshot sn = b ? b->snapshot(m_torrentId) : TorrentSnapshot();
+        if (!sn.id.isEmpty() && sn.hasMetadata && sn.numPieces > 0) {
+            m_verify.running = false;
+            startTorrentVerify();
+            if (m_verify.running && m_verify.torrent) {
+                m_verify.readded = true;
+                // the pieces were all there when the torrent left: a piece the check does not find is damage
+                m_verify.haveBefore = QBitArray(sn.numPieces, true);
+            } else {
+                dropReadded();   // its file is gone or changed: answered already
+            }
+            return;
+        }
+        if (sn.id.isEmpty() && b && *tries % 5 == 4) {   // an earlier removal of the same torrent ended after the add: again
+            QString e;
+            b->addTorrent(keptTorrentFile(), QByteArray(), m_rec.saveDir.isEmpty() ? m_host->incomingDir() : m_rec.saveDir, true, m_rec.wantedFiles, &e);
+        }
+        if (++*tries > 150) {   // 30 s
+            dropReadded();
+            endVerify(QStringLiteral("Cannot verify %1: BitTorrent did not take it back. Nothing was changed.").arg(quotedName(m_rec.name)),
+                      transferStateText(TransferState::Completed));
+            return;
+        }
+        QTimer::singleShot(200, this, *poll);
+    };
+    QTimer::singleShot(0, this, *poll);
+    markDirty(true);
+    return true;
+}
+
+// the torrent taken back for a check leaves the session again (it was not there before)
+void Download::dropReadded()
+{
+    m_verify.readded = false;
+    if (m_torrent) {
+        disconnect(m_torrent.get(), nullptr, this, nullptr);
+        m_torrent->releaseAll();
+        m_torrent.reset();
+    }
+    if (TorrentBackend *be = m_host->backend()) be->removeTorrent(m_torrentId, false);
+    qCInfo(lcEngine) << m_rec.id << "Verify File: the torrent taken back for the check leaves the session again";
+}
+
 void Download::stopVerify()
 {
     if (!m_verify.running) return;
     m_verify.stopped = true;
+    if (m_verify.readded && !m_verify.torrent) {   // [iss-5] still waiting for the torrent to come back
+        dropReadded();
+        endVerify(QStringLiteral("Verification of %1 stopped; nothing was changed.").arg(quotedName(m_rec.name)), transferStateText(TransferState::Completed));
+        return;
+    }
     if (m_verify.torrent) {
         finishTorrentVerify(true);
         return;
@@ -6717,9 +6896,11 @@ void Download::finishTorrentVerify(bool stopped)
                      << "pieces," << sn.totalDone << "bytes now";
     if (lost == 0) {
         const bool all = sn.finished || m_verify.finishedFile;
+        const bool readded = m_verify.readded;
         endVerify(all ? QStringLiteral("Verified: %1 is intact.").arg(n)
                       : QStringLiteral("Verified: the %1 of %2 received so far are intact.").arg(humanBytes(sn.totalDone), n),
                   m_verify.finishedFile ? QStringLiteral("%1, verified intact").arg(transferStateText(TransferState::Completed)) : QStringLiteral("intact"));
+        if (readded) dropReadded();   // [iss-5] intact: as it was, out of the session
         return;
     }
     const QString damage = QStringLiteral("%1 of %2 (%3)").arg(countNoun(lost, QStringLiteral("piece")), n, humanBytes(lostBytes));

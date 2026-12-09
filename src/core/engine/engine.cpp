@@ -1682,15 +1682,19 @@ void DownloadEngine::resume(const QString &id)
     }
 }
 
+// [iss-5] as in qBittorrent, Pause All also pauses the seeding of the finished torrents, and Resume All
+// lets them seed again; what was paused shows at once ([iss-3])
 void DownloadEngine::pauseAll()
 {
-    for (Download *x : std::as_const(d->list)) if (!x->isFinished()) { x->setUserPaused(true); d->changed(x, true); }
+    for (Download *x : std::as_const(d->list))
+        if (!x->isFinished() || x->sharing() == 1) { x->setUserPaused(true); d->emitNow(x, true); }
     d->requestRebalance();
 }
 
 void DownloadEngine::resumeAll()
 {
-    for (Download *x : std::as_const(d->list)) if (!x->isFinished()) { x->setUserPaused(false); d->changed(x, true); }
+    for (Download *x : std::as_const(d->list))
+        if (!x->isFinished() || x->sharePaused()) { x->setUserPaused(false); d->emitNow(x, true); }
     d->rebalance();
 }
 

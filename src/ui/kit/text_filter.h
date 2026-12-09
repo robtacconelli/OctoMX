@@ -50,6 +50,8 @@ public:
     // the width the row needs to show everything at the current scale (label, field, button, count)
     int preferredWidth() const;
     int minimumRowWidth() const;
+    // [iss-5] the "37 of 165 shown" beside the field (on by default); off where the list's own summary line says it
+    void setCountShown(bool on);
 
 protected:
     void resizeEvent(QResizeEvent *) override;
@@ -60,6 +62,7 @@ private:
     QLineEdit *m_edit = nullptr;
     PushButton *m_clear = nullptr;
     StaticText *m_count = nullptr;
+    bool m_countShown = true;
 };
 
 } // namespace mx::ui

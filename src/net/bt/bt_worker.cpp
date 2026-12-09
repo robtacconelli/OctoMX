@@ -115,6 +115,7 @@ TorrentSnapshot snapshotFromParams(const lt::add_torrent_params &atp, const Reco
         s.name = rec.id;
     const bool userPaused = (atp.flags & lt::torrent_flags::paused) && !(atp.flags & lt::torrent_flags::auto_managed);
     s.paused = userPaused;
+    s.seedPaused = rec.seedPaused;   // [iss-5]
     s.state = userPaused ? TransferState::Paused : TransferState::Queued;
     s.statusText = transferStateText(s.state);
     if (rec.startAfter > QDateTime::currentMSecsSinceEpoch())   // [i2p-1]
@@ -419,6 +420,8 @@ void Worker::loadPersisted()
         if (librarySeed(t))   // [lt-1]
             atp.total_uploaded = qMax<std::int64_t>(atp.total_uploaded, m_seedUploads.value(id));
         t.uploadedAtStart = atp.total_uploaded;   // [ui-l]
+        if (rec.seedPaused)   // [iss-5] the user paused its seeding: also when the resume data was lost or older
+            atp.flags = (atp.flags | lt::torrent_flags::paused) & ~lt::torrent_flags::auto_managed;
         prepareI2p(atp, m_cfg, rec);
         snaps.append(snapshotFromParams(atp, rec));
         if (atp.ti)
@@ -1112,7 +1115,7 @@ void Worker::checkSharing(Torrent &t)
     } else if (gone.isEmpty() && t.rec.notShared) {
         t.rec.notShared = false;
         dirty = true;
-        if (m_cfg.seedCompleted && !t.rec.seedLimitReached) {
+        if (m_cfg.seedCompleted && !t.rec.seedLimitReached && !t.rec.seedPaused) {   // [iss-5] nor one the user paused
             qCInfo(lcBt) << "seeding" << t.id << "again: its files are shared again";
             t.h.set_flags(lt::torrent_flags::auto_managed);
             t.h.resume();
@@ -1211,10 +1214,49 @@ void Worker::resumeTorrent(const QString &id)
         return;
     t->h.clear_error();
     t->pauseAfterCheck = false;   // [ver-1] wanted to run now: not paused again after a check
+    if (std::exchange(t->rec.seedPaused, false))   // [iss-5] it runs again (a damaged one fetches what it lost)
+        persistRecord(*t);
     noteRunsOpenly(*t);
     t->h.set_flags(lt::torrent_flags::auto_managed);
     t->h.resume();
     t->resumeDirty = true;
+}
+
+// [iss-5] Pause on a finished torrent: no uploads, no announces as a seeder (libtorrent's pause tells the
+// trackers "stopped" and closes every connection), its upload rows end now. Kept in the record, so it
+// also holds for a torrent restored without resume data, and nothing but the user resumes it.
+void Worker::setSeedingPaused(const QString &id, bool paused)
+{
+    Torrent *t = find(id);
+    if (defer(t, [this, id, paused] { setSeedingPaused(id, paused); }))
+        return;
+    if (!t || !t->inSession || t->removing)
+        return;
+    if (t->rec.seedPaused != paused) {
+        t->rec.seedPaused = paused;
+        persistRecord(*t);
+    }
+    if (paused) {
+        qCInfo(lcBt) << "seeding of" << t->id << "paused by the user";
+        t->pauseAfterCheck = false;
+        t->h.unset_flags(lt::torrent_flags::auto_managed);
+        t->h.pause();
+        endUploads(t->id, QStringLiteral("Stopped: seeding paused"));
+    } else {
+        t->h.clear_error();
+        // the seeding limits and the shared-files rule decide as before: a torrent they stopped stays stopped
+        if (t->rec.seedLimitReached || t->rec.notShared || (!m_cfg.seedCompleted && t->rec.seededPath.isEmpty())) {
+            qCInfo(lcBt) << "seeding of" << t->id << "no longer paused by the user, but it does not seed:"
+                         << (t->rec.seedLimitReached ? "seed limit reached" : t->rec.notShared ? "not shared" : "seeding is off");
+        } else {
+            qCInfo(lcBt) << "seeding of" << t->id << "resumed by the user";
+            noteRunsOpenly(*t);
+            t->h.set_flags(lt::torrent_flags::auto_managed);
+            t->h.resume();
+        }
+    }
+    t->resumeDirty = true;
+    refreshSoon(t->id);
 }
 
 void Worker::applyWanted(Torrent &t, const QList<int> &indexes)
@@ -1291,6 +1333,7 @@ void Worker::recheck(const QString &id)
         t->replayed.clear();
         t->unwritten.clear();
         ++t->checksAsked;
+        t->checkRunning = true;   // [iss-5] the pieces it finds are on disk (see piece_finished_alert)
         // [ver-1] libtorrent checks a paused torrent only once it runs: let it run for the check, it is
         // paused again as soon as the check has ended (torrent_checked_alert), before it fetches anything
         const lt::torrent_status st = t->h.status({});
@@ -1843,6 +1886,17 @@ void Worker::fence(Torrent &t)
 {
     t.fenced = t.unwritten;
     t.fenceMs = m_clock.elapsed();
+    // [iss-5] test seam: the flush is asked that much later (a disk busy with other checks), so the pieces of a
+    // seed stay "unwritten" that long
+    const int delayMs = qEnvironmentVariableIntValue("MX_BT_TEST_FLUSH_DELAY_MS");
+    if (delayMs > 0) {
+        t.fenceAt = ++t.flushesAsked;
+        QTimer::singleShot(delayMs, this, [this, id = t.id] {
+            if (Torrent *x = find(id); x && x->inSession && !x->removing)
+                x->h.flush_cache();
+        });
+        return;
+    }
     askFlush(t);
     t.fenceAt = t.flushesAsked;
 }
@@ -2124,6 +2178,16 @@ void Worker::handleAlert(lt::alert *a)
         postDiag();   // [diag-1]
         break;
     }
+    case lt::state_changed_alert::alert_type: {   // [iss-5] a check starts (also the one libtorrent does by itself)
+        auto *sa = static_cast<lt::state_changed_alert *>(a);
+        if (Torrent *t = find(sa->handle)) {
+            if (isChecking(sa->state))
+                t->checkRunning = true;
+            else if (isChecking(sa->prev_state))   // out of a check (also one that did not end with torrent_checked)
+                t->checkRunning = false;
+        }
+        break;
+    }
     case lt::piece_finished_alert::alert_type: {
         auto *pa = static_cast<lt::piece_finished_alert *>(a);
         if (Torrent *t = find(pa->handle)) {
@@ -2136,10 +2200,19 @@ void Worker::handleAlert(lt::alert *a)
                 if (const auto ti = t->h.torrent_file())
                     notePieceWritten(*ti, t->haveStatus && !t->st.save_path.empty() ? t->st.save_path : t->rec.savePath.toStdString(),
                                      pa->piece_index);
-            t->unsynced.insert(p);   // [lt-1]
-            t->unwritten.insert(p);  // [lt-1] checkWritten() tells of it
-            if (!m_writtenTimer->isActive())
-                m_writtenTimer->start(10);
+            if (t->checkRunning) {
+                // [iss-5] a check (recheck, or the one without resume data) posts piece_finished for every piece it
+                // finds: read from the files, so already on disk. Taken for a downloaded piece waiting to be
+                // written, it was left out of the piece map until a flush came back, while the check was already
+                // reported done: Verify File called those intact pieces damaged (several checks at once: the disk
+                // is busy, the flush late)
+                t->pieceDone << p;
+            } else {
+                t->unsynced.insert(p);   // [lt-1]
+                t->unwritten.insert(p);  // [lt-1] checkWritten() tells of it
+                if (!m_writtenTimer->isActive())
+                    m_writtenTimer->start(10);
+            }
             t->injected.erase(p);
             if (int(t->st.pieces.size()) > p)
                 t->st.pieces.set_bit(pa->piece_index);
@@ -2220,6 +2293,7 @@ void Worker::handleAlert(lt::alert *a)
         auto *ca = static_cast<lt::torrent_checked_alert *>(a);
         if (Torrent *t = find(ca->handle)) {
             t->syncAll = true;   // [lt-1] the check found pieces no alert told of
+            t->checkRunning = false;   // [iss-5]
             if (t->checksDone < t->checksAsked) ++t->checksDone;   // [ver-1] a recheck() ended (not the check when it was added)
             if (t->recheckOfFinished) {
                 t->recheckOfFinished = false;
@@ -2973,6 +3047,13 @@ TorrentSnapshot Worker::makeSnapshot(Torrent &t, bool withFiles)
     const bool queued = (st.flags & lt::torrent_flags::paused) && (st.flags & lt::torrent_flags::auto_managed);
     s.paused = userPaused;
     s.finished = reallyFinished(t);
+    // [iss-5] why a finished torrent does not seed (the user's pause first: it holds whatever else changes)
+    s.seedPaused = s.finished && t.rec.seedPaused;
+    if (s.finished && userPaused && !t.rec.seedPaused && t.rec.seededPath.isEmpty())
+        s.notSeeding = t.rec.notShared ? QStringLiteral("no longer shared")
+                       : t.rec.seedLimitReached ? QStringLiteral("the seed limit was reached (Settings, Torrent Seeding)")
+                       : !m_cfg.seedCompleted ? QStringLiteral("seeding of finished torrents is off (Settings, Torrent Seeding)")
+                                              : QString();
     // a paused torrent gets no further status updates: do not keep showing its last rate
     const bool moving = m_online && !(st.flags & lt::torrent_flags::paused);
     s.rateDownBps = moving ? st.download_payload_rate : 0;
@@ -2998,7 +3079,9 @@ TorrentSnapshot Worker::makeSnapshot(Torrent &t, bool withFiles)
         s.statusText = QStringLiteral("Checking %1%").arg(int(st.progress_ppm / 10000));
     } else if (userPaused) {
         s.state = s.finished ? TransferState::Completed : TransferState::Paused;
-        s.statusText = s.finished ? (t.rec.notShared ? QStringLiteral("Completed, not seeding: no longer shared") : QStringLiteral("Completed"))
+        s.statusText = s.finished ? (t.rec.seedPaused ? QStringLiteral("Completed, paused")
+                                     : !s.notSeeding.isEmpty() ? QStringLiteral("Completed, not seeding: %1").arg(s.notSeeding)
+                                                               : QStringLiteral("Completed"))
                                   : QStringLiteral("Paused (%1%)").arg(pct);
     } else if (queued) {
         s.state = s.finished ? TransferState::Completed : TransferState::Queued;

@@ -70,6 +70,7 @@ public:
     void removeTorrent(const QString &id, bool deleteFiles) override;
     void pauseTorrent(const QString &id) override;
     void resumeTorrent(const QString &id) override;
+    bool setSeedingPaused(const QString &id, bool paused) override;   // [iss-5]
     void setWantedFiles(const QString &id, const QList<int> &indexes) override;
     void setTorrentPriority(const QString &id, int priority) override;
     void recheck(const QString &id) override;

@@ -1106,7 +1106,7 @@ void MxListView::ensureFilterSetup()
     }
 }
 
-void MxListView::setFilterEdit(QLineEdit *edit)
+void MxListView::setFilterEdit(QLineEdit *edit, bool owner)
 {
     ensureFilterSetup();
     m_externalFilter = true;
@@ -1116,6 +1116,11 @@ void MxListView::setFilterEdit(QLineEdit *edit)
         m_filterText = t.trimmed();
         m_filterTimer->start();
     });
+    if (!owner) {   // [iss-5] one shortcut per key on the field (two would cancel each other)
+        m_filterText = edit->text().trimmed();
+        applyFilter();
+        return;
+    }
     auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), edit, nullptr, nullptr, Qt::WidgetShortcut);
     connect(esc, &QShortcut::activated, edit, &QLineEdit::clear);
     // Enter in the field goes to the list, so the arrows and Enter (download) work at once
