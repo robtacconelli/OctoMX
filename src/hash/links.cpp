@@ -4,6 +4,8 @@
 #include "mxhash/encoding.h"
 
 #include <QtCore/QUrl>
+#include <QtCore/QUtf8StringView>
+#include <cctype>
 
 namespace mx::hash {
 
@@ -307,11 +309,20 @@ ParsedLink parseEd3kLink(const QString &uri)
     };
     if (!s.startsWith(QLatin1String("ed3k:file?"), Qt::CaseInsensitive) || s.mid(5, 4) != QLatin1String("file"))
         return bad(QStringLiteral("not an ed3k file link"));
+    // [ed3k-1] spec 334c62b, 15: a #fragment, an invalid percent escape or a value that is no UTF-8 makes it invalid
+    if (s.contains(QLatin1Char('#'))) return bad(QStringLiteral("a fragment in the ed3k link"));
     bool haveB3 = false, haveSz = false, haveDn = false, haveEd2k = false;
     for (const QString &pair : s.mid(10).split(QLatin1Char('&'), Qt::SkipEmptyParts)) {
         const int eq = pair.indexOf(QLatin1Char('='));
         const QString key = eq < 0 ? pair : pair.left(eq);
-        const QString v = eq < 0 ? QString() : decodeComponent(pair.mid(eq + 1), false);
+        const QString raw = eq < 0 ? QString() : pair.mid(eq + 1);
+        for (int i = raw.indexOf(QLatin1Char('%')); i >= 0; i = raw.indexOf(QLatin1Char('%'), i + 1))
+            if (i + 2 >= raw.size() || !isxdigit(raw[i + 1].toLatin1()) || !isxdigit(raw[i + 2].toLatin1()))
+                return bad(QStringLiteral("an invalid percent escape in the ed3k link"));
+        const QByteArray bytes = QByteArray::fromPercentEncoding(raw.toUtf8());
+        if (!QUtf8StringView(bytes.constData(), bytes.size()).isValidUtf8())
+            return bad(QStringLiteral("a value of the ed3k link is no UTF-8"));
+        const QString v = QString::fromUtf8(bytes);
         if (key == QLatin1String("b3")) {
             if (haveB3) return bad(QStringLiteral("b3 given twice in the ed3k link"));
             haveB3 = true;
@@ -324,7 +335,14 @@ ParsedLink parseEd3kLink(const QString &uri)
         } else if (key == QLatin1String("dn")) {
             if (haveDn) return bad(QStringLiteral("dn given twice in the ed3k link"));
             haveDn = true;
-            l.name = v;
+            // [ed3k-1] spec 334c62b, 15: no path separators, control characters or .. in a name used for a file
+            QString n;
+            for (const QChar c : v) {
+                const bool cut = c == QLatin1Char('/') || c == QLatin1Char('\\') || c.category() == QChar::Other_Control;
+                n += cut ? QChar(u'_') : c;
+            }
+            if (n == QLatin1String("..") || n == QLatin1String(".")) n = QStringLiteral("_");
+            l.name = n;
         } else if (key == QLatin1String("ed2k")) {
             if (haveEd2k) return bad(QStringLiteral("ed2k given twice in the ed3k link"));
             haveEd2k = true;
@@ -338,6 +356,9 @@ ParsedLink parseEd3kLink(const QString &uri)
         }                                                       // anything else: ignored
     }
     if (!haveB3 || !haveSz) return bad(QStringLiteral("the ed3k link lacks b3 or sz"));
+    // [ed3k-1] spec 334c62b, 6.5: a file of size 0 is valid only with the root of no bytes
+    if (l.size == 0 && l.hashes.blake3 != QByteArray::fromHex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"))
+        return bad(QStringLiteral("size 0 with another root than that of no bytes"));
     l.kind = ParsedLink::Ed3k;
     return l;
 }

@@ -110,6 +110,7 @@ private slots:
         row("mixed ext", u"ab.x日本"_s, "ab x 日本", "ab");
         row("thai", u"น้ำ"_s, "\xE0\xB8\x99\xE0\xB9\x89 \xE0\xB9\x89\xE0\xB9\x8D \xE0\xB9\x8D\xE0\xB8\xB2",
             "\xE0\xB8\x99\xE0\xB9\x89 \xE0\xB9\x89\xE0\xB9\x8D \xE0\xB9\x8D\xE0\xB8\xB2");
+        row("joiner in ext", u"song.m\u200Dp3"_s, "song mp3", "song");       // Cf goes before the extension is taken
     }
     void words()
     {
@@ -125,6 +126,7 @@ private slots:
         QCOMPARE(keywordTarget("sleep").toHex(), QByteArray("f797b920611f6bebcb89cad846086177"));
         QCOMPARE(keywordTarget(u"東京"_s).toHex(), QByteArray("988b051341ac734878ffb07e7c97c1d9"));
         QCOMPARE(keywordTarget("love").toHex(), QByteArray("941e0056ab2573fb531870cd5030f4a6"));
+        QCOMPARE(keywordTarget("song").toHex(), QByteArray("54131643138c0268b4bfb1e72bbab2dc"));
         const QByteArray root = mx::hash::Blake3::hash("ed3k test vector");
         QCOMPARE(root.toHex(), QByteArray("453b9482e0d4f14e084be18f10b4b16b0f61bfa2ffae0f6e48fc4a0e9bc3e394"));
         QCOMPARE(fileTarget(root).toHex(), QByteArray("453b9482e0d4f14e084be18f10b4b16b"));
@@ -169,6 +171,23 @@ private slots:
         bad.sigs = {{1, sig}, {7, "another algorithm"}};
         QVERIFY(signatureValid(bad, Kind::Keyword, hx(kBunny), hx(kPub)));
     }
+    // "Hoster proxy" (added at 334c62b): the PROXY target of a host name and the signed ad a storing node checks
+    void proxyAd()
+    {
+        const QByteArray target = H("ed3k v1 proxy", QByteArray("example.com"), 16);
+        QCOMPARE(target.toHex(), QByteArray("5237c9f9b9485e7fe17dbc339f4841fe"));
+        SignedMsg s;
+        QVERIFY(s.parse(hx("0a2808808cbbd60672200a0b6578616d706c652e636f6d10c08db70118808080800420808080802828011a4408011240"
+                           "b9c5229c319c0d3e7c06ce7ebd3c101abe2e850d61e273c53886f8f4f117e7135ad4fe1468aeb5514b88c84e7a5d5101"
+                           "7ee134a3663752776aa07f885ae09703")));
+        QCOMPARE(s.body.toHex(), QByteArray("08808cbbd60672200a0b6578616d706c652e636f6d10c08db7011880808080042080808080282801"));
+        QCOMPARE(signedSize(s), 112);
+        QVERIFY(signatureValid(s, Kind::Proxy, target, hx(kPub)));
+        QVERIFY(!signatureValid(s, Kind::Svc, target, hx(kPub)));
+        ProxyAdRec ad;
+        QVERIFY(ad.parse(hx("0a0b6578616d706c652e636f6d10c08db7011880808080042080808080282801")));
+        QCOMPARE(ad.host, QString("example.com"));
+    }
     void rejectedSignatures()
     {
         // For each of these the bare equation holds (made with an independent Ed25519): only the checks of
@@ -191,6 +210,11 @@ private slots:
              "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd60220200000000000000000000000000000000000000000000000000000000000000"},
         };
         for (const auto &b : bad) QVERIFY2(!verifyStrict(hx(b[0]), in, hx(b[1])), b[1]);
+        // spec 334c62b, 4.1: the same key checks for a peer's raw key in the handshake
+        QVERIFY(strictPublicKey(hx(kPub)));
+        QVERIFY(!strictPublicKey(hx(bad[3][0])));      // of small order
+        QVERIFY(!strictPublicKey(hx(bad[4][0])));      // not canonical
+        QVERIFY(!strictPublicKey(hx(kPub).left(31)));
     }
     void hashTree()
     {
@@ -244,7 +268,7 @@ private slots:
             QVERIFY(!zstdDecode(in + 'x', 1024 * 1024, &out));        // exactly one frame
         }
     }
-    // tests/vectors-v1.md at 523e20a, "zstd (5.3 and 12.3)": the libzstd frame, the hand-built frames read with a
+    // tests/vectors-v1.md at 334c62b, "zstd (5.3 and 12.3)": the libzstd frame, the hand-built frames read with a
     // limit of 1 MiB (the checksum is verified, not only its length), and a Block's `plain` 16, 15, 17
     void zstdVectors()
     {
@@ -315,7 +339,7 @@ private slots:
         QCOMPARE(packedFrame(Msg::KadAnswer, QByteArray("short")), frame(Msg::KadAnswer, QByteArray("short")));
     }
 
-    // vectors-v1.md at 523e20a, "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
+    // vectors-v1.md at 334c62b, "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
     void sealedEpochZero()
     {
         SealedRec x;
@@ -433,7 +457,8 @@ private slots:
             QVERIFY(!acceptable(Endpoint::parse(QString(a) + ":80"), true));
         QVERIFY(acceptable(Endpoint::parse("8.8.4.4:80"), false));
         for (const char *a : {"::1", "fe80::1", "fd00::1"}) QVERIFY(isPrivate(Endpoint::parse(QString("[%1]:80").arg(a))));
-        for (const char *a : {"2001:db8::1", "2002::1", "2001::1", "64:ff9b::1", "4000::1", "ff02::1", "3fff::1", "::"})
+        for (const char *a : {"2001:db8::1", "2002::1", "2001::1", "64:ff9b::1", "4000::1", "ff02::1", "3fff::1", "::",
+                              "2001:20::1", "2001:3f::1", "fe80::1"})   // spec 334c62b: ORCHIDv2, DRIP; link-local never
             QVERIFY2(!acceptable(Endpoint::parse(QString("[%1]:80").arg(a)), true), a);
         QVERIFY(acceptable(Endpoint::parse("[2a00:1450::1]:80"), false));
         for (const char *t : {"1.2.3.4", "1.2.3.4:0", "1.2.3.4:99999", "1.2.3:4", "::1:80", "[1.2.3.4]:80", "[::ffff:1.2.3.4]:80", "1.2.3.4:+5"})

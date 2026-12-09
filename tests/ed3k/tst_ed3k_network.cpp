@@ -25,6 +25,7 @@ private slots:
     {
         Node::setSecondForTests(1000);
         SourceHub::s_clockShift = 0;
+        Publisher::s_startSpread = 0;
     }
     void publishSearchDownload()
     {
@@ -146,12 +147,14 @@ private slots:
         Fetch *f = nullptr;
         QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + h.blake3.toHex())), 10000);
         a.lib.damaged = true;
-        f = new Fetch(b.p->openSource("d", h, content.size(), sourceOf(a)), content.size(), kBlock);
+        f = new Fetch(b.p->openSource("d", h, content.size(), sourceOf(a)), content.size(), kBlock, 3 * kBlock);
         QTRY_COMPARE_WITH_TIMEOUT(f->s->state(), RangeSource::Failed, 20000);
         QCOMPARE(f->s->stateText(), QString("Sent wrong data"));
-        QCOMPARE(f->done, 2 * kBlock);
+        // the final block first: only it proves the size (12.3, spec 334c62b), so the bad block then counts
+        QCOMPARE(f->done, 3 * kBlock);
         QVERIFY(f->got.left(2 * kBlock) == content.left(2 * kBlock));
-        QCOMPARE(f->got.mid(2 * kBlock), QByteArray(2 * kBlock, 0));
+        QCOMPARE(f->got.mid(2 * kBlock, kBlock), QByteArray(kBlock, 0));
+        QVERIFY(f->got.mid(3 * kBlock) == content.mid(3 * kBlock));
         // told about it, the uploader checks its copy and shares the file no more
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(a.dir.filePath("ed3k/trees/" + h.blake3.toHex())), 5000);
         f->s->open();
@@ -169,7 +172,7 @@ private slots:
         SourceHub::s_clockShift = 5 * 3600;                // past the 4 h it was not used as a source (12.3)
         b.make();                                          // the plugin again, with its profile
         b.p->start();
-        f = new Fetch(b.p->openSource("d", h, content.size(), sourceOf(a)), content.size(), kBlock);
+        f = new Fetch(b.p->openSource("d", h, content.size(), sourceOf(a)), content.size(), kBlock, 3 * kBlock);
         QTRY_VERIFY2_WITH_TIMEOUT(b.p->node()->banned(a.p->node()->id()), qPrintable(f->s->stateText()), 20000);
         delete f;
         b.make();
@@ -234,6 +237,19 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(called, 20000);
         QVERIFY(got);
         QCOMPARE(got->peerId(), leaf->id());
+        // spec 334c62b, 9.5: a relay declining (here one that declines for every target, as a hostile one may)
+        // does not end the try: T's next listed relay is asked, with a nonce of its own
+        IndexNode liar;
+        liar.n->declinePunchesForTests(true);
+        PeerAddr two = p;
+        two.relays = {liar.contact, p.relays[0]};
+        auto third = leafNode();
+        got = nullptr;
+        called = false;
+        third->reach(two, [&](QuicConn *c) { got = c; called = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(called, 20000);
+        QVERIFY(got);
+        QCOMPARE(got->peerId(), leaf->id());
         // nobody holds a reservation under this ID
         called = false;
         p.id = randomBytes(16);
@@ -271,7 +287,12 @@ private slots:
             if (i % 20 == 19) QTRY_VERIFY_WITH_TIMEOUT(answers == asked, 20000);
         }
         QTRY_COMPARE_WITH_TIMEOUT(answers, asked, 20000);
-        QVERIFY(c && c->isReady());
+        // spec 334c62b, 5: after more than 8 Error{MALFORMED} in a minute the index node closed the connection
+        // (PROTOCOL); it lives on and takes a new one
+        QVERIFY(asked < 600);
+        QTRY_VERIFY_WITH_TIMEOUT(!c, 5000);
+        n.reach(p, [&](QuicConn *x) { c = x; });
+        QTRY_VERIFY_WITH_TIMEOUT(c && c->isReady(), 10000);
         // a record for an address or key that is not the sender's is refused
         KadRequestMsg lie;
         lie.target = QByteArray(16, 't');
@@ -627,7 +648,64 @@ private slots:
         QTest::qWait(5);
         n.localSignal();                               // e.g. the end of offline
         n.addReport(Endpoint::parse("198.18.0.1:1"), e2);
+        QVERIFY(n.adopted() != e2);                    // spec 334c62b: all 3 newest arrived after the signal
+        QTest::qWait(5);
+        n.addReport(Endpoint::parse("198.18.1.1:1"), e2);
+        n.addReport(Endpoint::parse("198.19.0.1:1"), e2);
         QCOMPARE(n.adopted(), e2);
+    }
+    // spec 334c62b, 10.4 "Storing many source records": store times are not kept over a restart, so the files of a
+    // start take first deadlines spread over its first 4 h, no burst; a file shared later is due at once
+    void startSpread()
+    {
+        Publisher::s_startSpread = 4 * 3600 * 1000;
+        User a;
+        QList<QByteArray> roots;
+        QList<SharedFile> files;
+        for (int i = 0; i < 4; ++i) {
+            const QByteArray content = randomBytes(1000 + i);
+            files << a.lib.add(QString("spread %1.bin").arg(i), content);
+            roots << mx::hash::Blake3::hash(content);
+        }
+        a.p->setSharedFiles(files);
+        a.p->start();
+        QTRY_VERIFY_WITH_TIMEOUT(a.p->publisher()->sourceDueIn(roots.last()) != -1, 10000);
+        QSet<qint64> dues;
+        for (const QByteArray &r : std::as_const(roots)) {
+            const qint64 in = a.p->publisher()->sourceDueIn(r);
+            QVERIFY2(in > -60000 && in <= 4 * 3600 * 1000, qPrintable(QString::number(in)));
+            dues.insert(in / 1000);
+        }
+        QVERIFY(dues.size() > 1);
+        Publisher::s_startSpread = 0;
+    }
+
+    // spec 334c62b, 9.2 "Retention while quiet": reports older than 60 min no longer count, yet the endpoint
+    // adopted last stays until another takes the lead
+    void quietKeepsEndpoint()
+    {
+        Node n(Identity::generate(), Node::Options());
+        const Endpoint e1 = Endpoint::parse("203.0.113.5:4680"), e2 = Endpoint::parse("203.0.113.6:4680");
+        for (const char *p : {"192.0.2.1:1", "198.51.100.1:1", "203.0.113.1:1"}) n.addReport(Endpoint::parse(p), e1);
+        QCOMPARE(n.adopted(), e1);
+        n.ageForTests(61 * 60000);
+        n.addReport(Endpoint::parse("198.18.0.1:1"), e2);
+        QCOMPARE(n.adopted(), e1);                     // one report for another: no lead
+        n.addReport(Endpoint::parse("198.18.1.1:1"), e2);
+        n.addReport(Endpoint::parse("198.19.0.1:1"), e2);
+        QCOMPARE(n.adopted(), e2);
+    }
+    // spec 334c62b, 9.2: once `open`, a node stays so after its evidence is older than 60 min, until testing
+    // again ends it (lostReachabilityDespiteOldUnasked)
+    void openStaysOpen()
+    {
+        Node n(Identity::generate(), Node::Options());
+        n.unaskedForTests("site one");
+        n.unaskedForTests("site two");
+        QCOMPARE(n.nat(), Node::NatOpen);
+        n.ageForTests(2 * 3600000);
+        QCOMPARE(n.nat(), Node::NatOpen);
+        QVERIFY(n.openEvidence());
     }
     // 4.6: at most 64 open connections with one host and 256 with one site
     void openConnectionsPerSite()
@@ -719,8 +797,15 @@ private slots:
                                    "ed3k:file?b3=" + b3.left(51) + "b&sz=5",           // bits beyond the length not 0
                                    "ed3k:file?b3=" + b3 + "==&sz=5",                   // padding not to a multiple of 8
                                    "ed3k:file?b3=" + b3.left(50) + "&sz=5", "ed3k:file?b3=" + b3.left(51) + "1&sz=5",
-                                   ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089c", ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089cg"})
+                                   ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089c", ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089cg",
+                                   // spec 334c62b: a fragment, a bad percent escape, a value no UTF-8, size 0 of
+                                   // another root than that of no bytes
+                                   ok + "#x", ok + "&dn=a#b", ok + "&dn=a%2", ok + "&dn=a%zz", ok + "&dn=%ff%fe",
+                                   "ed3k:file?b3=" + b3.left(51) + "q&sz=0"})
             QVERIFY2(!parseLink(bad).isValid(), qPrintable(bad));
+        // spec 334c62b, 15: dn made safe as a file name
+        QCOMPARE(parseLink(ok + "&dn=..%2F..%2Fetc%5Cx%01y").name, QString(".._.._etc_x_y"));
+        QCOMPARE(parseLink(ok + "&dn=..").name, QString("_"));
         // written: the ed3k:file link; a magnet of the same hashes holds the ed2k hash only
         QCOMPARE(h.toEd3kLink("a+b c.txt", 0), w);
         QCOMPARE(h.toEd3kLink("x", -1), QString());                    // no size: no link (13.2)

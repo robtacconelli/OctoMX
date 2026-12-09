@@ -26,12 +26,15 @@ QList<QByteArray> maskHandshake(const QByteArray &netId, const QByteArray &obfId
 
 class Reassembler {
 public:
-    // the complete QUIC datagram once its last piece arrived, else empty
-    QByteArray add(const Endpoint &from, const QByteArray &fragmentBody, qint64 nowMs);
+    // the complete QUIC datagram once its last piece arrived, else empty. A message is of (address and port,
+    // flow, msg_id): flow = the obf_id and dir that unmasked it, so an outbound and an inbound flow sharing an
+    // address and port do not mix their pieces (4.3, spec 334c62b)
+    QByteArray add(const Endpoint &from, const QByteArray &flow, const QByteArray &fragmentBody, qint64 nowMs);
     int incomplete() const { return int(m_all.size()); }
 private:
     struct Message {
         Endpoint from;
+        QByteArray flow;
         int id = 0, total = 0;
         qint64 born = 0, bytes = 0;
         QHash<int, QByteArray> pieces;

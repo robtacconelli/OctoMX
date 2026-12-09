@@ -178,6 +178,30 @@ struct RawDown {
         }
         return "none";
     }
+    void send(Msg type, const QByteArray &body) { q->write(frame(type, body)); }
+    int errors(Err code) const
+    {
+        int k = 0;
+        for (const In &i : in) {
+            ErrorMsg e;
+            k += i.type == int(Msg::Error) && e.parse(i.body) && e.code == code;
+        }
+        return k;
+    }
+    int of(Msg type) const
+    {
+        int k = 0;
+        for (const In &i : in) k += i.type == int(type);
+        return k;
+    }
+    bool pinged() const
+    {
+        for (const In &i : in) {
+            FileStatusMsg f;
+            if (i.type == int(Msg::FileStatus) && f.parse(i.body) && f.ping) return true;
+        }
+        return false;
+    }
     int blocks(quint64 offset) const
     {
         int k = 0;
@@ -188,6 +212,17 @@ struct RawDown {
         return k;
     }
 };
+
+// a shared file of `blocks` blocks at a started user; its root
+QByteArray share(User &a, int blocks)
+{
+    const QByteArray content = randomBytes(blocks * int(kBlock));
+    a.p->setSharedFiles({a.lib.add("debian-test.iso", content)});
+    a.p->start();
+    const QByteArray root = mx::hash::Blake3::hash(content);
+    if (!QTest::qWaitFor([&] { return QFile::exists(a.dir.filePath("ed3k/trees/" + root.toHex())); }, 10000)) return {};
+    return root;
+}
 
 } // namespace
 
@@ -667,7 +702,8 @@ private slots:
             Client c(b.p->openSource("d", h, content.size(), sourceOf(a)), content.size());
             c.s->open();
             QTRY_VERIFY_WITH_TIMEOUT(c.ready(), 10000);
-            c.s->request(0, content.size());
+            c.s->request(3 * kBlock, kBlock);          // the final block first: it proves the size (12.3)
+            c.s->request(0, 3 * kBlock);
             QTRY_COMPARE_WITH_TIMEOUT(c.s->state(), RangeSource::Failed, 20000);
             QCOMPARE(c.s->stateText(), QString("Sent wrong data"));
         }
@@ -735,6 +771,31 @@ private slots:
         values.release();                              // the source of the false values is not used
         QTRY_COMPARE_WITH_TIMEOUT(cv.s->state(), RangeSource::Failed, 10000);
         QVERIFY(cv.got.mid(7 * kBlock, kBlock) == QByteArray(kBlock, 0));
+    }
+
+    // 12.3 (spec 334c62b): an interior block that passed proves no size; a bad block after it still counts against
+    // nobody and drops the values (their source not used), until the final block passed
+    void onlyTheFinalBlockProvesTheSize()
+    {
+        const QByteArray content = randomBytes(8 * int(kBlock));
+        FakeUp values(content), liar(content);
+        liar.hold = true;
+        liar.corrupt = 2;
+        User b;
+        b.p->start();
+        const FileHashes h = hashesOf(values.root);
+        Client cv(b.p->openSource("d", h, content.size(), values.source()), content.size());
+        Client cl(b.p->openSource("d", h, content.size(), liar.source()), content.size());
+        for (Client *c : {&cv, &cl}) c->s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(cv.ready() && cl.ready(), 10000);
+        cv.s->request(3 * kBlock, kBlock);             // an interior block, verified
+        QTRY_COMPARE_WITH_TIMEOUT(cv.done, kBlock, 10000);
+        cl.s->request(2 * kBlock, kBlock);
+        QTRY_COMPARE_WITH_TIMEOUT(liar.held.size(), 1, 10000);
+        liar.release();
+        QTRY_COMPARE_WITH_TIMEOUT(cl.s->state(), RangeSource::Failed, 10000);
+        QVERIFY(b.p->hub()->avoided(values.root, values.n->id()));   // the values went: the size may be false
+        QVERIFY(!b.p->node()->banned(liar.n->id()));
     }
 
     // 12.3: a block may come compressed; one of the wrong length or with a dictionary is a protocol fault
@@ -1330,6 +1391,146 @@ private slots:
         cs[0]->s->open();
         QTRY_COMPARE_WITH_TIMEOUT(cs[0]->s->state(), RangeSource::Queued, 10000);
         QCOMPARE(cs[0]->s->stateText(), QString("Remotely Queued (2)"));   // behind it
+    }
+
+    // 12.5 (spec 334c62b): after FileRequest{done}, or a `have` showing the complete file, the slot is released
+    // without hold and the queue entry dropped (no place kept); without either the slot is held 30 s
+    void doneReleasesAtOnce()
+    {
+        Node::setSecondForTests(1000);
+        User a;
+        const QByteArray root = share(a, 2);
+        QVERIFY(!root.isEmpty());
+        Uploads *up = a.p->uploads();
+        RawDown d, e, f;
+        for (RawDown *x : {&d, &e, &f}) {
+            QVERIFY(x->connectTo(a.p->node()));
+            x->open(root);
+            QTRY_COMPARE_WITH_TIMEOUT(x->lastRank(), 0, 10000);
+        }
+        FileRequestMsg done;
+        done.done = true;
+        d.send(Msg::FileRequest, done.encode());
+        d.q->finish();
+        QTRY_VERIFY_WITH_TIMEOUT(!up->queuedForTests(d.n->id()), 3000);
+        QVERIFY(!up->placeKeptForTests(d.n->id()));
+        FileRequestMsg have;
+        have.have = QByteArray(1, char(0x01));          // the one piece: complete
+        f.send(Msg::FileRequest, have.encode());
+        f.q->finish();
+        QTRY_VERIFY_WITH_TIMEOUT(!up->queuedForTests(f.n->id()), 3000);
+        QVERIFY(!up->placeKeptForTests(f.n->id()));
+        e.q->finish();                                  // neither: the slot is held for a new stream
+        QTRY_VERIFY_WITH_TIMEOUT(up->holdUntilForTests(e.n->id()) > 0, 3000);
+        QVERIFY(up->queuedForTests(e.n->id()));
+    }
+
+    // 12.5 (spec 334c62b): a download that no longer wants the file from this uploader (done, cancelled, banned,
+    // left the queue) sends FileRequest{done} before closing; a paused one does not
+    void downloaderSaysDone()
+    {
+        Node::setSecondForTests(1000);
+        for (const QString &code : {QString("done"), RangeSource::closeCancelled(), RangeSource::closePaused()}) {
+            FakeUp up(randomBytes(2 * int(kBlock)));
+            User b;
+            b.p->start();
+            Client c(b.p->openSource("d", hashesOf(up.root), up.content.size(), up.source()), up.content.size());
+            c.s->open();
+            QTRY_VERIFY_WITH_TIMEOUT(c.ready(), 10000);
+            const qsizetype before = up.requests.size();
+            c.s->setCloseReason(code, {});
+            c.s->close();
+            const bool says = code != RangeSource::closePaused();
+            QTest::qWait(500);
+            QCOMPARE(up.requests.size(), before + (says ? 1 : 0));
+            if (says) QVERIFY(up.requests.last().done);
+        }
+    }
+
+    // 12.5 (spec 334c62b): at most 16 queue entries per host and 64 per site, BUSY beyond (here 2 and 3; loopback
+    // counts as an address of its own, not exempt)
+    void entriesPerHostAndSite()
+    {
+        Node::setSecondForTests(1000);
+        User a;
+        const QByteArray root = share(a, 2);
+        QVERIFY(!root.isEmpty());
+        Uploads *up = a.p->uploads();
+        up->privateExempt = false;
+        up->entriesPerHost = 2;
+        RawDown d[5];
+        for (int i = 0; i < 3; ++i) {
+            QVERIFY(d[i].connectTo(a.p->node()));
+            d[i].open(root);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(d[2].errors(Err::Busy), 1, 5000);
+        QCOMPARE(d[0].lastRank(), 0);
+        QCOMPARE(d[1].lastRank(), 0);
+        up->entriesPerHost = 10;
+        up->entriesPerSite = 3;
+        for (int i = 3; i < 5; ++i) {
+            QVERIFY(d[i].connectTo(a.p->node()));
+            d[i].open(root);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(d[4].errors(Err::Busy), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(d[3].lastRank() >= 0, 5000);
+        QCOMPARE(d[3].errors(Err::Busy), 0);
+    }
+
+    // 12.4 (spec 334c62b): hash values a minute per host, per site and over all (here 5, 6, 6): BUSY beyond,
+    // the stream stays
+    void hashValuesPerMinute()
+    {
+        Node::setSecondForTests(1000);
+        User a;
+        const QByteArray root = share(a, 12);
+        QVERIFY(!root.isEmpty());
+        Uploads *up = a.p->uploads();
+        up->privateExempt = false;
+        RawDown d;
+        QVERIFY(d.connectTo(a.p->node()));
+        d.open(root);
+        QTRY_COMPARE_WITH_TIMEOUT(d.lastRank(), 0, 10000);
+        const auto hashes = [&](quint32 count) {
+            const int answers = d.of(Msg::HashAnswer), busy = d.errors(Err::Busy);
+            HashRequestMsg m;
+            m.count = count;
+            d.send(Msg::HashRequest, m.encode());
+            if (!QTest::qWaitFor([&] { return d.of(Msg::HashAnswer) > answers || d.errors(Err::Busy) > busy; }, 5000)) return -1;
+            return d.of(Msg::HashAnswer) > answers ? 1 : 0;
+        };
+        up->valuesPerHost = 5;
+        QCOMPARE(hashes(4), 1);
+        QCOMPARE(hashes(4), 0);                         // 8 > 5 from the host
+        up->valuesPerHost = 1000;
+        up->valuesPerSite = 6;
+        QCOMPARE(hashes(4), 0);                         // 8 > 6 from the site
+        up->valuesPerSite = 1000;
+        up->valuesAll = 6;
+        QCOMPARE(hashes(4), 0);                         // 8 > 6 over all
+        up->valuesAll = 1000;
+        QCOMPARE(hashes(4), 1);
+    }
+
+    // 12.2 (spec 334c62b): after the FileStatus taking the slot, a FileRequest that came while that FileStatus was
+    // not acknowledged may have crossed it and does not end the barrier; one sent after (here asked by a ping) does
+    void barrierAfterTheAck()
+    {
+        Node::setSecondForTests(1000);                 // the idle rule counts real seconds
+        User a;
+        const QByteArray root = share(a, 2);
+        QVERIFY(!root.isEmpty());
+        Uploads *up = a.p->uploads();
+        RawDown d;
+        QVERIFY(d.connectTo(a.p->node()));
+        d.open(root);
+        QTRY_COMPARE_WITH_TIMEOUT(d.lastRank(), 0, 10000);
+        up->unackedForTests = 1;                       // the answer below reads as come before the ack
+        QTRY_VERIFY_WITH_TIMEOUT(d.lastRank() >= 1, 40000);   // 30 s without a range: the slot is taken
+        d.send(Msg::FileRequest, FileRequestMsg().encode());
+        QTRY_VERIFY_WITH_TIMEOUT(d.pinged(), 5000);    // asked again
+        d.send(Msg::FileRequest, FileRequestMsg().encode());
+        QTRY_COMPARE_WITH_TIMEOUT(d.lastRank(), 0, 5000);   // the barrier ended: the free slot is its own again
     }
 };
 

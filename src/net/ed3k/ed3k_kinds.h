@@ -7,6 +7,7 @@
 
 #include <QtCore/QHash>
 #include <QtCore/QMap>
+#include <QtCore/QSet>
 #include <functional>
 #include <optional>
 
@@ -165,11 +166,12 @@ public:
                       qint64 nowSec);                   // PROXY, SVC
     void find(Kind kind, const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 nowSec) const;
     // ANON records of a target in `anon`, paged after the SOURCE records already in `a` (10.3 "Paging")
-    void findAnon(const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 nowSec) const;
+    void findAnon(const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 nowSec, bool alone = false) const;
     bool spill(const QByteArray &target, int kind, qint64 nowSec) const;
     void expire(qint64 nowSec);
     void rePage();                                      // the paging salt changed
     int held(Kind kind, const QByteArray &target) const;                         // tests
+    QSet<QByteArray> heldKeysForTests(Kind kind, const QByteArray &target) const;
     int sites(Kind kind, const QByteArray &target, const QByteArray &group, qint64 nowSec) const;   // tests
     int refusedSites(Kind kind, const QByteArray &target, const QByteArray &group) const;          // tests
     int refusedZones(Kind kind, const QByteArray &target) const;                                   // tests
@@ -179,7 +181,8 @@ public:
         groupsPerTarget = 64, mailPerTarget = 4096, adsPerTarget = 64, refusedPerTarget = 64;
     // over all targets (ip-diversity 2.4): HEAD and HIDDEN together, GATE, NAME, MAIL
     int headsPerHost = 1024, headsPerSite = 4096, gatesPerHost = 64, gatesPerSite = 256, namesPerHost = 1024,
-        namesPerSite = 4096, mailPerHost = 4096, mailPerSite = 16384;
+        namesPerSite = 4096, mailPerHost = 4096, mailPerSite = 16384,
+        proxiesPerHost = 64, proxiesPerSite = 256;              // proxy.md 9, ip-diversity 2.4 (spec 334c62b)
 private:
     struct Item {
         SignedMsg s;                                    // a signed record, or the ad of PROXY and SVC
@@ -192,9 +195,10 @@ private:
         quint64 rank = 0, seq = 0;
         qint64 expires = 0, end = 0, stored = 0, first = 0;    // record's expires, deletion, last and first store
         bool exempt = false;
+        bool viaSigner = false;                         // stored from a Store with signer (10.7)
         int bytes = 0;
     };
-    struct Refused { QMap<QByteArray, qint64> sites; qint64 since = 0; };
+    struct Refused { QMap<QByteArray, qint64> sites; QSet<QByteArray> keys; qint64 since = 0; };
     struct Bucket {
         QMap<QByteArray, Item> items;                   // by publisher (and group); one per target: by ""; MAIL: H(bytes)
         QMap<QByteArray, int> hosts, sites;             // items per host and site under the target
@@ -202,7 +206,6 @@ private:
         QMap<QByteArray, Refused> refused;              // CLAIM: zones answered FULL
         qint64 siteBytes = 0;                           // what groupSites and refused take, in the store's bytes
         QList<QByteArray> arrival;                      // MAIL: order of arrival
-        qint64 mailEnd = 0;
         quint64 epoch = 0;
     };
     static QByteArray bucketKey(int kind, const QByteArray &target) { return char(kind) + target; }
@@ -231,7 +234,7 @@ private:
     RecordStore &m_rs;
     QHash<QByteArray, Bucket> m_buckets;                // kind || target
     QHash<QByteArray, qint64> m_full;                   // kind || target -> end of the lifetime of a record answered FULL
-    QHash<QByteArray, int> m_allHost[4], m_allSite[4];  // the limits over all targets, by overall()
+    QHash<QByteArray, int> m_allHost[5], m_allSite[5];  // the limits over all targets, by overall()
 };
 
 } // namespace mx::ed3k

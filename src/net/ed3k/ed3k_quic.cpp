@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ed3k_quic.h"
 
+#include <QtCore/QDateTime>
 #include <QtCore/QVariant>
 #include <QtCore/QtEndian>
 #include <QtNetwork/QUdpSocket>
@@ -75,7 +76,16 @@ int bioDestroy(BIO *b)
     return 1;
 }
 
-int acceptAnyKey(X509_STORE_CTX *, void *) { return 1; }     // a raw key proves itself; its ID is checked after
+// a raw key proves itself by the handshake; it has to pass the strict checks of 10.7 there, or the handshake fails
+// (bad_certificate, 4.1). Its ID is checked after
+int checkPeerKey(X509_STORE_CTX *ctx, void *)
+{
+    EVP_PKEY *k = X509_STORE_CTX_get0_rpk(ctx);
+    QByteArray key(32, 0);
+    size_t n = 32;
+    return k && EVP_PKEY_id(k) == EVP_PKEY_ED25519 && EVP_PKEY_get_raw_public_key(k, reinterpret_cast<uchar *>(key.data()), &n) == 1
+           && n == 32 && strictPublicKey(key);
+}
 
 int chooseAlpn(SSL *, const unsigned char **out, unsigned char *outLen, const unsigned char *in, unsigned int inLen, void *)
 {
@@ -131,6 +141,7 @@ void QuicStream::write(const QByteArray &b, bool fin)
 {
     if (m_dead || m_finish) return;
     m_out += b;
+    m_written += b.size();
     m_finish = fin;
     if (m_conn) m_conn->pumpSoon();
 }
@@ -162,6 +173,13 @@ void QuicStream::fail()
     m_dead = true;
     deleteLater();
     emit failed();
+}
+
+qint64 QuicStream::unacked() const
+{
+    uint64_t n = 0;
+    if (m_ssl && !m_dead) SSL_get_stream_write_buf_used(m_ssl, &n);
+    return m_out.size() + qint64(n);
 }
 
 QByteArray QuicStream::read(qint64 max)
@@ -316,13 +334,25 @@ void QuicConn::done(int code, bool byPeer)
     if (self) deleteLater();
 }
 
+bool QuicConn::malformedAnswered()
+{
+    const qint64 t = QDateTime::currentMSecsSinceEpoch();
+    m_malformed.removeIf([t](qint64 at) { return t - at >= 60000; });
+    m_malformed << t;
+    if (m_malformed.size() <= 8 || m_closed) return false;
+    // after this turn of the event loop, so the Error that counted is written first
+    QTimer::singleShot(0, this, [this] { close(CloseProtocol); });
+    return true;
+}
+
 void QuicConn::takePeerKey()
 {
     EVP_PKEY *k = SSL_get0_peer_rpk(m_ssl);
     size_t n = 32;
     m_peerKey.resize(32);
     if (!k || EVP_PKEY_id(k) != EVP_PKEY_ED25519
-        || EVP_PKEY_get_raw_public_key(k, reinterpret_cast<uchar *>(m_peerKey.data()), &n) != 1 || n != 32) {
+        || EVP_PKEY_get_raw_public_key(k, reinterpret_cast<uchar *>(m_peerKey.data()), &n) != 1 || n != 32
+        || !strictPublicKey(m_peerKey)) {
         m_peerKey.clear();
         return;
     }
@@ -436,7 +466,7 @@ SSL_CTX *QuicEndpoint::makeCtx(bool server)
         return nullptr;
     }
     SSL_CTX_set_verify(c, SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), nullptr);
-    SSL_CTX_set_cert_verify_callback(c, acceptAnyKey, nullptr);
+    SSL_CTX_set_cert_verify_callback(c, checkPeerKey, nullptr);
     SSL_CTX_set_session_cache_mode(c, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_num_tickets(c, 0);                    // no resumption: it would carry no key (4.1)
     if (server) SSL_CTX_set_alpn_select_cb(c, chooseAlpn, nullptr);
@@ -566,7 +596,7 @@ void QuicEndpoint::received(const Endpoint &from, const QByteArray &datagram)
         if (unmasked) unmasked(from);
         if (d.kind == DgramKind::Probe) break;
         QByteArray quic = d.body;
-        if (d.kind == DgramKind::Fragment) quic = m_fragments.add(from, d.body, m_clock.elapsed());
+        if (d.kind == DgramKind::Fragment) quic = m_fragments.add(from, c->m_path->obfId + char(FromAcceptor), d.body, m_clock.elapsed());
         const bool longHeader = !quic.isEmpty() && (quint8(quic[0]) & 0x80);
         if (quic.isEmpty() || longHeader != (d.kind != DgramKind::Data)) return;
         c->m_bytesIn += quic.size();
@@ -585,7 +615,7 @@ void QuicEndpoint::received(const Endpoint &from, const QByteArray &datagram)
         return;
     }
     QByteArray quic = d.body;
-    if (d.kind == DgramKind::Fragment) quic = m_fragments.add(from, d.body, m_clock.elapsed());
+    if (d.kind == DgramKind::Fragment) quic = m_fragments.add(from, m_obfId + char(ToAcceptor), d.body, m_clock.elapsed());
     if (quic.isEmpty()) return;
     const bool longHeader = quint8(quic[0]) & 0x80;
     if (longHeader != (d.kind != DgramKind::Data)) return;

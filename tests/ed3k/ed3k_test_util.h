@@ -12,6 +12,8 @@ using namespace mx;
 using namespace mx::ed3k;
 
 static const QString kNet = QStringLiteral("octomx test");
+// the files of a start are published at once in the tests (no spread over 4 h, 10.4)
+inline const bool kNoStartSpread = (Publisher::s_startSpread = 0, true);
 
 class FakeLibrary : public LibraryAccess {
 public:
@@ -104,7 +106,9 @@ struct Fetch {
     QByteArray got;
     qint64 size, next = 0, step, done = 0;
     QString error;
-    Fetch(RangeSource *src, qint64 n, qint64 stepBytes) : s(src), got(n, 0), size(n), step(stepBytes)
+    qint64 first = -1;                                     // a range asked before all others (the final block)
+    bool firstAsked = false;
+    Fetch(RangeSource *src, qint64 n, qint64 stepBytes, qint64 firstAt = -1) : s(src), got(n, 0), size(n), step(stepBytes), first(firstAt)
     {
         QObject::connect(src, &RangeSource::stateChanged, src, [this] { more(); });
         QObject::connect(src, &RangeSource::data, src, [this](qint64 off, const QByteArray &b) { got.replace(off, b.size(), b); });
@@ -118,11 +122,15 @@ struct Fetch {
     int open = 0;
     void more()
     {
-        while (next < size && error.isEmpty() && (s->state() == RangeSource::Ready || s->state() == RangeSource::Busy)
-               && (next - done) < s->maxPendingRequests() * step) {
+        const auto ready = [this] { return error.isEmpty() && (s->state() == RangeSource::Ready || s->state() == RangeSource::Busy); };
+        if (first >= 0 && !firstAsked && ready()) {
+            firstAsked = true;
+            s->request(first, qMin(step, size - first));
+        }
+        while (next < size && ready() && (next - done) < s->maxPendingRequests() * step) {
             const qint64 n = qMin(step, size - next), at = next;
             next += n;
-            s->request(at, n);
+            if (at != first) s->request(at, n);
         }
     }
 };

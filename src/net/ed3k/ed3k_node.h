@@ -64,6 +64,7 @@ public:
         bool router = false;           // a Kad router while open (2): ROUTER and RELAY, records, prober B
         int relaySlots = 16;           // leaves a router relays for (9.4: at least 1, SHOULD 8)
         bool testAnyAddress = false;   // tests: reach tests also of peers at local addresses
+        bool privateExempt = true;     // tests: false, so local addresses of a named network count per address too
         // 10.3 "Declining": whole kinds this node declines (answered DECLINED per record), by the operator's
         // choice only; empty by default: a ROUTER stores every kind of version 1
         QSet<int> declineKinds;
@@ -92,10 +93,12 @@ public:
     void shutdown();                                  // closes every connection
 
     // Reaches a peer: an open connection, a direct dial, or a punch through its relays.
-    void reach(const PeerAddr &p, const Connected &cb, int timeoutMs = 25000);
+    // outbound: a connection this node dialled (an inbound one does not do): the routing table verifies contacts
+    // only on such (10.2, spec 334c62b)
+    void reach(const PeerAddr &p, const Connected &cb, int timeoutMs = 25000, bool outbound = false);
     void request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs, const Answer &cb);
     const Session *session(QuicConn *c) const;
-    QuicConn *connectionTo(const QByteArray &id) const;
+    QuicConn *connectionTo(const QByteArray &id, bool dialledOnly = false) const;
     void touch(QuicConn *c);                          // keeps it from being closed as idle
 
     Endpoint ownEndpoint() const;                     // what we advertise; invalid when not known
@@ -122,11 +125,14 @@ public:
     void addReport(const Endpoint &site, const Endpoint &seen);   // what a peer of that site sees as our address
     // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
     void askReachTestForTests() { askReachTest(); }
+    QuicConn *dialForTests(const QByteArray &id, const Endpoint &to);   // a dial of its own, as in a dial race
     int closeDialledForTests(const QuicConn *keep);             // closes the others we dialled; returns how many it closed
     qint64 nextReachTestIn() const { return m_nextTest - now(); }
     int rateKeysForTests() const { return m_rate.size(); }
     void dropProbesForTests(bool drop) { m_dropProbes = drop; }   // as if a NAT dropped them
+    void declinePunchesForTests(bool d) { m_declinePunches = d; } // as a relay, a declining answer for every target
     void unaskedForTests(const QByteArray &site) { m_unasked.insert(site, now()); }   // a connection we did not ask for
+    void ageForTests(qint64 ms);                                // evidence and reports as if that much older
     bool openEvidence() const;                                  // unasked connections or PROBEs of 2 sites, < 60 min
     int pendingTestsForTests() const { return int(m_testNonces.size() + m_testSites.size()); }
     qint64 testBackoff() const;                                // tests: the wait after a test that asked no prober
@@ -194,6 +200,8 @@ private:
     QHash<quint64, QByteArray> m_testSites;
     int m_testsWithoutProbe = 0, m_forwarded = 0, m_probes = 0;
     qint64 m_lastWithoutProbe = 0;                              // when the last test without PROBE was asked
+    mutable bool m_open = false;
+    bool m_declinePunches = false;                                // `open` once evidence came, until testing again ends it
     bool m_wasRouter = false, m_dropProbes = false;
     qint64 m_testBackoff = 30000;                              // 9.2: a test that asked no prober is retried after this
     QHash<QByteArray, qint64> m_testAsked;                     // site -> when a test was last asked there (in turn)
@@ -213,18 +221,25 @@ signals:
 class PeerDial : public QObject {
     Q_OBJECT
 public:
-    PeerDial(Node *n, const PeerAddr &p, int timeoutMs);
+    PeerDial(Node *n, const PeerAddr &p, int timeoutMs, bool outbound = false);
     QList<Node::Connected> waiting;
 private:
     void dial(const Endpoint &to, int timeoutMs);
     void punch();
+    void nextRelay(bool declined);     // this relay of the try did not give a way
     void finish(QuicConn *c);
     void checkOver();
     Node *m_node;
     PeerAddr m_peer;
+    bool m_outbound = false;           // only a connection it dialled finishes it
     int m_open = 0;                    // handshakes running
-    int m_relay = 0, m_tries = 0;
+    // 9.5 (spec 334c62b): a try asks T's listed relays in turn until one answers with an endpoint, a fresh nonce
+    // each; a try ends when every one was asked
+    int m_relay = 0, m_tries = 0, m_inTry = 0;
     quint64 m_nonce = 0;
+    QSet<quint64> m_nonces;            // of this dial: PROBEs with another are ignored
+    QHash<QByteArray, qint64> m_relayBusy;   // relay node ID -> retry_after of a BUSY, scoped to (R, T)
+    bool m_allDeclined = true, m_probeDialled = false;
     bool m_asking = false, m_done = false;
     QSet<QByteArray> m_dialled;
     QTimer m_punchTimer;

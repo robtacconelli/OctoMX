@@ -5,6 +5,7 @@
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
+#include <QtCore/QRandomGenerator>
 #include <QtCore/QSaveFile>
 
 #include "ed3k_words.h"
@@ -16,6 +17,17 @@ namespace mx::ed3k {
 namespace {
 constexpr qint64 kSec = 1000, kMin = 60 * kSec, kHour = 60 * kMin;
 constexpr int kMaxQueue = 100;                                 // peers that wait here at the same time
+
+// FileRequest.have: LSB first, missing bits 0; the complete file has every piece's bit
+bool complete(const QByteArray &have, qint64 size)
+{
+    const qint64 pieces = (size + kPiece - 1) / kPiece;
+    if (pieces <= 0 || have.size() * 8 < pieces) return false;
+    for (qint64 p = 0; p < pieces; ++p)
+        if (!(quint8(have[p / 8]) & (1 << (p % 8)))) return false;
+    return true;
+}
+
 constexpr int kMaxOutstanding = 16;
 } // namespace
 
@@ -139,6 +151,7 @@ void ShareIndex::forget(const QByteArray &root)
 // ---------------------------------------------------------------- publishing
 Publisher::Publisher(Node *n, ShareIndex *s, QObject *parent) : QObject(parent), m_node(n), m_share(s)
 {
+    m_start = Node::now();
     connect(&m_timer, &QTimer::timeout, this, &Publisher::tick);
     connect(s, &ShareIndex::changed, this, &Publisher::filesChanged);
     connect(n, &Node::addressChanged, this, &Publisher::addressChanged);
@@ -153,8 +166,13 @@ void Publisher::filesChanged()
     m_words.clear();
     QHash<QString, int> words;
     for (const SharedRoot &f : m_share->files()) {
-        Item i = had.value(fileTarget(f.root));
-        i.target = fileTarget(f.root);
+        const QByteArray target = fileTarget(f.root);
+        Item i = had.value(target);
+        if (!had.contains(target) && s_startSpread > 0 && Node::now() < m_start + s_startSpread) {
+            i.due = m_start + qint64(QRandomGenerator::global()->bounded(quint64(s_startSpread)));   // no burst
+            i.spread = true;
+        }
+        i.target = target;
         i.root = f.root;
         m_sources << i;
         const QStringList l = publishKeywords(f.file.name);
@@ -198,7 +216,8 @@ void Publisher::addressChanged()
     const qint64 at = qMax(t, m_lastRestore + m_restoreWait);
     m_restoreWait = qBound(10 * kMin, m_restoreWait * 2, 4 * kHour);
     m_lastRestore = at;
-    for (Item &i : m_sources) i.due = qMin(i.due, at);
+    for (Item &i : m_sources)
+        if (!i.spread) i.due = qMin(i.due, at);               // the first deadlines of a start stay spread
 }
 
 qint64 Publisher::unixNow() { return QDateTime::currentSecsSinceEpoch() + s_clockShift; }
@@ -280,6 +299,7 @@ void Publisher::tick()
 void Publisher::storeSource(int i)
 {
     m_busy = true;
+    m_sources[i].spread = false;
     const QByteArray target = m_sources[i].target;
     KadRequestMsg op;
     op.target = target;
@@ -501,6 +521,18 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     if (!u) {
         if (m_ups.size() >= kMaxQueue) return x->error(Err::Busy, 1800);
         Up n;
+        n.host = groupKey(c->remote(), Group::Host);
+        n.site = groupKey(c->remote(), Group::Site);
+        n.exempt = privateExempt && m_node->named() && isPrivate(c->remote());
+        // 12.5 (spec 334c62b): at most 16 entries per host and 64 per site, BUSY beyond
+        if (!n.exempt) {
+            int host = 0, site = 0;
+            for (const Up &o : std::as_const(m_ups)) {
+                host += o.host == n.host;
+                site += o.site == n.site;
+            }
+            if (host >= entriesPerHost || site >= entriesPerSite) return x->error(Err::Busy, 60);
+        }
         n.id = QStringLiteral("ed3k-%1").arg(m_next++);
         n.peer = peer;
         const Place pl = m_places.take(peer);
@@ -522,7 +554,9 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     u->readToken = 0;
     const qint64 held = u->holdUntil ? Node::now() - u->holdSince : 0;
     u->holdUntil = 0;                                          // a held slot goes on (12.5)
-    u->mustAnswer = u->pinged = false;
+    u->mustAnswer = u->pinged = u->lateAnswer = false;
+    u->done = false;                                           // a switch: an earlier `done` is void (12.5)
+    u->have = m.have.value_or(QByteArray());
     // a slot holder that changes files (one stream per uploader: its downloads take turns) is not asking for
     // anything by that: the slot goes when the peer as a whole asked nothing for 30 s. During a hold that rule
     // does not run (12.5): the time held is not counted (second audit, 10: a new stream late in the hold)
@@ -593,7 +627,13 @@ void Uploads::message(const QByteArray &peer)
         case Msg::FileRequest: {
             FileRequestMsg m;
             if (!m.parse(body)) return refuse(Err::Malformed);
-            u->mustAnswer = u->pinged = false;
+            u->pinged = false;
+            // 12.2 (spec 334c62b): only a FileRequest after the FileStatus taking the slot was acknowledged ends the
+            // barrier; one before may have crossed it (asked again by a ping, tick())
+            if (u->mustAnswer && !barrierAcked(*u)) u->lateAnswer = true;
+            else u->mustAnswer = u->lateAnswer = false;
+            if (m.have) u->have = *m.have;
+            if (m.done) u->done = true;                        // 12.5: at the stream's end, no hold, no entry
             if (m.wantSources) u->x->send(Msg::FileStatus, FileStatusMsg().encode());
             break;
         }
@@ -630,7 +670,7 @@ void Uploads::message(const QByteArray &peer)
                 return refuse(Err::Malformed);
             const qint64 sent = lastDay(m_valuesSent, peer + u->root);
             const auto t = m_share->tree(u->root);
-            if (!t || sent + m.count > 2 * n) {
+            if (!t || sent + m.count > 2 * n || !valuesAllowed(*u, qint64(m.count))) {
                 ErrorMsg e;
                 e.code = t ? Err::Busy : Err::NotFound;
                 u->x->send(Msg::Error, e.encode());            // does not close the stream
@@ -756,6 +796,8 @@ void Uploads::takeSlot(Up *u, const QByteArray &)
     u->queued = Node::now();                                   // to the end of the queue
     if (m_ctx.uploadSlots) m_ctx.uploadSlots->release(u->id);
     status(u, false, true);
+    u->lateAnswer = false;
+    u->barrierAt = u->x && u->x->stream() ? u->x->stream()->written() : 0;
 }
 
 // A Block being written is finished first (at most 256 KiB), so the frames that waited for it, an Error among them,
@@ -801,6 +843,9 @@ void Uploads::streamEnded(const QByteArray &peer, bool connectionLost)
 {
     Up *u = of(peer);
     if (!u) return;
+    // 12.5 (spec 334c62b): after FileRequest{done}, or a `have` showing the complete file, no hold and no entry kept
+    const SharedRoot *f = m_share->find(u->root);
+    if (u->done || (f && complete(u->have, f->file.size))) return drop(peer, QStringLiteral("Finished"), false);
     if (u->slot && !connectionLost && u->c && u->c->isReady()) {
         detach(u);
         u->holdSince = Node::now();
@@ -809,6 +854,27 @@ void Uploads::streamEnded(const QByteArray &peer, bool connectionLost)
         return;
     }
     drop(peer, connectionLost ? QStringLiteral("Connection closed") : QStringLiteral("Finished"), true);
+}
+
+bool Uploads::barrierAcked(const Up &u)
+{
+    if (unackedForTests > 0) return !(unackedForTests-- > 0);
+    return !u.x || !u.x->stream() || u.x->stream()->acked() >= u.barrierAt;
+}
+
+bool Uploads::valuesAllowed(const Up &u, qint64 n)
+{
+    if (u.exempt) return true;
+    const qint64 minute = Node::now() / (60 * Node::second());
+    const QByteArray keys[3] = {"h" + u.host, "s" + u.site, "*"};
+    const qint64 caps[3] = {valuesPerHost, valuesPerSite, valuesAll};
+    for (int i = 0; i < 3; ++i) {
+        auto &e = m_valuesMinute[keys[i]];
+        if (e.first != minute) e = {minute, 0};
+        if (e.second + n > caps[i]) return false;
+    }
+    for (const QByteArray &k : keys) m_valuesMinute[k].second += n;
+    return true;
 }
 
 bool Uploads::held(const QByteArray &root, quint64 offset) const
@@ -966,6 +1032,8 @@ void Uploads::tick()
         }
     }
     m_places.removeIf([t](const auto &it) { return it.value().until <= t; });
+    const qint64 minute = t / (60 * Node::second());
+    m_valuesMinute.removeIf([minute](const auto &it) { return it.value().first != minute; });
     QList<QByteArray> readable;                                // files with a piece readable again: told (bug 7)
     for (auto it = m_unreadable.begin(); it != m_unreadable.end();) {
         const qsizetype before = it->size();
@@ -994,6 +1062,14 @@ void Uploads::tick()
         if (u->pinged && t - u->lastPing > 30 * kSec) {
             drop(p, QStringLiteral("Timed out"), true);
             continue;
+        }
+        if (u->mustAnswer && u->lateAnswer && !u->pinged && barrierAcked(*u)) {
+            FileStatusMsg s;                                   // 12.2: a FileRequest sent after the ack ends it
+            s.ping = true;
+            u->x->send(Msg::FileStatus, s.encode());
+            u->pinged = true;
+            u->lateAnswer = false;
+            u->lastPing = t;
         }
         const bool idle = u->want.isEmpty() && u->block.isEmpty() && !u->reading;
         if (u->slot) {

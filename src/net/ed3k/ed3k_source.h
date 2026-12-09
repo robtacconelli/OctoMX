@@ -23,7 +23,7 @@ struct FileValues {
     qint64 size = 0;
     QHash<qint64, QByteArray> cv;                    // block -> value
     QSet<QByteArray> valuesFrom;                     // node IDs whose values are in cv
-    bool sizeProven = false;                         // a block passed under this size
+    bool sizeProven = false;                         // the final block passed under this size (12.3)
 };
 
 // What the sources of all downloads share (Protocol.md 12, 12.3 to 12.5):

@@ -17,9 +17,10 @@ namespace {
 struct Router {
     std::unique_ptr<Node> n;
     Contact contact;
-    explicit Router(int relaySlots = 16, bool closed = false, const QSet<int> &decline = {})
+    explicit Router(int relaySlots = 16, bool closed = false, const QSet<int> &decline = {}, bool privateExempt = true)
     {
         Node::Options o;
+        o.privateExempt = privateExempt;
         o.declineKinds = decline;
         o.network = kNet;
         o.agent = "router";
@@ -35,13 +36,14 @@ struct Router {
     }
 };
 
-std::unique_ptr<Node> leafNode(bool closed = false, const QHostAddress &at = QHostAddress::LocalHost)
+std::unique_ptr<Node> leafNode(bool closed = false, const QHostAddress &at = QHostAddress::LocalHost,
+                               std::shared_ptr<Identity> id = nullptr)
 {
     Node::Options o;
     o.network = kNet;
     o.assumeClosed = closed;
     o.storeNeedsContacts = 1;
-    auto n = std::make_unique<Node>(Identity::generate(), o);
+    auto n = std::make_unique<Node>(id ? id : Identity::generate(), o);
     auto *s = new QUdpSocket;
     if (!s->bind(at, 0)) {
         delete s;
@@ -55,13 +57,13 @@ Endpoint site(int s, int host = 1) { return Endpoint::parse(QString("198.18.%1.%
 
 // a keyword record of `who` for a file named `name`, under the target of `word`
 SignedMsg keywordRecord(const Identity &who, const QString &word, const QByteArray &root, const QString &name, qint64 expires,
-                        int level = 0)
+                        int level = 0, quint64 size = 1000)
 {
     RecordMsg r;
     r.expires = quint64(expires);
     r.file.emplace();
     r.file->root = root;
-    r.file->size = 1000;
+    r.file->size = size;
     r.file->name = name;
     r.file->sources = 1;
     SignedMsg s;
@@ -136,6 +138,31 @@ QPointer<QuicConn> connectTo(Node *from, const Contact &to)
 }
 
 } // namespace
+
+// 1 a reach test B accepted, 0 Error{BUSY}, -1 anything else
+int probeAsk(Node *leaf, QuicConn *c, const QString &ep, int i)
+{
+    ReachTestMsg f;
+    f.targetId = randomBytes(16);
+    f.targetEp = Endpoint::parse(ep).wire();
+    f.nonce = quint64(i + 1);
+    const Asked a = ask(leaf, c, Msg::ReachTest, f.encode());
+    ReachTestMsg got;
+    if (a.type == int(Msg::ReachTest) && got.parse(a.body) && got.ok) return 1;
+    return a.type == int(Msg::Error) ? 0 : -1;
+}
+
+// forwarders of several hosts and sites, 4 asks each
+std::vector<std::unique_ptr<Node>> forwarders(const QStringList &at, QList<QPointer<QuicConn>> *conns, const Contact &to)
+{
+    std::vector<std::unique_ptr<Node>> l;
+    for (const QString &a : at) {
+        l.push_back(leafNode(false, QHostAddress(a)));
+        if (!l.back()) return {};
+        conns->append(connectTo(l.back().get(), to));
+    }
+    return l;
+}
 
 class TstEd3kRouter : public QObject {
     Q_OBJECT
@@ -253,6 +280,43 @@ private slots:
         };
         QCOMPARE(punchError(l3.get(), h), int(Err::Unsupported));
         QCOMPARE(punchError(l2.get(), c), int(Err::NotFound));
+    }
+
+    // spec 334c62b, 9.4: a leaf's Reserve on a second connection takes no second slot, but that connection's
+    // address is checked against the other leaves (it was let through); at most 6 leaves of one block, or half the
+    // slots when that is more (16 slots here: 8)
+    void relayLimitsOnEveryConnection()
+    {
+        Router r(16, false, {}, false);                // loopback addresses counted as public ones
+        RelayMsg reserve;
+        reserve.reserve = true;
+        const auto reserveFrom = [&](Node *n) {
+            QPointer<QuicConn> c = connectTo(n, r.contact);
+            if (!c) return -1;
+            const Asked a = ask(n, c, Msg::Relay, reserve.encode());
+            ErrorMsg e;
+            return a.type == int(Msg::Relay) ? 0 : a.type == int(Msg::Error) && e.parse(a.body) ? int(e.code) : -1;
+        };
+        auto b1 = leafNode(false, QHostAddress("127.0.0.2")), b2 = leafNode(false, QHostAddress("127.0.0.2"));
+        const auto id = Identity::generate();
+        auto a1 = leafNode(false, QHostAddress("127.0.0.3"), id), a2 = leafNode(false, QHostAddress("127.0.0.2"), id);
+        if (!b1 || !b2 || !a1 || !a2) QSKIP("needs the loopback addresses 127.0.0.2 and 127.0.0.3");
+        QCOMPARE(reserveFrom(b1.get()), 0);
+        QCOMPARE(reserveFrom(b2.get()), 0);
+        QCOMPARE(reserveFrom(a1.get()), 0);
+        QCOMPARE(reserveFrom(a2.get()), int(Err::Busy));   // the same leaf, from a host holding 2 already
+        QCOMPARE(r.n->relayedLeaves(), 3);
+        std::vector<std::unique_ptr<Node>> l;
+        int ok = 0, busy = 0;
+        for (int i = 0; i < 10; ++i) {
+            l.push_back(leafNode(false, QHostAddress(QString("127.0.%1.1").arg(10 + i))));
+            if (!l.back()) QSKIP("needs the loopback addresses 127.0.10.1 to 127.0.19.1");
+            const int got = reserveFrom(l.back().get());
+            ok += got == 0;
+            busy += got == int(Err::Busy);
+        }
+        QCOMPARE(ok, 8 - 3);                           // the block 127.0/16 holds 3 already
+        QCOMPARE(busy, 5);
     }
 
     // 10.3: responsible while fewer than K known contacts are closer to the target than its own routing ID
@@ -430,6 +494,21 @@ private slots:
         QVERIFY(a.responsible);
         QCOMPARE(a.results.value(0, 0), quint64(Stored));
         QCOMPARE(r.n->kad()->records()->sources(), 1);
+        // a source record of a wrong byte length: that record REJECTED, not the request MALFORMED (spec 334c62b)
+        KadRequestMsg odd = src;
+        odd.target = randomBytes(16);
+        odd.store->source->relays4 = QByteArray(21, 'r');
+        QCOMPARE(answer(odd.encode(), &a), 0);
+        QCOMPARE(a.results, QList<quint64>({quint64(Rejected)}));
+        QCOMPARE(r.n->kad()->records()->sources(), 1);
+        // an unknown StoreResult reads as REJECTED (10.3, spec 334c62b)
+        {
+            PbWriter w;
+            w.packed(10, {quint64(Stored), 99});
+            KadAnswerMsg u;
+            QVERIFY(u.parse(w.out));
+            QCOMPARE(u.results, QList<quint64>({quint64(Stored), quint64(Rejected)}));
+        }
         KadRequestMsg kw;
         kw.kind = int(Kind::Keyword);
         kw.target = keywordTarget("commonword");
@@ -558,9 +637,10 @@ private slots:
         for (int i = 0; i < 30; ++i) QCOMPARE(c.sources[i].id, nodes[i].second);
     }
 
-    // 10.8 store rules (review bug 10): a Store with signer never takes another publisher's place of another site;
-    // a renewal from a new site counts at that site; a source renewal from a new host at its limit is REJECTED
-    // and the held record stays
+    // 10.8 store rules (review bug 10, spec 334c62b): the 3 kept by site rank, the short-expires rule, a Store with
+    // signer never takes another publisher's place of another site, a direct Store credits one made with signer; a
+    // renewal from a new site counts at that site; the quota held half the lifetime; a source renewal from a new
+    // host at its limit is REJECTED and the held record stays
     void storeRules()
     {
         RecordStore s(false);
@@ -572,10 +652,34 @@ private slots:
             return s.putKeyword(target, 0, keywordRecord(*ids[who], "commonword", root, "commonword x.dat", t + expires),
                                 ids[who]->publicKey(), from, t, signer);
         };
-        for (int i = 0; i < 3; ++i) QCOMPARE(put(i, site(i)), Stored);
-        QCOMPARE(put(3, site(3), true), Rejected);      // with signer: no place of another publisher of another site
-        QCOMPARE(put(3, site(3)), Stored);              // without: the least fresh goes (rule 3)
-        QCOMPARE(put(4, site(3), true), Stored);        // its own site's place (rule 2)
+        // spec 334c62b: the 3 kept by H("ed3k v1 keep", salt || target || root || site), lowest kept; S by that rank
+        const QByteArray salt = randomBytes(32);
+        s.setPageSaltForTests(salt);
+        QList<Endpoint> S;
+        for (int i = 0; i < 30; ++i) S << site(30 + i);
+        const auto rank = [&](const Endpoint &e) { return H("ed3k v1 keep", salt + target + root + groupKey(e, Group::Site), 32); };
+        std::sort(S.begin(), S.end(), [&](const Endpoint &x, const Endpoint &y) { return rank(x) < rank(y); });
+        const auto kept = [&](std::initializer_list<int> who) {
+            QSet<QByteArray> want;
+            for (int w : who) want.insert(ids[w]->publicKey());
+            return s.keptKeysForTests(target, root) == want;
+        };
+        QCOMPARE(put(0, S[1]), Stored);
+        QCOMPARE(put(1, S[3]), Stored);
+        QCOMPARE(put(2, S[5]), Stored);
+        QCOMPARE(put(3, S[0], true), Rejected);         // with signer: no place of another publisher of another site
+        QCOMPARE(put(3, S[7], true), Stored);           // ranked above all kept: no place to take, STORED
+        QVERIFY(kept({0, 1, 2}));
+        const qint64 half = signedLifeAt(t) / 2;
+        QCOMPARE(put(3, S[0], false, 1800), Stored);    // less time left than the victim's: not kept
+        QVERIFY(kept({0, 1, 2}));
+        QCOMPARE(put(3, S[0]), Stored);                 // ranked below the worst kept (S[5]): takes 2's place
+        QVERIFY(kept({0, 1, 3}));
+        QCOMPARE(put(4, S[0], true), Stored);           // its own site's place (rule 2)
+        QVERIFY(kept({0, 1, 4}));
+        // 10.7: the record held from a Store with signer, now in a direct Store: STORED (the site is credited), once
+        QCOMPARE(put(4, S[0]), Stored);
+        QCOMPARE(put(4, S[0]), Older);
         // a file counts for a site while a kept record of it has that site: rule 1 from a new site at its limit
         s.filesPerSite = 1;
         const QByteArray other = randomBytes(32);
@@ -583,7 +687,30 @@ private slots:
                               ids[0]->publicKey(), site(9), t),
                  Stored);
         QCOMPARE(put(1, site(9), false, 7200), Rejected);   // renewal of publisher 1 from site 9, which is full
-        QCOMPARE(put(1, site(1), false, 7200), Stored);     // from its own site it renews
+        QCOMPARE(put(1, S[3], false, 7200), Stored);        // from its own site it renews
+        // the quota: a file counts for its key at least half the lifetime from its store, also expired (10.8)
+        RecordStore q(false);
+        q.filesPerKey = 1;
+        const auto quota = [&](const QByteArray &r, qint64 now, qint64 expires) {
+            return q.putKeyword(target, 0, keywordRecord(*ids[0], "commonword", r, "commonword q.dat", now + expires), ids[0]->publicKey(),
+                                site(1), now);
+        };
+        const QByteArray r1 = randomBytes(32), r2 = randomBytes(32);
+        QCOMPARE(quota(r1, t, 600), Stored);
+        q.expire(t + 601);
+        QCOMPARE(quota(r2, t + 601, 3600), Rejected);
+        q.expire(t + half - 1);
+        QCOMPARE(quota(r2, t + half - 1, 3600), Rejected);
+        q.expire(t + half);
+        QCOMPARE(quota(r2, t + half, 3600), Stored);
+        // 7.1 (spec 334c62b): a file of size 0 only with the root of no bytes
+        const QByteArray none = QByteArray::fromHex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+        QCOMPARE(q.putKeyword(target, 0, keywordRecord(*ids[1], "commonword", randomBytes(32), "commonword e.dat", t + 3600, 0, 0),
+                              ids[1]->publicKey(), site(2), t),
+                 Rejected);
+        QCOMPARE(q.putKeyword(target, 0, keywordRecord(*ids[1], "commonword", none, "commonword e.dat", t + 3600, 0, 0),
+                              ids[1]->publicKey(), site(2), t),
+                 Stored);
         // sources: 8 a host per file; a renewal from a new host counts there
         const QByteArray file = randomBytes(16);
         PeerRec p;
@@ -595,6 +722,11 @@ private slots:
         s.findSources(file, 0, &a, t);
         QVERIFY(a.fileNames.contains("name"));
         QCOMPARE(s.putSource(file, mover, p, "again", site(21, 1), t), Stored);
+        // a renewal without a name keeps the one held (10.3, spec 334c62b)
+        QCOMPARE(s.putSource(file, mover, p, {}, site(21, 1), t + 1), Stored);
+        KadAnswerMsg b;
+        s.findSources(file, 0, &b, t + 1);
+        QVERIFY(b.fileNames.contains("again"));
     }
 
     // 10.8: the level size: FULL for a new file, a held one renewed; spill set for the record lifetime; load;
@@ -656,8 +788,8 @@ private slots:
         QVERIFY(r.size() < 1100);                      // the ended windows are gone
     }
 
-    // review of fdcbe51, 1: as B, a host asking for PROBEs is cut off after 20 a minute whatever targets it names;
-    // the counters hold a key per asking host and PROBE, not a list per request
+    // review of fdcbe51, 1: as B, a host asking for PROBEs is cut off after 4 a minute (9.3, spec 334c62b; 20 before)
+    // whatever targets it names; the counters hold a key per asking host and PROBE, not a list per request
     void proberFlood()
     {
         Router r;
@@ -667,18 +799,13 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(leaf->kad()->contacts(), 1, 5000);
         int ok = 0, busy = 0;
         for (int i = 0; i < 25; ++i) {
-            ReachTestMsg f;
-            f.targetId = randomBytes(16);
-            f.targetEp = Endpoint::parse(QString("127.0.%1.1:4999").arg(10 + i)).wire();   // a site each (proberSiteBound)
-            f.nonce = quint64(i + 1);
-            const Asked a = ask(leaf.get(), c, Msg::ReachTest, f.encode());
-            ReachTestMsg got;
-            if (a.type == int(Msg::ReachTest) && got.parse(a.body) && got.ok) ++ok;
-            else if (a.type == int(Msg::Error)) ++busy;
+            const int got = probeAsk(leaf.get(), c, QString("127.0.%1.1:4999").arg(10 + i), i);   // a site each
+            ok += got == 1;
+            busy += got == 0;
         }
-        QCOMPARE(ok, 20);
-        QCOMPARE(busy, 5);
-        QCOMPARE(r.n->probesSent(), 20);
+        QCOMPARE(ok, 4);
+        QCOMPARE(busy, 21);
+        QCOMPARE(r.n->probesSent(), 4);
         QVERIFY(r.n->rateKeysForTests() < 64);
     }
 
@@ -687,24 +814,59 @@ private slots:
     void proberSiteBound()
     {
         Router r;
+        QList<QPointer<QuicConn>> c;
+        auto f = forwarders({"127.0.0.1", "127.0.1.1", "127.0.2.1", "127.0.3.1", "127.0.4.1", "127.0.5.1"}, &c, r.contact);
+        if (f.empty()) QSKIP("needs the loopback addresses 127.0.0.1 to 127.0.5.1");
+        int ok = 0, busy = 0, n = 0;
+        for (int h = 0; h < 5; ++h)
+            for (int i = 0; i < 4; ++i, ++n) (probeAsk(f[h].get(), c[h], QString("127.0.30.%1:4999").arg(1 + n), n) == 1 ? ok : busy)++;
+        QCOMPARE(ok, 15);
+        QCOMPARE(busy, 5);
+        QCOMPARE(probeAsk(f[5].get(), c[5], "127.0.31.1:4999", n), 1);   // another site
+        QCOMPARE(r.n->probesSent(), 16);
+    }
+
+    // review of ce6f946: of the reach tests one site asks of us as B, 15 a minute, next to the 4 of a host; a host
+    // past its 4 takes nothing of its site's; another site asks on
+    void proberAskingSiteBound()
+    {
+        Router r;
+        QList<QPointer<QuicConn>> c;
+        auto f = forwarders({"127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.1.1"}, &c, r.contact);
+        if (f.empty()) QSKIP("needs the loopback addresses 127.0.0.1 to 127.0.0.5 and 127.0.1.1");
+        int n = 0;
+        QCOMPARE(probeAsk(f[0].get(), c[0], QString("127.0.%1.1:4999").arg(40 + n), n), 1);
+        ++n;
+        int ok = 1, busy = 0;
+        for (int i = 0; i < 6; ++i, ++n) (probeAsk(f[0].get(), c[0], QString("127.0.%1.1:4999").arg(40 + n), n) == 1 ? ok : busy)++;
+        QCOMPARE(ok, 4);                               // the host's 4; its 3 more count for nothing
+        for (int h = 1; h < 5; ++h)
+            for (int i = 0; i < 4; ++i, ++n) (probeAsk(f[h].get(), c[h], QString("127.0.%1.1:4999").arg(40 + n), n) == 1 ? ok : busy)++;
+        QCOMPARE(ok, 15);
+        QCOMPARE(busy, 3 + 5);
+        QCOMPARE(probeAsk(f[5].get(), c[5], QString("127.0.%1.1:4999").arg(40 + n), n), 1);
+    }
+
+    // spec 334c62b, 9.3 step 2: a ReachTest with only one of target_id and target_ep is MALFORMED
+    void reachTestHalfTarget()
+    {
+        Router r;
         auto leaf = leafNode();
         QPointer<QuicConn> c = connectTo(leaf.get(), r.contact);
         QVERIFY(c);
-        int ok = 0, busy = 0;
-        const auto test = [&](const QString &ep, int i) {
-            ReachTestMsg f;
-            f.targetId = randomBytes(16);
-            f.targetEp = Endpoint::parse(ep).wire();
-            f.nonce = quint64(i + 1);
-            const Asked a = ask(leaf.get(), c, Msg::ReachTest, f.encode());
-            ReachTestMsg got;
-            return a.type == int(Msg::ReachTest) && got.parse(a.body) && got.ok;
-        };
-        for (int i = 0; i < 18; ++i) (test(QString("127.0.30.%1:4999").arg(1 + i), i) ? ok : busy)++;
-        QCOMPARE(ok, 15);
-        QCOMPARE(busy, 3);
-        QVERIFY(test("127.0.31.1:4999", 18));                       // another site
-        QCOMPARE(r.n->probesSent(), 16);
+        ReachTestMsg f;
+        f.targetEp = Endpoint::parse("127.0.9.9:4999").wire();
+        f.nonce = 7;
+        Asked a = ask(leaf.get(), c, Msg::ReachTest, f.encode());
+        ErrorMsg e;
+        QVERIFY(a.type == int(Msg::Error) && e.parse(a.body));
+        QCOMPARE(e.code, Err::Malformed);
+        f.targetEp.clear();
+        f.targetId = randomBytes(16);
+        a = ask(leaf.get(), c, Msg::ReachTest, f.encode());
+        QVERIFY(a.type == int(Msg::Error) && e.parse(a.body));
+        QCOMPARE(e.code, Err::Malformed);
+        QCOMPARE(r.n->probesSent(), 0);
     }
 
     // review of fdcbe51, 2: records are counted, not requests; bounds and OLDER cost no signature check; the
@@ -949,7 +1111,9 @@ private slots:
         n.askReachTestForTests();
         QVERIFY(n.nextReachTestIn() > 15 * 60000 && n.nextReachTestIn() <= 20 * 60000);
         QTRY_VERIFY_WITH_TIMEOUT(b.n->probesSent() == 1, 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(n.nextReachTestIn() <= 60000, 10000);
+        // the next test in 5 min (spec 334c62b; 1 min before)
+        QTRY_VERIFY_WITH_TIMEOUT(n.nextReachTestIn() <= 5 * 60000, 10000);
+        QVERIFY(n.nextReachTestIn() > 4 * 60000);
     }
 
     // second audit, bug 4 (9.2 "Testing again"): two tests in a row without PROBE end `open` also when it rested
@@ -1172,15 +1336,16 @@ private slots:
         const qint64 before = k->answeredBytes();
         for (int i = 0; i < 3; ++i) QCOMPARE(answer(route, &a), 0);
         QCOMPARE(k->answeredBytes(), before);
-        // a source record with relays4 not a whole number of 22 B: the request is MALFORMED (PeerRec, 10.3), so
-        // nothing of it is stored
+        // a source record with relays4 not a whole number of 22 B: that record REJECTED (10.3, spec 334c62b),
+        // nothing of it stored
         KadRequestMsg src;
         src.kind = int(Kind::Source);
         src.target = randomBytes(16);
         src.store.emplace();
         src.store->source = PeerRec();
         src.store->source->relays4 = QByteArray(23, 'r');
-        QCOMPARE(answer(src, &a), int(Msg::Error));
+        QCOMPARE(answer(src, &a), 0);
+        QCOMPARE(a.results, QList<quint64>({quint64(Rejected)}));
         src.store->source->relays4.clear();
         // a KEYWORD Store: a result for each record in the order of the fields, the 256 counted over all fields
         const auto id = Identity::generate();
@@ -1431,6 +1596,65 @@ private slots:
         QCOMPARE(k->answersCounted(), 2);              // the other site's two
     }
 
+    // review of ce6f946: requests a minute per site next to those per host, 4 hosts' worth; a host past its own
+    // limit adds nothing to its site's count, and another site is not touched
+    void routingSiteBound()
+    {
+        Router r;
+        Kad *k = r.n->kad();
+        k->maxPerHost = 20;                            // a site 80
+        KadRequestMsg none;
+        none.kind = int(Kind::None);
+        none.target = randomBytes(16);
+        none.want = 1;
+        std::vector<std::unique_ptr<Node>> leaves;
+        QList<QPointer<QuicConn>> conns;
+        for (const char *a : {"127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.1.1"}) {
+            leaves.push_back(leafNode(false, QHostAddress(QString(a))));
+            if (!leaves.back()) QSKIP("needs the loopback addresses 127.0.0.1 to 127.0.0.5 and 127.0.1.1");
+            conns << connectTo(leaves.back().get(), r.contact);
+            QVERIFY(conns.back());
+        }
+        const int first = flood(leaves[0].get(), conns[0], none.encode(), 100).value(int(Msg::KadAnswer));
+        QVERIFY2(first <= 20, qPrintable(QString::number(first)));
+        for (int h = 1; h < 4; ++h) flood(leaves[h].get(), conns[h], none.encode(), 20);
+        const QMap<int, int> fifth = flood(leaves[4].get(), conns[4], none.encode(), 10);
+        QCOMPARE(fifth.value(int(Msg::Error)), 10);    // the site has had its 80
+        QCOMPARE(flood(leaves[5].get(), conns[5], none.encode(), 10).value(int(Msg::KadAnswer)), 10);
+    }
+
+    // spec 334c62b, 5: more than 8 Error{MALFORMED} a minute on one connection close it with PROTOCOL
+    void malformedCloses()
+    {
+        Router r;
+        auto leaf = leafNode();
+        QPointer<QuicConn> c = connectTo(leaf.get(), r.contact);
+        QVERIFY(c);
+        int code = -2;
+        connect(c, &QuicConn::closed, this, [&code](int x, bool) { code = x; });
+        for (int i = 0; i < 8; ++i) QCOMPARE(ask(leaf.get(), c, Msg::KadRequest, QByteArray("\xff\xff")).type, int(Msg::Error));
+        QTest::qWait(300);
+        QVERIFY(c && !c->isClosed());
+        ask(leaf.get(), c, Msg::KadRequest, QByteArray("\xff\xff"));
+        QTRY_COMPARE_WITH_TIMEOUT(code, int(CloseProtocol), 5000);
+    }
+
+    // 4.6 (spec 334c62b): an opener holding two connections to one peer (a dial race) closes the later one with
+    // CLOSED at once; the first stays
+    void dialRaceClosesTheLater()
+    {
+        Router r;
+        auto leaf = leafNode();
+        QPointer<QuicConn> c = connectTo(leaf.get(), r.contact);
+        QVERIFY(c);
+        int code = -2;
+        QPointer<QuicConn> second = leaf->dialForTests(r.contact.id, r.contact.ep);
+        connect(second, &QuicConn::closed, this, [&code](int x, bool) { code = x; });
+        QTRY_COMPARE_WITH_TIMEOUT(code, int(CloseNormal), 3000);
+        QVERIFY(c && c->isReady());
+        QCOMPARE(leaf->connectionTo(r.contact.id), c.data());
+    }
+
     // third fix round, L1 (10.3, 10.8): a sender over its share (host or site) gets BUSY for every record of a
     // Store, in a responsible answer with its contacts, and Error{BUSY} for a search; the node as a whole out of
     // room answers Error{BUSY}
@@ -1594,15 +1818,20 @@ private slots:
                 if (x.id == leaf->id()) return x.ep;
             return Endpoint();
         };
+        // spec 334c62b: one that dialled us goes in only after our own connection to its observed endpoint saw
+        // ROUTER and nat = 1. This leaf claims both in a Hello on its own connection; ours finds a leaf
         HelloMsg hi = h;
-        Endpoint elsewhere = incoming->remote();
-        elsewhere.port = quint16(elsewhere.port == 4000 ? 4001 : 4000);
-        hi.ep4 = elsewhere.wire();
-        bk->onSession(incoming, hi);
-        QVERIFY(!heldAt().isValid());
         hi.ep4 = incoming->remote().wire();
         bk->onSession(incoming, hi);
-        QCOMPARE(heldAt(), incoming->remote());
+        QTest::qWait(2000);
+        QVERIFY(!heldAt().isValid());
+        // a router that dials us is verified so, at its observed endpoint, with the dialled-in mark
+        Router d;
+        QPointer<QuicConn> db = connectTo(d.n.get(), b.contact);
+        QVERIFY(db);
+        QTRY_VERIFY_WITH_TIMEOUT(bk->dialledInForTests(d.n->id()), 10000);
+        QuicConn *from = b.n->connectionTo(d.n->id());
+        QVERIFY(from);
         // a Hello again: verified stays when it was (only a KadAnswer verifies)
         k->ageForTests(61 * 60000);
         const qint64 aged = k->verifiedForTests(b.n->id());
@@ -1642,6 +1871,14 @@ private slots:
         const QList<Contact> now = mk->tableForTests();
         QCOMPARE(now.size(), 10);                      // K = 10 a bucket: the 2 newest went
         for (int i = 0; i < 10; ++i) QCOMPARE(now[i].id, in[i].id);
+        // trimmed only by re-bucketing: their host is not held back an hour (ip-diversity 2.1, spec 334c62b)
+        {
+            QByteArray cid = mk->ownRoutingForTests();
+            cid[0] = char(quint8(cid[0]) ^ 0x40);      // bucket 1 under the new routing ID, which has room
+            mk->insertForTests(Contact{cid, Endpoint::parse("127.0.0.1:5200")});
+            QCOMPARE(mk->contacts(), 11);
+            mk->removeForTests(cid);
+        }
         mk->maintainForTests();                        // and every contact is looked at soon
         QVERIFY(mk->refreshes() > asked || mk->verifiedForTests(in[0].id) < Node::now() - 55 * 60000);
         // the endpoint lost: the table keeps its order (the last adopted endpoint's routing ID)
@@ -1649,6 +1886,53 @@ private slots:
         m.n->adoptForTests(Endpoint());
         QCOMPARE(mk->ownRoutingForTests(), rb);
         QCOMPARE(mk->tableForTests().size(), 10);
+    }
+
+    // spec 334c62b, 10.2: a contact verified is asked again 60 min later plus a random 0 to 60 min, so a quiet
+    // node does not ask them all at once; only on a connection it dialled
+    void refreshSpread()
+    {
+        Router r;
+        Kad *k = r.n->kad();
+        k->setPassiveForTests();
+        QSet<qint64> due, inserted;
+        for (int i = 0; i < 20; ++i) {
+            const Contact c{randomBytes(16), Endpoint::parse(QString("127.0.0.1:%1").arg(6000 + i))};
+            k->insertForTests(c);
+            qint64 in = k->dueInForTests(c.id);        // spread from the insert on
+            if (in == -1) continue;                    // its bucket was full
+            QVERIFY2(in > 59 * 60000 && in <= 120 * 60000, qPrintable(QString::number(in)));
+            inserted.insert(in / 60000);
+            k->worked(c.id);                           // and drawn again when it answers
+            in = k->dueInForTests(c.id);
+            QVERIFY2(in > 59 * 60000 && in <= 120 * 60000, qPrintable(QString::number(in)));
+            due.insert(in / 60000);
+        }
+        QVERIFY(inserted.size() > 3);
+        QVERIFY(due.size() > 3);
+    }
+
+    // spec 334c62b, 10.4: a node that answers not responsible for a kind takes no place in the closest set, nor
+    // does a leaf; the store is judged over the routers that are
+    void closestSetOfRouters()
+    {
+        Router a, b;
+        auto leaf = leafNode();
+        Kad *k = leaf->kad();
+        k->insertForTests(a.contact);
+        k->insertForTests(b.contact);
+        b.n->setClosedForTests(true);                  // b no longer a router: not responsible, no ROUTER
+        KadRequestMsg op;
+        op.kind = int(Kind::Source);
+        op.target = randomBytes(16);
+        op.store.emplace();
+        op.store->source = PeerRec();
+        bool over = false;
+        Kad::Result got;
+        k->lookup(op, {}, [&](const Kad::Result &r) { got = r; over = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(over, 20000);
+        QCOMPARE(got.closest.size(), 1);
+        QCOMPARE(got.closest[0].id, a.contact.id);
     }
 
     // second audit, 10: bootstrap.md 4.1, a store walks no table of fewer than 10 contacts (it asks the index

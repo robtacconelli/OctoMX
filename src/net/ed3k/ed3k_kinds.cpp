@@ -598,15 +598,16 @@ int KindStore::itemBytes(const Item &e)
 }
 
 // the kind's order (10.7 "Newer"): HEAD (file-set.md 5.2, multi-author-set.md 1.3: grant number, seq, lower root),
-// HIDDEN (seq, lower data), PART (seq, lower root), then a later expires; GATE by issued alone (hops.md 4.3);
-// NAME (name.md 3.2: rank, seq, a later expires for the same content, lower body); the others by a later expires
+// HIDDEN (seq, lower data), PART (seq, lower root), then a later expires; GATE by issued, then the lower body (hops.md
+// 4.3); NAME (name.md 3.2: rank, seq, the lower canonical Name, a later expires, the lower body); the others by a
+// later expires
 bool KindStore::newer(int kind, const Item &n, const Item &h)
 {
     if (n.rank != h.rank) return n.rank > h.rank;
-    if (kind == int(Kind::Gate)) return false;
     if (n.seq != h.seq) return n.seq > h.seq;
-    if (kind == int(Kind::Name)) {
-        if (n.same == h.same && n.expires != h.expires) return n.expires > h.expires;
+    if (kind == int(Kind::Name)) {                             // name.md 3.2 (spec 334c62b): the lower Name, then
+        if (n.same != h.same) return n.same < h.same;          // a later expires, then the lower body
+        if (n.expires != h.expires) return n.expires > h.expires;
         return n.tie < h.tie;
     }
     if (n.tie != h.tie) return n.tie < h.tie;
@@ -620,6 +621,7 @@ int KindStore::overall(int kind) const
     case Kind::Gate: return 1;
     case Kind::Name: return 2;
     case Kind::Mail: return 3;
+    case Kind::Proxy: return 4;                             // spec 334c62b
     default: return -1;
     }
 }
@@ -629,8 +631,8 @@ bool KindStore::overAll(int kind, const Item &e, bool hostHeld, bool siteHeld) c
 {
     if (e.exempt) return false;
     const int c = overall(kind);
-    const int host[4] = {headsPerHost, gatesPerHost, namesPerHost, mailPerHost};
-    const int site[4] = {headsPerSite, gatesPerSite, namesPerSite, mailPerSite};
+    const int host[5] = {headsPerHost, gatesPerHost, namesPerHost, mailPerHost, proxiesPerHost};
+    const int site[5] = {headsPerSite, gatesPerSite, namesPerSite, mailPerSite, proxiesPerSite};
     if (c >= 0 && ((!hostHeld && m_allHost[c].value(e.host, 0) >= host[c]) || (!siteHeld && m_allSite[c].value(e.site, 0) >= site[c])))
         return true;
     return (!hostHeld && m_rs.m_perHost.value(e.host, 0) >= m_rs.maxPerHost)
@@ -660,7 +662,7 @@ qint64 KindStore::siteBytesOf(const Bucket &b)
 {
     qint64 n = 0;
     for (const auto &g : b.groupSites) n += kGroupBytes + qint64(g.size()) * kSiteBytes;
-    for (const Refused &r : b.refused) n += kGroupBytes + qint64(r.sites.size()) * kSiteBytes;
+    for (const Refused &r : b.refused) n += kGroupBytes + qint64(r.sites.size() + r.keys.size()) * kSiteBytes;
     return n;
 }
 
@@ -791,7 +793,7 @@ StoreResult KindStore::placeOwn(int kind, const QByteArray &target, const QByteA
     case Kind::Anon: lim = {4, 8, anonPerTarget}; break;       // hops.md 4.2, 4.3
     case Kind::Part: lim = {8, 32, partsPerTarget}; break;     // multi-author-set.md 3.4
     case Kind::Live: case Kind::Sub: lim = {8, 32, peersPerTarget}; break;   // live.md 5.1, pubsub.md 5
-    case Kind::Friend: lim = {8, 16, friendsPerTarget}; break; // friend.md 4
+    case Kind::Friend: lim = {4, 8, friendsPerTarget}; break;  // friend.md 4 (spec 334c62b: 8 and 16 before)
     default: break;
     }
     e.bytes = itemBytes(e);
@@ -812,17 +814,23 @@ StoreResult KindStore::placeOwn(int kind, const QByteArray &target, const QByteA
     bool isFull = false;
     if (!old && have && bt->items.size() >= lim.count) {
         if (kind == int(Kind::Proxy) || kind == int(Kind::Svc)) {
-            // proxy.md 9 "Full target": a further publisher from a site holding fewer records than the site holding
-            // most takes that site's least fresh record; an exempt address is a site of its own
+            // proxy.md 9 "Full target" (spec 334c62b): a further publisher from a site holding fewer records than the
+            // site holding most takes a record of that site (of sites holding as many, the lowest H("ed3k v1 page",
+            // salt || site)): its oldest stored, then the lower node ID. An exempt address is a site of its own
             const auto fair = [](const Item &x) { return x.exempt ? QByteArray("h") + x.host : x.site; };
             QHash<QByteArray, int> per;
             int most = 0;
             for (const Item &x : bt->items) most = qMax(most, ++per[fair(x)]);
             if (per.value(fair(e), 0) < most) {
+                QByteArray top, topPage;
+                for (auto it = per.constBegin(); it != per.constEnd(); ++it) {
+                    if (it.value() != most) continue;
+                    const QByteArray pg = m_rs.page(it.key());
+                    if (top.isNull() || pg < topPage) { top = it.key(); topPage = pg; }
+                }
                 const Item *v = nullptr;
                 for (auto it = bt->items.constBegin(); it != bt->items.constEnd(); ++it)
-                    if (per.value(fair(*it)) == most
-                        && (!v || it->stored < v->stored || (it->stored == v->stored && it->key < v->key))) {
+                    if (fair(*it) == top && (!v || it->stored < v->stored || (it->stored == v->stored && it->key < v->key))) {
                         v = &*it;
                         goes = it.key();
                     }
@@ -869,29 +877,51 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
             }
         }
     }
-    const auto lessFresh = [](const Item *a, const Item *b) {
-        return a->stored < b->stored || (a->stored == b->stored && a->key < b->key);
+    // 10.8 (spec 334c62b), as for KEYWORD: the 3 kept by the rank of their sites, H("ed3k v1 keep", salt || target ||
+    // group || site), lowest kept; a shorter time left than min(the victim's, half the lifetime) never takes the place
+    // of one that has not expired; one kept past its expiry for the quota gives its place first
+    const qint64 life = qMin(lifetime(kind), signedLifeAt(t));   // 24 h until 2026-12-20, then 7 days
+    const auto expired = [t](const Item *x) { return x->end <= t; };
+    const auto rankOf = [&](const QByteArray &site) { return m_rs.keepRank(target, e.group, site); };
+    const auto mayEvict = [&](const Item *v) { return expired(v) || e.end - t >= qMin(v->end - t, life / 2); };
+    const auto before = [&](int a, int b) {
+        if (expired(held[a]) != expired(held[b])) return expired(held[a]);
+        const QByteArray ra = rankOf(held[a]->site), rb = rankOf(held[b]->site);
+        return ra != rb ? ra > rb : held[a]->stored < held[b]->stored;
     };
     int at = -1;
     for (int i = 0; i < held.size() && at < 0; ++i)
         if (held[i]->key == e.key) at = i;
-    if (at >= 0 && !newer(kind, e, *held[at])) return Older;   // 10.7, before every limit
-    if (at < 0 && !e.exempt)                                   // 10.8 rule 2: a site holding a place gives its least fresh
+    // 10.7, before every limit; a direct Store of the record held from a Store with signer is STORED with this
+    // Store's site, which then counts (spec 334c62b)
+    if (at >= 0 && !newer(kind, e, *held[at]) && (signer || !held[at]->viaSigner || held[at]->s.body != e.s.body))
+        return Older;
+    bool keep = true;
+    if (at < 0 && !e.exempt) {                                 // 10.8 rule 2: a site holding a place gives its worst
         for (int i = 0; i < held.size(); ++i)
-            if (held[i]->site == e.site && (at < 0 || lessFresh(held[i], held[at]))) at = i;
-    if (at < 0 && held.size() >= 3) {                          // rule 3: the least fresh goes
-        at = 0;
+            if (held[i]->site == e.site && (at < 0 || before(i, at))) at = i;
+        if (at >= 0 && !mayEvict(held[at])) keep = false;
+    }
+    if (at < 0 && held.size() >= 3) {                          // rule 3: the worst-ranked, for a site ranked lower
+        int v = 0;
         for (int i = 1; i < held.size(); ++i)
-            if (lessFresh(held[i], held[at])) at = i;
-        // a Store with signer never takes the place of another publisher of another site
-        if (signer && held[at]->key != e.key && held[at]->site != e.site) return Rejected;
+            if (before(i, v)) v = i;
+        if (expired(held[v]) || (rankOf(e.site) < rankOf(held[v]->site) && mayEvict(held[v]))) {
+            // a Store with signer never takes the place of another publisher of another site
+            if (signer && held[v]->key != e.key && held[v]->site != e.site) return Rejected;
+            at = v;
+        } else {
+            keep = false;
+        }
     }
     // per key and site under the target, before the target's room: a group counts for a key and a site while a
     // kept record of it has them; the record that goes counts no more for its key
+    // a record not kept (spec 334c62b) is checked as well: it takes no place, so nothing goes
+    const int goesAt = keep ? at : -1;
     bool keyHeld = false, siteHeld = false;
     for (int i = 0; i < held.size(); ++i) {
         siteHeld = siteHeld || held[i]->site == e.site;
-        if (i == at && held[i]->key != e.key) continue;
+        if (i == goesAt && held[i]->key != e.key) continue;
         keyHeld = keyHeld || held[i]->key == e.key;
     }
     if (have)
@@ -899,10 +929,30 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
             if (x.key == e.key) keyGroups.insert(x.group);
             if (x.site == e.site) siteGroups.insert(x.group);
         }
-    const bool hostHeld = at >= 0 && held[at]->host == e.host, siteNew = !(at >= 0 && held[at]->site == e.site);
+    // CLAIM: refused zones count for the 2 per key and 8 per site together with the held ones (name.md 4.2, spec
+    // 334c62b)
+    if (have && kind == int(Kind::Claim))
+        for (auto r = bt->refused.constBegin(); r != bt->refused.constEnd(); ++r) {
+            if (r.key() == e.group) continue;
+            if (r->keys.contains(e.key)) keyGroups.insert(r.key());
+            if (r->sites.value(e.site, 0) > t) siteGroups.insert(r.key());
+        }
+    const bool hostHeld = goesAt >= 0 && held[goesAt]->host == e.host, siteNew = !(goesAt >= 0 && held[goesAt]->site == e.site);
     if (!keyHeld && keyGroups.size() >= perKey) return Rejected;
     if (!e.exempt && !siteHeld && siteGroups.size() >= perSite) return Rejected;
     if (overAll(kind, e, hostHeld, !siteNew)) return Rejected;
+    if (!keep) {                                               // not kept: its site counted (not with signer), STORED
+        for (const auto &valid : sigs)
+            if (const StoreResult r = verify(e.host, valid); r != Stored) return r;
+        if (!signer && have) {
+            Bucket &bk2 = m_buckets[bk];
+            QMap<QByteArray, qint64> &m = bk2.groupSites[e.group];
+            if (m.contains(e.site) || (siteCount(bk2, e.group, t) < kMaxSites && roomForSite())) m[e.site] = qMax(m.value(e.site, 0), e.end);
+            charge(bk2);
+        }
+        return Stored;
+    }
+    e.viaSigner = signer;
     QList<QByteArray> goes;
     if (at >= 0) goes << ids[at];
     bool isFull = have && held.isEmpty() && groups.size() >= groupsPerTarget;
@@ -956,6 +1006,7 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
             // only kMaxSites count (lifted is cut there): more sites are not kept, so many sites cost no memory
             if (r.sites.contains(e.site) || (r.sites.size() < kMaxSites && roomForSite()))
                 r.sites[e.site] = qMax(r.sites.value(e.site, 0), e.end);
+            if (r.keys.size() < kMaxSites) r.keys.insert(e.key);
             trimRefused(b, e.group);
             charge(b);
         }
@@ -973,6 +1024,8 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
             mine[it.key()] = qMax(mine.value(it.key(), 0), it.value());
         Refused &d = b.refused[displaced];
         d.sites = was;
+        for (const Item &x : std::as_const(b.items))
+            if (x.group == displaced && d.keys.size() < kMaxSites) d.keys.insert(x.key);
         d.since = t;
         trimRefused(b, displaced);                             // as many as on a refusal (second fix round, N3)
     }
@@ -1122,8 +1175,9 @@ StoreResult KindStore::putSigned(Kind kind, const QByteArray &target, const Sign
             if ((x.node.size() != 22 && x.node.size() != 34) || x.gate.size() != 8
                 || !acceptable(Endpoint::fromWire(QByteArrayView(x.node).sliced(16)), m_rs.m_named))
                 return Rejected;
-        if (H("ed3k v1 gate", nodeIdOf(key), 16) != target) return Rejected;
+        if (H("ed3k v1 gate", nodeIdOf(key), 16) != target || g.issued > now + quint64(kHour)) return Rejected;
         e.rank = g.issued;
+        e.tie = s.body;                                        // equal issued: the lower body (spec 334c62b)
         break;
     }
     case Kind::Alias: {
@@ -1136,7 +1190,14 @@ StoreResult KindStore::putSigned(Kind kind, const QByteArray &target, const Sign
             || u8(a.entry) > 255 || u8(a.password) > 128 || a.checked > now + kHour)
             return Rejected;
         if (H("ed3k v1 alias", char(scheme.size()) + scheme + a.id, 16) != target) return Rejected;
-        e.group = a.root;
+        // alias.md 3 (spec 334c62b): records, sites and limits per claim tuple (root, rel, entry, password), not per
+        // root, so a forged password, entry or rel does not inherit honest sites' count
+        {
+            const QByteArray entry = a.entry.toUtf8(), password = a.password.toUtf8();
+            e.group = a.root + be64(a.rel) + be64(quint64(entry.size())) + entry + password;
+            e.same = a.root + be64(a.rel) + entry + password;  // the order's tie: H(page, salt || these), alias.md 3
+        }
+        e.data = a.root;                                       // the record shown: lowest H(page, salt || root || key)
         break;
     }
     case Kind::Name: {
@@ -1170,12 +1231,8 @@ StoreResult KindStore::putSigned(Kind kind, const QByteArray &target, const Sign
             return Rejected;
         }
         if (H("ed3k v1 name", n.zone + label, 16) != target) return Rejected;
-        PbWriter same;
-        for (const QString &l : std::as_const(n.links)) same.alwaysBytes(1, l.toUtf8());
-        same.bytes(2, n.sub);
-        same.bytes(3, n.delegationBytes);
         e.seq = n.seq;
-        e.same = same.out;
+        e.same = n.encode();                                   // the canonical Name (name.md 3.2, spec 334c62b)
         e.tie = s.body;                                        // lower body as received, not re-encoded
         break;
     }
@@ -1233,13 +1290,6 @@ StoreResult KindStore::putMail(const QByteArray &target, const QByteArray &seale
     if (sealed.size() != 1024 || target.size() != 16) return Rejected;
     const QByteArray bk = bucketKey(int(Kind::Mail), target);
     auto bt = m_buckets.find(bk);
-    if (bt != m_buckets.end() && bt->mailEnd && bt->mailEnd <= t) {   // its 8 days ended: all expire together
-        const QList<QByteArray> ids = bt->items.keys();
-        for (const QByteArray &id : ids) drop(*bt, int(Kind::Mail), id);
-        bt->arrival.clear();
-        bt->mailEnd = 0;
-        bt->epoch = 0;
-    }
     const bool have = bt != m_buckets.end();
     const QByteArray id = QCryptographicHash::hash(sealed, QCryptographicHash::Sha256).left(16);
     // the same bytes again: STORED before any limit, nothing changes, counted nowhere again
@@ -1247,7 +1297,8 @@ StoreResult KindStore::putMail(const QByteArray &target, const QByteArray &seale
     Item e = fromStore(from, t);
     e.data = sealed;
     e.key = id;
-    e.expires = e.end = have && bt->mailEnd ? bt->mailEnd : t + lifetime(int(Kind::Mail));
+    // each record lives 8 days from its own arrival here (mail.md 4, spec 334c62b: they all ended with the first)
+    e.expires = e.end = t + lifetime(int(Kind::Mail));
     e.bytes = itemBytes(e);
     // address limits per target, then over all targets (REJECTED), then the target's room (FULL)
     if (!e.exempt && have && (bt->hosts.value(e.host, 0) >= 256 || bt->sites.value(e.site, 0) >= 512)) return Rejected;
@@ -1259,10 +1310,8 @@ StoreResult KindStore::putMail(const QByteArray &target, const QByteArray &seale
     if (busy(true, 0, e.bytes, !have)) return BusyResult;
     if (!have) m_rs.m_bytes += RecordStore::kTargetBytes;
     Bucket &b = m_buckets[bk];
-    if (!b.mailEnd) {                                          // held anew: 8 days from now, a new order
-        b.mailEnd = e.end;
+    if (!b.epoch)                                              // held anew: a new order
         do b.epoch = QRandomGenerator::system()->generate64(); while (!b.epoch);
-    }
     add(bk, b, id, e);
     b.arrival << id;
     return Stored;
@@ -1319,7 +1368,8 @@ QByteArray KindStore::pageOf(int kind, const Item &e) const
     case Kind::Note: case Kind::Part: return m_rs.page(e.key);
     case Kind::Anon: return m_rs.page(e.data);
     case Kind::Live: case Kind::Sub: case Kind::Friend: case Kind::Proxy: case Kind::Svc: return m_rs.page(e.p.id.isEmpty() ? e.key : e.p.id);
-    case Kind::Member: case Kind::Alias: case Kind::Claim: return m_rs.page(e.group, e.key);
+    case Kind::Member: case Kind::Claim: return m_rs.page(e.group, e.key);
+    case Kind::Alias: return m_rs.page(e.data, e.key);
     default: return {};
     }
 }
@@ -1332,7 +1382,8 @@ void KindStore::findGroups(int kind, const Bucket &b, quint32 offset, KadAnswerM
         if (x.end > t && (!best.contains(x.group) || x.page < best.value(x.group)->page)) best.insert(x.group, &x);
     struct G { int sites; QByteArray page; const Item *e; };
     QList<G> l;
-    for (auto it = best.constBegin(); it != best.constEnd(); ++it) l << G{siteCount(b, it.key(), t), m_rs.page(it.key()), it.value()};
+    for (auto it = best.constBegin(); it != best.constEnd(); ++it)
+        l << G{siteCount(b, it.key(), t), m_rs.page(kind == int(Kind::Alias) ? it.value()->same : it.key()), it.value()};
     std::sort(l.begin(), l.end(), [](const G &x, const G &y) { return x.sites != y.sites ? x.sites > y.sites : x.page < y.page; });
     QList<SignedMsg> &out = kind == int(Kind::Member) ? a->sets : kind == int(Kind::Alias) ? a->aliases : a->names;
     for (qsizetype i = offset; i < l.size(); ++i) {
@@ -1347,15 +1398,14 @@ void KindStore::findGroups(int kind, const Bucket &b, quint32 offset, KadAnswerM
 void KindStore::find(Kind kind, const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 t) const
 {
     const int k = int(kind);
-    if (kind == Kind::Anon) {                                  // hops.md 4.3: answered as a SOURCE search
-        m_rs.findSources(target, offset, a, t);
-        findAnon(target, offset, a, t);
+    if (kind == Kind::Anon) {                                  // hops.md 4.3 (spec 334c62b): `anon` records only
+        findAnon(target, offset, a, t, true);
         return;
     }
     const auto bt = m_buckets.constFind(bucketKey(k, target));
     if (kind == Kind::Mail) {
         // mail.md 4: up to 256 from `offset` in order of arrival; mail_epoch always, 0 when none is held
-        if (bt == m_buckets.constEnd() || bt->mailEnd <= t || bt->items.isEmpty()) return;
+        if (bt == m_buckets.constEnd() || bt->items.isEmpty()) return;
         a->mailEpoch = bt->epoch;
         for (qsizetype i = offset; i < bt->arrival.size(); ++i) {
             if (a->mail.size() >= 256) { a->more = true; break; }
@@ -1403,13 +1453,14 @@ void KindStore::find(Kind kind, const QByteArray &target, quint32 offset, KadAns
     }
 }
 
-void KindStore::findAnon(const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 t) const
+void KindStore::findAnon(const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 t, bool alone) const
 {
-    // 10.3 "Paging": after `sources`, by H(page, salt || node ID); `offset` counts the sources first; 100 together
+    // 10.3 "Paging": after `sources`, by H(page, salt || node ID); `offset` counts the sources first; 100 together.
+    // A search of kind ANON (alone): the anon records only, `offset` counting them
     const auto bt = m_buckets.constFind(bucketKey(int(Kind::Anon), target));
     if (bt == m_buckets.constEnd() || a->more) return;
     qint64 sources = 0;
-    if (const auto st = m_rs.m_sources.constFind(target); st != m_rs.m_sources.constEnd())
+    if (const auto st = m_rs.m_sources.constFind(target); !alone && st != m_rs.m_sources.constEnd())
         for (const auto &s : st->byNode) sources += s.expires > t;
     QList<const Item *> l;
     for (const Item &x : bt->items)
@@ -1429,12 +1480,20 @@ void KindStore::expire(qint64 t)
         Bucket &b = *it;
         const int kind = int(quint8(it.key()[0]));
         QList<QByteArray> gone;
+        // MEMBER, ALIAS, CLAIM: a group counts for its key and site at least half the lifetime from its store, also
+        // when the record expired earlier (10.8, spec 334c62b); kept so, but no longer answered
+        const bool quota = kind == int(Kind::Member) || kind == int(Kind::Alias) || kind == int(Kind::Claim);
         for (auto x = b.items.constBegin(); x != b.items.constEnd(); ++x)
-            if (x->end <= t) gone << x.key();
+            if (x->end <= t && (!quota || x->stored + qMin(lifetime(kind), signedLifeAt(x->stored)) / 2 <= t)) gone << x.key();
         for (const QByteArray &id : std::as_const(gone)) drop(b, kind, id);
+        if (kind == int(Kind::Mail) && !gone.isEmpty()) {
+            // a record left the order: a new random mail_epoch, so readers fetch again from 0 (mail.md 4, spec
+            // 334c62b); expire() runs every few minutes, which batches it
+            b.arrival.removeIf([&b](const QByteArray &id) { return !b.items.contains(id); });
+            do b.epoch = QRandomGenerator::system()->generate64(); while (!b.epoch);
+        }
         if (b.items.isEmpty()) {
             b.arrival.clear();
-            b.mailEnd = 0;
             b.epoch = 0;
         }
         for (auto g = b.groupSites.begin(); g != b.groupSites.end();) {
@@ -1468,6 +1527,15 @@ int KindStore::held(Kind kind, const QByteArray &target) const
 {
     const auto bt = m_buckets.constFind(bucketKey(int(kind), target));
     return bt == m_buckets.constEnd() ? 0 : int(bt->items.size());
+}
+
+QSet<QByteArray> KindStore::heldKeysForTests(Kind kind, const QByteArray &target) const
+{
+    QSet<QByteArray> keys;
+    const auto bt = m_buckets.constFind(bucketKey(int(kind), target));
+    if (bt != m_buckets.constEnd())
+        for (const Item &x : bt->items) keys.insert(x.key);
+    return keys;
 }
 
 int KindStore::sites(Kind kind, const QByteArray &target, const QByteArray &group, qint64 t) const

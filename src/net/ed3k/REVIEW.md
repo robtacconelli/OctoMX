@@ -8,8 +8,122 @@ Router mode is on by default and takes effect only while the node is reachable f
 
 ed3k is still experimental in OctoMX: it is not in OctoMX's main branch and not in any release.
 
-## Second audit (spec 523e20a)
-The branch now follows Protocol.md at 523e20a (2026-12-09; `ed3k_version.h`). The vectors test reads the vectors of
+## Spec 334c62b
+The branch now follows Protocol.md at 334c62b (2026-12-10; `ed3k_version.h`), the extension documents and the
+vectors of that commit. Nothing in the move is big for OctoMX: the changes that would not talk to a node of the
+commit before are in parts OctoMX does not build as a client (hop crypto, multi-author cosignatures, the
+hidden-head nonce, rooms, subscriptions, the gateway); of the core, `FileRequest.done` is an optional field with a
+fallback, and the rest are stricter checks of wrong input or local rules.
+
+What changed, what OctoMX did, and what it does now (the test in brackets; each change failed its test with the
+change taken out again, the list is at the end of this section):
+
+| § (document) | Change at 334c62b | OctoMX before | Now (test) |
+|---|---|---|---|
+| 4.2 | The peer's raw key in the handshake MUST pass the strict Ed25519 check (canonical point, not of small order) | length only | checked in the TLS verify callback and again when taken (vectors rejectedSignatures) |
+| 4.3 | Fragments are reassembled per flow (`obf_id`, `dir`), not per source address | per source address and message id | per flow; the cap per source address stays (transport) |
+| 4.3 | Demux step 1: only outbound flows; several sharing an address are each tried | already so (one flow per address and direction) | unchanged |
+| 4.4 | A receiver MAY keep a replay cache against active probes | none | not done (MAY) |
+| 4.3 | A QUIC stateless reset sent in `DATA` SHOULD be at most 64 bytes | built by OpenSSL | unchanged: OpenSSL 3.5 builds it, the application cannot size it |
+| 4.6 | Same opener twice: the accepting side probes the old connection with a QUIC PING and keeps it when it answers within 5 s | the newer is used; the old one closes once it has no exchange for 5 s | unchanged: OpenSSL 3.5 has no PING on demand (Gaps); a live old connection only arises from a peer that breaks the MUST NOT |
+| 4.6 | Dial race: the opener closes the losing duplicate with `CLOSED` at once | closed after 5 s without exchanges | closed at once (router dialRaceClosesTheLater) |
+| 4.1 | A wrong node ID SHOULD abort inside TLS | `WRONG_PEER` after the handshake | unchanged (the text allows it) |
+| 5 | More than 8 `Error{MALFORMED}` a minute answered on one connection: close it with `PROTOCOL` | none | done (router malformedCloses) |
+| 5.3 | zstd: a frame content size over 1 MiB is refused, nothing allocated from it | already so | unchanged |
+| 8.2 | New IPv6 ranges that are not global: 2001:20::/28, 2001:30::/28; `fe80::/10` never in a wire endpoint | not listed | refused (vectors addresses) |
+| 9.2 | `open` stays until a later test ends it (two tests in a row asked, no `PROBE`) | worked out again at every test | kept (network openStaysOpen) |
+| 9.2 | "Retention while quiet": the endpoint adopted last stays when its reports age out | dropped after 60 min | kept until another leads, offline, or moved after a signal (network quietKeepsEndpoint) |
+| 9.2 | "Address moved" after a local signal: the 3 newest reports all after the signal | any 3 newest | after the signal (network addressMoved) |
+| 9.2 | An `open` node's test with a prober asked and no `PROBE`: the second test after 5 min | 1 min | 5 min (router failedReachTestComesBackSoon) |
+| 9.3 | `ReachTest` with only one of `target_ep` and `nonce`: `Error{MALFORMED}` | handled as a forward | `MALFORMED` before anything else (router reachTestHalfTarget) |
+| 9.3 | B: at most 4 tests a minute per forwarder A host | 20, our own review's bound | 4 as the text; plus 15 per asking site (brief item 4) (router proberFlood, proberAskingSiteBound) |
+| 9.4 | A `Reserve` on a second connection from the same peer is checked against every limit; at least 6 per block | the second connection skipped all limits | only the room of its own slot is not counted again; max(6, slots/2) per block (router relayLimitsOnEveryConnection) |
+| 9.4 | A relay is listed only after its `Hello` showed `nat = 1` | any `RELAY` | `nat = 1` required (no test: OctoMX nodes never send `RELAY` without `nat = 1`) |
+| 9.5 | A punch try asks every listed relay in turn, a new nonce each; at most 1 `PROBE` source dialled per punch | the first relay only; every `PROBE` source | as the text (network holePunching, with a relay that declines) |
+| 10.2 | A contact that dialled in is verified by an outbound dial before it is inserted | inserted from the inbound `Hello` | verified by our own dial (router routingTable) |
+| 10.2 | Refresh only over outbound connections, each contact after a random 0 to 60 min spread | inbound counted, no spread | outbound, spread (router refreshSpread) |
+| 10.2, ip-diversity 2.1 | Contacts trimmed by re-bucketing after an own address change get no 1 h block | blocked 1 h | not blocked (router routingTable) |
+| 10.4, ip-diversity 2.2 | The closest set holds only `ROUTER` nodes with `nat = 1` that answered `responsible`; limits per address family | any node that answered | filtered (router closestSetOfRouters); one family (IPv4 only) |
+| 10.4 | Routing ID of a symmetric leaf: last adopted endpoint, then the first observed | already so | unchanged |
+| 10.4 | Storing many source records: `want = 0`, entry 0 of `results` ignored, nothing more than 2 h fresh | already so | unchanged |
+| 10.4 | Store times not persisted: first deadlines spread over the first 4 h, no burst at start | all due at once | spread (network startSpread); store times are not persisted (records are not kept over a restart) |
+| 10.3 | An unknown `StoreResult` reads as `REJECTED` | read as its number | `REJECTED` (router answersOfARouter) |
+| 10.3 | `SOURCE`: a record of a wrong byte length, or from an observed address that is not acceptable, is `REJECTED` per record | the whole request `MALFORMED` | per record (router answersOfARouter, answersAtTheLimits) |
+| 10.3 | A renewal that leaves out `http`, `links` or `file_names` keeps the stored ones | the name replaced by the empty one | kept (router storeRules); OctoMX stores only the name of these |
+| 10.7 | The 1 KiB of a signed record holds on the wire too, `key` not counted | written form only | both (kinds signedSizeOnTheWire) |
+| 10.7 | The record held from a `Store` with `signer`, later in a direct `Store`: `STORED`, its site counted | `OLDER` | as the text (router storeRules, kinds memberRules) |
+| 10.8 (alias, file-set, name) | 3 kept per file, set, claim tuple or zone by `H("ed3k v1 keep", salt ‖ target ‖ group ‖ site)`, lowest kept; a shorter time left than min(victim's, lifetime/2) never takes a place; a record not kept still `STORED`, its site counted; with `signer` a would-be replacement `REJECTED` | the least fresh gave its place | as the text for `KEYWORD`, `MEMBER`, `ALIAS`, `CLAIM`; limits checked also for a record not kept (router storeRules, kinds memberRules) |
+| 10.8 | A file counts for its key and site at least lifetime/2 from its store, also when it expired | until it expired | kept that long, not answered (router storeRules, kinds memberQuotaHeld) |
+| 7.1 | A file of size 0 only with the root of no bytes | any root | records and links refused otherwise (router storeRules, network fileLinks) |
+| 10.1 | Words: Thai digits, the extension after Cf removal, invalid UTF-8 replaced, 40 keywords at most | already so | vector row "joiner in ext" added (vectors) |
+| 10.3 | Query `ext`/`exts`, inclusive bounds; `spill` "strictly less" | already so | unchanged |
+| 12.2 | After the `FileStatus` that took the slot, only a `FileRequest` received after that `FileStatus` was acknowledged ends the barrier | any `FileRequest` | as the text; one that came earlier is followed by a ping (queue barrierAfterTheAck) |
+| 12.3 | Only the final block, at its exact counter and length, proves the size; before, a bad block counts against nobody | any verified block proved it | the final block (queue onlyTheFinalBlockProvesTheSize, network wrongDataIsNeverDelivered) |
+| 12.3 | Compressed bytes answering `raw = true` are a protocol fault | (no change needed) | does not apply: OctoMX never asks `raw` and never compresses |
+| 12.4 | Hash values a minute: 64,000 per host, 256,000 per site, a local global cap; `BUSY` beyond | per node ID and file only | added, global 2,000,000 a minute (queue hashValuesPerMinute) |
+| 12.5 | `FileRequest.done` (12): the slot released without hold, the queue entry dropped; also when the last `have` shows the complete file. A downloader that no longer wants the file SHOULD send it | 30 s hold, the place kept 30 min | both sides (queue doneReleasesAtOnce, downloaderSaysDone) |
+| 12.5 | Queue entries at most 16 per host and 64 per site; `BUSY` beyond | 100 in all | added (queue entriesPerHostAndSite) |
+| 12.5 | After a `FileStatus` with `recheck` above 0 an uploader MAY keep the stream up to 30 s to answer a pipelined `HashRequest` | OctoMX always sends `recheck` 0 | does not apply |
+| 14.4 | eD2K: one corrupt block does not mark the (`root`, `ed2k`) pair false | 14 is not built | does not apply |
+| 15 | Links: an invalid percent escape, a value that is no UTF-8, a `#fragment` make the link invalid; `dn` made safe before it names a file | accepted | invalid; `/`, `\`, control characters and `..` replaced (network fileLinks) |
+| friend.md 4 | `FRIEND` per target: 4 a host, 8 a site | 8, 16 | 4, 8 (kinds friendRules) |
+| proxy.md 9 | `PROXY`: 4 a host and 8 a site per target, 64 a host and 256 a site over all targets; a full target: of the sites holding most, the lowest `H(page, salt ‖ site)` gives its oldest record, then the lower node ID; no `source` → `MALFORMED`; `signer` ignored | per target only; the least fresh of the first such site | as the text; `MALFORMED` and `signer` already so (kinds proxyRules) |
+| alias.md 3 | Records, sites and limits per claim tuple (`root`, `rel`, `entry`, `password`): 2 tuples a key, 8 a site, 64 a target, 3 records a tuple; order ties by `H(page, salt ‖ root ‖ rel ‖ entry ‖ password)` | per root | per tuple (kinds aliasTuples) |
+| name.md 3.2, 4.2 | `NAME` order: rank, seq, the lower canonical `Name`, the later `expires`, the lower body. `CLAIM`: refused zones count for the 2 a key and 8 a site with the held ones | seq, then the body; held zones only | as the text (kinds nameChecks, claimRules) |
+| mail.md | Each record lives 8 days from its own arrival; `mail_epoch` changes when one goes | all ended 8 days after the first | per record (kinds mailRules) |
+| hops.md 4.3 | `GATE`: `issued` at most an hour ahead, ties by the lower body; an `ANON` search returns `anon` records only | no bound; with the sources | as the text (kinds gateRules, anonRules) |
+| keyword-load.md | Candidate offers to further nodes | OctoMX has no candidate slots | does not apply |
+
+
+**Our own additions against the new text.** The 256 records of a Store, BUSY for every record over the rate, and
+kind NONE as routing are what 10.3 now says; the host and site shares of the answer budget are local policy. One
+differs: we had bounded the reach tests a B forwards to 20 a minute per forwarder A host; 9.3 now says 4. We follow
+the text (4).
+
+**Bounds added with it.** Routing answers have a bound per site next to the one per host: 4 hosts' worth, 2,400 a
+minute at the default 600, counted only for requests the host bound let in. An honest node sends a router a few
+requests a minute, so a site of many honest nodes stays well below it; one site has to run 4 hosts at their limit to
+reach it. Reach tests have a bound per asking site, 15 a minute, next to the 4 per forwarder host and the 15 per
+target site.
+
+**Mutation proofs (62).** Each change below was undone alone, the test built again, and it failed (test function in
+brackets):
+- router: routing site bound (routingSiteBound); closest set of routers (closestSetOfRouters); dialled-in verified
+  (routingTable); re-bucketing not blocked (routingTable); malformed closes (malformedCloses); asking site 15
+  (proberAskingSiteBound); forwarder host 4 (proberFlood); half target malformed (reachTestHalfTarget); relay limits
+  every connection (relayLimitsOnEveryConnection); second test after 5 min (failedReachTestComesBackSoon); dial race
+  (dialRaceClosesTheLater); unknown StoreResult (answersOfARouter); source lengths per record (answersAtTheLimits);
+  size 0 record (storeRules); renewal keeps name (storeRules); keyword keep rank (storeRules); keyword short expires
+  (storeRules); keyword corroboration (storeRules); keyword quota held (storeRules); keyword signer rejected
+  (storeRules); spread on answer (refreshSpread); spread on insert (refreshSpread).
+- network: address moved after signal (addressMoved); retention while quiet (quietKeepsEndpoint); open stays
+  (openStaysOpen); punch asks every relay (holePunching); start spread (startSpread); link percent escape
+  (fileLinks); link utf8 (fileLinks); link dn dots (fileLinks); link dn separators (fileLinks); link size 0
+  (fileLinks); link fragment (fileLinks).
+- vectors: fe80 never (addresses); ORCHIDv2 DRIP (addresses); strict peer key (rejectedSignatures).
+- kinds: signed size on the wire (signedSizeOnTheWire); proxy over all targets (proxyRules); proxy site tie
+  (proxyRules); alias claim tuple (aliasTuples); alias tuple tie (aliasTuples); claim refused zones count
+  (claimRules); kinds keep rank (memberRules); kinds short expires (memberRules); kinds corroboration (memberRules);
+  kinds quota held (memberQuotaHeld); mail epoch per record (mailRules); friend 4 and 8 (friendRules); gate issued
+  ahead (gateRules); gate tie lower body (gateRules); name lower Name first (nameChecks); limits for a record not
+  kept (aliasTuples); anon search alone (anonRules).
+- queue: done releases (doneReleasesAtOnce); complete have releases (doneReleasesAtOnce); entries per host
+  (entriesPerHostAndSite); entries per site (entriesPerHostAndSite); hash values a minute (hashValuesPerMinute);
+  barrier after the ack (barrierAfterTheAck); downloader says done (downloaderSaysDone); final block proves size
+  (onlyTheFinalBlockProvesTheSize).
+- transport: fragments per flow (datagramVectors).
+
+**Without a mutation proof** (built as the text says; a test could not tell the change from the old code):
+- a relay listed only after `nat = 1` (OctoMX nodes never send `RELAY` without it);
+- the relay floor of 6 a block (the test node's 16 slots give 8, above the floor);
+- the acceptable check on a SOURCE's observed address (the named test network takes loopback as acceptable);
+- at most 1 PROBE source a punch;
+- the strict key inside the TLS callback (the check itself is proved through the function, vectors
+  rejectedSignatures; the callback calls it);
+- the refresh of outbound entries only, and `worked()` counting only for a dialled contact.
+
+## Second audit (spec of 2026-12-09)
+The branch then followed Protocol.md of 2026-12-09 (since moved to 334c62b, see the section above). The vectors test reads the vectors of
 that commit, the zstd section included. Every fix has a test that failed with the fix taken out again (the source
 edited back, the test rebuilt, the one function run; the line of that run in brackets).
 
@@ -68,7 +182,7 @@ edited back, the test rebuilt, the one function run; the line of that run in bra
 ### Fix round (our own reviewer, after e49788b)
 | finding | done | test (failing line without the fix) |
 |---|---|---|
-| 1 Store of very many empty records | Spec 10.3 at 523e20a: "every record after the 256th is REJECTED, yet still counts as held ... answered per record, not Error{MALFORMED}", so such a Store is not MALFORMED here. Instead: the per-host and all-hosts record bounds count at most 256 records of a Store, and the bound over all hosts only what the host was still allowed (one host can no longer fill it for the others); every record gets its result (the ones past the items read of a field included, REJECTED; before, they read STORED); an answer about records goes compressed where that is smaller (5.3; this client now writes RLE and raw zstd blocks), so 200,000 equal results take some 30 bytes; it is counted in the answer budget by its bytes on the wire | storeFloodSparesOthers (1268 r* over all hosts; 1260 compression; 1257 KEYWORD, 1276 MEMBER results for every record), tst_ed3k_vectors zstdRunsWritten (298) |
+| 1 Store of very many empty records | Spec 10.3 of 2026-12-09 (unchanged at 334c62b): "every record after the 256th is REJECTED, yet still counts as held ... answered per record, not Error{MALFORMED}", so such a Store is not MALFORMED here. Instead: the per-host and all-hosts record bounds count at most 256 records of a Store, and the bound over all hosts only what the host was still allowed (one host can no longer fill it for the others); every record gets its result (the ones past the items read of a field included, REJECTED; before, they read STORED); an answer about records goes compressed where that is smaller (5.3; this client now writes RLE and raw zstd blocks), so 200,000 equal results take some 30 bytes; it is counted in the answer budget by its bytes on the wire | storeFloodSparesOthers (1268 r* over all hosts; 1260 compression; 1257 KEYWORD, 1276 MEMBER results for every record), tst_ed3k_vectors zstdRunsWritten (298) |
 | 2 BUSY answers of a host over 600 requests | per record, as 10.3 says, compressed and counted against the answer budget; one that does not fit what is left is Error{BUSY} | storeFloodSparesOthers (1283) |
 | 3 KEYWORD and REJECTED | keyword-load.md 3: REJECTED is ignored for the outcome and counts with DECLINED toward the 4 distinct nodes; SOURCE unchanged (any node would answer REJECTED, so it settles) | declinedStores (349) |
 | 4 remembered sites | the sites of each MEMBER set, ALIAS root and CLAIM zone (up to 255 a group) and the refused CLAIM zones count in the store's bytes (64 a site, 96 a group) from when they are kept until they end; a new one only within maxBytes | tst_ed3k_kinds rememberedSitesCounted (824) |
@@ -92,7 +206,7 @@ edited back, the test rebuilt, the one function run; the line of that run in bra
 ### Third fix round (our reviewer, after ed9ec8d)
 | finding | done | test (failing line without the fix) |
 |---|---|---|
-| M1 kind NONE with a search or a store counted before the checks | 10.3 step 3 at 523e20a: "`kind = NONE` with `search` or `store` → contacts only", so such a request is routing and never an answer about records. An answer now counts only once admit() let it in: admit() is the one place that checks what the node, the host and its site may still have and takes the answer's place in the minute; send() adds the bytes of an admitted answer and nothing else counts, so no path can count an answer the checks did not see | tst_ed3k_router kindNoneIsRouting (1427: 20 hosts of one site, 100 kind-NONE searches each, then another site's search) |
+| M1 kind NONE with a search or a store counted before the checks | 10.3 step 3 of 2026-12-09 (unchanged at 334c62b): "`kind = NONE` with `search` or `store` → contacts only", so such a request is routing and never an answer about records. An answer now counts only once admit() let it in: admit() is the one place that checks what the node, the host and its site may still have and takes the answer's place in the minute; send() adds the bytes of an admitted answer and nothing else counts, so no path can count an answer the checks did not see | tst_ed3k_router kindNoneIsRouting (1427: 20 hosts of one site, 100 kind-NONE searches each, then another site's search) |
 | L1 sender limits answered Error{BUSY} | a sender over its share (host or site) gets BUSY for every record of a Store (10.3, 10.8 "sender over its request rate"), in the answer a responsible node gives: contacts, `load`, `spill`; a search Error{BUSY}. The node as a whole out of room (all answers, all bytes) stays Error{BUSY}. Such BUSY answers, and those of a host past its requests, count against that host's own allowance only (Error{BUSY} once it is used up) | senderLimitsBusyPerRecord (1463) |
 | L2 the bytes of an applied Store may pass the bounds | accepted: the fit is asked before the work, and the answer of a Store that was applied is always sent, so the bounds can be passed by that one answer; the next request is refused before any work | |
 | L3 PROBEs per target site | 15 a minute per target site (/24, /48), within the 60 in all | proberSiteBound (704) |
@@ -135,9 +249,12 @@ and does neither part of 14 yet:
 - The operating system is not told that OctoMX opens `ed3k:` links (opened from the command line, pasted or typed
   they work).
 - Not seen live: an upload to another client, a punch through a real router, publishing.
+- Of spec 334c62b: the QUIC PING to the old connection of a same opener (OpenSSL 3.5 has no PING on demand), the
+  replay cache against probes (MAY), the size of a stateless reset (built by OpenSSL), store deadlines over a restart
+  (nothing of the publisher's state is kept; the first deadlines of a start are spread over 4 h instead).
 
 ## Your review, item by item
-Spec read for every item: Protocol.md (checked again at 523e20a for the second audit), extensions/ip-diversity.md,
+Spec read for every item: Protocol.md (checked again for the second audit, 2026-12-09), extensions/ip-diversity.md,
 extensions/bootstrap.md, extensions/torrent.md (section 7, links), proto/ed3k.proto. Every fix has a test that failed
 with the fix taken out again (the file edited back, built, the one test run); the line it failed at in that run is in brackets.
 
@@ -166,7 +283,7 @@ with the fix taken out again (the file edited back, built, the one test run); th
 | §10.8 load/spill, going down a level on FULL | done in Step 2, see below | |
 
 Review points that did not match the spec were not changed as written; they were asked of the authors, and their
-answers are in "Second audit (spec 523e20a)" at the top.
+answers are in "Second audit (spec of 2026-12-09)" at the top.
 
 ## Router mode and the index node items
 Every fix has a test that failed with it taken out (line of that run in brackets). Tests: tests/ed3k/tst_ed3k_router.cpp

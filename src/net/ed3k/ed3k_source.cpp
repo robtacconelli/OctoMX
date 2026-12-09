@@ -787,11 +787,13 @@ void Ed3kSource::blockComplete()
 bool Ed3kSource::takeBlock(qint64 b, const QByteArray &d)
 {
     if (verifyBlock(m_f->root, m_f->size, b, d, m_f->cv.value(b))) {
-        m_f->sizeProven = true;
+        // 12.3 (spec 334c62b): only the final block, at its exact counter and trailing length, proves the size;
+        // an interior block can verify under a false size
+        if (b == blockCount(m_f->size) - 1) m_f->sizeProven = true;
         m_blocks.insert(b, d);
         return true;
     }
-    if (m_f->sizeProven || blockCount(m_f->size) == 1) {
+    if (m_f->sizeProven) {
         BlockMsg bad;
         bad.offset = quint64(b * kBlock);
         if (m_x) m_x->send(Msg::BadBlock, bad.encode());
@@ -800,8 +802,9 @@ bool Ed3kSource::takeBlock(qint64 b, const QByteArray &d)
         if (self) fail(QStringLiteral("Sent wrong data"), true);
         return false;
     }
-    // 12.3: before any block passed, the values may belong to a false size. Nothing counts, nobody is told;
-    // neither this sender nor the sources of those values are used for this file for 4 h
+    // 12.3: before the final block passed, the values may belong to a false size (a file of one block too: its
+    // root then is another). Nothing counts, nobody is told; neither this sender nor the sources of those values are
+    // used for this file for 4 h
     if (m_hub)
         for (const QByteArray &v : std::as_const(m_f->valuesFrom)) m_hub->avoid(m_f->root, v, kAvoid);
     m_f->cv.clear();
@@ -907,6 +910,16 @@ void Ed3kSource::fail(const QString &text, bool avoid)
 
 void Ed3kSource::close()
 {
+    // 12.5 (spec 334c62b): a download that no longer wants the file from this uploader says so before closing, so
+    // the slot is released without hold and the queue entry dropped. Not when paused or merely dropped: it may
+    // come back
+    if (m_x && m_x->stream()
+        && (m_closeCode == QLatin1String("done") || m_closeCode == closeCancelled() || m_closeCode == closeBanned()
+            || m_closeCode == closeLeftQueue())) {
+        FileRequestMsg m;
+        m.done = true;
+        m_x->send(Msg::FileRequest, m.encode());
+    }
     endStream();
     m_comeBack.stop();
     m_waitReqs.stop();

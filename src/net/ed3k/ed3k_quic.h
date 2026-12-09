@@ -54,6 +54,9 @@ public:
     void leave();                                  // deliver what is written, read no more, then gone
     void reset();                                  // give up both directions, code 0
     qint64 pending() const { return m_out.size(); }  // bytes not yet taken by QUIC
+    qint64 unacked() const;                        // bytes written and not yet acknowledged by the peer
+    qint64 written() const { return m_written; }   // bytes written, all told
+    qint64 acked() const { return m_written - unacked(); }   // the first so many bytes are acknowledged
     QByteArray readAll() { return read(m_in.size()); }
     QByteArray read(qint64 max);
     qint64 available() const { return m_in.size(); }
@@ -72,6 +75,7 @@ private:
     QPointer<QuicConn> m_conn;
     SSL *m_ssl = nullptr;
     QByteArray m_out, m_in;
+    qint64 m_written = 0;
     bool m_ours = false, m_finish = false, m_finished = false, m_end = false, m_dead = false, m_paused = false, m_leaving = false;
 };
 
@@ -87,6 +91,9 @@ public:
     bool isClosed() const { return m_closed; }
     QuicStream *openStream();                             // null when not possible now
     void close(int code = CloseNormal);
+    // an Error{MALFORMED} this node answered on the connection: more than 8 a minute close it with PROTOCOL (5,
+    // spec 334c62b); true when this one closed it
+    bool malformedAnswered();
     qint64 bytesIn() const { return m_bytesIn; }
     int streamCount() const;                              // open exchanges
     QString keyExchange() const;                          // the TLS group agreed on, "x25519"; empty before
@@ -110,6 +117,7 @@ private:
     QList<QPointer<QuicStream>> m_streams;
     QTimer m_timer, m_giveUp;
     qint64 m_bytesIn = 0;
+    QList<qint64> m_malformed;                             // when the last ones were answered (ms)
     bool m_client = false, m_ready = false, m_closed = false, m_pumping = false;
 };
 

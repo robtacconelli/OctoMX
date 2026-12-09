@@ -136,6 +136,7 @@ bool isGlobalUnicast(const Endpoint &e)
     if (e.v6()) {
         return in(a, {0x20}, 3)
                && !(in(a, {0x20, 0x01, 0, 0}, 32) || in(a, {0x20, 0x01, 0, 2, 0, 0}, 48) || in(a, {0x20, 0x01, 0, 0x10}, 28)
+                    || in(a, {0x20, 0x01, 0, 0x20}, 28) || in(a, {0x20, 0x01, 0, 0x30}, 28)   // ORCHIDv2, DRIP (8.2)
                     || in(a, {0x20, 0x02}, 16) || in(a, {0x20, 0x01, 0x0d, 0xb8}, 32) || in(a, {0x3f, 0xff, 0}, 20));
     }
     return false;
@@ -143,6 +144,9 @@ bool isGlobalUnicast(const Endpoint &e)
 
 bool acceptable(const Endpoint &e, bool namedNetwork)
 {
+    // a link-local address carries no interface scope in 18 bytes: never in a wire endpoint, also in a named
+    // network (8.2 (7))
+    if (e.v6() && in(e.ip, {0xfe, 0x80}, 10)) return false;
     return e.isValid() && (isGlobalUnicast(e) || (namedNetwork && isPrivate(e)));
 }
 
@@ -304,6 +308,8 @@ bool goodPoint(QByteArrayView p)
     return !small.contains(y);
 }
 } // namespace
+
+bool strictPublicKey(QByteArrayView key) { return key.size() == 32 && goodPoint(key); }
 
 bool verifyStrict(QByteArrayView key, QByteArrayView data, QByteArrayView sig)
 {

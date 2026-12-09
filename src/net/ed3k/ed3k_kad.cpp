@@ -106,6 +106,15 @@ void RecordStore::newPageSalt(const QByteArray &salt)
 
 // 10.3 "Paging": records by H("ed3k v1 page", salt || root || publisher key), sources by H(.., salt || node ID); the
 // salt is the random value of the node the spec asks for there
+QByteArray RecordStore::keepRank(QByteArrayView target, QByteArrayView group, QByteArrayView site) const
+{
+    QByteArray in = m_pageSalt;
+    in.append(target.data(), target.size());
+    in.append(group.data(), group.size());
+    in.append(site.data(), site.size());
+    return H("ed3k v1 keep", in, 32);
+}
+
 QByteArray RecordStore::page(QByteArrayView a, QByteArrayView b) const
 {
     QByteArray in = m_pageSalt;
@@ -166,6 +175,11 @@ StoreResult RecordStore::putSource(const QByteArray &target, const QByteArray &i
     const Source *old = nullptr;
     if (at != m_sources.constEnd())
         if (const auto o = at->byNode.constFind(id); o != at->byNode.constEnd()) old = &*o;
+    // a renewal without a name keeps the name held (10.3, spec 334c62b); a non-empty one replaces it
+    if (old && name.isEmpty() && !old->name.isEmpty()) {
+        s.name = old->name;
+        s.bytes = sourceBytes(s);
+    }
     // address limits first (ip-diversity 2.4): a renewal counts as new at a host or site holding no record of
     // that node there; over a limit the held record stays as it is
     const bool newHost = !old || old->host != s.host, newSite = !old || old->site != s.site;
@@ -222,34 +236,62 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     const QByteArray root = e.rec.file->root;
     const auto kt = m_files.constFind(target);
     const QList<Entry> held = kt == m_files.constEnd() ? QList<Entry>() : kt->byRoot.value(root);
-    const auto lessFresh = [](const Entry &a, const Entry &b) { return a.stored < b.stored || (a.stored == b.stored && a.key < b.key); };
+    // 10.8 (spec 334c62b): which 3 are kept goes by a rank of their sites no publisher can choose,
+    // H("ed3k v1 keep", salt || target || root || site), lowest kept; a record whose time left is shorter than
+    // min(the victim's, half the kind's lifetime) never takes the place of one that has not expired. A record kept
+    // after its expiry (for the quota, below) gives its place first
+    const qint64 life = signedLifeAt(t);                       // 24 h until 2026-12-20, then 7 days (10.3)
+    const auto expired = [t](const Entry &x) { return qint64(x.rec.expires) <= t; };
+    const auto rankOf = [&](const QByteArray &site) { return keepRank(target, root, site); };
+    const auto mayEvict = [&](const Entry &v) {
+        return expired(v) || qint64(e.rec.expires) - t >= qMin(qint64(v.rec.expires) - t, life / 2);
+    };
+    const auto before = [&](int a, int b) {                    // a goes before b
+        if (expired(held[a]) != expired(held[b])) return expired(held[a]);
+        const QByteArray ra = rankOf(held[a].site), rb = rankOf(held[b].site);
+        return ra != rb ? ra > rb : held[a].stored < held[b].stored;
+    };
     int at = -1;
     for (int i = 0; i < held.size() && at < 0; ++i)
         if (held[i].key == key) at = i;
-    // an older record of that key, or the same one again (byte for byte, so not newer): OLDER, nothing checked (11)
-    if (at >= 0 && held[at].rec.expires >= e.rec.expires) return Older;
-    if (at < 0 && !free)                                       // 2: a site holding a place gives its least fresh one
+    // an older record of that key, or the same one again (byte for byte, so not newer): OLDER, nothing checked (11).
+    // Except (10.7, spec 334c62b): the record held from a Store with signer, now in a direct Store, is STORED and
+    // takes this Store's site, so one racing ahead with signer cannot keep a publisher's site out
+    if (at >= 0 && held[at].rec.expires >= e.rec.expires
+        && (signer || !held[at].viaSigner || held[at].s.body != e.s.body))
+        return Older;
+    bool keep = true;
+    if (at < 0 && !free) {                                     // 2: a site holding a place gives its worst-ranked one
         for (int i = 0; i < held.size(); ++i)
-            if (held[i].site == e.site && (at < 0 || lessFresh(held[i], held[at]))) at = i;
-    if (at < 0 && held.size() >= 3) {                          // 3: the least fresh goes
-        at = 0;
+            if (held[i].site == e.site && (at < 0 || before(i, at))) at = i;
+        if (at >= 0 && !mayEvict(held[at])) keep = false;
+    }
+    if (at < 0 && held.size() >= 3) {                          // 3: the worst-ranked goes, for a site ranked lower
+        int v = 0;
         for (int i = 1; i < held.size(); ++i)
-            if (lessFresh(held[i], held[at])) at = i;
-        // a Store with signer never takes the place of another publisher of another site
-        if (signer && held[at].key != key && held[at].site != e.site) return Rejected;
+            if (before(i, v)) v = i;
+        if (expired(held[v]) || (rankOf(e.site) < rankOf(held[v].site) && mayEvict(held[v]))) {
+            // a Store with signer never takes the place of another publisher of another site
+            if (signer && held[v].key != key && held[v].site != e.site) return Rejected;
+            at = v;
+        } else {
+            keep = false;                                      // not kept, yet STORED
+        }
     }
     // address and publisher limits before the target's (ip-diversity 2.4). The file counts for a site while
     // a record of that site is kept: one that goes for a record of its own site (rule 2) leaves the count as
     // it is. Over all targets the same: a record replaced by one of its host or site costs that host or site
     // nothing new.
+    // A record not kept (spec 334c62b) is checked as well: it takes no place, so nothing goes
+    const int goesAt = keep ? at : -1;
     bool keyHeld = false, siteHeld = false;
     for (int i = 0; i < held.size(); ++i) {
         siteHeld = siteHeld || held[i].site == e.site;
-        if (i == at && held[i].key != key) continue;           // the key of the record that goes counts no more
+        if (i == goesAt && held[i].key != key) continue;       // the key of the record that goes counts no more
         keyHeld = keyHeld || held[i].key == key;
     }
-    const bool hostHeld = at >= 0 && held[at].host == e.host;
-    const bool siteNew = !(at >= 0 && held[at].site == e.site);
+    const bool hostHeld = goesAt >= 0 && held[goesAt].host == e.host;
+    const bool siteNew = !(goesAt >= 0 && held[goesAt].site == e.site);
     if (!keyHeld && kt != m_files.constEnd() && kt->keyFiles.value(key, 0) >= filesPerKey) return Rejected;
     if (!free) {
         if (!siteHeld && kt != m_files.constEnd() && kt->siteFiles.value(e.site, 0) >= filesPerSite) return Rejected;
@@ -257,6 +299,16 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
             || (siteNew && (m_perSite.value(e.site, 0) >= maxPerSite || overShare(e.site, e.bytes))))
             return Rejected;
     }
+    if (!keep) {
+        if (mayVerify && !mayVerify(e.host)) return BusyResult;
+        ++m_verified;
+        if (!signatureValid(s, Kind::Keyword, target, key)) {
+            if (badSignature) badSignature(e.host);
+            return Rejected;
+        }
+        return Stored;
+    }
+    e.viaSigner = signer;
     const bool full = held.isEmpty() && kt != m_files.constEnd() && kt->byRoot.size() >= levelSize;
     const int goes = at >= 0 ? held[at].bytes : 0;
     if (!full && ((at < 0 && m_records >= maxRecords) || m_bytes - goes + e.bytes + (kt == m_files.constEnd() ? kTargetBytes : 0) > maxBytes))
@@ -364,7 +416,9 @@ void RecordStore::expire(qint64 t)
         Keyword &k = *it;
         for (auto f = k.byRoot.begin(); f != k.byRoot.end();) {
             QList<Entry> now = *f;
-            now.removeIf([&](const Entry &e) { return qint64(e.rec.expires) <= t; });
+            // a file counts for its key and site at least half the kind's lifetime from its store, also when it
+            // expired earlier (10.8, spec 334c62b): short-lived records cannot use the quota again and again
+            now.removeIf([&](const Entry &e) { return qint64(e.rec.expires) <= t && e.stored + signedLifeAt(e.stored) / 2 <= t; });
             if (now.size() != f->size()) {
                 account(k, *f, -1);
                 account(k, now, 1);
@@ -580,6 +634,7 @@ void Kad::insert(const Contact &c, bool dialledIn)
     e.c = c;
     e.dialledIn = dialledIn;
     e.verified = Node::now();
+    e.spread = randomSpread();
     m_table << e;
     emit changed();
 }
@@ -616,9 +671,8 @@ void Kad::routingMaybeChanged()
             m_table << e;
             continue;
         }
-        const QByteArray host = groupKey(e.c.ep, Group::Host);
-        m_removedHosts.insert(host, Node::now() + 60 * kMin);
-        m_removedIds.insert(host, e.c.id);
+        // removed without placing its host under the identity churn rule: only the own address moved
+        // (ip-diversity.md 2.1, spec 334c62b)
         if (m_seeds.size() < 1000) m_seeds << e.c;
     }
     if (!first) refreshSoon();
@@ -664,7 +718,23 @@ void Kad::failed(const Contact &c)
 void Kad::worked(const QByteArray &id)
 {
     for (Entry &e : m_table)
-        if (e.c.id == id) { e.fails = 0; e.held = false; e.verified = Node::now(); }
+        if (e.c.id == id) { e.fails = 0; e.held = false; e.verified = Node::now(); e.spread = randomSpread(); }
+}
+
+qint64 Kad::randomSpread() { return qint64(QRandomGenerator::global()->bounded(60 * 60)) * Node::second(); }
+
+qint64 Kad::dueInForTests(const QByteArray &id) const
+{
+    for (const Entry &e : m_table)
+        if (e.c.id == id) return e.verified + 60 * minute() + e.spread - Node::now();
+    return -1;
+}
+
+bool Kad::dialledInForTests(const QByteArray &id) const
+{
+    for (const Entry &e : m_table)
+        if (e.c.id == id) return e.dialledIn;
+    return false;
 }
 
 int Kad::failures(const QByteArray &id) const
@@ -707,7 +777,10 @@ void Kad::refreshSoon()
 {
     const qint64 t = Node::now();
     const qint64 n = qMax<qint64>(1, m_table.size());
-    for (int i = 0; i < m_table.size(); ++i) m_table[i].verified = qMin(m_table[i].verified, t - 60 * minute() + i * 5 * minute() / n);
+    for (int i = 0; i < m_table.size(); ++i) {
+        m_table[i].verified = qMin(m_table[i].verified, t - 60 * minute() + i * 5 * minute() / n);
+        m_table[i].spread = 0;                                  // within the 5 min, no spread on top
+    }
     m_nextSelf = 0;
     m_selfLookups = 0;
 }
@@ -731,9 +804,15 @@ void Kad::onSession(QuicConn *c, const HelloMsg &h)
     Endpoint ep = c->remote();
     ep.port = Endpoint::fromWire(h.ep4).port;
     if (router && ep.isValid() && acceptable(ep, m_node->named()) && ep.v4()) {
-        // one that dialled us: its claimed port only when it is the port we see; another one is not known to
-        // answer there until we have dialled it (5.5, 10.2; fix round, 5)
-        if (c->weDialled() || ep.port == c->remote().port) insert({c->peerId(), ep}, !c->weDialled());
+        // on a connection we dialled: in the table. One that dialled us goes in only once our own connection to
+        // its observed endpoint (address and port, not Hello's port) saw ROUTER and nat = 1 (10.2, spec 334c62b;
+        // before, a Hello port equal to the observed one was enough); it keeps the dialled-in mark
+        if (c->weDialled()) {
+            if (m_verifyIn.remove(c->peerId())) insert({c->peerId(), c->remote()}, true);
+            else insert({c->peerId(), ep}, false);
+        } else if (acceptable(c->remote(), m_node->named())) {
+            verifyDialIn(c);
+        }
     } else
         for (int i = int(m_table.size()) - 1; i >= 0; --i)
             if (m_table[i].c.id == c->peerId()) remove(i, false);  // remembered like any removal (ip-diversity 2)
@@ -743,6 +822,28 @@ void Kad::onSession(QuicConn *c, const HelloMsg &h)
         routingMaybeChanged();
     }
     emit changed();
+}
+
+void Kad::verifyDialIn(QuicConn *c)
+{
+    const QByteArray id = c->peerId();
+    for (const Entry &e : std::as_const(m_table))
+        if (e.c.id == id) return;                              // in the table already: maintenance verifies it
+    const qint64 t = Node::now();
+    m_verifyIn.removeIf([t](const auto &it) { return t - it.value() > kMin; });
+    if (m_verifyIn.contains(id) || m_verifyIn.size() >= 64) return;   // a few at a time
+    m_verifyIn.insert(id, t);
+    PeerAddr p;
+    p.id = id;
+    p.ep = c->remote();
+    const QPointer<Kad> self(this);
+    const QPointer<QuicConn> in(c);
+    m_node->reach(p, [self, id, in](QuicConn *out) {
+        if (!self) return;
+        self->m_verifyIn.remove(id);
+        // our own connection was the check: closed once done while the peer's one lives (one connection, 4.6)
+        if (out && in && !in->isClosed() && out != in.data()) out->close(CloseNormal);
+    }, 10000, true);
 }
 
 void Kad::ownAddressChanged()
@@ -860,8 +961,9 @@ void Kad::maintain()
         lookup(op, {}, {});
     }
     for (Entry &e : m_table) {                                 // one old contact at a time is asked again, with a request
-        if (t - e.verified < 60 * minute() || (e.fails && t - e.failedAt < 5 * minute())) continue;
+        if (t - e.verified < 60 * minute() + e.spread || (e.fails && t - e.failedAt < 5 * minute())) continue;
         e.verified = t - 55 * minute();
+        e.spread = 0;
         PeerAddr p;
         p.id = e.c.id;
         p.ep = e.c.ep;
@@ -879,7 +981,7 @@ void Kad::maintain()
                 if (type == int(Msg::KadAnswer) && a.parse(b)) self->worked(c.id);
                 else if (type != int(Msg::Error)) self->failed(c);           // an Error neither counts nor resets
             });
-        });
+        }, 25000, true);                                       // reconnected outbound (10.2, spec 334c62b)
         break;
     }
 }
@@ -951,7 +1053,9 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
         m_rate.add("b" + host, now, n);
         x->sendFrame(f, true);
     };
-    if (m_rate.add("h" + host, now) > maxPerHost) {
+    // the host first, then its site with what its hosts may still send: a host past its own limit takes nothing
+    // more of its site's, so one flooding host cannot shut out the other hosts of its /24
+    if (m_rate.add("h" + host, now) > maxPerHost || m_rate.add("H" + site, now) > requestsPerSite()) {
         // second audit, 10: a Store is answered BUSY for each record (10.3), a search and a request for contacts
         // Error{BUSY}; nothing more is done for a host past its requests (no contacts looked up)
         if (!m.store || !m.store->records) return x->error(Err::Busy, 60);
@@ -1069,7 +1173,10 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
         for (const QString &n : s.fileNames)
             if (n.toUtf8().size() > 255) return x->error(Err::Malformed);
         PeerRec p = *s.source;
-        bool bad = !p.id.isEmpty() || p.relays4.size() > 44 || p.relays6.size() > 68;
+        // 10.3 (spec 334c62b): REJECTED per record for a non-empty id, fields of a wrong length, or an observed
+        // address that is not acceptable (a LAN peer on the public network)
+        bool bad = !p.id.isEmpty() || !p.lengthsOk() || p.relays4.size() > 44 || p.relays6.size() > 68
+                   || !acceptable(c->remote(), m_node->named());
         QList<Contact> relays;
         parseContacts(p.relays4, false, &relays);
         parseContacts(p.relays6, true, &relays);
@@ -1148,8 +1255,10 @@ void Lookup::add(const Contact &c, bool index)
 QList<int> Lookup::closestSet() const
 {
     QList<int> order, out;
+    // of the ROUTERs (Hello: ROUTER and nat = 1); for a kind, not one that answered not responsible: a leaf or such a
+    // node takes no place in the set, its contacts still seed the walk (10.4, spec 334c62b)
     for (int i = 0; i < m_c.size(); ++i)
-        if (m_c[i].state == Answered && !m_c[i].index) order << i;
+        if (m_c[i].state == Answered && !m_c[i].index && m_c[i].router && (m_op.kind == 0 || m_c[i].responsible)) order << i;
     std::sort(order.begin(), order.end(), [this](int a, int b) { return m_c[a].dist < m_c[b].dist; });
     Diversity d(1, 2, m_r / 2, m_node->named());
     for (int i : std::as_const(order))
@@ -1233,9 +1342,10 @@ void Lookup::answered(int i, int type, const QByteArray &body, QuicConn *conn)
         if (type != int(Msg::Error)) m_kad->failed(c.c);
         return step();
     }
-    m_kad->worked(c.c.id);
+    if (conn->weDialled()) m_kad->worked(c.c.id);             // not on a connection the contact opened (10.2)
     c.state = Answered;
     c.responsible = a.responsible;
+    if (const Node::Session *ss = m_node->session(conn)) c.router = (ss->hello.caps & CapRouter) && ss->hello.nat == 1;
     const QByteArray from = c.dist, host = groupKey(c.c.ep, Group::Host);
     const Endpoint ep = c.c.ep;
     const bool index = c.index;

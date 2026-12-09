@@ -193,7 +193,7 @@ QByteArray PeerRec::encode() const
     w.bytes(1, id); w.bytes(2, ep4); w.bytes(3, ep6); w.bytes(4, relays4); w.bytes(5, relays6);
     return w.out;
 }
-bool PeerRec::parse(QByteArrayView b)
+bool PeerRec::parse(QByteArrayView b, bool strict)
 {
     PbReader r(b);
     while (r.next()) {
@@ -206,8 +206,13 @@ bool PeerRec::parse(QByteArrayView b)
         case 5: relays6 = r.bytes(); break;
         }
     }
+    return r.ok() && (!strict || lengthsOk());
+}
+
+bool PeerRec::lengthsOk() const
+{
     const auto len = [](const QByteArray &x, int n) { return x.isEmpty() || x.size() == n; };
-    return r.ok() && len(id, 16) && len(ep4, 6) && len(ep6, 18) && relays4.size() % 22 == 0 && relays6.size() % 34 == 0;
+    return len(id, 16) && len(ep4, 6) && len(ep6, 18) && relays4.size() % 22 == 0 && relays6.size() % 34 == 0;
 }
 
 QByteArray FileInfo::encode() const
@@ -345,10 +350,13 @@ QByteArray SignedMsg::encode(bool withKey) const
 bool SignedMsg::parse(QByteArrayView b)
 {
     PbReader r(b);
+    qsizetype keyBytes = 0, at = 0;
     while (r.next()) {
         if (r.field() == 1 && r.isBytes()) body = r.bytes();
-        else if (r.field() == 2 && r.isNum()) key = u32(r.num());
-        else if (r.field() == 3 && r.isBytes()) {
+        else if (r.field() == 2 && r.isNum()) {
+            key = u32(r.num());
+            keyBytes += r.pos() - at;                 // the size on the wire is counted without `key` (10.7)
+        } else if (r.field() == 3 && r.isBytes()) {
             PbReader q(r.view());
             SignatureMsg s;
             while (q.next()) {
@@ -358,7 +366,9 @@ bool SignedMsg::parse(QByteArrayView b)
             if (!q.ok() || sigs.size() >= 64) return false;
             sigs.append(s);
         }
+        at = r.pos();
     }
+    wire = b.size() - keyBytes;
     return r.ok();
 }
 
@@ -427,7 +437,10 @@ bool StoreMsg::parse(QByteArrayView b)
         case 1: case 2: case 3: case 5: case 7: case 9: case 10: case 11: case 13: case 15: ++records; break;
         }
         switch (r.field()) {
-        case 1: if (!sub(r, &source)) return false; break;
+        case 1:                                   // wrong lengths: the record REJECTED, not the request (10.3)
+            if (!source) source.emplace();
+            if (!source->parse(r.view(), false)) return false;
+            break;
         case 2: if (!subList(r, &files, kMaxItems)) return false; break;
         case 3: if (!sub(r, &note)) return false; break;
         case 5: if (!sub(r, &head)) return false; break;
@@ -542,6 +555,8 @@ bool KadAnswerMsg::parse(QByteArrayView b)
     }
     for (const QByteArray &k : std::as_const(keys))
         if (k.size() != 32) return false;
+    for (quint64 &v : results)                         // an unknown StoreResult reads as REJECTED (10.3, spec 334c62b)
+        if (v > quint64(Declined)) v = quint64(Rejected);
     return r.ok() && nodes4.size() % 22 == 0 && nodes6.size() % 34 == 0 && anon.size() % 16 == 0;
 }
 
@@ -554,6 +569,7 @@ QByteArray FileRequestMsg::encode() const
     if (relays4) w.alwaysBytes(4, *relays4);
     if (relays6) w.alwaysBytes(5, *relays6);
     w.num(6, brief);
+    w.num(12, done);
     return w.out;
 }
 bool FileRequestMsg::parse(QByteArrayView b)
@@ -563,6 +579,7 @@ bool FileRequestMsg::parse(QByteArrayView b)
         if (r.isNum()) {
             if (r.field() == 3) wantSources = u32(r.num());
             else if (r.field() == 6) brief = r.num() != 0;
+            else if (r.field() == 12) done = r.num() != 0;
         } else if (r.isBytes()) {
             switch (r.field()) {
             case 1: root = r.bytes(); break;
@@ -752,7 +769,8 @@ QByteArray signedInput(Kind kind, QByteArrayView target, QByteArrayView body)
     return b;
 }
 
-int signedSize(const SignedMsg &s) { return int(s.encode(false).size()); }
+// both as received on the wire (without `key`) and as written canonically (10.7, spec 334c62b)
+int signedSize(const SignedMsg &s) { return int(qMax<qsizetype>(s.encode(false).size(), s.wire)); }
 
 bool signatureValid(const SignedMsg &s, Kind kind, QByteArrayView target, QByteArrayView key)
 {
@@ -776,6 +794,8 @@ bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QB
     if (len(f.name) < 1 || len(f.name) > 255 || f.root.size() != 32 || (!f.ed2k.isEmpty() && f.ed2k.size() != 16)
         || len(f.artist) > 128 || len(f.album) > 128 || len(f.title) > 128 || len(f.codec) > 32 || f.size > quint64(1) << 62)
         return false;
+    // 7.1 (spec 334c62b): a file of size 0 is valid only with the root of no bytes
+    if (f.size == 0 && f.root != QByteArray::fromHex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")) return false;
     const quint64 t = quint64(qMax<qint64>(0, now));
     // up to 7 days (10.3 "7-day switch"), an hour more for clocks that differ
     if (storing ? (rec.expires <= t || rec.expires > t + kKeywordMaxLife + 3600) : rec.expires + 3600 <= t) return false;

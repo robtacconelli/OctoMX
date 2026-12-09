@@ -220,6 +220,33 @@ class TstEd3kKinds : public QObject {
 private slots:
     // the new fields of Store and KadAnswer (proto/ed3k.proto) both ways; a present optional field is written even
     // at its default (Protocol.md 0): ServiceAd.price = 0, Sealed.epoch = 0
+    // 10.7 (spec 334c62b): the size limit of a signed record holds for its bytes on the wire too, `key` not
+    // counted: unknown fields and long varints count
+    void signedSizeOnTheWire()
+    {
+        SignedMsg x;
+        x.body = QByteArray(900, 'b');
+        x.sigs = {{1, QByteArray(64, 'x')}};
+        const int canonical = signedSize(x);
+        PbWriter w;
+        w.bytes(1, x.body);
+        w.num(2, 7);                                   // key: not counted
+        PbWriter sig;
+        sig.num(1, 1);
+        sig.bytes(2, QByteArray(64, 'x'));
+        PbWriter plain = w;
+        plain.bytes(3, sig.out);
+        SignedMsg y;
+        QVERIFY(y.parse(plain.out));
+        QCOMPARE(signedSize(y), canonical);
+        plain.bytes(9, QByteArray(200, 'u'));          // an unknown field
+        SignedMsg z;
+        QVERIFY(z.parse(plain.out));
+        QCOMPARE(z.encode(false).size(), canonical);  // written again it is gone
+        QCOMPARE(signedSize(z), canonical + 203);
+        QVERIFY(signedSize(z) > 1024 && canonical <= 1024);
+    }
+
     void wireFields()
     {
         StoreMsg s;
@@ -825,7 +852,10 @@ private slots:
         }
         QCOMPARE(most, 255);                            // the count saturated, older sites ended meanwhile
         QVERIFY(rs.bytes() > 255 * 64);
-        k.expire(T + 300 + 271);
+        k.expire(T + 300 + 271);                        // expired, kept half their lifetime for the quota (10.8)
+        QCOMPARE(rs.bytes(), k.heldBytesForTests());
+        QVERIFY(k.heldBytesForTests() > 0);
+        k.expire(T + 300 + kD);
         QCOMPARE(k.heldBytesForTests(), 0);
         QCOMPARE(rs.bytes(), 0);
     }
@@ -838,46 +868,82 @@ private slots:
         KindStore &k = *rs.kinds();
         const QByteArray target = randomBytes(16);
         QList<std::shared_ptr<Identity>> ids;
-        for (int i = 0; i < 12; ++i) ids << Identity::generate();
+        for (int i = 0; i < 20; ++i) ids << Identity::generate();
         const auto put = [&](int who, const QByteArray &set, const Endpoint &from, bool signer = false, qint64 expires = T + kH,
                              qint64 now = T) {
             return k.putSigned(Kind::Member, target, sign(*ids[who], Kind::Member, target, memberBody(set, expires)), ids[who]->publicKey(), from, now, signer);
         };
-        const QByteArray s1(32, '1'), s2(32, '2');
+        const QByteArray s1(32, '1'), s2(32, '2'), s3(32, '3');
+        const QByteArray salt = randomBytes(32);
+        rs.setPageSaltForTests(salt);
         QCOMPARE(put(0, QByteArray(31, 's'), at(1)), Rejected);
         QCOMPARE(k.putSigned(Kind::Member, target, sign(*ids[0], Kind::Member, target, memberBody(s1, T + kH, QString(256, 'n'))),
                              ids[0]->publicKey(), at(1), T),
                  Rejected);
-        QCOMPARE(put(0, s1, at(1)), Stored);
-        QCOMPARE(put(0, s1, at(1)), Older);
-        QCOMPARE(put(1, s1, at(2), false, T + 2 * kH, T + 1), Stored);   // stored one after the other: 0's is least fresh
-        QCOMPARE(put(2, s1, at(3), false, T + 3 * kH, T + 2), Stored);
-        QCOMPARE(put(3, s1, at(4), true, T + 4 * kH, T + 3), Rejected);   // signer: no place of another publisher and site
-        QCOMPARE(put(3, s1, at(4), false, T + 4 * kH, T + 3), Stored);    // rule 3: the least fresh (0's) goes
-        QCOMPARE(put(4, s1, at(4), true, T + 4 * kH, T + 4), Stored);     // rule 2: its own site's place (3's)
+        // 10.8 (spec 334c62b): the 3 kept by H("ed3k v1 keep", salt || target || set || site), lowest kept; S sorted
+        // by that rank
+        QList<Endpoint> S;
+        for (int i = 0; i < 30; ++i) S << at(100 + i);
+        const auto rank = [&](const Endpoint &e) { return H("ed3k v1 keep", salt + target + s1 + groupKey(e, Group::Site), 32); };
+        std::sort(S.begin(), S.end(), [&](const Endpoint &x, const Endpoint &y) { return rank(x) < rank(y); });
+        const auto kept = [&](std::initializer_list<int> who) {
+            QSet<QByteArray> want;
+            for (int w : who) want.insert(ids[w]->publicKey());
+            return k.heldKeysForTests(Kind::Member, target) == want;
+        };
+        QCOMPARE(put(0, s1, S[1], false, T + 20 * kH), Stored);
+        QCOMPARE(put(0, s1, S[1], false, T + 20 * kH), Older);
+        QCOMPARE(put(1, s1, S[3], false, T + 20 * kH, T + 1), Stored);
+        QCOMPARE(put(2, s1, S[5], false, T + 20 * kH, T + 2), Stored);
+        QVERIFY(kept({0, 1, 2}));
+        // a site ranked above all kept: not kept, its site counted, STORED; with signer not counted
+        QCOMPARE(put(3, s1, S[7], false, T + 20 * kH, T + 3), Stored);
+        QVERIFY(kept({0, 1, 2}));
+        QCOMPARE(k.sites(Kind::Member, target, s1, T + 3), 4);
+        QCOMPARE(put(4, s1, S[8], true, T + 20 * kH, T + 4), Stored);
+        QCOMPARE(k.sites(Kind::Member, target, s1, T + 4), 4);
+        // a site ranked below the worst kept (S[5], 2's): with signer REJECTED; with a short time left (below half
+        // the lifetime, 12 h) not kept; else it takes 2's place
+        QCOMPARE(put(5, s1, S[0], true, T + 20 * kH, T + 5), Rejected);
+        QCOMPARE(put(5, s1, S[0], false, T + kH, T + 5), Stored);
+        QVERIFY(kept({0, 1, 2}));
+        QCOMPARE(put(5, s1, S[0], false, T + 20 * kH, T + 6), Stored);
+        QVERIFY(kept({0, 1, 5}));
+        // rule 2: a site holding a place gives it, not for a short time left
+        QCOMPARE(put(6, s1, S[1], false, T + 2 * kH, T + 7), Stored);
+        QVERIFY(kept({0, 1, 5}));
+        QCOMPARE(put(6, s1, S[1], false, T + 20 * kH, T + 8), Stored);
+        QVERIFY(kept({6, 1, 5}));
+        // rule 1: a kept publisher from any site; its site counted
+        QCOMPARE(put(1, s1, S[9], false, T + 21 * kH, T + 9), Stored);
+        QVERIFY(kept({6, 1, 5}));
         QCOMPARE(k.held(Kind::Member, target), 3);
-        QCOMPARE(k.sites(Kind::Member, target, s1, T), 4);             // displaced ones count until they would end
+        QCOMPARE(k.sites(Kind::Member, target, s1, T + 9), 6);         // displaced ones count until they would end
+        // 10.7 (spec 334c62b): a record stored with signer, then in a direct Store: STORED, its site counted
+        QCOMPARE(put(7, s3, at(30), true, T + 20 * kH, T + 10), Stored);
+        QCOMPARE(k.sites(Kind::Member, target, s3, T + 10), 0);
+        QCOMPARE(put(7, s3, at(30), false, T + 20 * kH, T + 10), Stored);
+        QCOMPARE(k.sites(Kind::Member, target, s3, T + 10), 1);
+        QCOMPARE(put(7, s3, at(30), false, T + 20 * kH, T + 10), Older);
         // 4 sets a publisher key
-        for (int i = 0; i < 3; ++i) QCOMPARE(put(5, QByteArray(32, char('a' + i)), at(20 + i)), Stored);
-        QCOMPARE(put(5, s2, at(23)), Stored);
-        QCOMPARE(put(5, QByteArray(32, 'z'), at(24)), Rejected);
+        for (int i = 0; i < 3; ++i) QCOMPARE(put(12, QByteArray(32, char('a' + i)), at(20 + i)), Stored);
+        QCOMPARE(put(12, s2, at(23)), Stored);
+        QCOMPARE(put(12, QByteArray(32, 'z'), at(24)), Rejected);
         // 16 sets a site
-        for (int i = 0; i < 16; ++i) QCOMPARE(put(6 + i / 4, QByteArray(31, char('A' + i)) + 'x', at(50, i)), Stored);
-        QCOMPARE(put(10, QByteArray(32, 'Y'), at(50, 20)), Rejected);
+        for (int i = 0; i < 16; ++i) QCOMPARE(put(13 + i / 4, QByteArray(31, char('A' + i)) + 'x', at(50, i)), Stored);
+        QCOMPARE(put(17, QByteArray(32, 'Y'), at(50, 20)), Rejected);
         // 64 sets a target: FULL, a held set still taken
-        k.groupsPerTarget = 21;                                        // s1, s2, 3 of key 5, 16 of site 50: full
-        QCOMPARE(put(11, QByteArray(32, 'N'), at(60)), Full);
-        QCOMPARE(put(11, s2, at(60)), Stored);
+        k.groupsPerTarget = 22;                                        // s1, s2, s3, 3 of key 12, 16 of site 50: full
+        QCOMPARE(put(18, QByteArray(32, 'N'), at(60)), Full);
+        QCOMPARE(put(18, s2, at(60)), Stored);
         QVERIFY(k.spill(target, int(Kind::Member), T));
-        // answers: s1 (4 sites) first, s2 (2) next, then one site each by H(page, salt || set)
-        const QByteArray salt = randomBytes(32);
-        rs.setPageSaltForTests(salt);
+        // answers: s1 (6 sites) first, s2 (2) next, then one site each by H(page, salt || set)
         KadAnswerMsg a;
         k.find(Kind::Member, target, 0, &a, T);
         QCOMPARE(a.sets.size(), 16);
         QVERIFY(a.more);
         QCOMPARE(a.sites.size(), 16);
-        QCOMPARE(a.sites[0], 4u);
+        QCOMPARE(a.sites[0], 6u);
         QCOMPARE(a.sites[1], 2u);
         RecordMsg rec;
         SetRefRec ref;
@@ -892,7 +958,7 @@ private slots:
         QCOMPARE(setOf(a.sets[1]), s2);
         // of s1's records the one with the lowest H(page, salt || set || key)
         QByteArray best;
-        for (int who : {1, 2, 4}) {
+        for (int who : {6, 1, 5}) {
             const QByteArray p = H("ed3k v1 page", salt + s1 + ids[who]->publicKey(), 16);
             if (best.isEmpty() || p < best.left(16)) best = p + ids[who]->publicKey();
         }
@@ -906,7 +972,31 @@ private slots:
         }
         KadAnswerMsg b;
         k.find(Kind::Member, target, 16, &b, T);
-        QCOMPARE(b.sets.size(), 21 - 16);
+        QCOMPARE(b.sets.size(), 22 - 16);
+    }
+
+    // 10.8 (spec 334c62b): a set counts for its key at least half the lifetime from its store, also when its
+    // record expired earlier: short-lived records cannot use the 4 sets of a key again and again
+    void memberQuotaHeld()
+    {
+        RecordStore rs(false);
+        KindStore &k = *rs.kinds();
+        const QByteArray target = randomBytes(16);
+        const auto who = Identity::generate();
+        const auto put = [&](char set, qint64 now, qint64 life) {
+            return k.putSigned(Kind::Member, target, sign(*who, Kind::Member, target, memberBody(QByteArray(32, set), now + life)),
+                               who->publicKey(), at(1), now);
+        };
+        for (int i = 0; i < 4; ++i) QCOMPARE(put(char('a' + i), T, 600), Stored);
+        rs.expire(T + 601);
+        KadAnswerMsg a;
+        k.find(Kind::Member, target, 0, &a, T + 601);
+        QCOMPARE(a.sets.size(), 0);                                    // expired: no longer answered
+        QCOMPARE(put('e', T + 601, kH), Rejected);
+        rs.expire(T + 12 * kH - 1);
+        QCOMPARE(put('e', T + 12 * kH - 1, kH), Rejected);
+        rs.expire(T + 12 * kH);
+        QCOMPARE(put('e', T + 12 * kH, kH), Stored);
     }
 
     // alias.md 1 and 3: sizes and grammar, the target from scheme and id (vectors-v1.md), checked an hour ahead at
@@ -959,6 +1049,69 @@ private slots:
         QCOMPARE(a.aliases.size(), 8);
         QCOMPARE(a.sites.size(), 8);
         QCOMPARE(a.sites, QList<quint64>(8, 1));                       // root 'a' from two hosts of one site: 1
+    }
+
+    // alias.md 3 (spec 334c62b): records, sites and limits per claim tuple (root, rel, entry, password): a forged
+    // password is a tuple of its own and inherits no sites; 2 tuples a key, 64 a target; one record per tuple shown
+    void aliasTuples()
+    {
+        RecordStore rs(false);
+        KindStore &k = *rs.kinds();
+        const QByteArray salt = randomBytes(32);
+        rs.setPageSaltForTests(salt);
+        const QByteArray id = "tuple-id", target = aliasTarget("ed2k", id), root(32, 'r');
+        const auto body = [&](const QString &password, const QString &entry = {}, quint64 rel = 0) {
+            AliasRec a;
+            a.scheme = "ed2k";
+            a.id = id;
+            a.root = root;
+            a.rel = rel;
+            a.entry = entry;
+            a.password = password;
+            return recordBody(quint64(T + kH), 11, a.encode());
+        };
+        QList<std::shared_ptr<Identity>> ids;
+        for (int i = 0; i < 8; ++i) ids << Identity::generate();
+        const auto put = [&](int who, const QByteArray &b, const Endpoint &from) {
+            return k.putSigned(Kind::Alias, target, sign(*ids[who], Kind::Alias, target, b), ids[who]->publicKey(), from, T);
+        };
+        // three honest sites for the plain tuple, one for a forged password: two tuples, sites 3 and 1
+        for (int i = 0; i < 3; ++i) QCOMPARE(put(i, body({}), at(1 + i)), Stored);
+        QCOMPARE(put(3, body("forged"), at(9)), Stored);
+        QCOMPARE(k.held(Kind::Alias, target), 4);                       // 3 a tuple: per root it would be 3
+        KadAnswerMsg a;
+        k.find(Kind::Alias, target, 0, &a, T);
+        QCOMPARE(a.aliases.size(), 2);
+        QCOMPARE(a.sites, QList<quint64>({3, 1}));
+        // 2 tuples a key: an entry and a rel are tuples too; the key's site ranks above the three kept for the plain
+        // tuple, so that its plain tuple would not be kept: the limits hold for it all the same (10.8)
+        const QByteArray plain = root + be64(0) + be64(0);
+        const auto rank = [&](const Endpoint &e) { return H("ed3k v1 keep", salt + target + plain + groupKey(e, Group::Site), 32); };
+        const QByteArray kept = qMax(qMax(rank(at(1)), rank(at(2))), rank(at(3)));
+        int other = 20;
+        while (rank(at(other)) < kept) ++other;
+        QCOMPARE(put(4, body({}, "a.bin"), at(other)), Stored);
+        QCOMPARE(put(4, body({}, {}, 7), at(other)), Stored);
+        QCOMPARE(put(4, body("x"), at(other)), Rejected);
+        QCOMPARE(put(4, body({}), at(other)), Rejected);                // the plain tuple is a third one for it
+        // of tuples with as many sites, the lower H(page, salt || root || rel || entry || password) first
+        KadAnswerMsg o;
+        k.find(Kind::Alias, target, 0, &o, T);
+        QCOMPARE(o.aliases.size(), 4);
+        QByteArray prev;
+        for (int i = 1; i < 4; ++i) {
+            AliasRec r;
+            PbReader rd(o.aliases[i].body);
+            while (rd.next())
+                if (rd.field() == 11) r.parse(rd.view());
+            const QByteArray p = H("ed3k v1 page", salt + r.root + be64(r.rel) + r.entry.toUtf8() + r.password.toUtf8(), 16);
+            QVERIFY(prev.isEmpty() || prev < p);
+            prev = p;
+        }
+        // 64 tuples a target: FULL for a new one, a held tuple still taken
+        k.groupsPerTarget = 4;
+        QCOMPARE(put(5, body("y"), at(30)), Full);
+        QCOMPARE(put(5, body("forged"), at(30)), Stored);
     }
 
     // name.md 2 and 3.2 with the vectors: a NAME under a delegation; the delegation's rules, the signer, grammar and
@@ -1032,6 +1185,15 @@ private slots:
         QCOMPARE(put("f", nameBody(zone, "f", 5, T + 2 * kH, {"ed3k:set?id=a"}), *root), Stored);
         QCOMPARE(put("f", nameBody(zone, "f", 1, T + kH, {"ed3k:x"}, d), *signing), Stored);   // a delegation outranks the root key
         QCOMPARE(put("f", nameBody(zone, "f", 9, T + 3 * kH), *root), Older);
+        // spec 334c62b, name.md 3.2: of one rank and seq the lower canonical Name, before a later expires or the
+        // lower body: a higher Name loses even with a lower body
+        const QByteArray low = nameBody(zone, "m", 5, T + kH, {"ed3k:set?id=a"});
+        QByteArray high;
+        for (qint64 e = T + kH; e < T + kH + 300 && high.isEmpty(); ++e)
+            if (nameBody(zone, "m", 5, e, {"ed3k:set?id=b"}) < low) high = nameBody(zone, "m", 5, e, {"ed3k:set?id=b"});
+        QVERIFY(!high.isEmpty());
+        QCOMPARE(put("m", low, *root), Stored);
+        QCOMPARE(put("m", high, *root), Older);
         // over all targets per host
         k.namesPerHost = k.held(Kind::Name, blog);                     // anything more from the test's host goes
         RecordStore small(false);
@@ -1132,6 +1294,10 @@ private slots:
         QCOMPARE(w.sites(Kind::Claim, carol, QByteArray(32, 'x'), T), 255);
         for (int s = 0; s < 300; ++s) QCOMPARE(by(*ids[1], QByteArray(32, 'y'), 1000 + s, T + kH), Full);
         QCOMPARE(w.refusedSites(Kind::Claim, carol, QByteArray(32, 'y')), 255);
+        // spec 334c62b: refused zones count for the 2 a key with the held ones
+        QCOMPARE(by(*ids[1], QByteArray(32, 'z'), 2000, T + kH), Full);
+        QCOMPARE(by(*ids[1], QByteArray(32, 'w'), 2001, T + kH), Rejected);   // 'y' and 'z' refused: its two
+        QCOMPARE(by(*ids[2], QByteArray(32, 'w'), 2002, T + kH), Full);
     }
 
     // second fix round, N3: a zone that gives way to a new one is remembered as refused, and the refused zones
@@ -1200,10 +1366,13 @@ private slots:
         for (int i = 0; i < 64; ++i) got.insert((a.anon + b.anon).mid(i * 16, 16));
         QVERIFY(got.contains(ids[5]->nodeId()));
         QCOMPARE(got.size(), 64);
-        KadAnswerMsg c;                                                // an ANON search is answered as a SOURCE search
+        KadAnswerMsg c;                                                // an ANON search: the anon records only (spec 334c62b)
         k.find(Kind::Anon, target, 0, &c, T);
-        QCOMPARE(c.sources.size(), 40);
-        QCOMPARE(c.anon.size(), 60 * 16);
+        QCOMPARE(c.sources.size(), 0);
+        QCOMPARE(c.anon.size(), 64 * 16);
+        KadAnswerMsg d;                                                // and `offset` counts the anon records alone
+        k.find(Kind::Anon, target, 4, &d, T);
+        QCOMPARE(d.anon.size(), 60 * 16);
     }
 
     // hops.md 4.3: GATE: signer required, the target of signer's node ID (vectors-v1.md), 1 to 4 gates of an
@@ -1233,6 +1402,12 @@ private slots:
         QCOMPARE(put(gatesBody(T + 2 * kH, 10, {g})), Older);          // the same issued: not later
         QCOMPARE(put(gatesBody(T + kH, 9, {g})), Older);
         QCOMPARE(put(gatesBody(T + kH, 11, {g})), Stored);
+        // spec 334c62b: `issued` at most an hour ahead; the same issued: the lower body
+        QCOMPARE(put(gatesBody(T + kH, quint64(T + kH + 1), {g})), Rejected);
+        const QByteArray b1 = gatesBody(T + kH, 12, {g}), b2 = gatesBody(T + kH + 1, 12, {g});
+        QCOMPARE(put(qMax(b1, b2)), Stored);
+        QCOMPARE(put(qMin(b1, b2)), Stored);
+        QCOMPARE(put(qMax(b1, b2)), Older);
         KadAnswerMsg a;
         k.find(Kind::Gate, target, 0, &a, T);
         QVERIFY(a.gate);
@@ -1310,12 +1485,13 @@ private slots:
         QCOMPARE(k.putFriend(target, a.from(at(1)), QByteArray(384, 's'), T), Stored);
         QCOMPARE(k.putFriend(target, a.from(at(1)), QByteArray(384, 't'), T), Stored);   // a new one replaces the old
         QCOMPARE(k.held(Kind::Friend, target), 1);
-        for (int i = 0; i < 7; ++i) QCOMPARE(k.putFriend(target, Pub().from(at(1)), QByteArray(384, 'f'), T), Stored);
+        // 4 a host and 8 a site per target (friend.md, spec 334c62b)
+        for (int i = 0; i < 3; ++i) QCOMPARE(k.putFriend(target, Pub().from(at(1)), QByteArray(384, 'f'), T), Stored);
         QCOMPARE(k.putFriend(target, Pub().from(at(1)), QByteArray(384, 'f'), T), Rejected);
-        for (int i = 0; i < 8; ++i) QCOMPARE(k.putFriend(target, Pub().from(at(1, 2)), QByteArray(384, 'f'), T), Stored);
+        for (int i = 0; i < 4; ++i) QCOMPARE(k.putFriend(target, Pub().from(at(1, 2)), QByteArray(384, 'f'), T), Stored);
         QCOMPARE(k.putFriend(target, Pub().from(at(1, 3)), QByteArray(384, 'f'), T), Rejected);
-        for (int i = 0; i < 16; ++i) QCOMPARE(k.putFriend(target, Pub().from(at(10 + i)), QByteArray(384, 'f'), T), Stored);
-        QCOMPARE(k.putFriend(target, Pub().from(at(30)), QByteArray(384, 'f'), T), Full);
+        for (int i = 0; i < 24; ++i) QCOMPARE(k.putFriend(target, Pub().from(at(10 + i)), QByteArray(384, 'f'), T), Stored);
+        QCOMPARE(k.putFriend(target, Pub().from(at(60)), QByteArray(384, 'f'), T), Full);
         k.friendsPerTarget = 40;
         QList<Pub> more;
         for (int i = 0; i < 4; ++i) {
@@ -1375,15 +1551,20 @@ private slots:
         QCOMPARE(c.mail.size(), 600 - 512);
         QVERIFY(!c.more);
         QCOMPARE(c.mailEpoch, a.mailEpoch);
-        // all expire 8 days after the first arrived, also those of day 7
-        rs.expire(T + 8 * kD);
+        // each record ends 8 days after its own arrival (mail.md, spec 334c62b); the epoch changes when one goes
+        rs.expire(T + 8 * kD + 255);
+        QCOMPARE(k.held(Kind::Mail, target), 256);                    // those of day 7
+        KadAnswerMsg e;
+        k.find(Kind::Mail, target, 0, &e, T + 8 * kD + 255);
+        QVERIFY(e.mailEpoch != a.mailEpoch && e.mailEpoch);
+        rs.expire(T + 15 * kD);
         QCOMPARE(k.held(Kind::Mail, target), 0);
         QCOMPARE(rs.records(), 0);
-        QCOMPARE(k.putMail(target, sent[0], at(1), T + 8 * kD), Stored);   // held anew: a new epoch
+        QCOMPARE(k.putMail(target, sent[0], at(1), T + 15 * kD), Stored);   // held anew: a new epoch
         KadAnswerMsg d;
-        k.find(Kind::Mail, target, 0, &d, T + 8 * kD);
+        k.find(Kind::Mail, target, 0, &d, T + 15 * kD);
         QCOMPARE(d.mail.size(), 1);
-        QVERIFY(d.mailEpoch != a.mailEpoch && d.mailEpoch);
+        QVERIFY(d.mailEpoch != a.mailEpoch && d.mailEpoch != e.mailEpoch && d.mailEpoch);
         // over all targets
         RecordStore s2(false);
         s2.kinds()->mailPerHost = 3;
@@ -1453,6 +1634,36 @@ private slots:
         for (int i = 0; i < 2; ++i) { const Pub p; QCOMPARE(even.kinds()->putAd(Kind::Proxy, target, p.from(at(i)), PeerRec(), proxyAd(*p.id, host, T + kH, target), T), Stored); }
         { const Pub p; QCOMPARE(even.kinds()->putAd(Kind::Proxy, target, p.from(at(0, 2)), PeerRec(), proxyAd(*p.id, host, T + kH, target), T), Full); }
         { const Pub p; QCOMPARE(even.kinds()->putAd(Kind::Proxy, target, p.from(at(9)), PeerRec(), proxyAd(*p.id, host, T + kH, target), T), Stored); }
+        // spec 334c62b: of the sites holding most, the one with the lowest H(page, salt || site) gives its record
+        RecordStore tie(false);
+        const QByteArray salt = randomBytes(32);
+        tie.setPageSaltForTests(salt);
+        tie.kinds()->adsPerTarget = 2;
+        const Pub p0, p1;
+        QCOMPARE(tie.kinds()->putAd(Kind::Proxy, target, p0.from(at(0)), PeerRec(), proxyAd(*p0.id, host, T + kH, target), T + 1), Stored);
+        QCOMPARE(tie.kinds()->putAd(Kind::Proxy, target, p1.from(at(1)), PeerRec(), proxyAd(*p1.id, host, T + kH, target), T), Stored);
+        const auto pg = [&](const Endpoint &e) { return H("ed3k v1 page", salt + groupKey(e, Group::Site), 16); };
+        const Pub p2;
+        QCOMPARE(tie.kinds()->putAd(Kind::Proxy, target, p2.from(at(9)), PeerRec(), proxyAd(*p2.id, host, T + kH, target), T + 2), Stored);
+        const QSet<QByteArray> left = tie.kinds()->heldKeysForTests(Kind::Proxy, target);
+        const Pub &stays = pg(at(0)) < pg(at(1)) ? p1 : p0;
+        QCOMPARE(left.size(), 2);
+        QVERIFY(left.contains(stays.id->publicKey()) || left.contains(stays.id->nodeId()));
+        // over all targets: 64 a host, 256 a site (proxy.md 9, ip-diversity 2.4)
+        RecordStore all(false);
+        KindStore &w = *all.kinds();
+        w.proxiesPerHost = 2;
+        w.proxiesPerSite = 3;
+        const auto ad = [&](int n, const Endpoint &from) {
+            const QByteArray h = QByteArray("h") + QByteArray::number(n) + ".example", to = H("ed3k v1 proxy", h, 16);
+            const Pub p;
+            return w.putAd(Kind::Proxy, to, p.from(from), PeerRec(), proxyAd(*p.id, h, T + kH, to), T);
+        };
+        QCOMPARE(ad(1, at(1)), Stored);
+        QCOMPARE(ad(2, at(1)), Stored);
+        QCOMPARE(ad(3, at(1)), Rejected);
+        QCOMPARE(ad(4, at(1, 2)), Stored);
+        QCOMPARE(ad(5, at(1, 3)), Rejected);
     }
 
     // service.md 1 and 5.1 with the vectors: SVC: the ad of the sample provider at its shard; grammar, unit, pay

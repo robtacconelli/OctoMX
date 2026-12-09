@@ -37,6 +37,7 @@ public:
     bool isBytes() const { return m_type == 2; }
     bool isFixed64() const { return m_type == 1; }
     quint64 num() const { return m_num; }
+    qsizetype pos() const { return m_pos; }
     QByteArrayView view() const { return m_view; }
     QByteArray bytes() const { return m_view.toByteArray(); }
     bool str(QString *s);               // false (and !ok()) when the bytes are no UTF-8
@@ -69,7 +70,8 @@ enum Caps : quint64 { CapRouter = 1, CapRelay = 2, CapIndex = 4 };
 struct PeerRec {
     QByteArray id, ep4, ep6, relays4, relays6;
     QByteArray encode() const;
-    bool parse(QByteArrayView b);
+    bool parse(QByteArrayView b, bool strict = true);   // strict: false also for fields of a wrong length
+    bool lengthsOk() const;
 };
 struct FileInfo {
     QByteArray root, ed2k;
@@ -106,6 +108,7 @@ struct SignedMsg {
     QByteArray body;
     quint32 key = 0;
     QList<SignatureMsg> sigs;
+    qsizetype wire = 0;                 // as parsed: its bytes on the wire without `key` (unknown fields, long varints)
     QByteArray encode(bool withKey = true) const;
     bool parse(QByteArrayView b);
 };
@@ -168,6 +171,7 @@ struct FileRequestMsg {
     std::optional<QByteArray> have, relays4, relays6;
     quint32 wantSources = 0;
     bool brief = false;
+    bool done = false;                  // 12.5 (spec 334c62b): the slot released without hold, the entry dropped
     QByteArray encode() const;
     bool parse(QByteArrayView b);
 };

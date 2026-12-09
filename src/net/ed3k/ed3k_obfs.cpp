@@ -95,7 +95,7 @@ QList<QByteArray> maskHandshake(const QByteArray &netId, const QByteArray &obfId
     return out;
 }
 
-QByteArray Reassembler::add(const Endpoint &from, const QByteArray &b, qint64 now)
+QByteArray Reassembler::add(const Endpoint &from, const QByteArray &flow, const QByteArray &b, qint64 now)
 {
     if (b.size() < 2) return {};
     const int id = quint8(b[0]), idx = quint8(b[1]) >> 4, total = quint8(b[1]) & 15;
@@ -106,13 +106,14 @@ QByteArray Reassembler::add(const Endpoint &from, const QByteArray &b, qint64 no
         if (m_all[i].from != from) continue;
         if (first < 0) first = i;
         ++mine;
-        if (m_all[i].id == id) at = i;
+        if (m_all[i].id == id && m_all[i].flow == flow) at = i;
     }
     if (at < 0) {
         if (mine >= 4) drop(first);
         while (m_all.size() >= 4096) drop(0);     // far below the 65,536 the draft allows
         Message m;
         m.from = from;
+        m.flow = flow;
         m.id = id;
         m.total = total;
         m.born = now;

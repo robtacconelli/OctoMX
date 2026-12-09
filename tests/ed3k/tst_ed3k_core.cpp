@@ -17,6 +17,8 @@ using namespace mx::ed3k;
 using namespace mx::etest;
 
 static const QString kNet = QStringLiteral("octomx test");
+// the files of a start are published at once here (no spread over 4 h, 10.4)
+[[maybe_unused]] static const bool kNoStartSpread = (Publisher::s_startSpread = 0, true);
 
 static quint16 freePort()
 {

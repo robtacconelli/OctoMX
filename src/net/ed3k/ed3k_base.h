@@ -91,6 +91,9 @@ private:
 };
 // Ed25519 with every choice fixed (10.7): canonical encodings, no small-order points, no cofactor
 bool verifyStrict(QByteArrayView publicKey, QByteArrayView data, QByteArrayView signature);
+// the key checks of 10.7 for a public key alone: 32 bytes, canonical, not of small order (on the curve: what it
+// signed verifies); also a peer's raw key in the handshake (4.1)
+bool strictPublicKey(QByteArrayView key);
 QByteArray randomBytes(int n);
 
 // Counted per key in windows of one minute, in O(1) per call; a key whose window ended is forgotten, so many

@@ -3,6 +3,7 @@
 
 #include <QtCore/QRandomGenerator>
 #include <QtNetwork/QUdpSocket>
+#include <limits>
 
 #include "ed3k_kad.h"
 
@@ -10,7 +11,9 @@ namespace mx::ed3k {
 
 namespace {
 constexpr qint64 kMin = 60 * 1000, kHour = 60 * kMin;
-constexpr int kProbeAsksPerHost = 20;          // reach tests one host may ask of us as B in a minute
+// reach tests one forwarder A may ask of us as B in a minute: 4 per host (9.3, spec 334c62b; it was 20 here) and
+// 15 per site, so the hosts of one /24 asking in turn do not make us a prober for many (review of ce6f946)
+constexpr int kProbeAsksPerHost = 4, kProbeAsksPerSite = 15;
 constexpr int kProbesInAll = 60, kProbesPerSite = 15;   // PROBEs we send a minute, in all and to one site
 
 // how many of the times in l lie within the last `ms`; older ones are removed
@@ -80,6 +83,7 @@ void Exchange::error(Err code, quint32 retryAfter)
     e.code = code;
     e.retryAfter = retryAfter;
     send(Msg::Error, e.encode(), true);
+    if (code == Err::Malformed && m_s && m_s->conn()) m_s->conn()->malformedAnswered();
 }
 
 // ---------------------------------------------------------------- the node
@@ -178,11 +182,11 @@ const Node::Session *Node::session(QuicConn *c) const
     return it == m_sessions.constEnd() ? nullptr : &*it;
 }
 
-QuicConn *Node::connectionTo(const QByteArray &peer) const
+QuicConn *Node::connectionTo(const QByteArray &peer, bool dialledOnly) const
 {
     const Session *best = nullptr;
     for (const Session &s : m_sessions) {
-        if (!s.conn || !s.conn->isReady() || !s.helloDone || s.conn->peerId() != peer) continue;
+        if (!s.conn || !s.conn->isReady() || !s.helloDone || s.conn->peerId() != peer || (dialledOnly && !s.conn->weDialled())) continue;
         if (!best) { best = &s; continue; }
         // two connections: the one whose opener has the lower ID stays; of one opener the newer
         if (best->conn->weDialled() == s.conn->weDialled()) { if (s.since > best->since) best = &s; }
@@ -265,6 +269,12 @@ void Node::helloReceived(QuicConn *c, const HelloMsg &h)
     it->hello = h;
     it->helloDone = true;
     it->lastUse = now();
+    // 4.6 (spec 334c62b): an opener holding two connections to one peer (a dial race across addresses) closes the
+    // losing duplicate, the later one, with CLOSED at once
+    if (c->weDialled())
+        for (const Session &s : std::as_const(m_sessions))
+            if (s.conn && s.conn != c && s.helloDone && s.conn->isReady() && s.conn->weDialled() && s.conn->peerId() == c->peerId())
+                return c->close(CloseNormal);
     observe(c, Endpoint::fromWire(h.observed));
     m_kad->onSession(c, h);
     const QPointer<QuicConn> alive(c);
@@ -360,16 +370,21 @@ void Node::dispatch(Exchange *x, QuicConn *c, int type, const QByteArray &body)
         // a router relays while it is one; a slot it holds stays until its connection ends (9.4)
         if (m.reserve && !s.leafOfOurs && !m_opt.indexNode && !actsAsRouter()) return x->error(Err::Unsupported);
         if (m.reserve && !s.leafOfOurs) {
-            int host = 0, site = 0;
-            bool again = false;                                // the same leaf on another connection: one slot
+            // 2 per host, 4 per site, 6 per block (or half the slots if more, spec 334c62b) of the other leaves held;
+            // the same leaf on another connection takes no second slot, but that connection's address is checked
+            // against the others as any (9.4, spec 334c62b: it was let through before)
+            int host = 0, site = 0, block = 0;
+            bool again = false;
             for (const Session &o : std::as_const(m_sessions)) {
                 if (!o.leafOfOurs || !o.conn) continue;
                 if (o.conn->peerId() == c->peerId()) { again = true; continue; }
                 host += groupKey(o.conn->remote(), Group::Host) == groupKey(c->remote(), Group::Host);
                 site += groupKey(o.conn->remote(), Group::Site) == groupKey(c->remote(), Group::Site);
+                block += groupKey(o.conn->remote(), Group::Block) == groupKey(c->remote(), Group::Block);
             }
-            const bool exempt = named() && isPrivate(c->remote());
-            if (!again && (!relayRoom() || (!exempt && (host >= 2 || site >= 4)))) return x->error(Err::Busy, 60);
+            const bool exempt = named() && isPrivate(c->remote()) && m_opt.privateExempt;
+            const int perBlock = qMax(6, (m_opt.indexNode ? 200 : m_opt.relaySlots) / 2);
+            if ((!again && !relayRoom()) || (!exempt && (host >= 2 || site >= 4 || block >= perBlock))) return x->error(Err::Busy, 60);
         }
         s.leafOfOurs = m.reserve;
         a.ttl = m.reserve ? 30 : 0;
@@ -454,11 +469,12 @@ void Node::reclassify()
     }
     // 9.2 "Address moved": within 10 min after a local signal, the 3 newest reports, from 3 sites, naming one
     // endpoint other than the one adopted last make older reports of other endpoints stop counting
+    // spec 334c62b: all 3 arrived after that signal
     if (m_lastAdopted.isValid() && m_signalAt && now() - m_signalAt <= 10 * kMin && m_reports.size() >= 3) {
         QList<qint64> times;
         for (const Report &r : std::as_const(m_reports)) times << r.at;
         std::sort(times.begin(), times.end(), std::greater<qint64>());
-        const qint64 third = times[2];
+        const qint64 third = times[2] >= m_signalAt ? times[2] : std::numeric_limits<qint64>::max();
         QSet<QByteArray> newest;                               // a tie at the third: all of that time count
         for (const Report &r : std::as_const(m_reports))
             if (r.at >= third) newest.insert(r.ep.wire());
@@ -478,6 +494,10 @@ void Node::reclassify()
     if (named() && isPrivate(m_adopted)) return;
     const Endpoint was = m_adopted;
     m_adopted = best >= 3 && best >= 2 * second ? lead : Endpoint();
+    // "Retention while quiet" (9.2, spec 334c62b): when its reports no longer count (a node that dialled nobody
+    // for an hour), the endpoint adopted last stays until another takes the lead, it moved after a local signal,
+    // or the node is offline
+    if (!m_adopted.isValid() && was.isValid() && !m_kad->offline()) m_adopted = was;
     if (m_adopted.isValid()) m_lastAdopted = m_adopted;
     if (m_adopted != was) {
         if (m_adopted.isValid()) m_unreachable.clear();       // the failure may have been our old network
@@ -486,6 +506,13 @@ void Node::reclassify()
         m_kad->ownAddressChanged();
         emit addressChanged();
     }
+}
+
+QuicConn *Node::dialForTests(const QByteArray &id, const Endpoint &to)
+{
+    QuicConn *c = m_quic->dial(id, to);
+    addConn(c);
+    return c;
 }
 
 int Node::closeDialledForTests(const QuicConn *keep)
@@ -506,6 +533,14 @@ void Node::adoptForTests(const Endpoint &e)
     m_kad->ownAddressChanged();
 }
 
+void Node::ageForTests(qint64 ms)
+{
+    for (qint64 &t : m_unasked) t -= ms;
+    for (qint64 &t : m_probed) t -= ms;
+    for (Report &r : m_reports) r.at -= ms;
+    m_signalAt -= m_signalAt ? ms : 0;
+}
+
 bool Node::openEvidence() const
 {
     const auto fresh = [](const QHash<QByteArray, qint64> &h) {
@@ -513,7 +548,10 @@ bool Node::openEvidence() const
         for (qint64 t : h) n += now() - t < kHour;
         return n;
     };
-    return fresh(m_unasked) >= 2 || fresh(m_probed) >= 2;
+    // the 60 min bound the evidence that makes a node `open`; once open it stays so until "Testing again" ends it
+    // (9.2, spec 334c62b)
+    if (fresh(m_unasked) >= 2 || fresh(m_probed) >= 2) m_open = true;
+    return m_open;
 }
 
 Node::Nat Node::nat() const
@@ -607,13 +645,15 @@ void Node::askReachTest()
                 m_testSites.remove(nonce);
                 // no PROBE while open: another peer's test soon, so a second failure (no longer open) is known in
                 // minutes. A node not open now waits as usual (9.2): behind a NAT it never gets a PROBE
-                if (nat() == NatOpen) m_nextTest = qMin(m_nextTest, now() + kMin);
+                // 5 min (9.2, spec 334c62b; it was 1 min here)
+                if (nat() == NatOpen) m_nextTest = qMin(m_nextTest, now() + 5 * kMin);
                 // two in a row: no longer open, unless unasked connections arrived since the first of the two (9.2
                 // "Testing again"); older ones are no evidence any more (second audit, 4). The two are always the
                 // last two: at a third failure the first of them is the second test (fix round, 6)
                 const qint64 since = m_testsWithoutProbe ? m_lastWithoutProbe : asked;
                 m_lastWithoutProbe = asked;
                 if (++m_testsWithoutProbe >= 2) {
+                    m_open = false;                    // only this ends `open` (9.2, spec 334c62b)
                     m_probed.clear();
                     m_unasked.removeIf([since](const auto &it) { return it.value() < since; });
                     reclassify();
@@ -630,9 +670,13 @@ qint64 Node::testBackoff() const { return m_testBackoff; }
 void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
 {
     ReachTestMsg a;
+    // 9.3 step 2 (spec 334c62b): only one of target_id and target_ep, or either of a wrong length, is MALFORMED
+    if (t.targetId.isEmpty() != t.targetEp.isEmpty() || (!t.targetId.isEmpty() && t.targetId.size() != 16)
+        || (!t.targetEp.isEmpty() && t.targetEp.size() != 6 && t.targetEp.size() != 18))
+        return x->error(Err::Malformed);
     if (!t.targetId.isEmpty()) {                               // we are B (9.3 step 3): one PROBE, if a router
         const Endpoint to = Endpoint::fromWire(t.targetEp);
-        if (!actsAsRouter() || t.tcpPort || t.targetId.size() != 16 || !acceptable(to, named()))
+        if (!actsAsRouter() || t.tcpPort || !acceptable(to, named()))
             return x->send(Msg::ReachTest, a.encode(), true);
         // the asking host first (every request counts, so one A flooding us is cut off at once); then 2 a minute
         // per target address, whichever A asks, 15 per target site (a quarter: one /24 does not take them all,
@@ -640,7 +684,9 @@ void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
         // total count only PROBEs sent: every key belongs to a connected host or a PROBE of this minute
         const qint64 ms = now();
         const QByteArray target = "b" + groupKey(to, Group::Host), site = "s" + groupKey(to, Group::Site);
-        if (m_rate.add("a" + groupKey(c->remote(), Group::Host), ms) > kProbeAsksPerHost || m_rate.count(target, ms) >= 2
+        // the asking site counts what its hosts may still ask, so one host past its 4 takes nothing of its site's
+        if (m_rate.add("a" + groupKey(c->remote(), Group::Host), ms) > kProbeAsksPerHost
+            || m_rate.add("A" + groupKey(c->remote(), Group::Site), ms) > kProbeAsksPerSite || m_rate.count(target, ms) >= 2
             || m_rate.count(site, ms) >= kProbesPerSite || m_rate.count(QByteArrayLiteral("b"), ms) >= kProbesInAll)
             return x->error(Err::Busy, 60);
         m_rate.add(target, ms);
@@ -710,7 +756,9 @@ void Node::wantRelays()
     int have = 0;
     for (const Session &s : std::as_const(m_sessions)) have += s.relayForUs;
     for (auto it = m_sessions.begin(); it != m_sessions.end() && have < 2; ++it) {
-        if (!it->helloDone || it->asked || !(it->hello.caps & CapRelay) || !it->conn) continue;
+        // a relay is listed only once RELAY and nat = 1 are seen on a direct connection to it in that family (9.4,
+        // spec 334c62b)
+        if (!it->helloDone || it->asked || !(it->hello.caps & CapRelay) || it->hello.nat != 1 || !it->conn) continue;
         it->asked = true;
         ++have;
         RelayMsg r;
@@ -729,6 +777,12 @@ void Node::onPunch(Exchange *x, QuicConn *c, const PunchMsg &p)
 {
     const auto limited = [this](const QByteArray &key, int max) { return m_rate.add("p" + key, now()) > max; };
     if (p.seen == 0) {                                         // we are asked as a relay
+        if (m_declinePunches) {
+            PunchMsg a;
+            a.peerId = p.peerId;
+            a.seen = c->remote().v4() ? 1 : 2;
+            return x->send(Msg::Punch, a.encode(), true);
+        }
         QuicConn *leaf = nullptr;
         for (const Session &s : std::as_const(m_sessions))
             if (s.leafOfOurs && s.conn && s.conn->peerId() == p.peerId) leaf = s.conn;
@@ -857,28 +911,37 @@ void Node::sweep()
 }
 
 // ---------------------------------------------------------------- reaching a peer
-void Node::reach(const PeerAddr &p, const Connected &cb, int timeoutMs)
+void Node::reach(const PeerAddr &p, const Connected &cb, int timeoutMs, bool outbound)
 {
-    QuicConn *c = connectionTo(p.id);
+    QuicConn *c = connectionTo(p.id, outbound);
     if (c || m_down || !p.usable() || p.id == id() || banned(p.id)) {
         touch(c);
         QTimer::singleShot(0, this, [cb, c = QPointer<QuicConn>(c)] { cb(c); });
         return;
     }
-    auto *d = qobject_cast<PeerDial *>(m_dials.value(p.id).data());
+    // an outbound dial is one of its own beside the connection the peer opened (10.2: regardless of 4.6's one
+    // connection; the duplicate is closed once verified)
+    const QByteArray key = outbound ? p.id + 'o' : p.id;
+    auto *d = qobject_cast<PeerDial *>(m_dials.value(key).data());
     if (!d) {
-        d = new PeerDial(this, p, timeoutMs);
-        m_dials.insert(p.id, d);
+        d = new PeerDial(this, p, timeoutMs, outbound);
+        m_dials.insert(key, d);
     }
     d->waiting << cb;
 }
 
-PeerDial::PeerDial(Node *n, const PeerAddr &p, int timeoutMs) : QObject(n), m_node(n), m_peer(p)
+PeerDial::PeerDial(Node *n, const PeerAddr &p, int timeoutMs, bool outbound)
+    : QObject(n), m_node(n), m_peer(p), m_outbound(outbound)
 {
     m_nonce = QRandomGenerator::global()->generate64() | 1;
-    connect(n, &Node::sessionReady, this, [this](QuicConn *c) { if (c->peerId() == m_peer.id) finish(c); });
+    connect(n, &Node::sessionReady, this, [this](QuicConn *c) {
+        if (c->peerId() == m_peer.id && (!m_outbound || c->weDialled())) finish(c);
+    });
     connect(n, &Node::probeSeen, this, [this](quint64 nonce, const Endpoint &from) {
-        if (nonce == m_nonce && acceptable(from, m_node->named())) dial(from, 8000);
+        // at most 1 distinct PROBE source dialled per punch (9.5 step 4, spec 334c62b)
+        if (!m_nonces.contains(nonce) || !acceptable(from, m_node->named()) || m_probeDialled) return;
+        m_probeDialled = true;
+        dial(from, 8000);
     });
     connect(&m_punchTimer, &QTimer::timeout, this, &PeerDial::punch);
     m_punchTimer.setSingleShot(true);
@@ -907,45 +970,72 @@ void PeerDial::dial(const Endpoint &to, int timeoutMs)
 void PeerDial::punch()
 {
     if (m_done || m_asking || m_peer.relays.isEmpty()) return;
+    const int n = int(m_peer.relays.size());
+    if (m_inTry == 0) {                                        // a new try
+        ++m_tries;
+        m_allDeclined = true;
+        m_probeDialled = false;
+    }
+    if (m_inTry >= n) return nextRelay(false);
+    const Contact r = m_peer.relays[m_relay++ % n];
+    ++m_inTry;
+    if (m_relayBusy.value(r.id, 0) > Node::now()) return nextRelay(false);   // its BUSY still holds for (R, T)
     m_asking = true;
-    const Contact r = m_peer.relays[m_relay++ % m_peer.relays.size()];
-    ++m_tries;
+    m_nonce = QRandomGenerator::global()->generate64() | 1;    // a new nonce for each relay asked
+    m_nonces.insert(m_nonce);
     PeerAddr relay;
     relay.id = r.id;
     relay.ep = r.ep;
     const QPointer<PeerDial> self(this);
-    const auto again = [self] {
+    m_node->reach(relay, [self, rid = r.id](QuicConn *c) {
         if (!self || self->m_done) return;
-        self->m_asking = false;
-        if (self->m_tries < 3) {
-            self->m_punchTimer.start(1000);
-        } else {
-            self->m_node->m_unreachable.insert(self->m_peer.id, Node::now() + 30 * kMin);
-            self->checkOver();
-        }
-    };
-    m_node->reach(relay, [self, again](QuicConn *c) {
-        if (!self || self->m_done) return;
-        if (!c) return again();
+        if (!c) return self->nextRelay(false);
         PunchMsg p;
         p.peerId = self->m_peer.id;
         p.nat = quint32(self->m_node->nat());
         p.nonce = self->m_nonce;
         const Endpoint own = self->m_node->ownEndpoint();
         p.ep4 = own.isValid() ? own.wire() : self->m_node->session(c) ? self->m_node->session(c)->hello.observed : QByteArray();
-        self->m_node->request(c, Msg::Punch, p.encode(), 7000, [self, again](int type, const QByteArray &body) {
+        self->m_node->request(c, Msg::Punch, p.encode(), 7000, [self, rid](int type, const QByteArray &body) {
             if (!self || self->m_done) return;
             PunchMsg a;
-            if (type != int(Msg::Punch) || !a.parse(body) || a.peerId != self->m_peer.id) return again();
-            const Endpoint to = Endpoint::fromWire(a.ep4);
-            if (!acceptable(to, self->m_node->named())) {          // the peer declined
-                self->m_tries = 3;
-                return again();
+            if (type == int(Msg::Error)) {
+                ErrorMsg e;
+                if (e.parse(body) && e.code == Err::Busy)
+                    self->m_relayBusy.insert(rid, Node::now() + qint64(qMax<quint32>(e.retryAfter, 1)) * Node::second());
+                return self->nextRelay(false);
             }
+            if (type != int(Msg::Punch) || !a.parse(body) || a.peerId != self->m_peer.id) return self->nextRelay(false);
+            const Endpoint to = Endpoint::fromWire(a.ep4);
+            if (!acceptable(to, self->m_node->named())) return self->nextRelay(true);   // declined through this relay
             self->dial(to, 8000);                                  // its probes open the way for these packets
-            QTimer::singleShot(8000, self, again);
+            // a way through this relay: the try ends with it; failed when no handshake came 8 s after the answer
+            self->m_allDeclined = false;
+            self->m_inTry = int(self->m_peer.relays.size());
+            QTimer::singleShot(8000, self, [self] {
+                if (!self || self->m_done) return;
+                self->m_asking = false;
+                self->nextRelay(false);
+            });
         });
     }, 6000);
+}
+
+void PeerDial::nextRelay(bool declined)
+{
+    if (m_done) return;
+    m_asking = false;
+    if (!declined) m_allDeclined = false;                     // failed, BUSY or skipped: no decline
+    if (m_inTry < int(m_peer.relays.size())) return punch();   // T's next listed relay in the same try
+    // the try is over: every relay declined -> unreachable at once; else up to 3 tries, the next one starting with a
+    // relay the last did not ask (m_relay goes on from there)
+    m_inTry = 0;
+    if (!m_allDeclined && m_tries < 3) {
+        m_punchTimer.start(1000);
+        return;
+    }
+    m_node->m_unreachable.insert(m_peer.id, Node::now() + 30 * kMin);
+    checkOver();
 }
 
 void PeerDial::checkOver()
@@ -957,7 +1047,7 @@ void PeerDial::finish(QuicConn *c)
 {
     if (m_done) return;
     m_done = true;
-    m_node->m_dials.remove(m_peer.id);
+    m_node->m_dials.remove(m_outbound ? m_peer.id + 'o' : m_peer.id);
     deleteLater();
     const QPointer<QuicConn> conn(c);
     for (const auto &cb : std::as_const(waiting)) cb(conn);

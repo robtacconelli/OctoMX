@@ -37,10 +37,13 @@ private slots:
         Dgram d;
         const Endpoint from = Endpoint::parse("192.0.2.1:99");
         QVERIFY(unmaskDatagram({}, obf, ToAcceptor, f1, &d));
-        QVERIFY(r.add(from, d.body, 0).isEmpty());
+        const QByteArray flow = obf + char(ToAcceptor);
+        QVERIFY(r.add(from, flow, d.body, 0).isEmpty());
         QVERIFY(unmaskDatagram({}, obf, ToAcceptor, f0, &d));
-        QVERIFY(r.add(Endpoint::parse("192.0.2.2:99"), d.body, 1).isEmpty());     // from another address: another message
-        QCOMPARE(r.add(from, d.body, 1), body);
+        QVERIFY(r.add(Endpoint::parse("192.0.2.2:99"), flow, d.body, 1).isEmpty());     // from another address: another message
+        // spec 334c62b, 4.3: the same address and port, msg_id and pieces, but another flow (obf_id, dir): another message
+        QVERIFY(r.add(from, QByteArray(12, 'z') + char(FromAcceptor), d.body, 1).isEmpty());
+        QCOMPARE(r.add(from, flow, d.body, 1), body);
         QByteArray packet("\x40");
         for (int i = 1; i < 80; ++i) packet += char(i);
         const QByteArray data = maskDatagram({}, obf, FromAcceptor, DgramKind::Data, packet, 2, hx("3132333435363738"), hx("f00f"));
@@ -57,11 +60,11 @@ private slots:
     void fragmentsAreBounded()
     {
         Reassembler r;
-        for (int i = 0; i < 50; ++i) r.add(Endpoint::parse("192.0.2.1:9"), QByteArray(1, char(i)) + char(2) + "x", i);
+        for (int i = 0; i < 50; ++i) r.add(Endpoint::parse("192.0.2.1:9"), "f", QByteArray(1, char(i)) + char(2) + "x", i);
         QCOMPARE(r.incomplete(), 4);
-        for (int i = 0; i < 9000; ++i) r.add(Endpoint::parse(QString("192.0.2.9:%1").arg(i + 1)), QByteArray(1, 1) + char(15) + QByteArray(1400, 'x'), 100);
+        for (int i = 0; i < 9000; ++i) r.add(Endpoint::parse(QString("192.0.2.9:%1").arg(i + 1)), "f", QByteArray(1, 1) + char(15) + QByteArray(1400, 'x'), 100);
         QVERIFY(r.incomplete() <= 3000);                       // 4 MiB together
-        r.add(Endpoint::parse("192.0.2.1:9"), hx("010278"), 99999);
+        r.add(Endpoint::parse("192.0.2.1:9"), "f", hx("010278"), 99999);
         QCOMPARE(r.incomplete(), 1);                           // the others were too old
         for (int i = 0; i < 2000; ++i) {
             const QByteArray q = randomBytes(1200);
@@ -71,7 +74,7 @@ private slots:
             for (const QByteArray &p : parts) {
                 QVERIFY(p.size() <= 1232);
                 QVERIFY(unmaskDatagram({}, QByteArray(12, 'a'), ToAcceptor, p, &d));
-                back = r.add(Endpoint::parse("192.0.2.1:9"), d.body, 200000 + i);
+                back = r.add(Endpoint::parse("192.0.2.1:9"), "f", d.body, 200000 + i);
             }
             QCOMPARE(back, q);
         }

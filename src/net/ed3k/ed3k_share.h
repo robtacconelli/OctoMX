@@ -65,13 +65,16 @@ public:
     void addressChanged();
     int published() const { return m_published; }               // files whose source record is out
     static inline qint64 s_clockShift = 0;                      // tests: seconds added to the wall clock
+    // 10.4 "Storing many source records" (spec 334c62b): store times are not kept over a restart, so the files of a
+    // start take first deadlines spread over its first 4 h (ms; the tests' helpers set 0)
+    static inline qint64 s_startSpread = 4 * 3600 * 1000;
     static qint64 unixNow();
     qint64 keywordDueIn(const QString &word) const;             // tests: ms until the keyword is stored again, -1: none
     qint64 sourceDueIn(const QByteArray &root) const;           // tests: likewise the file's source record
     SignedMsg recordForTests(const QByteArray &root, const QByteArray &target) const { return recordFor(root, target); }
 private:
     // a keyword with more than 256 files goes in several Stores of 256 records (10.3): one item per part
-    struct Item { QByteArray target; QByteArray root; QString word; qint64 due = 0; int part = 0; bool out = false; };
+    struct Item { QByteArray target; QByteArray root; QString word; qint64 due = 0; int part = 0; bool out = false, spread = false; };
     void tick();
     void storeSource(int i);
     void storeKeyword(int i);
@@ -101,6 +104,7 @@ private:
     QByteArray m_levelsAt;                                     // that index node's ID
     QTimer m_timer;
     qint64 m_lastRestore = 0, m_restoreWait = 0;
+    qint64 m_start = 0;
     bool m_busy = false;
     int m_published = 0;
 };
@@ -122,6 +126,15 @@ public:
     static void addNow(Hourly &h, const QByteArray &key, qint64 n);
     int sentAtSize(const QByteArray &peer) { const Up *u = of(peer); return u ? int(u->sentAt.size()) : -1; }   // tests
     qint64 lastWantOf(const QByteArray &peer) { const Up *u = of(peer); return u ? u->lastWant : -1; }   // tests
+    bool queuedForTests(const QByteArray &peer) { return of(peer); }
+    qint64 holdUntilForTests(const QByteArray &peer) { const Up *u = of(peer); return u ? u->holdUntil : -1; }
+    bool placeKeptForTests(const QByteArray &peer) const { return m_places.contains(peer); }
+    // 12.5 entries per host and site, 12.4 hash values per minute (spec 334c62b), and a global cap of our own;
+    // tests lower them and set privateExempt false (a private address of a named network is exempt, 4.6)
+    int entriesPerHost = 16, entriesPerSite = 64;
+    qint64 valuesPerHost = 64000, valuesPerSite = 256000, valuesAll = 2000000;
+    bool privateExempt = true;
+    int unackedForTests = 0;                                    // so many next looks read the barrier as not acked
 signals:
     void changed(const mx::TransferInfo &t);
     void finished(const QString &uploadId);
@@ -140,7 +153,12 @@ private:
         qint64 holdSince = 0;
         int rate = 0, readToken = 0;
         QHash<quint64, qint64> sentAt;                          // block offset -> when its Block went out on this stream
-        bool slot = false, mustAnswer = false, pinged = false, reading = false;
+        QByteArray host, site;                                  // of the connection it came on (12.5 entry bounds)
+        QByteArray have;                                        // its last FileRequest.have (complete: no hold)
+        // 12.2: a FileRequest came while the FileStatus taking the slot was not acknowledged: it may have crossed
+        bool lateAnswer = false;
+        qint64 barrierAt = 0;                                   // the stream's bytes up to that FileStatus
+        bool slot = false, mustAnswer = false, pinged = false, reading = false, done = false, exempt = false;
     };
     struct Place { qint64 queued = 0, until = 0; };
     Up *of(const QByteArray &peer);
@@ -172,6 +190,10 @@ private:
     PluginContext m_ctx;
     QHash<QByteArray, Up> m_ups;                                // one per node ID
     QHash<QByteArray, Place> m_places;                          // a lost connection keeps its place for 30 min (12.5)
+    // 12.4 (spec 334c62b): hash values per minute per host, per site and over all; key -> (minute, count)
+    QHash<QByteArray, QPair<qint64, qint64>> m_valuesMinute;
+    bool valuesAllowed(const Up &u, qint64 n);
+    bool barrierAcked(const Up &u);                             // 12.2: the FileStatus taking the slot acknowledged
     Hourly m_valuesSent;                                         // peer + root -> hash values sent
     Hourly m_badReports;                                         // peer -> BadBlock reports checked
     int m_badChecks = 0;
