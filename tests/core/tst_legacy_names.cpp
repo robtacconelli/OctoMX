@@ -186,6 +186,29 @@ private slots:
         QCOMPARE(u.s(keys::updates::Url), QStringLiteral("https://mirror.example.org/latest"));
         QCOMPARE(u.s(keys::http::UserAgent), own);
     }
+
+    // [iss-1] issue 26: the trackers inside I2P of 5.12, stored as they were (in any order, with spaces), follow
+    // the longer default of today; a list the user changed stays; nothing stored: the default as it is
+    void storedI2pTrackersFollow()
+    {
+        const QStringList now = findSetting(QString(keys::i2p::Trackers))->defaultValue.toStringList();
+        const QString a = QString::fromLatin1(legacy::kLegacyI2pTrackers[0]), b = QString::fromLatin1(legacy::kLegacyI2pTrackers[1]);
+        QVERIFY(now.size() > 2 && now.contains(a) && now.contains(b));
+        SimpleSettings s;
+        s.setValue(QString(keys::i2p::Trackers), QStringList{QStringLiteral(" ") + b, a});
+        QVERIFY(legacy::migrateSettings(&s).contains(QString(keys::i2p::Trackers)));
+        QCOMPARE(s.sl(keys::i2p::Trackers), now);
+        QVERIFY(!s.storedValues().contains(QString(keys::i2p::Trackers)));   // follows later defaults too
+        for (const QStringList &own : {QStringList{a}, QStringList{a, b, QStringLiteral("http://tracker.test.i2p/a")}, QStringList()}) {
+            SimpleSettings u;
+            u.setValue(QString(keys::i2p::Trackers), own);
+            QVERIFY(!legacy::migrateSettings(&u).contains(QString(keys::i2p::Trackers)));
+            QCOMPARE(u.sl(keys::i2p::Trackers), own);
+        }
+        SimpleSettings fresh;
+        QVERIFY(!legacy::migrateSettings(&fresh).contains(QString(keys::i2p::Trackers)));
+        QCOMPARE(fresh.sl(keys::i2p::Trackers), now);
+    }
 };
 
 QTEST_MAIN(TstLegacyNames)

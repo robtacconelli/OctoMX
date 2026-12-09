@@ -322,6 +322,91 @@ private slots:
         get.be->removeTorrent(id, false);
         QTRY_COMPARE(get.removed.count(id), 1);
     }
+
+    // [iss-1] issue 26: the default trackers inside I2P are HTTP trackers named by their b32 address (a new router
+    // has no address book for minutes, libtorrent cannot announce to udp:// over I2P); a name of the router's
+    // address book works too: libtorrent asks the bridge for it (NAMING LOOKUP) and announces there
+    void namedTrackersAndTheDefaults()
+    {
+        const QStringList defaults = mx::findSetting(QString(mx::keys::i2p::Trackers))->defaultValue.toStringList();
+        QCOMPARE(defaults.size(), 7);   // 5.12 had two; the seven that answered and counted us (2026-12-09)
+        for (const QString &u : defaults) {
+            const QUrl url(u);
+            QCOMPARE(url.scheme(), QStringLiteral("http"));
+            QVERIFY2(url.host().endsWith(QLatin1String(".b32.i2p")) && url.host().size() == 52 + 8, qPrintable(u));
+        }
+        QCOMPARE(QSet<QString>(defaults.cbegin(), defaults.cend()).size(), defaults.size());
+
+        FakeSam sam;
+        const QString named = sam.namedTracker(QStringLiteral("opentracker.test.i2p"));
+        const QString dir = freshDir(QStringLiteral("i2p-named"));
+        makeFile(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 600000, 5);
+        const QByteArray torrent = makeTorrent(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 32768);
+        const QString id = infoHashOf(torrent);
+        QString err;
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), get(dir + QStringLiteral("/b"), sam.address());
+        seed.up({named});
+        QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces().isEmpty(), 30000);
+        QVERIFY(sam.lookups().contains(QStringLiteral("opentracker.test.i2p")));
+        get.up({named});
+        QCOMPARE(get.be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:") + id, QByteArray(), dir + QStringLiteral("/got"), false, {},
+                                       mx::I2pMode::Only, &err),
+                 id);
+        QTRY_VERIFY_WITH_TIMEOUT(get.snap(id).finished, 60000);
+        QCOMPARE(sha1File(dir + QStringLiteral("/got/big_buck_bunny.bin")), sha1File(dir + QStringLiteral("/seed/big_buck_bunny.bin")));
+    }
+
+    // [iss-1] issue 23: libtorrent's I2P peer exchange runs in the hidden session: three users of a torrent only over
+    // I2P offer i2p_pex in their extension handshakes and send each other the peers they are connected to
+    void i2pPexRuns()
+    {
+        FakeSam sam;
+        const QString dir = freshDir(QStringLiteral("i2p-pex"));
+        makeFile(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 900000, 6);
+        const QByteArray torrent = makeTorrent(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 32768);
+        const QString id = infoHashOf(torrent);
+        {   // nobody gets the whole file, so nobody becomes a seed: two seeds part, then there is nobody left to name
+            QFile f(dir + QStringLiteral("/seed/big_buck_bunny.bin"));
+            QVERIFY(f.open(QIODevice::ReadWrite));
+            QVERIFY(f.seek(600000));
+            f.write(QByteArray(300000, '\0'));
+        }
+        QString err;
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), b(dir + QStringLiteral("/b"), sam.address()),
+            c(dir + QStringLiteral("/c"), sam.address());
+        seed.up({sam.tracker()});
+        QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(seed.snap(id).totalDone >= 32768 * 18, 20000);
+        for (I2pNode *n : {&b, &c}) {
+            n->up({sam.tracker()});
+            QCOMPARE(n->be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:") + id, QByteArray(), dir + QStringLiteral("/got-")
+                                          + QFileInfo(n->profile).fileName(), false, {}, mx::I2pMode::Only, &err),
+                     id);
+        }
+        const auto counts = [&] {
+            return QStringLiteral("extension handshakes %1, offering i2p_pex %2, i2p_pex messages %3, with peers %4, sessions %5")
+                .arg(sam.extHandshakes()).arg(sam.pexOffers()).arg(sam.pexMessages()).arg(sam.pexAdded()).arg(sam.sessionCount());
+        };
+        // the first full list goes out at the first tick with two peers, often while the links are still in their
+        // handshakes (then it names nobody); the lists after it every 60 s. A list names only peers this user
+        // connected to (over I2P nobody sends a listen port), so each one tells of those it dialled.
+        QElapsedTimer waited;
+        waited.start();
+        while (!(sam.pexOffers() >= 4 && sam.pexAdded() >= 1) && waited.elapsed() < 170000) {
+            QTest::qWait(1000);
+            if (qEnvironmentVariableIsSet("MX_SAM_LOG") && waited.elapsed() % 10000 < 1000)
+                for (I2pNode *n : {&seed, &b, &c}) {
+                    const mx::TorrentSnapshot t = n->snap(id);
+                    qInfo("%s: %d seeds, %d peers, done %lld, %s", qPrintable(QFileInfo(n->profile).fileName()), t.seeds, t.peers,
+                          t.totalDone, qPrintable(counts()));
+                }
+        }
+        QVERIFY2(sam.pexOffers() >= 4 && sam.pexAdded() >= 1, qPrintable(counts()));
+        qInfo("%s", qPrintable(counts()));
+        const qint64 has = seed.snap(id).totalDone;   // and the two get what there is
+        QTRY_VERIFY_WITH_TIMEOUT(b.snap(id).totalDone == has && c.snap(id).totalDone == has, 60000);
+    }
 };
 
 QTEST_GUILESS_MAIN(TstI2pBt)

@@ -27,6 +27,7 @@
 
 #include "bt_common.h"
 #include "bt_pacing.h"
+#include "bt_up_memory.h"
 #include "mx/plugin.h"
 
 namespace mx {
@@ -155,6 +156,7 @@ private:
         int peerProgressPpm = 0;  // the peer's own completion at the last refresh
         int peerRateBps = 0;      // how fast we were sending to it then
         qint64 lastSeenMs = 0;    // the last refresh that saw the peer connected
+        qint64 lastWantedMs = 0;  // [iss-1] the last refresh that saw the peer interested in our pieces
         bool announced = false;
     };
     struct Torrent {
@@ -319,6 +321,7 @@ private:
     void checkSharing(Torrent &t);
     std::unordered_map<lt::torrent_handle, QString> m_byHandle;
     std::map<QString, UpRow> m_up;
+    UpMemory m_upMem;   // [iss-1] ids of the upload rows, counts of ended ones (bounded, see bt_up_memory.h)
     std::atomic<bool> m_alertsPending{false};
     QTimer *m_tick = nullptr;
     QTimer *m_statsTimer = nullptr;   // [bw-2] session stats every 100 ms

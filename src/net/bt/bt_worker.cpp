@@ -1039,9 +1039,10 @@ void Worker::endUploads(const QString &id, const QString &why)
             fin.sources.first().statusText = why;
         }
         changed << fin;
-        finished << it->first;
+        finished << fin.id;
         it = m_up.erase(it);
     }
+    m_upMem.torrentGone(id);
     if (!finished.isEmpty())
         post([sink = m_sink, changed, finished] { sink->wUploads(changed, finished); });
 }
@@ -1134,13 +1135,14 @@ void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet)
     deletePersisted(id);
     for (auto it = m_up.begin(); it != m_up.end();) {
         if (it->second.info.hashes.btih.toHex() == id.toLatin1()) {
-            const QString uid = it->first;
+            const QString uid = it->second.info.id;
             post([sink = m_sink, uid] { sink->wUploads({}, {uid}); });
             it = m_up.erase(it);
         } else {
             ++it;
         }
     }
+    m_upMem.torrentGone(id);
     if (t->later) {   // [i2p-1] waiting to start (see releaseTorrent()): it never was in this session
         const auto atp = std::exchange(t->later, nullptr);
         if (deleteFiles && m_ses) {   // its files go when its add alert comes; it never runs meanwhile
@@ -2765,8 +2767,10 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         const QString uid = QStringLiteral("bt:%1:%2").arg(t.id, addr);
         auto it = m_up.find(uid);
         // [engine-4] payload only: protocol chatter (handshake, bitfield, keep-alives) is no upload row
-        // [core-5] a reconnect of the same peer starts libtorrent's counter at 0 again
-        const bool reset = it != m_up.end() && pi.total_upload < it->second.lastTotal;
+        // [core-5] a reconnect of the same peer starts libtorrent's counter again; [iss-1] libtorrent starts it at
+        // what it sent the peer before, in whole KiB (peer_list.cpp, prev_amount_upload): only a counter below
+        // that is a new one
+        const bool reset = it != m_up.end() && pi.total_upload < (it->second.lastTotal & ~qint64(1023));
         const bool active = pi.payload_up_speed > 0
                             || (it != m_up.end() && (reset ? pi.total_upload > 0 : pi.total_upload > it->second.lastTotal));
         if (it == m_up.end() && !active)
@@ -2774,8 +2778,11 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         if (it == m_up.end()) {
             it = m_up.emplace(uid, UpRow{}).first;
             TransferInfo &ti = it->second.info;
-            ti.id = uid;
+            ti.id = m_upMem.newId(uid);   // [iss-1] never the id of an ended row the core may still show
             ti.isUpload = true;
+            // the same connection goes on, or libtorrent continues the counter of the peer's last link (in KiB):
+            // only what follows
+            it->second.base = m_upMem.takeBase(uid, pi.total_upload);
             ti.added = QDateTime::currentDateTime();
             ti.networks = {Net::BitTorrent};
             ti.hashes.btih = btih;
@@ -2790,6 +2797,13 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         seenUp.insert(uid);
         if (active)
             row.lastActiveMs = nowMs;
+        // [iss-1] a peer that still wants pieces from us keeps its row while we send it nothing (our
+        // choker gives the upload slots to other peers in turn, it asks the other seeds for a while):
+        // it waits for its next turn, as the queued uploads of the other networks
+        const bool wants = bool(pi.flags & lt::peer_info::remote_interested);
+        const bool chokedByUs = bool(pi.flags & lt::peer_info::choked);
+        if (wants)
+            row.lastWantedMs = nowMs;
         TransferInfo &ti = row.info;
         ti.name = t.st.name.empty() ? t.rec.name : qs(t.st.name);
         ti.savePath = qs(t.st.save_path);
@@ -2797,10 +2811,16 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         ti.isBundle = t.ti && t.ti->num_files() > 1;
         const qint64 before = ti.done;
         const int beforeRate = ti.rateUpBps;
+        const TransferState beforeState = ti.state;
         ti.done = row.base + pi.total_upload;   // [core-5] every byte sent to this peer, not 0 after a reconnect
         ti.rateUpBps = pi.payload_up_speed;
-        ti.state = TransferState::Transferring;
-        ti.statusText = pi.payload_up_speed > 0 ? QStringLiteral("Uploading") : QStringLiteral("Uploading (waiting)");
+        if (pi.payload_up_speed <= 0 && wants && chokedByUs) {
+            ti.state = TransferState::Queued;
+            ti.statusText = QStringLiteral("Queued");
+        } else {
+            ti.state = TransferState::Transferring;
+            ti.statusText = pi.payload_up_speed > 0 ? QStringLiteral("Uploading") : QStringLiteral("Uploading (waiting)");
+        }
         ti.peer = src.user;
         TransferSource us = src;
         us.bytes = ti.done;
@@ -2809,7 +2829,7 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         ti.sources = {us};
         ti.sourcesTotal = ti.sourcesActive = 1;
         row.lastTotal = pi.total_upload;
-        if (!row.announced || before != ti.done || beforeRate != ti.rateUpBps) {
+        if (!row.announced || before != ti.done || beforeRate != ti.rateUpBps || beforeState != ti.state) {
             row.announced = true;
             upChanged.append(ti);
         }
@@ -2824,7 +2844,8 @@ void Worker::sweepUploads(qint64 nowMs, const QSet<QString> &refreshed, const QS
         const QString &uid = it->first;
         const QString tid = uid.section(QLatin1Char(':'), 1, 1);
         const bool gone = refreshed.contains(tid) && !seenUp.contains(uid);
-        const bool idle = nowMs - it->second.lastActiveMs > 15000;
+        // [iss-1] idle: nothing sent for 15 s and the peer does not want anything more from us
+        const bool idle = nowMs - qMax(it->second.lastActiveMs, it->second.lastWantedMs) > 15000;
         if (gone || idle) {
             // [core-5] a sensible end state with the real byte count: the peer got (or has) the
             // whole file: "Complete"; it left or stopped asking halfway: "Disconnected" /
@@ -2851,7 +2872,10 @@ void Worker::sweepUploads(qint64 nowMs, const QSet<QString> &refreshed, const QS
             if (!fin.sources.isEmpty())
                 fin.sources.first().statusText = fin.statusText;
             upChanged.append(fin);
-            finished << uid;
+            finished << fin.id;
+            // the peer may still be connected (it stopped wanting pieces), or come back (libtorrent keeps its
+            // counter): the bytes of this row are not counted again by the next one
+            m_upMem.ended(uid, it->second.lastTotal);
             it = m_up.erase(it);
         } else {
             ++it;

@@ -100,8 +100,10 @@
 //   and at stop), <id>.torrent (exported metadata). After a restart every torrent comes back
 //   without a recheck in the same paused/running state, priorities and save path; reservations are
 //   cleared. kill -9 loses at most ~30 s of progress (tested: ≈7 s at 600 KiB/s).
-// * Uploads: one TransferInfo per (torrent, peer) that received data from us in the last 15 s,
-//   id "bt:<infohash>:<ip:port>", sampled once per second. cancelUpload(id) blocks that peer's IP
+// * Uploads: one TransferInfo per (torrent, peer) that received data from us in the last 15 s or
+//   still wants pieces from us ([iss-1] "Queued" while our choker serves other peers), id
+//   "bt:<infohash>/<n>:<ip:port>" ([iss-1] n from one counter: never the id of an earlier row), sampled
+//   once per second. cancelUpload(id) blocks that peer's IP
 //   for the rest of the session (libtorrent has no public per-peer disconnect) → uploadFinished.
 // * seedLocalFile(path): returns false (+ *error) if the file is missing/unreadable/empty. Else
 //   hashes it in a background thread (progress: BitTorrentEvents::seedProgress), writes

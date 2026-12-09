@@ -65,8 +65,20 @@ void setSmoothFonts(bool on);
 QStringList scaleChoices();                        // "auto", "100", "125", ...
 QString scaleChoiceLabel(const QString &choice);   // "Auto (150 %)" / "125 %"
 // Auto: the screen's scale setting (logical DPI / 96) rounded to a choice; at 100 % OS scale on a
-// screen at least 2560 px wide: 125 % (150 % from 3200 px). nullptr = primary screen.
+// screen at least 2560 px wide: 125 % (150 % from 3200 px). [iss-1] On X11 / Wayland at 100 % also the
+// scale Windows recommends for the panel's pixel density (densityScale), whichever is larger; a Wayland
+// compositor that scales by itself (device pixel ratio above 1) decides alone.
+// nullptr = primary screen.
 double autoScale(const QScreen *screen = nullptr);
+// [iss-1] the parts of autoScale (tests): the choice nearest to pixels per inch / 105 for a screen of this
+// size in pixels and millimetres, 0 when the millimetres cannot be the panel's; the automatic choice for a
+// logical DPI, size and physical size (desktopScaleOnly: the desktop's own setting decides, as on
+// Windows and macOS); whether the platform's logical DPI is the desktop's scale setting at every scale
+double densityScale(const QSize &pixels, const QSizeF &millimetres);
+// (desktopRatio: the screen's device pixel ratio; above 1 on Linux a compositor scales, and then only it decides)
+double autoScaleFor(double logicalDpi, const QSize &pixels, const QSizeF &millimetres, bool desktopScaleOnly,
+                    double desktopRatio = 1.0);
+bool desktopTellsScale();
 double scaleForChoice(const QString &choice, const QScreen *screen = nullptr);
 
 // Reads ui/scale + ui/smoothFonts and sets the factor (call after the core's settings exist and

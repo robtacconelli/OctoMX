@@ -90,3 +90,6 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/crash1_tests.cmake OPTIONAL)
 
 # [trk-1] Edit Trackers
 include(${CMAKE_CURRENT_SOURCE_DIR}/trk1_tests.cmake OPTIONAL)
+
+# [iss-1] issues 8 and 25
+include(${CMAKE_CURRENT_SOURCE_DIR}/iss1_tests.cmake OPTIONAL)

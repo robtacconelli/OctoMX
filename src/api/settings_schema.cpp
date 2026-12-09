@@ -292,8 +292,20 @@ QList<SettingDef> buildSchema()
     B.i(i2p::PassKBps, 32, 12, 4096, "At most (KB/s)");
     B.e(i2p::TorrentMode, QStringLiteral("normal"), L({"normal", "also", "only"}), "New torrents",
         L({"Normal (no I2P)", "Also over I2P (hides nothing)", "Only over I2P"}));
+    // [iss-1] issue 26: the HTTP trackers of ngosang's trackers_all_i2p.txt that answered an announce through our router
+    // (2026-12-09), by their b32 address: a new router has no address book for minutes, and a name can be given to
+    // another destination later. In order: opentracker.dg2, tracker.insulaocculta (the two of 5.12), opentracker.r4sas,
+    // opentracker.skank, kyu, opentracker.fattydove, yet-another-public-tracker. Left out: one that answered but counted
+    // nobody, and those that did not answer.
+    // udp:// ones are left out: libtorrent 2.1.3 cannot announce to UDP trackers over I2P.
     B.sl(i2p::Trackers, L({"http://w7tpbzncbcocrqtwwm3nezhnnsw4ozadvi2hmvzdhrqzfxfum7wa.b32.i2p/a",
-                           "http://2rv2kch37xsn2fqdz6huyevq76njop4inumscnspklh3ufo7mkwa.b32.i2p/a"}), "Trackers inside I2P");
+                           "http://2rv2kch37xsn2fqdz6huyevq76njop4inumscnspklh3ufo7mkwa.b32.i2p/a",
+                           "http://punzipidirfqspstvzpj6gb4tkuykqp6quurj6e23bgxcxhdoe7q.b32.i2p/a",
+                           "http://by7luzwhx733fhc5ug2o75dcaunblq2ztlshzd7qvptaoa73nqua.b32.i2p/a",
+                           "http://vyqfcpq3cx5svfnr77annk73zfrhumcjeswbnllfxlpjb4564sna.b32.i2p/a",
+                           "http://svece3bxv4vqlt2zuut5ww4ztkwunfcnab55pmnjjb6zfei3noha.b32.i2p/a",
+                           "http://ybi4axxg4bduwsenutmsynz2plfdb4jzr2vhapvprvzcxskx2foa.b32.i2p/announce"}),
+         "Trackers inside I2P");
     B.e(i2p::OverlayMode, QStringLiteral("off"), L({"off", "also", "only"}), "OctoMX network",
         L({"Normal (no I2P)", "Also over I2P (hides nothing)", "Only over I2P (another identity)"}));
     B.s(i2p::HiddenName, QString(), "Name used over I2P");

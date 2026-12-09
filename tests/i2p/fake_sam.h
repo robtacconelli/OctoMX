@@ -8,6 +8,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QHash>
@@ -64,8 +65,18 @@ public:
     quint16 port() const { return m_server.serverPort(); }
     QString address() const { return QStringLiteral("127.0.0.1:%1").arg(port()); }
     QString tracker() const { return QStringLiteral("http://%1/a").arg(QString::fromLatin1(b32Of(m_tracker))); }
+    // [iss-1] the router's address book: a human-readable name of the tracker ("opentracker.test.i2p")
+    QString namedTracker(const QString &name)
+    {
+        m_names.insert(name.toLatin1(), m_tracker);
+        return QStringLiteral("http://%1/a").arg(name);
+    }
 
     QStringList lookups, connects;       // names asked for, destinations connected to (b32)
+    // [iss-1] seen in the streams between two sessions: extension handshakes that offer i2p_pex, and i2p_pex messages
+    // with peers in "added" (32-byte hashes of destinations)
+    int pexOffers = 0, pexAdded = 0, extHandshakes = 0;   // extHandshakes: those that offer ut_metadata (every one)
+    int pexMessages = 0;                 // i2p_pex messages, also those with no peer
     QList<QUrl> announces;               // what reached the tracker
     QHash<QByteArray, QSet<QByteArray>> swarm;   // info-hash -> destination hashes
     QList<QByteArray> sessions() const { return m_sessions.keys(); }
@@ -78,6 +89,30 @@ private:
     QHash<QByteArray, Session> m_sessions;
     QHash<QTcpSocket *, QPointer<QTcpSocket>> m_pipe;
     QHash<QTcpSocket *, QByteArray> m_http;
+    QHash<QByteArray, QByteArray> m_names;   // [iss-1] address book: name -> destination
+    QHash<QTcpSocket *, QByteArray> m_tail;   // [iss-1] the end of what went through, for sniff()
+    void sniff(QTcpSocket *s, const QByteArray &data)
+    {
+        QByteArray &tail = m_tail[s];
+        const QByteArray d = tail + data;
+        const int old = int(tail.size());
+        // each occurrence that ends in the new bytes counts once
+        auto each = [&](const QByteArray &what, const std::function<void(int)> &at) {
+            for (int i = d.indexOf(what); i >= 0; i = d.indexOf(what, i + 1))
+                if (i + what.size() > old) at(i + int(what.size()));
+        };
+        each("7:i2p_pexi", [&](int) { ++pexOffers; });
+        each("11:ut_metadatai", [&](int) { ++extHandshakes; });
+        each("5:added", [&](int end) {
+            const int colon = d.indexOf(':', end);
+            bool ok = false;
+            const int n = colon > end ? d.mid(end, colon - end).toInt(&ok) : 0;
+            if (ok && n % 32 == 0) ++pexMessages;
+            if (ok && n > 0 && n % 32 == 0) ++pexAdded;
+            if (qEnvironmentVariableIsSet("MX_SAM_LOG")) qInfo() << "SAM i2p_pex added" << n << "bytes";
+        });
+        tail = d.right(64);
+    }
     QSet<QTcpSocket *> m_held;           // connected, the other side does not accept yet
     QByteArray m_tracker = newDestination();
     QTcpServer m_server;
@@ -96,6 +131,7 @@ private:
                 if (b32Of(s.dest) == name) return s.dest;
             return {};
         }
+        if (name.endsWith(".i2p")) return m_names.value(name);   // [iss-1] the address book
         return rawDestination(name).size() >= 387 ? name : QByteArray();
     }
     void pair(QTcpSocket *from, const QByteArray &fromDest, QTcpSocket *to)
@@ -105,7 +141,10 @@ private:
         m_pipe.insert(from, to);
         m_pipe.insert(to, from);
         const QByteArray early = from->readAll();
-        if (!early.isEmpty()) to->write(early);
+        if (!early.isEmpty()) {
+            sniff(from, early);
+            to->write(early);
+        }
     }
     void onGone(QTcpSocket *s)
     {
@@ -116,11 +155,17 @@ private:
         for (auto it = m_sessions.begin(); it != m_sessions.end();) it = it->control == s ? m_sessions.erase(it) : std::next(it);
         m_http.remove(s);
         m_held.remove(s);
+        m_tail.remove(s);
         s->deleteLater();
     }
     void onData(QTcpSocket *s)
     {
-        if (QTcpSocket *o = m_pipe.value(s)) { o->write(s->readAll()); return; }
+        if (QTcpSocket *o = m_pipe.value(s)) {
+            const QByteArray data = s->readAll();
+            sniff(s, data);
+            o->write(data);
+            return;
+        }
         if (m_http.contains(s)) { http(s); return; }
         while (!m_held.contains(s) && s->canReadLine()) {
             command(s, s->readLine().trimmed());
@@ -242,6 +287,13 @@ public:
     QString address() const { return QStringLiteral("127.0.0.1:%1").arg(m_port); }
     QString tracker() const { return m_tracker; }
     QList<QUrl> announces() const { QList<QUrl> v; call([&] { v = m_core->announces; }); return v; }   // what reached the tracker
+    // [iss-1] a name of the tracker in the router's address book, and the names looked up
+    QString namedTracker(const QString &name) { QString v; call([&] { v = m_core->namedTracker(name); }); return v; }
+    QStringList lookups() const { QStringList v; call([&] { v = m_core->lookups; }); return v; }
+    int pexOffers() const { int v = 0; call([&] { v = m_core->pexOffers; }); return v; }
+    int pexAdded() const { int v = 0; call([&] { v = m_core->pexAdded; }); return v; }
+    int extHandshakes() const { int v = 0; call([&] { v = m_core->extHandshakes; }); return v; }
+    int pexMessages() const { int v = 0; call([&] { v = m_core->pexMessages; }); return v; }
     void clearAnnounces() { call([this] { m_core->announces.clear(); }); }
     QList<QByteArray> sessions() const { QList<QByteArray> v; call([&] { v = m_core->sessions(); }); return v; }
     QByteArray destinationOf(const QByteArray &session) const { QByteArray v; call([&] { v = m_core->destinationOf(session); }); return v; }

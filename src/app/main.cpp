@@ -543,9 +543,11 @@ int main(int argc, char **argv)
     mx::ui::applyUiScale(core->settings());
     mx::ui::installClassicLook(&app);   // style, palette and fonts at the chosen scale
     if (QScreen *scr = QGuiApplication::primaryScreen())
-        qInfo("octomx: interface scale %d %% (setting %s), screen %dx%d at %.0f dpi, DPI awareness: %s",
+        // [iss-1] with the size the screen reports (Automatic follows the pixel density on X11 / Wayland)
+        qInfo("octomx: interface scale %d %% (setting %s), screen %dx%d at %.0f dpi, %.0fx%.0f mm, DPI awareness: %s",
               qRound(mx::ui::uiScale() * 100), qPrintable(core->settings()->value(mx::keys::ui::Scale).toString()),
-              scr->geometry().width(), scr->geometry().height(), scr->logicalDotsPerInch(), dpiAwarenessText());
+              scr->geometry().width(), scr->geometry().height(), scr->logicalDotsPerInch(), scr->physicalSize().width(),
+              scr->physicalSize().height(), dpiAwarenessText());
     if (qEnvironmentVariableIsSet("MX_FONT_DEBUG")) {
         const QFontMetrics fm(mx::ui::normalFont());
         qInfo("scale %.2f font %s px=%d height=%d ascent=%d descent=%d leading=%d lineSpacing=%d width(Ignored)=%d",

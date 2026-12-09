@@ -32,7 +32,8 @@ enum DownloadColumn { DFile = 0, DUser, DSpeed, DBytes, DStatus, DRate, DTimeLef
                       DFileDown, DFileUp, DSession, DTotal, DRatio, DColumnCount };
 enum UploadColumn { UFile = 0, UUser, USpeed, UBytes, UStatus, URate, UTimeLeft, UColumnCount = DColumnCount };
 // [ui-l] the last five, the same in both lists and hidden until the user shows them: what moves for the
-// file now and what was uploaded of it, over all networks (TransferService::fileTraffic)
+// file now and what was uploaded of it, over all networks (TransferService::fileTraffic). [iss-1] In the
+// uploads list, where every row is one upload to one user, Up Speed is the speed of that upload.
 QList<int> trafficColumns();
 // colour of a status string / state (UI_SPEC §2.3)
 QColor statusColor(const QString &statusText, mx::TransferState st, bool upload);

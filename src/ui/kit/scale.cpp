@@ -201,28 +201,80 @@ double maxScaleFor(const QScreen *screen)
     return screen ? maxScaleForArea(screen->availableGeometry().size()) : 3.0;
 }
 
-double autoScale(const QScreen *screen)
+double densityScale(const QSize &pixels, const QSizeF &millimetres)
 {
-    if (!screen && QGuiApplication::instance())
-        screen = QGuiApplication::primaryScreen();
-    if (!screen)
-        return 1.0;
+    // [iss-1] Windows recommends a scale for every panel from its pixel density (100 % for a 24-inch
+    // 1920x1080 monitor, 125 % for a 15.6-inch 1920x1080 laptop, 150 % for 14 inches), and OctoMX on
+    // Windows follows it. GNOME offers 100 % or 200 % only (fractional scaling off) and then tells 96
+    // dpi, so the same laptop showed the classic 11-px text on Linux and 14-px text on Windows (issue 8).
+    // The nearest choice to pixels per inch / 105 gives the Windows recommendations of common panels.
+    // A size that cannot be the panel's (no EDID, a projector that reports its aspect ratio, 16x9 cm =
+    // 160x90 mm, a television's made-up size) says nothing: 0. Panels below about 9 inches are left out
+    // with the aspect ratios.
+    const double wMm = millimetres.width(), hMm = millimetres.height();
+    if (pixels.width() <= 0 || pixels.height() <= 0 || wMm < 200 || hMm < 110 || wMm > 1600 || hMm > 1000)
+        return 0;
+    const double pxAspect = double(pixels.width()) / pixels.height(), mmAspect = wMm / hMm;
+    if (std::abs(pxAspect - mmAspect) > 0.1 * pxAspect)
+        return 0;
+    const double ppi = pixels.width() / (wMm / 25.4);
+    static const double steps[] = {1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0};
+    double pick = 1.0;
+    for (double s : steps)
+        if (std::abs(s - ppi / 105.0) < std::abs(pick - ppi / 105.0))
+            pick = s;
+    return pick;
+}
+
+double autoScaleFor(double logicalDpi, const QSize &pixels, const QSizeF &millimetres, bool desktopScaleOnly,
+                    double desktopRatio)
+{
     // Qt's scaling is off, so the logical DPI is the system's scale setting (96 = 100 %) and the
     // geometry is in device pixels
-    const double os = screen->logicalDotsPerInch() / 96.0;
+    const double os = logicalDpi / 96.0;
     static const double steps[] = {1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0};
     double pick = 1.0;
     if (os >= 1.125) {
         for (double s : steps)
             if (std::abs(s - os) < std::abs(pick - os))
                 pick = s;
-    } else {
-        const int w = qMax(screen->geometry().width(), screen->geometry().height());
-        if (w >= 3200)
-            pick = 1.5;
-        else if (w >= 2560)
-            pick = 1.25;
+        return pick;
     }
+    // [iss-1] a Wayland compositor that scales (200 %, or a fractional scale it draws from a 2x buffer) gives Qt
+    // its integer scale as the device pixel ratio, which Qt applies even with its own scaling off, and the
+    // geometry in logical pixels, with 96 dpi (qtwayland QWaylandScreen::logicalDpi): the compositor's scale
+    // decides, nothing is multiplied on top
+    if (!desktopScaleOnly && desktopRatio > 1.01)
+        return pick;
+    const int w = qMax(pixels.width(), pixels.height());
+    if (w >= 3200)
+        pick = 1.5;
+    else if (w >= 2560)
+        pick = 1.25;
+    // [iss-1] at 100 % on Windows the user chose 100 % (Windows itself recommends by density); on a
+    // Linux desktop 100 % is often the only choice below 200 %: the density decides there
+    if (!desktopScaleOnly)
+        pick = qMax(pick, densityScale(pixels, millimetres));
+    return pick;
+}
+
+bool desktopTellsScale()
+{
+    // Windows and macOS have a scale setting of their own for every screen (Qt reports it as the
+    // logical DPI, or as the device pixel ratio of a Retina screen); X11 and Wayland desktops at 100 %
+    // often do not
+    const QString p = QGuiApplication::platformName();
+    return !(p.startsWith(QLatin1String("xcb")) || p.startsWith(QLatin1String("wayland")));
+}
+
+double autoScale(const QScreen *screen)
+{
+    if (!screen && QGuiApplication::instance())
+        screen = QGuiApplication::primaryScreen();
+    if (!screen)
+        return 1.0;
+    const double pick = autoScaleFor(screen->logicalDotsPerInch(), screen->geometry().size(), screen->physicalSize(),
+                                     desktopTellsScale(), screen->devicePixelRatio());
     return qMin(pick, maxScaleFor(screen));   // [qa-2] never larger than the screen
 }
 

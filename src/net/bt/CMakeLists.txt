@@ -14,6 +14,7 @@ add_library(mxnet_bt STATIC
     bt_trackers.cpp
     bt_worker.cpp
     bt_pacing.h
+    bt_up_memory.h
     bt_pacing.cpp
     bt_i2p.h
     bt_i2p.cpp

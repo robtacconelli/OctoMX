@@ -1418,7 +1418,10 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   at most 150 px); the news bar fills row A up to Ignored / Settings / Help, which end with row B.
   Tab strips offer the window width before their slots shrink.
 * **Interface scale** (Settings ▸ Appearance ▸ Interface, wizard page 1): Automatic (the display's
-  scale setting; 125 % / 150 % on a ≥ 2560 / ≥ 3200-px screen at 100 %), 100 ... 300 %. 100 % is the
+  scale setting; 125 % / 150 % on a ≥ 2560 / ≥ 3200-px screen at 100 %; [iss-1] on X11 / Wayland at 100 % also
+  the scale Windows recommends for the panel's pixel density, pixels per inch / 105 rounded to a choice, so a
+  15.6-inch 1920x1080 laptop gets 125 % as on Windows; a Wayland compositor that scales by itself, 200 % or
+  fractional, decides alone: nothing on top), 100 ... 300 %. 100 % is the
   pixel-exact classic layout; above it fonts are antialiased (ui/smoothFonts) and drawn from outlines.
 * **Search box**: a drop-down arrow (and Alt+Down / F4) with the recent searches and
   "Clear Search History"; Ctrl+V outside the text boxes downloads a pasted link.
@@ -1912,6 +1915,11 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   `Ratio` (uploaded / size of the file) in both lists, hidden until chosen in the header's right-click menu; a layout
   kept by an earlier version stays as it is. The numbers are those of the file, over all networks together, the same on
   its download row and on every upload row of it; the total survives a restart. They sort like the others.
+  [iss-1] (issue #25) Exception: `Up Speed` of the uploads list is the speed of that row's upload, to that user on
+  that network (every row of the uploads list is one upload to one user; its tool tip says so). BitTorrent lists one
+  row per peer we sent pieces to while it still wants pieces (`Queued` while our choker serves other peers); it ends
+  15 s after the peer stopped wanting pieces or at once when it leaves, and a later upload to the same peer is a new
+  row.
 * **Soulseek** [slsk-1]: Settings ▸ Other Networks ▸ Soulseek. Group `Soulseek Network`: `Enable Soulseek` (on),
   `User name`, `Password` (dots), a text that says where the account comes from (the first login with a name
   nobody has creates it) and that a lost password cannot be replaced, `Server`, the button `Log In` with the
@@ -1926,7 +1934,9 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
     / the reason of an error.
   * Settings, `I2P` (under Other Networks): `Use I2P` (`i2p/enabled`), what it hides and what
     not; Torrents: `New torrents` (`i2p/torrentMode`: Normal (no I2P) / Also over I2P (hides nothing) / Only over I2P),
-    `Trackers inside I2P` (`i2p/trackers`); its sub page `OctoMX over I2P`: `Connect` (`i2p/overlayMode`, the same three), what
+    `Trackers inside I2P` (`i2p/trackers`; [iss-1] by default the open HTTP trackers inside I2P that answered when it
+    was chosen, by their b32 address, no `udp://` (libtorrent cannot announce to them over I2P); a list kept as 5.12
+    stored it follows the default, a changed one stays); its sub page `OctoMX over I2P`: `Connect` (`i2p/overlayMode`, the same three), what
     another identity means, `Name there` (`i2p/hiddenName`), `Find OctoMX users through the trackers inside I2P` (`i2p/overlayTrackers`, off, with
     a text of what the trackers then see); "only" is chat only (rooms, private messages) and a change to or from it waits
     15 to 60 minutes; each identity has rooms of its own (favourites, rooms open at exit: joined when it is connected, also

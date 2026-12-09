@@ -380,7 +380,7 @@ void buildAppearancePages(SettingsDialog *d)
             ->setToolTip(QObject::tr("Antialiased text. Automatic: on above 100 %, off at 100 % (the classic look). "
                                      "Takes effect after a restart."));
         f.text(QObject::tr("Automatic follows the display's scale setting (Windows: Settings > Display > "
-                           "Scale). Changes take effect when OctoMX is restarted."), 3);
+                           "Scale), on Linux also the screen's pixel density. Takes effect when OctoMX is restarted."), 3);
         f.endGroup();
         f.group(QObject::tr("Lists"));
         f.check(keys::ui::ExactSizes, QObject::tr("Show exact byte counts (classic Bytes column)"))

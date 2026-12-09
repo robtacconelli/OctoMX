@@ -2,6 +2,8 @@
 // OctoMX [ren-1]: copies installed before 5.0 keep working where they are (see mx/legacy_names.h).
 #include "mx/legacy_names.h"
 
+#include <algorithm>
+
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
 
@@ -100,6 +102,23 @@ QStringList migrateSettings(Settings *s)
     if (netsChanged) {
         s->setValue(search::Networks, nets);
         changed << QString(search::Networks);
+    }
+    // [iss-1] the trackers inside I2P of 5.12 and earlier, stored by the Settings window as they were (in
+    // any order): the longer list of today follows. A list the user changed stays as it is.
+    {
+        QStringList stored = s->sl(i2p::Trackers);   // not stored: the current default, never the legacy one
+        for (QString &u : stored)
+            u = u.trimmed();
+        stored.removeAll(QString());
+        QStringList legacyList;
+        for (const char *u : kLegacyI2pTrackers)
+            legacyList << QString::fromLatin1(u);
+        std::sort(stored.begin(), stored.end());
+        std::sort(legacyList.begin(), legacyList.end());
+        if (stored == legacyList) {
+            s->setValue(i2p::Trackers, QVariant());
+            changed << QString(i2p::Trackers);
+        }
     }
     // a font picked as the bundled font under its legacy family name: the settings name the bundled
     // font as "Tahoma" (the kit's Tahoma)

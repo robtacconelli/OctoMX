@@ -23,6 +23,9 @@ inline constexpr const char *kLegacyUpdateUrl = "https://api.github.com/repos/ro
 inline constexpr const char *kLegacyUserAgentPrefix = "WinMX NG/";  // the legacy http/userAgent default
 inline constexpr const char *kLegacyFontFamily = "WinMX Tahoma";    // the legacy family of the bundled font
 inline constexpr const char *kLegacyNetName = "WinMX";              // the legacy netName(Net::Overlay)
+// [iss-1] the default of i2p/trackers until 5.12 (issue 26): a stored copy of it follows the current default
+inline constexpr const char *kLegacyI2pTrackers[] = {"http://w7tpbzncbcocrqtwwm3nezhnnsw4ozadvi2hmvzdhrqzfxfum7wa.b32.i2p/a",
+                                                     "http://2rv2kch37xsn2fqdz6huyevq76njop4inumscnspklh3ufo7mkwa.b32.i2p/a"};
 // current names
 inline constexpr const char *kDatabase = "octomx.db";
 inline constexpr const char *kDownloadFolder = "OctoMX";

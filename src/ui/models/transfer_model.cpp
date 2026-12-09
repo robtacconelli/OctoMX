@@ -365,6 +365,8 @@ SortValue TransferModel::sortValue(const TransferInfo &t, int column) const
     case DTimeLeft:
         return number(running && t.etaSec >= 0, t.etaSec);
     case DFileDown: case DFileUp: case DSession: case DTotal: case DRatio: {   // [ui-l]
+        if (m_uploads && column == DFileUp)   // [iss-1] this upload's own speed
+            return number(running && t.rateUpBps > 0, t.rateUpBps);
         const auto it = m_traffic.constFind(t.id);
         if (it == m_traffic.cend())
             return {};
@@ -560,7 +562,9 @@ QVariant TransferModel::headerData(int section, Qt::Orientation o, int role) con
     if (role == Qt::ToolTipRole) {   // [ui-l] of the header and of the entry in its menu
         switch (section) {
         case DFileDown: return tr("How fast this file is downloaded now, from all networks together");
-        case DFileUp: return tr("How fast this file is uploaded now, to everybody on all networks together");
+        // [iss-1] a row of the uploads list is one upload to one user: its own speed (issue 25)
+        case DFileUp: return m_uploads ? tr("How fast this upload goes now, to this user on this network")
+                                       : tr("How fast this file is uploaded now, to everybody on all networks together");
         case DSession: return tr("How much of this file was uploaded since OctoMX started, on all networks together");
         case DTotal: return tr("How much of this file was uploaded until now, on all networks together (kept when OctoMX is closed)");
         case DRatio: return tr("Uploaded divided by the size of the file: 1.00 = as much was uploaded as the file is large");
@@ -648,6 +652,9 @@ QVariant TransferModel::data(const QModelIndex &i, int role) const
         return i.column() == 2;
     if (role == OverflowRole)
         return i.column() == 4;
+    if (m_uploads && i.column() == DFileUp && (role == Qt::DisplayRole || role == Qt::ToolTipRole))   // [iss-1]
+        return role == Qt::DisplayRole && t.state == TransferState::Transferring && t.rateUpBps > 0 ? QVariant(fmt::rate(t.rateUpBps))
+                                                                                                    : QVariant();
     if (i.column() >= DFileDown && !isSourceRow(i) && (role == Qt::DisplayRole || role == Qt::ToolTipRole))   // [ui-l]
         return trafficData(t, i.column(), role);
     if (m_uploads)

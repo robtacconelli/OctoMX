@@ -456,7 +456,7 @@ void BtPlugin::setSharedFiles(const QList<SharedFile> &files)
 
 void BtPlugin::cancelUpload(const QString &uploadId)
 {
-    // "bt:<infohash>:<ip:port>"
+    // "bt:<infohash>/<n>:<ip:port>"
     const QString ep = uploadId.section(QLatin1Char(':'), 2);
     QString host;
     int port = 0;
