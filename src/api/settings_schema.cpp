@@ -380,6 +380,7 @@ QList<SettingDef> buildSchema()
     B.sl(ed3k::Nodes, QStringList(), "ed3k first nodes (ed3k:node links)");
     B.b(ed3k::IndexNode, false, "Keep an ed3k index for other users");
     B.b(ed3k::Router, true, "Act as an ed3k router (only while reachable from outside)");
+    B.sl(ed3k::DeclineKinds, QStringList(), "ed3k record kinds a router declines (numbers; operator setting)"); B.hide();
 
     // ---- HTTP
     B.b(http::Enabled, true, "Enable HTTP/FTP sources");

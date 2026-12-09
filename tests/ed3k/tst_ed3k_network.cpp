@@ -93,6 +93,46 @@ private slots:
         QTest::qWait(20);
         QCOMPARE(g.s->state(), RangeSource::Failed);
     }
+    // second audit, 8: the hash values and size proof of a file outlive its sources (a pause, every source gone)
+    void valuesOutliveSources()
+    {
+        User a, b;
+        const QByteArray content = randomBytes(2 * int(kBlock));
+        a.p->setSharedFiles({a.lib.add("values-test.iso", content)});
+        a.p->start();
+        b.p->start();
+        FileHashes h;
+        h.blake3 = mx::hash::Blake3::hash(content);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + h.blake3.toHex())), 10000);
+        {
+            std::unique_ptr<RangeSource> s(b.p->openSource("v", h, content.size(), sourceOf(a)));
+            QVERIFY(s);
+            const auto f = b.p->valuesForTests(h.blake3, content.size());
+            QVERIFY(f);
+            f->sizeProven = true;
+            f->cv.insert(0, randomBytes(32));
+        }
+        QTest::qWait(1200);                            // a tick of the plugin
+        const auto f = b.p->valuesForTests(h.blake3, content.size());
+        QVERIFY(f);
+        QVERIFY(f->sizeProven);
+        QCOMPARE(f->cv.size(), 1);
+        // bounded: the 32 files used last
+        QList<QByteArray> roots;
+        for (int i = 0; i < 40; ++i) {
+            FileHashes x;
+            x.blake3 = randomBytes(32);
+            roots << x.blake3;
+            std::unique_ptr<RangeSource> s(b.p->openSource("w", x, 1000, sourceOf(a)));
+            QVERIFY(s);
+        }
+        int kept = 0;
+        for (const QByteArray &r : std::as_const(roots)) kept += bool(b.p->valuesForTests(r, 1000));
+        QCOMPARE(kept, 32);
+        QVERIFY(b.p->valuesForTests(roots.last(), 1000));
+        QVERIFY(!b.p->valuesForTests(roots.first(), 1000));
+    }
+
     void wrongDataIsNeverDelivered()
     {
         User a, b;
@@ -611,6 +651,7 @@ private slots:
         st.maxPerHost = 5;
         st.maxPerSite = 12;
         st.maxRecords = 20;
+        st.siteShare = 0;                              // the bounds alone here (the share: tst_ed3k_router siteShare)
         const qint64 now = QDateTime::currentSecsSinceEpoch();
         const auto put = [&](const char *from) {
             PeerRec p;
@@ -648,8 +689,9 @@ private slots:
         QCOMPARE(q.ep, p.ep);
         QCOMPARE(q.relays, p.relays);
     }
-    // 13.2 ed3k:file links: read strictly, written as the template; magnets carry one in xs (torrent.md 7) and
-    // the older xt=urn:blake3 form is still read
+    // 13.2 ed3k:file links: read strictly, written as the template. Second audit, answer 2: the ed3k:file link is
+    // the only form written for a plain file; a magnet carries neither xt=urn:blake3 nor the link in xs (that is
+    // for BitTorrent magnets with a manifest, torrent.md 7); both older forms are still read. Answer 5: no sz, no link
     void fileLinks()
     {
         using namespace mx::hash;
@@ -679,24 +721,26 @@ private slots:
                                    "ed3k:file?b3=" + b3.left(50) + "&sz=5", "ed3k:file?b3=" + b3.left(51) + "1&sz=5",
                                    ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089c", ok + "&ed2k=31d6cfe0d16ae931b73c59d7e0c089cg"})
             QVERIFY2(!parseLink(bad).isValid(), qPrintable(bad));
-        // a magnet: the ed3k:file link in xs; read back
+        // written: the ed3k:file link; a magnet of the same hashes holds the ed2k hash only
+        QCOMPARE(h.toEd3kLink("a+b c.txt", 0), w);
+        QCOMPARE(h.toEd3kLink("x", -1), QString());                    // no size: no link (13.2)
         const QString m = h.toMagnet("x y", 1234);
-        QVERIFY2(m.contains("xs=ed3k%3Afile%3Fb3%3D" + b3 + "%26sz%3D1234"), qPrintable(m));
-        // beside it the root as xt and the size as xl, for other magnet readers and older OctoMX
-        QVERIFY2(m.contains("xt=urn:blake3:" + empty.toHex()) && m.contains("xl=1234"), qPrintable(m));
-        l = parseLink(m);
-        QCOMPARE(l.hashes.blake3, empty);
-        QCOMPARE(l.size, 1234);
-        QVERIFY(l.exactSources.isEmpty());
+        QVERIFY2(!m.contains("blake3") && !m.contains("xs=") && !m.contains("ed3k"), qPrintable(m));
+        QVERIFY2(m.contains("xt=urn:ed2k:31d6cfe0d16ae931b73c59d7e0c089c0"), qPrintable(m));
         ParsedLink f;
         f.hashes.blake3 = empty;
         f.size = 1234;
         f.name = "x y";
-        QCOMPARE(parseLink(formatMagnet(f)).hashes.blake3, empty);
-        QVERIFY(formatMagnet(f).contains("xs=ed3k%3Afile"));
-        QVERIFY(formatMagnet(f).contains("xt=urn:blake3:" + empty.toHex()) && formatMagnet(f).contains("xl=1234"));
-        f.size = -1;                                  // no size: the older form
-        QVERIFY(formatMagnet(f).contains("xt=urn:blake3:" + empty.toHex()));
+        QVERIFY2(!formatMagnet(f).contains("blake3") && !formatMagnet(f).contains("xs="), qPrintable(formatMagnet(f)));
+        f.size = -1;
+        QVERIFY(!formatMagnet(f).contains("blake3"));
+        // read: the forms written before, the root as xt and the link in xs
+        l = parseLink("magnet:?xt=urn:blake3:" + empty.toHex() + "&xl=1234&xs=ed3k%3Afile%3Fb3%3D" + b3 + "%26sz%3D1234");
+        QCOMPARE(l.hashes.blake3, empty);
+        QCOMPARE(l.size, 1234);
+        l = parseLink("magnet:?xs=ed3k%3Afile%3Fb3%3D" + b3 + "%26sz%3D99");
+        QCOMPARE(l.hashes.blake3, empty);
+        QCOMPARE(l.size, 99);
         l = parseLink("magnet:?xt=urn:blake3:" + empty.toHex() + "&xl=7");
         QCOMPARE(l.hashes.blake3, empty);
         QCOMPARE(l.size, 7);

@@ -49,7 +49,9 @@ struct FakeUp {
     QList<int> errors;                                 // codes of Error frames received
     QPointer<QuicConn> conn;
     int hashRequests = 0;
-    int hashMode = 0;                                  // HashRequest: 0 answered, 1 never answered, 2 NOT_FOUND
+    int hashMode = 0;                                  // HashRequest: 0 answered, 1 never answered, 2 NOT_FOUND,
+                                                       // 3 answered after hashDelay ms, 4 likewise with a wrong value
+    int hashDelay = 0;
     QTimer pinger;                                     // FileStatus now and then, while blocks are held back
     explicit FakeUp(const QByteArray &data, const QString &network = QStringLiteral("octomx test")) : content(data)
     {
@@ -172,6 +174,11 @@ struct FakeUp {
                     HashAnswerMsg a;
                     a.cvs = tree.values(qint64(m.first), m.count);
                     a.proof = tree.proof(qint64(m.first), m.count);
+                    if (hashMode == 4) a.cvs[5] = char(a.cvs[5] ^ 1);
+                    if (hashMode >= 3) {
+                        QTimer::singleShot(hashDelay, px, [px, b = a.encode()] { if (px) px->send(Msg::HashAnswer, b); });
+                        continue;
+                    }
                     px->send(Msg::HashAnswer, a.encode());
                 } else if (type == int(Msg::Error)) {
                     ErrorMsg e;

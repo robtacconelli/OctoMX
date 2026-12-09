@@ -2,6 +2,7 @@
 #include "ed3k_words.h"
 
 #include <QtCore/QChar>
+#include <atomic>
 
 namespace mx::ed3k {
 
@@ -88,8 +89,12 @@ QStringList splitWords(const QString &normalised)
     return out;
 }
 
+namespace { std::atomic<qint64> s_nameWordsCalls{0}; }
+qint64 nameWordsCalls() { return s_nameWordsCalls.load(); }
+
 NameWords nameWords(const QString &fileName)
 {
+    ++s_nameWordsCalls;
     NameWords r;
     const QString n = normaliseName(fileName);
     r.words = splitWords(n);

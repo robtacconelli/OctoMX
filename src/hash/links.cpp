@@ -344,11 +344,7 @@ ParsedLink parseEd3kLink(const QString &uri)
 
 QString formatEd3kLink(const QString &name, qint64 size, const FileHashes &h)
 {
-    if (h.blake3.size() != 32 || size < 0) return {};
-    QString out = QStringLiteral("ed3k:file?b3=") + toBase32(h.blake3).toLower() + QStringLiteral("&sz=") + QString::number(size);
-    if (!name.isEmpty()) out += QStringLiteral("&dn=") + encodeComponent(name);
-    if (h.ed2k.size() == 16) out += QStringLiteral("&ed2k=") + toHex(h.ed2k);
-    return out;
+    return h.toEd3kLink(name, size);
 }
 
 bool isFileLink(const QString &text)
@@ -382,16 +378,13 @@ QString formatMagnet(const ParsedLink &l)
         parts << QStringLiteral("xt=urn:tree:tiger:") + toBase32(h.tth);
     if (!h.aich.isEmpty()) parts << QStringLiteral("xt=urn:aich:") + toBase32(h.aich);
     if (!h.md5.isEmpty()) parts << QStringLiteral("xt=urn:md5:") + toHex(h.md5);
-    // [ed3k-1] the root as xt (other magnet readers and older OctoMX), and with a size also the ed3k:file link in
-    // xs, as ed3k reads it (extensions/torrent.md 7)
-    const QString ed3k = formatEd3kLink(l.name, l.size, h);
-    if (!h.blake3.isEmpty()) parts << QStringLiteral("xt=urn:blake3:") + toHex(h.blake3);
+    // [ed3k-1] no BLAKE3 root and no ed3k:file link in xs: the ed3k:file link is the form for a plain file, xs
+    // carries one only in a BitTorrent magnet with a manifest (extensions/torrent.md 7); both are still read
     if (l.size >= 0) parts << QStringLiteral("xl=%1").arg(l.size);
     if (!l.name.isEmpty()) parts << QStringLiteral("dn=") + encodeComponent(l.name);
     for (const QString &t : l.trackers) parts << QStringLiteral("tr=") + encodeComponent(t);
     for (const QString &t : l.webSeeds) parts << QStringLiteral("ws=") + encodeComponent(t);
     for (const QString &t : l.acceptableSources) parts << QStringLiteral("as=") + encodeComponent(t);
-    if (!ed3k.isEmpty()) parts << QStringLiteral("xs=") + encodeComponent(ed3k);
     for (const QString &t : l.exactSources) parts << QStringLiteral("xs=") + encodeComponent(t);
     if (!l.selectOnly.isEmpty()) parts << QStringLiteral("so=") + formatSelectOnly(l.selectOnly);
     else if (!h.btih.isEmpty() && h.btFileIndex >= 0) parts << QStringLiteral("so=%1").arg(h.btFileIndex);

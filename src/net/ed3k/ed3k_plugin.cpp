@@ -95,6 +95,7 @@ void Ed3kPlugin::init(const PluginContext &ctx)
             if (it->root == root) return it.key();
         return QString();
     };
+    m_hub->ownAddr = [this] { return m_node ? m_node->ownAddr() : PeerAddr(); };
     connect(m_hub.get(), &SourceHub::offerWaits, this, [this](const QString &downloadId, const PeerAddr &p) {
         if (!m_started || !m_wanted.contains(downloadId)) return;
         SearchSource s;
@@ -112,11 +113,14 @@ void Ed3kPlugin::init(const PluginContext &ctx)
         if (key == keys::ed3k::Nodes && m_started) {
             m_node->kad()->forgetKept();
             useNodesSetting();
-        } else if ((key == keys::ed3k::Port || key == keys::ed3k::IndexNode || key == keys::ed3k::Router) && m_started) {
+        } else if ((key == keys::ed3k::Port || key == keys::ed3k::IndexNode || key == keys::ed3k::Router
+                    || key == keys::ed3k::DeclineKinds)
+                   && m_started) {
             QTimer::singleShot(0, this, [this] {               // several at once: one restart
                 if (!m_started || (m_ctx.settings->i(keys::ed3k::Port) == m_wantedPort
                                    && m_ctx.settings->b(keys::ed3k::IndexNode) == m_node->options().indexNode
-                                   && m_ctx.settings->b(keys::ed3k::Router) == m_node->options().router))
+                                   && m_ctx.settings->b(keys::ed3k::Router) == m_node->options().router
+                                   && declinedKinds() == m_node->options().declineKinds))
                     return;
                 stop();
                 start();
@@ -180,6 +184,7 @@ void Ed3kPlugin::start()
     o.agent = (m_ctx.clientName + QLatin1Char(' ') + m_ctx.clientVersion).trimmed();
     o.indexNode = m_ctx.settings && m_ctx.settings->b(keys::ed3k::IndexNode);
     o.router = m_ctx.settings && m_ctx.settings->b(keys::ed3k::Router);    // without settings (tests): a leaf
+    o.declineKinds = declinedKinds();
     if (!m_network.isEmpty()) o.storeNeedsContacts = 1;
     if (!m_share) m_share = std::make_unique<ShareIndex>(m_ctx.library, m_ctx.dataDir);
     m_node = std::make_unique<Node>(m_identity, o);
@@ -477,6 +482,36 @@ void Ed3kPlugin::lookForSources(const QString &downloadId)
     });
 }
 
+// the last 32 files, at most 262,144 values together (some 25 MiB); the newest is always kept
+void Ed3kPlugin::keepValues(const std::shared_ptr<FileValues> &f)
+{
+    if (f) {
+        m_keptValues.removeAll(f);
+        m_keptValues.prepend(f);
+    }
+    qint64 values = 0;
+    for (qsizetype i = 0; i < m_keptValues.size(); ++i) {
+        values += m_keptValues[i]->cv.size();
+        if (i > 0 && (i >= 32 || values > 262144)) {
+            m_keptValues.resize(i);
+            break;
+        }
+    }
+}
+
+// 10.3 "Declining": a whole kind only by the operator's choice; the shipped default stores every kind of version 1
+QSet<int> Ed3kPlugin::declinedKinds() const
+{
+    QSet<int> s;
+    if (!m_ctx.settings) return s;
+    for (const QString &k : m_ctx.settings->sl(keys::ed3k::DeclineKinds)) {
+        bool ok = false;
+        const int n = k.trimmed().toInt(&ok);
+        if (ok && n >= 1 && n <= 18) s.insert(n);
+    }
+    return s;
+}
+
 RangeSource *Ed3kPlugin::openSource(const QString &downloadId, const FileHashes &h, qint64 size, const SearchSource &src)
 {
     if (!m_started || src.net != Net::Ed3k || h.blake3.size() != 32 || size <= 0) return nullptr;
@@ -490,6 +525,7 @@ RangeSource *Ed3kPlugin::openSource(const QString &downloadId, const FileHashes 
         f->size = size;
         m_values.insert(key, f);
     }
+    keepValues(f);
     auto *s = new Ed3kSource(m_node.get(), m_hub.get(), m_ctx.limiter, f, p, src);
     connect(s, &Ed3kSource::fileBytes, this, [this](qint64 n) { m_fileDown += n; });
     connect(s, &Ed3kSource::badBlock, this, &Ed3kPlugin::badBlock);
@@ -611,6 +647,7 @@ void Ed3kPlugin::tick()
     const auto wanted = m_wanted.keys();
     for (const QString &id : wanted)
         if (!m_wanted[id].running && m_wanted[id].next <= Node::now()) lookForSources(id);
+    keepValues(nullptr);                                       // values grow while a download runs
     m_values.removeIf([](const auto &it) { return it.value().expired(); });
     const NetworkStatus s = status();
     if (s.statusText != m_lastText) {

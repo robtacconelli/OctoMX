@@ -58,7 +58,10 @@ enum class Msg : int {
     Punch, Relay, ReachTest, SlotOffer = 17, BadBlock = 38,
 };
 enum class Err : int { Unknown = 0, Unsupported, Malformed, NotFound, Busy, Denied };
-enum class Kind : int { None = 0, Source, Keyword, Note };     // 4 to 18 belong to extensions
+enum class Kind : int {                                         // 4 to 18 belong to extensions (10.3)
+    None = 0, Source, Keyword, Note, Head, Member, Live, Sub, Hidden, Part, Friend, Anon, Gate, Alias, Name, Claim, Mail,
+    Proxy, Svc,
+};
 enum StoreResult : int { Stored = 0, Full, BusyResult, Rejected, Far, Older, Declined };
 // capability bits (Protocol.md 2)
 enum Caps : quint64 { CapRouter = 1, CapRelay = 2, CapIndex = 4 };
@@ -123,6 +126,10 @@ struct StoreMsg {
     std::optional<PeerRec> source;
     QList<SignedMsg> files;
     std::optional<SignedMsg> note;
+    std::optional<SignedMsg> head, anon, proxy, service;        // 5: HEAD, HIDDEN, PART; 10: ANON, GATE; 16; 17
+    QList<SignedMsg> members, aliases, names;                   // 7: MEMBER; 11: ALIAS; 13: NAME, CLAIM
+    std::optional<QByteArray> sealed;                           // 9: FRIEND
+    QList<QByteArray> mail;                                     // 15: MAIL
     QByteArray signer, also;
     QStringList fileNames;
     int records = 0;                     // parse: record fields of every kind (10.3: 1, 2, 3, 5, 7, 9, 10, 11, 13, 15)
@@ -147,6 +154,12 @@ struct KadAnswerMsg {
     QList<QByteArray> keys;
     QList<quint64> results;
     QStringList fileNames;
+    QList<quint64> sites;                                       // 12: MEMBER, ALIAS, CLAIM answers
+    QList<SignedMsg> sets, aliases, names, proxies, services;   // 14, 18, 20, 26, 27
+    QList<QByteArray> friends, mail;                            // 15, 24
+    QByteArray anon;                                            // 16: n x 16 B node IDs
+    std::optional<SignedMsg> gate;                              // 17
+    quint64 mailEpoch = 0;                                      // 25 (fixed64)
     QByteArray encode() const;
     bool parse(QByteArrayView b);
 };
@@ -217,6 +230,12 @@ struct ReachTestMsg {
 // ---------------------------------------------------------------- signed records (10.7)
 QByteArray signedInput(Kind kind, QByteArrayView target, QByteArrayView body);
 int signedSize(const SignedMsg &s);          // as its canonical form counts
+// 10.3 "7-day switch": KEYWORD, NOTE, MEMBER, ALIAS and CLAIM records live up to 7 days, stored so at once;
+// publishers sign 24 h until 2026-12-20 00:00 UTC, 7 days from then, and store again 2 h before the end
+constexpr qint64 kKeywordMaxLife = 7 * 24 * 3600;
+constexpr qint64 kSevenDaySwitch = 1797724800;               // 2026-12-20 00:00 UTC
+constexpr qint64 kRestoreBeforeEnd = 2 * 3600;
+inline qint64 signedLifeAt(qint64 unixNow) { return unixNow >= kSevenDaySwitch ? kKeywordMaxLife : 24 * 3600; }
 // the signature rules only; the caller checks target, time and content
 bool signatureValid(const SignedMsg &s, Kind kind, QByteArrayView target, QByteArrayView publicKey);
 // a KEYWORD record that may be stored or shown: signature, content, sizes and the keyword of the target;

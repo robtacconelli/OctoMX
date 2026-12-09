@@ -47,6 +47,11 @@ public:
     SourceHub *hub() const { return m_hub.get(); }             // tests
     Uploads *uploads() const { return m_uploads.get(); }       // tests
     Publisher *publisher() const { return m_publish.get(); }   // tests
+    ShareIndex *share() const { return m_share.get(); }         // tests
+    std::shared_ptr<FileValues> valuesForTests(const QByteArray &root, qint64 size) const
+    {
+        return m_values.value(root + QByteArray::number(size)).lock();
+    }
 private:
     struct Search { SearchQuery q; QSet<QByteArray> seen; int hits = 0; int pages = 0; };
     struct Wanted { QByteArray root; qint64 next = 0; bool running = false; };
@@ -71,6 +76,11 @@ private:
     QHash<quint32, Search> m_searches;
     QHash<QString, Wanted> m_wanted;                           // download -> root
     QHash<QByteArray, std::weak_ptr<FileValues>> m_values;
+    // second audit, 8: the values and size proof of the files used last outlive their sources (a pause, every
+    // source gone), so a bad block is still blamed right and the values are not asked for again; newest first
+    QList<std::shared_ptr<FileValues>> m_keptValues;
+    void keepValues(const std::shared_ptr<FileValues> &f);
+    QSet<int> declinedKinds() const;                           // the ed3k/declineKinds setting
     struct Offence { qint64 block = 0, bannedUntil = 0; };     // Unix time of the last bad block, of the ban's end
     QHash<QByteArray, Offence> m_bad;                          // by node ID; kept over a restart
     QList<SharedFile> m_files;

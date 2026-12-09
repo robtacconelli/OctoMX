@@ -20,6 +20,11 @@ target_link_libraries(tst_ed3k_router PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
 add_test(NAME ed3k_router COMMAND tst_ed3k_router)
 set_tests_properties(ed3k_router PROPERTIES TIMEOUT 300)
 
+add_executable(tst_ed3k_kinds tst_ed3k_kinds.cpp ed3k_test_util.h)
+target_link_libraries(tst_ed3k_kinds PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
+add_test(NAME ed3k_kinds COMMAND tst_ed3k_kinds)
+set_tests_properties(ed3k_kinds PROPERTIES TIMEOUT 300)
+
 add_executable(tst_ed3k_queue tst_ed3k_queue.cpp ed3k_test_util.h ed3k_fake_up.h)
 target_link_libraries(tst_ed3k_queue PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
 add_test(NAME ed3k_queue COMMAND tst_ed3k_queue)

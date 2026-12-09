@@ -10,6 +10,7 @@
 #include <QtCore/QSet>
 #include <QtCore/QTimer>
 #include <functional>
+#include <memory>
 
 #include "ed3k_node.h"
 
@@ -28,12 +29,17 @@ private:
     QHash<QByteArray, int> m_n;
 };
 
+class KindStore;                                               // ed3k_kinds.h
+
 // What a storing node holds, a Kad router for the targets in its zone (10.3) or an index node for every target (11).
-// Only sources and keyword records; everything is bounded: per target (10.8, ip-diversity 2.4), per publisher
-// host and site over all targets (11), and as a whole in records and bytes (BUSY).
+// Sources and keyword records here, the other kinds of version 1 in kinds(); everything is bounded: per target
+// (10.8, ip-diversity 2.4), per publisher host and site over all targets (11), and as a whole in records and
+// bytes (BUSY).
 class RecordStore {
 public:
     explicit RecordStore(bool named);
+    ~RecordStore();
+    KindStore *kinds() { return m_kinds.get(); }               // NOTE and the kinds of the extensions
     StoreResult putSource(const QByteArray &target, const QByteArray &id, const PeerRec &p, const QString &name,
                           const Endpoint &from, qint64 nowSec);
     // signer: the Store named the key in `signer`, it is not the connection's (10.8)
@@ -59,11 +65,14 @@ public:
     // Local policy; an index node takes wider ones than a router.
     int maxPerHost = 20000, maxPerSite = 50000, maxRecords = 1000000;
     qint64 maxBytes = qint64(1) << 30;
+    int siteShare = 16;                                        // overShare(): a site's part of the room left, 0 none
     // per target (10.8): the level size, files of one publisher key and site under a keyword, sources of a file
     int levelSize = 100000, filesPerKey = 1000, filesPerSite = 2000, sourcesPerFile = 10000;
 private:
+    friend class KindStore;                                    // shares the limits, totals, hooks and salt
     struct Source { PeerRec p; QString name; QByteArray host, site, page; qint64 expires = 0; int bytes = 0; };
-    struct Entry { SignedMsg s; RecordMsg rec; QByteArray key, host, site, page; qint64 stored = 0; int bytes = 0; };
+    // words: the name's words, extension and the codec normalised, worked out once when stored (a search compares, never normalises)
+    struct Entry { SignedMsg s; RecordMsg rec; QByteArray key, host, site, page; QStringList words; QString ext, codec; qint64 stored = 0; int bytes = 0; };
     // per target maps are QMap: a node per entry; a QHash takes room for dozens of entries with the first one,
     // and most targets hold a few records (measured: 16 KiB per source target with QHash)
     struct Sources { QMap<QByteArray, Source> byNode; QMap<QByteArray, int> hosts, sites; };
@@ -74,18 +83,23 @@ private:
     static int entryBytes(const Entry &e);
     static constexpr int kTargetBytes = 420;                   // a target's own maps and its slot
     void count(const QByteArray &host, const QByteArray &site, int bytes, int d);
+    // second audit, 6: a site holding records may add one only while it holds less than a 16th (siteShare) of the room left,
+    // in records and bytes; so n sites take at most n/(16+n) of the node, and a few never lock others out
+    bool overShare(const QByteArray &site, int bytes) const;
     void account(Keyword &k, const QList<Entry> &held, int d);
     QByteArray page(QByteArrayView a, QByteArrayView b = {}) const;
     void newPageSalt(const QByteArray &salt);
     QHash<QByteArray, Sources> m_sources;                      // target -> node ID
     QHash<QByteArray, Keyword> m_files;                        // target -> root
-    QHash<QByteArray, qint64> m_fullAt;                        // target -> the last FULL answered
+    QHash<QByteArray, qint64> m_fullUntil;                     // target -> end of the lifetime of a record answered FULL
     QHash<QByteArray, int> m_perHost, m_perSite;
+    QHash<QByteArray, qint64> m_siteBytes;                     // bytes held per publisher site
     QByteArray m_pageSalt;                                     // paging order (10.3), replaced every 24 h
     qint64 m_pageSaltAt = 0;
     int m_records = 0, m_verified = 0;
     qint64 m_bytes = 0;
     bool m_named;
+    std::unique_ptr<KindStore> m_kinds;
 };
 
 
@@ -116,7 +130,14 @@ public:
     bool canStore() const;
 
     // stored: answers STORED or OLDER; judged: answers other than all BUSY or DECLINED (10.3 "Publisher", 10.4)
-    struct Result { QList<Contact> closest; int stored = 0, refused = 0, judged = 0; bool anyResponsible = false; };
+    // judged: responsible nodes that answered other than BUSY or DECLINED; declined: those of the others that
+    // answered DECLINED for a record (10.4 "Deadline", 10.8 "Publisher": 4 of them settle a store like an answer)
+    struct Result {
+        QList<Contact> closest;
+        int stored = 0, refused = 0, judged = 0, declined = 0;
+        bool anyResponsible = false;
+        bool settled() const { return judged > 0 || declined >= 4; }
+    };
     // One lookup carrying a request. each = every answer of a responsible node.
     using Each = std::function<void(const KadAnswerMsg &a, QuicConn *from)>;
     using Done = std::function<void(const Result &r)>;
@@ -135,6 +156,8 @@ public:
     int failures(const QByteArray &id) const;                  // tests
     QByteArray ownRoutingForTests() const { return ownRouting(); }
     void insertForTests(const Contact &c) { insert(c, false); }
+    QList<Contact> tableForTests() const;                      // in the table's order (of insertion)
+    qint64 verifiedForTests(const QByteArray &id) const;       // when its last KadAnswer came, -1 not in the table
     void ageForTests(qint64 ms);                               // every contact verified this much earlier
     void maintainForTests() { maintain(); }
     void setPassiveForTests() { m_passive = true; }          // no lookups or dials of its own
@@ -155,6 +178,7 @@ public:
     // policy, 10.3): requests per source host and minute, per host and kind; records offered per host and
     // minute (each may cost a signature check); signature checks per minute in all; answers per minute
     int maxPerHost = 600, maxPerKind = 300, maxAnswers = 12000, maxRecordsPerHost = 600, maxVerifies = 3000;
+    int maxRecordsInAll = 30000;                                // records offered a minute by all hosts (each parsed)
     int maxVerifiesPerHost = -1;                                // -1: an eighth of maxVerifies, at least 50
     int verifiesPerHost() const { return maxVerifiesPerHost >= 0 ? maxVerifiesPerHost : qMax(50, maxVerifies / 8); }
     qint64 storesBlockedFor(const QByteArray &host) const;     // ms its stores are refused yet (bad signatures)
@@ -174,6 +198,8 @@ private:
     QByteArray ownRouting() const;
     QByteArray routing(const Contact &c) const { return routingId(c.id, c.ep, m_node->named()); }
     void insert(const Contact &c, bool dialledIn);
+    bool fits(const Contact &c, bool dialledIn, const QByteArray &own) const;   // bucket, dialled-in and diversity limits
+    void routingMaybeChanged();                                // 10.2: re-bucketed under a new own routing ID
     void remove(int i, bool reseed = true);
     void refreshSoon();                                        // every bucket and contact within 5 min
     QList<Contact> closest(const QByteArray &target, int n) const;
@@ -183,6 +209,7 @@ private:
     QList<Entry> m_table;
     QList<Contact> m_seeds, m_kept;
     Endpoint m_firstObserved;
+    QByteArray m_routing;                                      // the own routing ID the table is ordered by
     QHash<QByteArray, qint64> m_removedHosts;                  // host -> until: no other node ID from there
     QHash<QByteArray, QByteArray> m_removedIds;
     std::unique_ptr<RecordStore> m_store;
@@ -206,7 +233,7 @@ public:
     Lookup(Kad *k, const KadRequestMsg &op, const Kad::Each &each, const Kad::Done &done, bool withIndex);
 private:
     enum State { New, Asked, Answered, Failed };
-    struct Cand { Contact c; QByteArray dist; State state = New; bool responsible = false, index = false; QList<quint64> results; bool stored = false, judged = false; };
+    struct Cand { Contact c; QByteArray dist; State state = New; bool responsible = false, index = false; QList<quint64> results; bool stored = false, judged = false, declined = false; };
     void add(const Contact &c, bool index = false);
     QList<int> closestSet() const;
     int nextAllowed(const QList<int> &set, bool onlyCloser) const;

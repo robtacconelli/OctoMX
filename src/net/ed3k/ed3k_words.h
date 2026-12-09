@@ -16,6 +16,7 @@ struct NameWords {
 QString normaliseName(const QString &s);              // step 1
 QStringList splitWords(const QString &normalised);    // steps 2 and 3; distinct
 NameWords nameWords(const QString &fileName);
+qint64 nameWordsCalls();                                // tests: how often nameWords ran
 // the keywords a file is published under: 3 bytes and more, 2-byte ones only without a longer one
 QStringList publishKeywords(const QString &fileName, int max = 40);
 // the word a search looks under (the longest), empty when the text has no keyword; rest = the others

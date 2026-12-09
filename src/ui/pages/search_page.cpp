@@ -1273,8 +1273,9 @@ void SearchTab::showContextMenu(const QModelIndex &viewIndex, const QPoint &glob
     menu->addAction(tr("Chat"), this, [this, u] { m_main->openChat(u); })->setEnabled(hasUser);
     // [ui-e] links and name for the clipboard; a result that is already on this computer opens
     menu->addSeparator();
-    const QString magnet = magnetLinkOf(h), ed2k = ed2kLink(h.fileName, h.size, h.hashes);
+    const QString magnet = magnetLinkOf(h), ed2k = ed2kLink(h.fileName, h.size, h.hashes), ed3k = ed3kLinkOf(h);
     menu->addAction(tr("Copy Magnet Link"), this, [magnet] { QGuiApplication::clipboard()->setText(magnet); })->setEnabled(!magnet.isEmpty());
+    menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
     menu->addAction(tr("Copy ed2k Link"), this, [ed2k] { QGuiApplication::clipboard()->setText(ed2k); })->setEnabled(!ed2k.isEmpty());
     menu->addAction(tr("Copy Name"), this, [n = h.fileName] { QGuiApplication::clipboard()->setText(n); });
     const QString local = localPathFor(h);

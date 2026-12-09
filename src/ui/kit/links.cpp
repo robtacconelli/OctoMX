@@ -18,7 +18,21 @@ QString ed2kLink(const QString &name, qint64 size, const FileHashes &h)
 
 QString magnetLink(const QString &name, qint64 size, const FileHashes &h)
 {
-    return h.isEmpty() ? QString() : h.toMagnet(name, size);
+    const QString m = h.isEmpty() ? QString() : h.toMagnet(name, size);
+    return m.contains(QLatin1String("xt=")) ? m : QString();
+}
+
+QString ed3kLink(const QString &name, qint64 size, const FileHashes &h)
+{
+    return h.toEd3kLink(name, size);
+}
+
+QString ed3kLinkOf(const SearchHit &h)
+{
+    for (const SearchSource &s : h.sources)
+        if (s.uri.startsWith(QLatin1String("ed3k:file?"), Qt::CaseInsensitive))
+            return s.uri;
+    return ed3kLink(h.fileName, h.size, h.hashes);
 }
 
 QString magnetLinkOf(const SearchHit &h)

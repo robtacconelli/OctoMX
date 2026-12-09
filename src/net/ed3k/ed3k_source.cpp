@@ -165,14 +165,21 @@ void SourceHub::slotOffer(Exchange *x, QuicConn *c, const QByteArray &body)
         m_queued.remove(node);
         return x->error(Err::NotFound);
     }
-    // no source can take it now, the engine may have let it go: a download that wants the file gets one, and it
-    // takes the offer; else it ends unanswered, as a failed offer (12.5), so the place is not lost
+    // no source can take it now, the engine may have let it go: a download that wants the file is answered at
+    // once with a FileRequest (12.5: an offer unanswered after 30 s fails, two failures end the offers; the slot
+    // then has 30 s to the first range), and the exchange waits up to 10 s for the source the engine opens
+    // (second audit, answer 4)
     const QString download = wantedBy ? wantedBy(root) : QString();
     if (!download.isEmpty()) {
         if (const auto old = m_parked.take(node); old.x && old.x->stream()) old.x->stream()->leave();
+        FileRequestMsg m;
+        m.root = root;
+        m.have = QByteArray();
+        if (const PeerAddr own = ownAddr ? ownAddr() : PeerAddr(); !own.relays.isEmpty()) m.relays4 = packContacts(own.relays, false);
+        x->send(Msg::FileRequest, m.encode());
         m_parked.insert(node, Parked{x, c, root});
         const QPointer<Exchange> px(x);
-        QTimer::singleShot(20000, this, [this, node, px] {
+        QTimer::singleShot(10 * Node::second(), this, [this, node, px] {
             const auto it = m_parked.find(node);
             if (it == m_parked.end() || it->x != px) return;
             m_parked.erase(it);
@@ -182,7 +189,7 @@ void SourceHub::slotOffer(Exchange *x, QuicConn *c, const QByteArray &body)
         p.id = node;
         p.ep = c->remote();
         // the engine opens a new source at once, a known one after a failure within seconds (its backoff
-        // shortened to 5 s for a source found again): the offer waits 20 s for it
+        // shortened to 5 s for a source found again): the answered offer waits 10 s for it
         emit offerWaits(download, p);
         return;
     }
@@ -252,6 +259,8 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
         const qint64 quiet = t - m_lastBytes - (m_heldSince ? t - m_heldSince : 0);
         if (!m_asked.isEmpty() && quiet > 60 * Node::second()) return fail(QStringLiteral("Timed Out"));
         if (m_hashFirst >= 0 && t - m_hashAt > 30 * Node::second()) {   // 12.4: failed; no further HashRequest on this stream
+            m_lateFirst = m_hashFirst;
+            m_lateCount = m_hashCount;
             m_hashFirst = -1;
             m_noHashes = true;
         }
@@ -427,9 +436,10 @@ void Ed3kSource::startStream(QuicConn *c, Exchange *offer)
     m.brief = m_named;                               // size and name are known from an earlier stream
     const PeerAddr own = m_node->ownAddr();
     if (!own.relays.isEmpty()) m.relays4 = packContacts(own.relays, false);
-    m_x->send(Msg::FileRequest, m.encode());
+    m_x->send(Msg::FileRequest, m.encode());           // on an offer answered before: a later one, root ignored
     m_lastBytes = Node::now();
     m_heldSince = 0;
+    if (q->available() || q->atEnd()) QTimer::singleShot(0, this, &Ed3kSource::readMore);   // came while it waited
     m_watch.start(int(qBound(qint64(20), 2 * Node::second(), qint64(2000))));
 }
 
@@ -525,7 +535,24 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
     }
     case Msg::HashAnswer: {
         HashAnswerMsg a;
-        const bool ok = m_hashFirst >= 0 && a.parse(body) && a.cvs.size() == qsizetype(m_hashCount) * 32
+        if (m_hashFirst < 0) {
+            // the answer to a request given up after 30 s (a slow slot, a low upload limit at the uploader): used
+            // when it proves out, else dropped; never a fault of the source (second audit, 2)
+            const qint64 first = m_lateFirst;
+            const int count = m_lateCount;
+            m_lateFirst = -1;
+            if (first < 0 || !a.parse(body) || a.cvs.size() != qsizetype(count) * 32
+                || !verifyValues(m_f->root, m_f->size, first, a.cvs, a.proof))
+                return true;
+            for (int i = 0; i < count; ++i) m_f->cv.insert(first + i, a.cvs.mid(i * 32, 32));
+            m_f->valuesFrom.insert(m_peer.id);
+            const QPointer<Ed3kSource> self(this);
+            verifyHeld();
+            if (!self) return false;
+            askMore();
+            return bool(self) && bool(m_x);
+        }
+        const bool ok = a.parse(body) && a.cvs.size() == qsizetype(m_hashCount) * 32
                         && verifyValues(m_f->root, m_f->size, m_hashFirst, a.cvs, a.proof);
         if (!ok) { fail(QStringLiteral("Wrong hash values"), true); return false; }
         for (int i = 0; i < m_hashCount; ++i) m_f->cv.insert(m_hashFirst + i, a.cvs.mid(i * 32, 32));
@@ -855,7 +882,7 @@ void Ed3kSource::endStream()
     m_asked.clear();
     m_in = {};
     m_inData.clear();
-    m_hashFirst = -1;
+    m_hashFirst = m_lateFirst = -1;
     m_noValuesSince = m_heldSince = 0;
     m_slot = m_known = m_handing = false;
 }

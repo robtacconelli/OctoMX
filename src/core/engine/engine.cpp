@@ -2006,6 +2006,8 @@ QList<PartialFile> DownloadEngine::partialFiles() const
         if (uri.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive) || uri.startsWith(QLatin1String("ed2k:"), Qt::CaseInsensitive)
             || uri.startsWith(QLatin1String("ed3k:file?"), Qt::CaseInsensitive))   // [ed3k-1]
             pf->link = uri;
+        else if (k.rec.hashes.btih.isEmpty() && !k.rec.isBundle && k.rec.hashes.blake3.size() == 32)   // [ed3k-1] 13.2
+            pf->link = k.rec.hashes.toEd3kLink(k.rec.name, k.rec.size);
         else if (!k.rec.hashes.btih.isEmpty() || k.rec.hashes.ed2k.isEmpty())
             pf->link = k.rec.hashes.isEmpty() ? QString() : k.rec.hashes.toMagnet(k.rec.name, k.rec.isBundle ? -1 : k.rec.size);
         else

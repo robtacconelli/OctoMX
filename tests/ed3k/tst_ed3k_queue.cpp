@@ -90,6 +90,104 @@ struct Limits : RateLimiter {
     int limitBps(Dir d) const override { return d == Up ? up : down; }
 };
 
+// an upload limit that lets 16 KiB through every 50 ms: a Block of 256 KiB takes 16 turns of the event loop
+struct SlowUp : RateLimiter {
+    QElapsedTimer clock;
+    qint64 last = -1000;
+    SlowUp() { clock.start(); }
+    qint64 acquire(Dir d, qint64 bytes) override
+    {
+        if (d != Up) return bytes;
+        if (clock.elapsed() - last < 50) return 0;
+        last = clock.elapsed();
+        return qMin<qint64>(bytes, 16 * 1024);
+    }
+    void account(Dir, Net, qint64) override {}
+    void accountTraffic(Dir, Net, qint64, qint64) override {}
+    int limitBps(Dir d) const override { return d == Up ? 320 * 1024 : 0; }
+};
+
+// A downloader spoken to frame by frame: its own node, one file stream, every frame it reads (Blocks whole)
+struct RawDown {
+    struct In { int type; QByteArray body, raw; };
+    std::unique_ptr<Node> n;
+    QPointer<QuicConn> c;
+    QPointer<QuicStream> q;
+    QList<In> in;
+    FrameReader r;
+    bool connectTo(Node *up)
+    {
+        Node::Options o;
+        o.network = kNet;
+        n = std::make_unique<Node>(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        if (!s->bind(QHostAddress::LocalHost, 0)) return false;
+        n->start(s);
+        n->reach(PeerAddr{up->id(), up->adopted(), {}}, [this](QuicConn *x) { c = x; });
+        return QTest::qWaitFor([this] { return bool(c); }, 10000);
+    }
+    void open(const QByteArray &root)
+    {
+        in.clear();
+        r = FrameReader();
+        q = c->openStream();
+        QObject::connect(q, &QuicStream::readyRead, q, [this] {
+            r.feed(q->readAll());
+            for (;;) {
+                if (!in.isEmpty() && in.last().type == int(Msg::Block)) {
+                    BlockMsg b;
+                    b.parse(in.last().body);
+                    if (in.last().raw.size() < qsizetype(b.size)) {
+                        in.last().raw += r.takeRaw(qint64(b.size) - in.last().raw.size());
+                        if (in.last().raw.size() < qsizetype(b.size)) return;
+                    }
+                }
+                int t = 0;
+                QByteArray body;
+                if (r.next(&t, &body) != FrameReader::Frame) return;
+                in << In{t, body, {}};
+            }
+        });
+        FileRequestMsg m;
+        m.root = root;
+        q->write(frame(Msg::FileRequest, m.encode()));
+    }
+    void ask(const QList<quint64> &offs)
+    {
+        BlockRequestMsg m;
+        for (quint64 o : offs) {
+            m.offset << o;
+            m.length << quint64(kBlock);
+        }
+        q->write(frame(Msg::BlockRequest, m.encode()));
+    }
+    int lastRank() const                               // -1: no FileStatus yet
+    {
+        for (qsizetype i = in.size() - 1; i >= 0; --i) {
+            FileStatusMsg f;
+            if (in[i].type == int(Msg::FileStatus) && f.parse(in[i].body) && f.rank) return int(*f.rank);
+        }
+        return -1;
+    }
+    QByteArray lastHave() const                        // "none": no FileStatus with `have` yet
+    {
+        for (qsizetype i = in.size() - 1; i >= 0; --i) {
+            FileStatusMsg f;
+            if (in[i].type == int(Msg::FileStatus) && f.parse(in[i].body) && f.have) return *f.have;
+        }
+        return "none";
+    }
+    int blocks(quint64 offset) const
+    {
+        int k = 0;
+        for (const In &i : in) {
+            BlockMsg b;
+            k += i.type == int(Msg::Block) && b.parse(i.body) && b.offset == offset;
+        }
+        return k;
+    }
+};
+
 } // namespace
 
 class TstEd3kQueue : public QObject {
@@ -316,7 +414,12 @@ private slots:
         up.n->reach(PeerAddr{b.p->node()->id(), b.p->node()->adopted(), {}}, [&](QuicConn *k) { oc = k; });
         QTRY_VERIFY_WITH_TIMEOUT(oc && oc->isReady(), 10000);
         up.conn = oc;
+        const qsizetype asked = up.requests.size();
         QVERIFY(up.offer());
+        // second audit, answer 4: the offer is answered at once with a FileRequest, before the source opens (2 s)
+        QTRY_COMPARE_WITH_TIMEOUT(up.requests.size(), asked + 1, 1000);
+        QCOMPARE(up.requests.last().root, up.root);
+        QVERIFY(!again);
         QTRY_COMPARE_WITH_TIMEOUT(found.size(), 1, 5000);
         QCOMPARE(found[0][0].toString(), QString("d"));
         QCOMPARE(found[0][1].value<QList<SearchSource>>().size(), 1);
@@ -360,6 +463,30 @@ private slots:
         QCOMPARE(offerAnswer(), int(Err::NotFound));
     }
 
+    // second audit, answer 4: an answered offer no source takes waits 10 s, then its stream ends (the uploader
+    // sees an answered offer and a closed stream, not a failed offer)
+    void answeredOfferWaitsTenSeconds()
+    {
+        Node::setSecondForTests(100);                  // 10 s are 1 s
+        FakeUp up(randomBytes(2 * int(kBlock)));
+        User b;
+        b.p->start();
+        b.p->findSources("d", hashesOf(up.root), up.content.size(), "debian-test.iso");   // wanted, no source open
+        QPointer<QuicConn> oc;
+        up.n->reach(PeerAddr{b.p->node()->id(), b.p->node()->adopted(), {}}, [&](QuicConn *k) { oc = k; });
+        QTRY_VERIFY_WITH_TIMEOUT(oc && oc->isReady(), 10000);
+        up.conn = oc;
+        QElapsedTimer t;
+        t.start();
+        QPointer<Exchange> x = up.offer();
+        QVERIFY(x);
+        QTRY_COMPARE_WITH_TIMEOUT(up.requests.size(), 1, 500);
+        QTRY_VERIFY_WITH_TIMEOUT(!x || !x->stream() || x->stream()->atEnd(), 5000);
+        QVERIFY2(t.elapsed() >= 900 && t.elapsed() < 1800, qPrintable(QString::number(t.elapsed())));
+        QVERIFY(up.errors.isEmpty());
+        Node::setSecondForTests(1000);
+    }
+
     // review of fdcbe51, 4 and of 446d319, 4: a download that gave the uploader away with nothing to ask is Ready
     // while the next one holds the slot, so the engine can ask it for ranges; asked, it gets the uploader back
     // from a holder that has nothing to ask. Two downloads with nothing to ask never swap. The uploader counts
@@ -389,7 +516,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(c2.ready() && s2->hasSlot(), 10000);
         QVERIFY(!s1->hasStream());
         QTRY_COMPARE_WITH_TIMEOUT(c1.s->state(), RangeSource::Ready, 2000);   // the engine may ask it
-        QCOMPARE(a.p->uploads()->lastWantOf(peer), wanted);   // a switch of files asks for nothing
+        // a switch of files asks for nothing: the idle time runs on, only the moments the slot was held between
+        // the two streams do not count (12.5)
+        QVERIFY2(a.p->uploads()->lastWantOf(peer) - wanted < 200, qPrintable(QString::number(a.p->uploads()->lastWantOf(peer) - wanted)));
         // neither asks anything: no swapping back and forth (5 s here are 50 s)
         const qsizetype states1 = c1.states.size(), states2 = c2.states.size();
         QTest::qWait(5000);
@@ -681,6 +810,225 @@ private slots:
     // 12.2, 12.3 as the uploader: a piece that cannot be read, or not within 45 s, is cleared from `have` and its
     // ranges are no longer outstanding, the stream stays; the block being read counts as outstanding; more ranges
     // than allowed are DENIED; BadBlock is acted on only for a block sent lately, once per block, never answered
+    // second audit, bug 1 (5.1, 12.3): while the payload of a Block is written over many turns (a slow upload
+    // limit), the uploader's other frames (HashAnswer, FileStatus, an Error that ends the stream) wait for its end;
+    // read byte by byte as the downloader does, every Block holds exactly its file bytes
+    void controlFramesWaitForTheBlock_data()
+    {
+        QTest::addColumn<qint64>("size");
+        QTest::addColumn<int>("values");
+        QTest::newRow("small file") << 4 * kBlock << 4;
+        // 10,000 blocks (2.4 GiB, zeros after the first 4 blocks): a HashAnswer of 9,000 values is 288 KiB,
+        // longer than a Block, as the authors named it (files of more than 1 GiB of values)
+        QTest::newRow("hash answer longer than a block") << 10000 * kBlock << 9000;
+    }
+    void controlFramesWaitForTheBlock()
+    {
+        QFETCH(qint64, size);
+        QFETCH(int, values);
+        SlowUp slow;
+        User a;
+        a.limiter = &slow;
+        a.make();
+        const QByteArray content = randomBytes(int(4 * kBlock));
+        const SharedFile sf = size == content.size() ? a.lib.add("debian-test.iso", content) : a.lib.addSparse("debian-test.iso", content, size);
+        a.p->setSharedFiles({sf});
+        a.p->start();
+        QTRY_VERIFY_WITH_TIMEOUT(a.p->share()->files().size() == 1, 120000);
+        const QByteArray root = a.p->share()->files().cbegin()->root;
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + root.toHex())), 10000);
+        Node::Options o;
+        o.network = kNet;
+        Node d(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        d.start(s);
+        QPointer<QuicConn> c;
+        d.reach(PeerAddr{a.p->node()->id(), a.p->node()->adopted(), {}}, [&](QuicConn *x) { c = x; });
+        QTRY_VERIFY_WITH_TIMEOUT(c, 10000);
+        struct In { int type; QByteArray body, raw; };
+        QList<In> in;
+        bool broken = false, ended = false;
+        FrameReader r;
+        QuicStream *q = c->openStream();
+        QObject::connect(q, &QuicStream::readyRead, q, [&] {
+            r.feed(q->readAll());
+            for (;;) {
+                if (!in.isEmpty() && in.last().type == int(Msg::Block)) {
+                    BlockMsg b;
+                    b.parse(in.last().body);
+                    if (in.last().raw.size() < qsizetype(b.size)) {
+                        in.last().raw += r.takeRaw(qint64(b.size) - in.last().raw.size());
+                        if (in.last().raw.size() < qsizetype(b.size)) return;
+                    }
+                }
+                int t = 0;
+                QByteArray body;
+                const auto res = r.next(&t, &body);
+                if (res == FrameReader::NeedMore) return;
+                if (res != FrameReader::Frame) {
+                    broken = true;
+                    return;
+                }
+                in << In{t, body, {}};
+                if (t == int(Msg::Error)) ended = true;
+            }
+        });
+        FileRequestMsg m;
+        m.root = root;
+        q->write(frame(Msg::FileRequest, m.encode()));
+        QTRY_VERIFY_WITH_TIMEOUT(!in.isEmpty(), 10000);
+        const auto blocksOk = [&] {
+            for (const In &i : std::as_const(in)) {
+                if (i.type != int(Msg::Block)) continue;
+                BlockMsg b;
+                if (!b.parse(i.body) || b.plain || i.raw != content.mid(qsizetype(b.offset), qsizetype(b.size))) return false;
+            }
+            return true;
+        };
+        const auto count = [&](Msg type) {
+            int n = 0;
+            for (const In &i : std::as_const(in)) n += i.type == int(type);
+            return n;
+        };
+        BlockRequestMsg br;
+        br.raw = true;
+        for (int b = 0; b < 3; ++b) {
+            br.offset << quint64(b * kBlock);
+            br.length << quint64(kBlock);
+        }
+        q->write(frame(Msg::BlockRequest, br.encode()));
+        QTRY_COMPARE_WITH_TIMEOUT(count(Msg::Block), 1, 5000);   // the first Block's header: its payload is on its way
+        HashRequestMsg h;
+        h.count = quint32(values);
+        q->write(frame(Msg::HashRequest, h.encode()));           // answered while the payload is written
+        FileRequestMsg again;
+        again.wantSources = 1;
+        q->write(frame(Msg::FileRequest, again.encode()));       // a FileStatus, likewise
+        QTRY_VERIFY_WITH_TIMEOUT((count(Msg::HashAnswer) == 1 && count(Msg::FileStatus) >= 2) || broken, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT((count(Msg::Block) == 3 && in.last().raw.size() == kBlock) || broken, 10000);
+        QVERIFY(!broken);
+        QVERIFY(blocksOk());
+        for (const In &i : std::as_const(in)) {
+            HashAnswerMsg ha;
+            if (i.type != int(Msg::HashAnswer)) continue;
+            QVERIFY(ha.parse(i.body));
+            QCOMPARE(ha.cvs.size(), qsizetype(values) * 32);
+            QVERIFY(i.body.size() > (values > 4 ? kBlock : 0));
+            QVERIFY(verifyValues(root, size, 0, ha.cvs, ha.proof));
+        }
+        // an Error that ends the stream mid-block (a BlockRequest over the limit of outstanding blocks) also
+        // waits: the Block is finished first
+        BlockRequestMsg more;
+        more.raw = true;
+        more.offset << quint64(3 * kBlock);
+        more.length << quint64(kBlock);
+        q->write(frame(Msg::BlockRequest, more.encode()));
+        QTRY_COMPARE_WITH_TIMEOUT(count(Msg::Block), 4, 5000);
+        BlockRequestMsg bad;
+        bad.offset << quint64(1);                                // not at a block: MALFORMED
+        bad.length << quint64(kBlock);
+        q->write(frame(Msg::BlockRequest, bad.encode()));
+        QTRY_VERIFY_WITH_TIMEOUT(ended || broken, 10000);
+        QVERIFY(!broken);
+        QCOMPARE(in[in.size() - 2].type, int(Msg::Block));
+        QCOMPARE(in[in.size() - 2].raw.size(), kBlock);
+        QVERIFY(blocksOk());
+        QCOMPARE(a.p->uploads()->badChecks(), 0);
+    }
+
+    // second audit, bug 7 (12.2): a piece that could not be read is told to every peer of the file at once, and
+    // so is its return after 10 min; 45 s count from the start of a read, not from its queueing behind others;
+    // a read that hangs on a held slot (its stream closed) still counts as unreadable
+    void unreadablePiecesToldToAll()
+    {
+        Node::setSecondForTests(5);                    // 45 s are 225 ms, 10 min 3 s
+        User a;
+        const QByteArray content = randomBytes(int(2 * kPiece));
+        a.p->setSharedFiles({a.lib.add("debian-test.iso", content)});
+        a.p->start();
+        const QByteArray root = mx::hash::Blake3::hash(content);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + root.toHex())), 10000);
+        RawDown d1, d2, d3;
+        QVERIFY(d1.connectTo(a.p->node()) && d2.connectTo(a.p->node()) && d3.connectTo(a.p->node()));
+        d1.open(root);
+        d2.open(root);
+        d3.open(root);
+        QTRY_VERIFY_WITH_TIMEOUT(!d1.in.isEmpty() && !d2.in.isEmpty() && !d3.in.isEmpty(), 10000);
+        // d1 and d2 read a block that hangs 3 s: both reading threads busy. d3's block of piece 1 waits for a
+        // thread longer than 45 s here, which does not make it unreadable
+        a.lib.hangAt = 2 * kBlock;
+        d1.ask({quint64(2 * kBlock)});
+        d2.ask({quint64(2 * kBlock)});
+        QTest::qWait(100);
+        d3.ask({quint64(kPiece + kBlock)});
+        // the hung reads: piece 0 unreadable, told to every peer of the file, d3 included
+        QTRY_COMPARE_WITH_TIMEOUT(d3.lastHave(), QByteArray::fromHex("fe"), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(d1.lastHave(), QByteArray::fromHex("fe"), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray::fromHex("fe"), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(d3.blocks(kPiece + kBlock), 1, 10000);
+        QCOMPARE(d3.lastHave(), QByteArray::fromHex("fe"));          // piece 1 never cleared
+        a.lib.hangAt = -1;
+        // after 10 min the piece is read again: every peer is told (`have` empty: the complete file)
+        QTRY_COMPARE_WITH_TIMEOUT(d1.lastHave(), QByteArray(), 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray(), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(d3.lastHave(), QByteArray(), 2000);
+        // bug 10: when each Block went out is kept 10 min (what BadBlock checks), not for the stream's life
+        QTRY_COMPARE_WITH_TIMEOUT(a.p->uploads()->sentAtSize(d3.n->id()), 0, 5000);
+        // a read that hangs while the slot is held: d1 asks, then closes its stream at once
+        a.lib.hangAt = kPiece + 2 * kBlock;
+        d1.ask({quint64(kPiece + 2 * kBlock)});
+        QTest::qWait(50);
+        d1.q->finish();
+        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray::fromHex("fd"), 3000);
+        a.lib.hangAt = -1;
+        QTest::qWait(3500);                            // the hung read is over
+        Node::setSecondForTests(1000);
+    }
+
+    // second audit, bug 10 (12.5): the time a slot is held for a new stream does not count as idle; a new stream
+    // late in the hold has its 30 s to ask a range, then the rule runs as before
+    void lateStreamInTheHold()
+    {
+        Node::setSecondForTests(1000);                 // the idle rule counts real seconds
+        User a;
+        const QByteArray content = randomBytes(int(2 * kBlock));
+        a.p->setSharedFiles({a.lib.add("debian-test.iso", content)});
+        a.p->start();
+        const QByteArray root = mx::hash::Blake3::hash(content);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + root.toHex())), 10000);
+        RawDown d;
+        QVERIFY(d.connectTo(a.p->node()));
+        d.open(root);
+        QTRY_COMPARE_WITH_TIMEOUT(d.lastRank(), 0, 10000);
+        d.ask({0});
+        QTRY_COMPARE_WITH_TIMEOUT(d.blocks(0), 1, 10000);
+        d.q->finish();                                 // the slot is held 30 s
+        QTest::qWait(15000);
+        d.open(root);
+        QTRY_COMPARE_WITH_TIMEOUT(d.lastRank(), 0, 2000);
+        // 20 s on the new stream, nothing asked: 35 s since the last range, 20 s of them outside the hold
+        QTest::qWait(20000);
+        QCOMPARE(d.lastRank(), 0);
+    }
+
+    // second audit, bug 10: hash values sent and BadBlock reports count over the last 24 h, sliding, not in a
+    // fixed day that starts again all at once
+    void slidingDay()
+    {
+        Uploads::Hourly h;
+        Uploads::addNow(h, "k", 10);
+        Node::s_nowShift = 12 * 3600000LL;
+        Uploads::addNow(h, "k", 5);
+        QCOMPARE(Uploads::lastDay(h, "k"), 15);
+        Node::s_nowShift = 25 * 3600000LL;             // the first is a day old, the second not
+        QCOMPARE(Uploads::lastDay(h, "k"), 5);
+        Node::s_nowShift = 37 * 3600000LL;
+        QCOMPARE(Uploads::lastDay(h, "k"), 0);
+        QVERIFY(h.isEmpty());
+        Node::s_nowShift = 0;
+    }
+
     void uploaderReadsAndBadBlocks()
     {
         Node::setSecondForTests(20);                   // 45 s are 0.9 s
@@ -838,6 +1186,36 @@ private slots:
             QCOMPARE(c.s->stateText(), QString("Timed Out"));
         }
     }
+    // second audit, bug 2 (12.4): the answer to a HashRequest given up after 30 s is used when it proves out and
+    // dropped when not; neither is a fault of the source, which is not avoided
+    void lateHashAnswer()
+    {
+        Node::setSecondForTests(20);                   // 30 s are 0.6 s
+        User b;
+        b.p->start();
+        for (const int mode : {3, 4}) {
+            FakeUp up(randomBytes(int(3 * kBlock)));
+            up.hashMode = mode;
+            up.hashDelay = 900;                        // 45 s
+            Client c(b.p->openSource("d", hashesOf(up.root), up.content.size(), up.source()), up.content.size());
+            auto *src = static_cast<Ed3kSource *>(c.s.get());
+            c.s->open();
+            QTRY_VERIFY_WITH_TIMEOUT(c.ready(), 10000);
+            c.s->request(0, 3 * kBlock);
+            QTRY_VERIFY_WITH_TIMEOUT(src->waitsForValues(), 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(!src->waitsForValues(), 5000);           // given up after 30 s
+            if (mode == 3) {                                                    // used: the file comes
+                QTRY_COMPARE_WITH_TIMEOUT(c.done, 3 * kBlock, 10000);
+                QVERIFY(c.got == up.content);
+            } else {
+                QTest::qWait(1500);
+            }
+            QVERIFY2(c.s->stateText() != "Wrong hash values", qPrintable(c.s->stateText()));
+            QVERIFY(!b.p->hub()->avoided(up.root, up.n->id()));
+        }
+        Node::setSecondForTests(1000);
+    }
+
     void uploaderKeepsPlaces()
     {
         Node::setSecondForTests(20);                   // 30 s are 0.6 s, 30 min 36 s

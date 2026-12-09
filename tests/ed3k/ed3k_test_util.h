@@ -16,6 +16,7 @@ static const QString kNet = QStringLiteral("octomx test");
 class FakeLibrary : public LibraryAccess {
 public:
     QHash<QByteArray, QByteArray> data;                    // sha1 -> content
+    QHash<QByteArray, qint64> sparse;                      // sha1 -> size of a file that is `data` and then zeros
     std::atomic_bool damaged{false};
     std::atomic<qint64> failAt{-1}, hangAt{-1};            // a read there fails / takes 3 s
     SharedFile add(const QString &name, const QByteArray &d)
@@ -30,6 +31,17 @@ public:
         data.insert(f.hashes.sha1, d);
         return f;
     }
+    // a big file without its memory: `head`, then zeros up to `size`
+    SharedFile addSparse(const QString &name, const QByteArray &head, qint64 size)
+    {
+        SharedFile f = add(name, head);
+        f.size = size;
+        f.hashes.sha1 = QCryptographicHash::hash(head + QByteArray::number(size), QCryptographicHash::Sha1);
+        f.hashes.ed2k = f.hashes.sha1.left(16);
+        data.insert(f.hashes.sha1, head);
+        sparse.insert(f.hashes.sha1, size);
+        return f;
+    }
     QList<SharedFile> sharedFiles() const override { return {}; }
     bool findByHash(const FileHashes &, SharedFile *) const override { return false; }
     QByteArray read(const FileHashes &h, qint64 off, qint64 len) override
@@ -37,6 +49,10 @@ public:
         if (off == failAt) return {};
         if (off == hangAt) QThread::msleep(3000);
         QByteArray d = data.value(h.sha1).mid(off, len);
+        if (const qint64 size = sparse.value(h.sha1, -1); size >= 0 && off < size) {
+            const qint64 pad = qMin(off + len, size) - off - d.size();
+            if (pad > 0) d += QByteArray(int(pad), char(0));
+        }
         if (damaged && off == 2 * kBlock && d.size() > 9) d[9] = char(d[9] ^ 1);
         return d;
     }

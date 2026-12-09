@@ -39,10 +39,16 @@ public:
     Exchange(QuicStream *s, QObject *parent);
     QuicStream *stream() const { return m_s; }
     FrameReader reader;
-    void send(Msg type, const QByteArray &body, bool finish = false) { if (m_s) m_s->write(frame(type, body), finish); }
+    void send(Msg type, const QByteArray &body, bool finish = false);
     void error(Err code, quint32 retryAfter = 0);                // an Error, then the end
+    // while the payload of a Block is written (outside of frames, 12.3), every other frame waits for its end
+    // and goes out then, in order (5.1: frames never interleave)
+    void holdFrames(bool hold);
+    bool holding() const { return m_hold; }
 private:
     QPointer<QuicStream> m_s;
+    bool m_hold = false;
+    QList<QPair<QByteArray, bool>> m_held;
 };
 
 class Node : public QObject {
@@ -57,6 +63,9 @@ public:
         bool router = false;           // a Kad router while open (2): ROUTER and RELAY, records, prober B
         int relaySlots = 16;           // leaves a router relays for (9.4: at least 1, SHOULD 8)
         bool testAnyAddress = false;   // tests: reach tests also of peers at local addresses
+        // 10.3 "Declining": whole kinds this node declines (answered DECLINED per record), by the operator's
+        // choice only; empty by default: a ROUTER stores every kind of version 1
+        QSet<int> declineKinds;
     };
     enum Nat : int { NatUnknown = 0, NatOpen, NatCone, NatSymmetric };
     struct Session {
@@ -90,10 +99,13 @@ public:
 
     Endpoint ownEndpoint() const;                     // what we advertise; invalid when not known
     Endpoint adopted() const { return m_adopted; }
+    Endpoint lastAdopted() const { return m_lastAdopted; }      // the table keeps its order while none is adopted
     Nat nat() const;
     // ROUTER in Hello: only while the reach tests or unasked connections show it open (9.2), never behind a NAT
-    bool actsAsRouter() const { return m_opt.router && nat() == NatOpen; }
+    // ROUTER only with an adopted endpoint (second audit, 10): before, the node is responsible for nothing (9.2)
+    bool actsAsRouter() const { return m_opt.router && nat() == NatOpen && m_adopted.isValid(); }
     void setClosedForTests(bool closed) { m_opt.assumeClosed = closed; }   // reachability lost, or back
+    void adoptForTests(const Endpoint &e);                      // as if reports had adopted e (invalid: none)
     int relayedLeaves() const;
     int probesSent() const { return m_probes; }               // tests: PROBEs sent as B of a reach test
     QList<Contact> relays() const;                    // at most 2 that hold a reservation for us
@@ -109,9 +121,13 @@ public:
     void addReport(const Endpoint &site, const Endpoint &seen);   // what a peer of that site sees as our address
     // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
     void askReachTestForTests() { askReachTest(); }
+    int closeDialledForTests(const QuicConn *keep);             // closes the others we dialled; returns how many are left
     qint64 nextReachTestIn() const { return m_nextTest - now(); }
     int rateKeysForTests() const { return m_rate.size(); }
     void dropProbesForTests(bool drop) { m_dropProbes = drop; }   // as if a NAT dropped them
+    void unaskedForTests(const QByteArray &site) { m_unasked.insert(site, now()); }   // a connection we did not ask for
+    bool openEvidence() const;                                  // unasked connections or PROBEs of 2 sites, < 60 min
+    int pendingTestsForTests() const { return int(m_testNonces.size() + m_testSites.size()); }
     qint64 testBackoff() const;                                // tests: the wait after a test that asked no prober
     int reachTestsForwarded() const { return m_forwarded; }   // tests: B asked as A
     static QString utf8Prefix(const QString &s, int bytes);   // the longest start of s in at most `bytes` of UTF-8
@@ -139,6 +155,9 @@ signals:
 private:
     friend class PeerDial;
     static inline qint64 s_second = 1000;
+public:
+    static inline qint64 s_nowShift = 0;                        // tests: ms added to now()
+private:
     struct Report { Endpoint ep; qint64 at = 0; };
     void addConn(QuicConn *c);
     void onStream(QuicConn *c, QuicStream *s);
@@ -173,6 +192,7 @@ private:
     QHash<quint64, qint64> m_testNonces;                       // reach tests of ours: nonce -> expires
     QHash<quint64, QByteArray> m_testSites;
     int m_testsWithoutProbe = 0, m_forwarded = 0, m_probes = 0;
+    qint64 m_firstWithoutProbe = 0;                             // when the first of the tests without PROBE was asked
     bool m_wasRouter = false, m_dropProbes = false;
     qint64 m_testBackoff = 30000;                              // 9.2: a test that asked no prober is retried after this
     QHash<QByteArray, qint64> m_testAsked;                     // site -> when a test was last asked there (in turn)

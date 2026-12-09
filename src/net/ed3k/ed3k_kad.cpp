@@ -7,6 +7,7 @@
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSaveFile>
 
+#include "ed3k_kinds.h"
 #include "ed3k_words.h"
 
 #if defined(Q_OS_WIN)
@@ -53,7 +54,7 @@ void Diversity::add(const Endpoint &e)
 
 // ---------------------------------------------------------------- records of a storing node
 namespace {
-constexpr qint64 kSourceLife = 5 * 3600, kKeywordLife = 24 * 3600;
+constexpr qint64 kSourceLife = 5 * 3600;
 // What a record takes in the heap: the allocator's chunks (glibc: the size and 8 bytes, in steps of 16, at
 // least 32) of every byte array and string, the record in its list, its slot in the hashes. Measured against
 // the allocator in tst_ed3k_router storeMemory.
@@ -75,10 +76,18 @@ int RecordStore::entryBytes(const Entry &e)
     for (const SignatureMsg &g : e.s.sigs) n += heap(g.sig);
     const FileInfo &f = *e.rec.file;
     n += heap(f.root) + heap(f.ed2k) + heap(f.name) + heap(f.artist) + heap(f.album) + heap(f.title) + heap(f.codec);
+    n += heap(e.ext) + heap(e.codec) + chunk(16 + e.words.size() * qint64(sizeof(QString)));
+    for (const QString &w : e.words) n += heap(w);
     return int(n + heap(e.key) + heap(e.host) + heap(e.site) + heap(e.page));
 }
 
-RecordStore::RecordStore(bool named) : m_named(named) { newPageSalt(randomBytes(32)); }
+RecordStore::RecordStore(bool named) : m_named(named)
+{
+    m_kinds = std::make_unique<KindStore>(*this);
+    newPageSalt(randomBytes(32));
+}
+
+RecordStore::~RecordStore() = default;
 
 // every record moves to the new order at once
 void RecordStore::newPageSalt(const QByteArray &salt)
@@ -90,6 +99,7 @@ void RecordStore::newPageSalt(const QByteArray &salt)
     for (Keyword &k : m_files)
         for (QList<Entry> &l : k.byRoot)
             for (Entry &e : l) e.page = page(e.rec.file->root, e.key);
+    if (m_kinds) m_kinds->rePage();
 }
 
 // 10.3 "Paging": records by H("ed3k v1 page", salt || root || publisher key), sources by H(.., salt || node ID); the
@@ -110,8 +120,18 @@ void RecordStore::count(const QByteArray &host, const QByteArray &site, int byte
     int &m = m_perSite[site];
     m += d;
     if (m <= 0) m_perSite.remove(site);
+    qint64 &b = m_siteBytes[site];
+    b += qint64(d) * bytes;
+    if (m <= 0 || b <= 0) m_siteBytes.remove(site);
     m_records += d;
     m_bytes += qint64(d) * bytes;
+}
+
+bool RecordStore::overShare(const QByteArray &site, int bytes) const
+{
+    const int n = m_perSite.value(site, 0);
+    if (n <= 0 || siteShare <= 0) return false;                // a site holding nothing: only the node's room (BUSY)
+    return n >= (maxRecords - m_records) / siteShare || m_siteBytes.value(site, 0) + bytes > (maxBytes - m_bytes) / siteShare;
 }
 
 void RecordStore::account(Keyword &k, const QList<Entry> &held, int d)
@@ -151,11 +171,11 @@ StoreResult RecordStore::putSource(const QByteArray &target, const QByteArray &i
         const int host = at == m_sources.constEnd() ? 0 : at->hosts.value(s.host, 0);
         const int site = at == m_sources.constEnd() ? 0 : at->sites.value(s.site, 0);
         if ((newHost && (host >= 8 || m_perHost.value(s.host, 0) >= maxPerHost))
-            || (newSite && (site >= 32 || m_perSite.value(s.site, 0) >= maxPerSite)))
+            || (newSite && (site >= 32 || m_perSite.value(s.site, 0) >= maxPerSite || overShare(s.site, s.bytes))))
             return Rejected;
     }
     if (!old && at != m_sources.constEnd() && at->byNode.size() >= sourcesPerFile) {
-        m_fullAt.insert(target, t);
+        m_fullUntil.insert(target, qMax(m_fullUntil.value(target, 0), t + kSourceLife));   // within the record lifetime
         return Full;
     }
     const int fresh = at == m_sources.constEnd() ? kTargetBytes : 0;
@@ -189,6 +209,12 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     e.site = groupKey(from, Group::Site);
     e.stored = t;
     e.page = page(e.rec.file->root, key);
+    {
+        const NameWords w = nameWords(e.rec.file->name);           // second audit, 3: once, here
+        e.words = w.words;
+        e.ext = w.ext;
+        e.codec = normaliseName(e.rec.file->codec);
+    }
     e.bytes = entryBytes(e);
     const bool free = exempt(from);
     const QByteArray root = e.rec.file->root;
@@ -225,7 +251,8 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     if (!keyHeld && kt != m_files.constEnd() && kt->keyFiles.value(key, 0) >= filesPerKey) return Rejected;
     if (!free) {
         if (!siteHeld && kt != m_files.constEnd() && kt->siteFiles.value(e.site, 0) >= filesPerSite) return Rejected;
-        if ((!hostHeld && m_perHost.value(e.host, 0) >= maxPerHost) || (siteNew && m_perSite.value(e.site, 0) >= maxPerSite))
+        if ((!hostHeld && m_perHost.value(e.host, 0) >= maxPerHost)
+            || (siteNew && (m_perSite.value(e.site, 0) >= maxPerSite || overShare(e.site, e.bytes))))
             return Rejected;
     }
     const bool full = held.isEmpty() && kt != m_files.constEnd() && kt->byRoot.size() >= levelSize;
@@ -240,7 +267,8 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
         return Rejected;
     }
     if (full) {                                                // FULL only for a record that is valid
-        m_fullAt.insert(target, t);
+        // spill while a FULL was answered within the kind's last record lifetime (10.8): 7 days for KEYWORD
+        m_fullUntil.insert(target, qMax(m_fullUntil.value(target, 0), t + kKeywordMaxLife));
         return Full;
     }
     if (kt == m_files.constEnd()) m_bytes += kTargetBytes;
@@ -263,8 +291,8 @@ quint32 RecordStore::load(const QByteArray &target) const
 
 bool RecordStore::spill(const QByteArray &target, int kind, qint64 t) const
 {
-    const qint64 at = m_fullAt.value(target, 0);
-    return at && t - at < (kind == int(Kind::Keyword) ? kKeywordLife : kSourceLife);
+    if (KindStore::stores(kind)) return m_kinds->spill(target, kind, t);   // per kind (10.8)
+    return m_fullUntil.value(target, 0) > t;                   // one table of targets for both kinds: they differ
 }
 
 void RecordStore::findSources(const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 t) const
@@ -293,12 +321,11 @@ void RecordStore::findFiles(const QByteArray &target, const QueryMsg &q, KadAnsw
             if (qint64(e.rec.expires) <= t || f.size < q.minSize || (q.maxSize && f.size > q.maxSize) || f.sources < q.minSources
                 || f.duration < q.minDuration || f.bitrate < q.minBitrate)
                 continue;
-            const NameWords w = nameWords(f.name);
-            // ext and exts empty: any; else the name has an extension and it is one of them
-            bool ok = (q.ext.isEmpty() && q.exts.isEmpty()) || (!w.ext.isEmpty() && (w.ext == q.ext || q.exts.contains(w.ext)));
-            ok = ok && (q.codec.isEmpty() || normaliseName(f.codec) == q.codec);
-            for (const QString &x : q.all) ok = ok && w.words.contains(x);
-            for (const QString &x : q.none) ok = ok && !w.words.contains(x);
+            // ext and exts empty: any; else the name has an extension and it is one of them (words of the store)
+            bool ok = (q.ext.isEmpty() && q.exts.isEmpty()) || (!e.ext.isEmpty() && (e.ext == q.ext || q.exts.contains(e.ext)));
+            for (const QString &x : q.all) ok = ok && e.words.contains(x);
+            for (const QString &x : q.none) ok = ok && !e.words.contains(x);
+            ok = ok && (q.codec.isEmpty() || e.codec == q.codec);
             if (ok) l << &e;
         }
     }
@@ -346,7 +373,8 @@ void RecordStore::expire(qint64 t)
         if (k.byRoot.isEmpty()) m_bytes -= kTargetBytes;
         it = k.byRoot.isEmpty() ? m_files.erase(it) : std::next(it);
     }
-    for (auto it = m_fullAt.begin(); it != m_fullAt.end();) it = t - it.value() >= kKeywordLife ? m_fullAt.erase(it) : std::next(it);
+    for (auto it = m_fullUntil.begin(); it != m_fullUntil.end();) it = it.value() <= t ? m_fullUntil.erase(it) : std::next(it);
+    m_kinds->expire(t);
 }
 
 int RecordStore::files() const
@@ -381,6 +409,7 @@ Kad::Kad(Node *n) : QObject(n), m_node(n)
         } else {
             maxAnswers = 120000;
             maxRecordsPerHost = 6000;
+            maxRecordsInAll = 300000;
             maxVerifies = 30000;
         }
         // signature checks: each host its share, and all hosts together a bound, so no host or group of hosts
@@ -526,21 +555,32 @@ bool Kad::canStore() const { return m_table.size() >= m_node->options().storeNee
 
 QByteArray Kad::ownRouting() const
 {
-    // before an endpoint is adopted: the one the first router we dialled saw (10.2 "First lookups")
-    Endpoint e = m_node->ownEndpoint();
+    // the adopted endpoint, the last one while none is (the table keeps its order); before the first: the one the
+    // first router we dialled saw (9.2 "First lookups")
+    Endpoint e = m_node->lastAdopted();
     if (!e.isValid()) e = m_firstObserved;
     return e.isValid() ? routingId(m_node->id(), e, m_node->named()) : m_node->id();
 }
 
 void Kad::insert(const Contact &c, bool dialledIn)
 {
-    for (Entry &e : m_table) {
-        if (e.c.id == c.id && e.c.ep == c.ep) { e.verified = Node::now(); return; }
-    }
+    for (const Entry &e : std::as_const(m_table))
+        if (e.c.id == c.id && e.c.ep == c.ep) return;          // a Hello verifies nothing: only a KadAnswer (10.2)
     m_table.removeIf([&](const Entry &e) { return e.c.id == c.id; });           // it moved
     const QByteArray host = groupKey(c.ep, Group::Host);
     if (m_removedHosts.value(host, 0) > Node::now() && m_removedIds.value(host) != c.id) return;
-    const QByteArray own = ownRouting();
+    if (m_routing.isEmpty()) m_routing = ownRouting();
+    if (!fits(c, dialledIn, m_routing)) return;
+    Entry e;
+    e.c = c;
+    e.dialledIn = dialledIn;
+    e.verified = Node::now();
+    m_table << e;
+    emit changed();
+}
+
+bool Kad::fits(const Contact &c, bool dialledIn, const QByteArray &own) const
+{
     const int bucket = commonBits(own, routing(c));
     Diversity table(1, 10, 20, m_node->named()), inBucket(1, 2, 4, m_node->named());
     int n = 0, passive = 0;
@@ -551,12 +591,32 @@ void Kad::insert(const Contact &c, bool dialledIn)
         ++n;
         passive += e.dialledIn;
     }
-    if (n >= kBucket || (dialledIn && passive >= kBucket / 2) || !table.fits(c.ep) || !inBucket.fits(c.ep)) return;
-    Entry e;
-    e.c = c;
-    e.dialledIn = dialledIn;
-    e.verified = Node::now();
-    m_table << e;
+    return n < kBucket && !(dialledIn && passive >= kBucket / 2) && table.fits(c.ep) && inBucket.fits(c.ep);
+}
+
+// 10.2 "Routing table": when the own routing ID changes with an address change, every entry is placed again
+// oldest first (the table is in order of insertion) under the bucket, dialled-in and diversity limits; one that no
+// longer fits is removed, its host under the identity churn rule; then the maintenance of every contact within
+// 5 min. The first routing ID from an address (the table was ordered by none) is no change: placed again, no more.
+void Kad::routingMaybeChanged()
+{
+    const QByteArray own = ownRouting();
+    if (own == m_routing) return;
+    const bool first = m_routing.isEmpty() || m_routing == m_node->id();
+    m_routing = own;
+    const QList<Entry> old = m_table;
+    m_table.clear();
+    for (const Entry &e : old) {
+        if (fits(e.c, e.dialledIn, own)) {
+            m_table << e;
+            continue;
+        }
+        const QByteArray host = groupKey(e.c.ep, Group::Host);
+        m_removedHosts.insert(host, Node::now() + 60 * kMin);
+        m_removedIds.insert(host, e.c.id);
+        if (m_seeds.size() < 1000) m_seeds << e.c;
+    }
+    if (!first) refreshSoon();
     emit changed();
 }
 
@@ -609,6 +669,20 @@ int Kad::failures(const QByteArray &id) const
     return -1;
 }
 
+QList<Contact> Kad::tableForTests() const
+{
+    QList<Contact> l;
+    for (const Entry &e : m_table) l << e.c;
+    return l;
+}
+
+qint64 Kad::verifiedForTests(const QByteArray &id) const
+{
+    for (const Entry &e : m_table)
+        if (e.c.id == id) return e.verified;
+    return -1;
+}
+
 void Kad::ageForTests(qint64 ms)
 {
     for (Entry &e : m_table) e.verified -= ms;
@@ -647,25 +721,39 @@ QList<Contact> Kad::closest(const QByteArray &target, int n) const
 void Kad::onSession(QuicConn *c, const HelloMsg &h)
 {
     const bool router = (h.caps & CapRouter) && h.nat == 1;
-    if (router && acceptable(c->remote(), m_node->named()) && c->remote().v4())
-        insert({c->peerId(), c->remote()}, !c->weDialled());
+    // its endpoint: the address observed, the port of Hello's ep4 (5.5); no ep4: nothing advertised in IPv4, so
+    // no table contact there (second audit, 10)
+    Endpoint ep = c->remote();
+    ep.port = Endpoint::fromWire(h.ep4).port;
+    if (router && ep.isValid() && acceptable(ep, m_node->named()) && ep.v4())
+        insert({c->peerId(), ep}, !c->weDialled());
     else
         for (int i = int(m_table.size()) - 1; i >= 0; --i)
             if (m_table[i].c.id == c->peerId()) remove(i, false);  // remembered like any removal (ip-diversity 2)
     if (router && c->weDialled() && !m_firstObserved.isValid()) {
         const Endpoint seen = Endpoint::fromWire(h.observed);
         if (acceptable(seen, m_node->named()) && seen.v4()) m_firstObserved = seen;
+        routingMaybeChanged();
     }
     emit changed();
 }
 
-void Kad::ownAddressChanged() { m_nextSelf = 0; }
+void Kad::ownAddressChanged()
+{
+    m_nextSelf = 0;
+    routingMaybeChanged();
+}
 
 QList<PeerAddr> Kad::probersFor(const QByteArray &asker, int n) const
 {
+    // 9.3 step 2: a ROUTER of the table, not the asker, that we believe has no connection with it (we know of
+    // none but a node at the asker's own host). A B we are connected to ourselves is fine (second audit, 9)
+    QuicConn *a = m_node->connectionTo(asker);
+    const QByteArray askerHost = a ? groupKey(a->remote(), Group::Host) : QByteArray();
+    const bool exempt = a && m_node->named() && isPrivate(a->remote());
     QList<Contact> l;
     for (const Entry &e : m_table)
-        if (e.c.id != asker && !m_node->connectionTo(e.c.id)) l << e.c;
+        if (e.c.id != asker && (exempt || groupKey(e.c.ep, Group::Host) != askerHost)) l << e.c;
     std::shuffle(l.begin(), l.end(), *QRandomGenerator::global());
     QList<PeerAddr> out;
     for (int i = 0; i < l.size() && i < n; ++i) {
@@ -836,7 +924,14 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     const QByteArray host = groupKey(c->remote(), Group::Host);
     // every node answers a host a limited number of requests a minute; a storing node also a limited number
     // of all its answers and their bytes, so others' queries never take more than it can give
-    if (m_rate.add("h" + host, now) > maxPerHost) return x->error(Err::Busy, 60);
+    if (m_rate.add("h" + host, now) > maxPerHost) {
+        // second audit, 10: a Store is answered BUSY for each record (10.3), a search and a request for contacts
+        // Error{BUSY}
+        if (!m.store || !m.store->records) return x->error(Err::Busy, 60);
+        KadAnswerMsg busy;
+        for (int i = 0; i < m.store->records; ++i) busy.results << quint64(BusyResult);
+        return x->send(Msg::KadAnswer, busy.encode(), true);
+    }
     while (!m_load.isEmpty() && now - m_load.first().first >= kMin) m_loadBytes -= m_load.takeFirst().second;
     // records cost bytes, and stores a signature check each: bounded in all and per host (below); a request for
     // contacts only (routing), or one this node is not responsible for, is answered whatever the records took
@@ -844,7 +939,9 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     ++m_answered;
     const auto send = [&](const KadAnswerMsg &a) {
         const QByteArray out = a.encode();
-        if (m_store) {
+        // second audit, 5: only answers about records count against the budget; routing (contacts only, or not
+        // responsible) never does, so it cannot use up what searches and stores have
+        if (m_store && records && a.responsible) {
             m_load << qMakePair(now, qint64(out.size()));
             m_loadBytes += out.size();
             if (records) m_rate.add("B" + host, now, out.size());
@@ -866,11 +963,12 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
         a.nodes4 = packContacts(l, false);
     }
     // 10.3 "Order of checks", step 3: the kinds this node knows and whether the target is in its zone. A ROUTER
-    // knows every kind of version 1 (it keeps SOURCE and KEYWORD records and declines the others by kind);
-    // an index node without ROUTER answers kinds it does not keep as a non-responsible node (11)
+    // keeps every kind of version 1 (NOTE and the kinds of the extensions in ed3k_kinds.cpp), declining a whole
+    // kind only by the operator's choice; an index node without ROUTER keeps SOURCE and KEYWORD and answers the
+    // other kinds as a non-responsible node (11)
     const int kind = m.kind;
-    const bool kept = kind == int(Kind::Source) || kind == int(Kind::Keyword);
-    const bool known = kind == int(Kind::None) || kept || (kind <= 18 && m_node->actsAsRouter());
+    const bool kept = kind == int(Kind::Source) || kind == int(Kind::Keyword) || (KindStore::stores(kind) && m_node->actsAsRouter());
+    const bool known = kind == int(Kind::None) || kept;
     const bool keywordTooDeep = kind == int(Kind::Keyword) && m.search && m.level > 15;
     if (!m_store || !known || keywordTooDeep || !responsibleFor(m.target)) return send(a);
     a.responsible = true;
@@ -880,22 +978,32 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     if (kind == int(Kind::None) || !records) return send(a);
     if (m_load.size() >= maxAnswers || m_loadBytes >= answerBytesPerMinute() || m_rate.count("B" + host, now) >= answerBytesPerHost())
         return x->error(Err::Busy, 30);
-    if (m.store && kind == int(Kind::Keyword))                 // its records failed the signature check lately
+    if (m.store && (kind == int(Kind::Keyword) || KindStore::isSigned(kind)))   // its records failed the signature check lately
         if (const qint64 ms = storesBlockedFor(host); ms > 0) return x->error(Err::Busy, quint32(ms / 1000 + 1));
     // requests per source host and kind: beyond, a store gets BUSY for every record, a search Error{BUSY}
     bool over = m_rate.add("k" + QByteArray::number(kind) + host, now) > maxPerKind;
     if (over && m.search) return x->error(Err::Busy, 60);
     // records, not requests: 256 in one Store count 256
     if (m.store && m_rate.add("r" + host, now, qMax(1, m.store->records)) > maxRecordsPerHost) over = true;
-    if (!kept) {                                       // 10.3 "Declining": a whole kind, by own policy
+    // and all hosts together: each record is parsed and its name words hashed before any signature budget
+    if (m.store && m_rate.add("r*", now, qMax(1, m.store->records)) > maxRecordsInAll) over = true;
+    if (!kept || m_node->options().declineKinds.contains(kind)) {   // 10.3 "Declining": a whole kind, by own policy
         if (m.search) return send(a);
         if (!m.store->records) return x->error(Err::Malformed);
         for (int i = 0; i < m.store->records; ++i) a.results << quint64(Declined);
         return send(a);
     }
+    if (kind != int(Kind::Source) && kind != int(Kind::Keyword)) {   // the other kinds of version 1 (ed3k_kinds.cpp)
+        if (!m_store->kinds()->answer(m, {c->peerId(), c->peerKey(), c->remote()}, over, &a, t)) return x->error(Err::Malformed);
+        return send(a);
+    }
     if (m.search) {
-        if (kind == int(Kind::Source)) m_store->findSources(m.target, m.search->offset, &a, t);
-        else m_store->findFiles(m.target, *m.search, &a, t);
+        if (kind == int(Kind::Source)) {
+            m_store->findSources(m.target, m.search->offset, &a, t);
+            m_store->kinds()->findAnon(m.target, m.search->offset, &a, t);   // hops.md 4.3: after `sources`
+        } else {
+            m_store->findFiles(m.target, *m.search, &a, t);
+        }
     } else if (kind == int(Kind::Source)) {
         const StoreMsg &s = *m.store;
         if (!s.source || s.also.size() % 16 || s.fileNames.size() > 1 + s.also.size() / 16) return x->error(Err::Malformed);
@@ -924,10 +1032,24 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
         if (!m.store->signer.isEmpty() && m.store->signer.size() != 32) return x->error(Err::Malformed);
         const bool signer = !m.store->signer.isEmpty();
         const QByteArray key = signer ? m.store->signer : c->peerKey();
-        for (int i = 0; i < m.store->files.size(); ++i)
-            a.results << quint64(over ? BusyResult
-                                 : i >= 256 ? Rejected
-                                            : m_store->putKeyword(m.target, int(m.level), m.store->files[i], key, c->remote(), t, signer));
+        // second audit, 10: one result per record in the order of the Store's fields, records of another kind
+        // REJECTED, and the 256 counted over all of them (10.3)
+        const StoreMsg &s = *m.store;
+        int i = 0;
+        const auto put = [&](bool mine, const std::function<StoreResult()> &f) {
+            a.results << quint64(over ? BusyResult : i >= 256 || !mine ? Rejected : f());
+            ++i;
+        };
+        const std::function<StoreResult()> no;
+        if (s.source) put(false, no);
+        for (const SignedMsg &f : s.files)
+            put(true, [&] { return m_store->putKeyword(m.target, int(m.level), f, key, c->remote(), t, signer); });
+        if (s.note) put(false, no);
+        if (s.head) put(false, no);
+        for (qsizetype n = 0; n < s.members.size(); ++n) put(false, no);
+        if (s.sealed) put(false, no);
+        if (s.anon) put(false, no);
+        for (qsizetype n = 0; n < s.aliases.size() + s.names.size() + s.mail.size(); ++n) put(false, no);
         a.load = m_store->load(m.target);
         a.spill = m_store->spill(m.target, kind, t);
     }
@@ -941,7 +1063,10 @@ Lookup::Lookup(Kad *k, const KadRequestMsg &op, const Kad::Each &each, const Kad
     m_op.want = 1;
     const auto index = m_op.kind && withIndex ? k->indexNodes() : QList<Contact>();
     if (!index.isEmpty()) add(index[0], true);                 // the one logged in to, asked beside the walk (11)
-    const auto nearest = k->closest(op.target, 20);
+    // bootstrap.md 4.1: a store walks no table of fewer than 10 contacts (a named network may lower it); it asks
+    // the index node alone then, which holds nothing (canStore: one is connected)
+    const bool held = op.store && k->m_table.size() < k->m_node->options().storeNeedsContacts;
+    const auto nearest = held ? QList<Contact>() : k->closest(op.target, 20);
     for (const Contact &c : nearest) add(c);
     QTimer::singleShot(60000, this, &Lookup::finish);
     QTimer::singleShot(0, this, &Lookup::step);
@@ -1059,6 +1184,7 @@ void Lookup::answered(int i, int type, const QByteArray &body, QuicConn *conn)
         c.stored = a.results.isEmpty() || a.results.contains(quint64(Stored)) || a.results.contains(quint64(Older));
         c.judged = a.results.isEmpty();
         for (quint64 v : std::as_const(a.results)) c.judged = c.judged || (v != quint64(BusyResult) && v != quint64(Declined));
+        c.declined = !c.judged && a.results.contains(quint64(Declined));
     }
     const QPointer<Lookup> self(this);
     if (a.responsible && m_each) {
@@ -1089,6 +1215,7 @@ void Lookup::finish()
         r.anyResponsible = true;
         ++(c.stored ? r.stored : r.refused);
         r.judged += c.judged;
+        r.declined += c.declined;
     }
     deleteLater();
     if (m_done) m_done(r);

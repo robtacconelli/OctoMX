@@ -201,6 +201,22 @@ void Publisher::addressChanged()
     for (Item &i : m_sources) i.due = qMin(i.due, at);
 }
 
+qint64 Publisher::unixNow() { return QDateTime::currentSecsSinceEpoch() + s_clockShift; }
+
+qint64 Publisher::keywordDueIn(const QString &word) const
+{
+    for (const Item &i : m_words)
+        if (i.word == word) return i.due - Node::now();
+    return -1;
+}
+
+qint64 Publisher::sourceDueIn(const QByteArray &root) const
+{
+    for (const Item &i : m_sources)
+        if (i.root == root) return i.due - Node::now();
+    return -1;
+}
+
 QList<QByteArray> Publisher::rootsFor(const QString &word, int part) const
 {
     QList<QByteArray> roots;                                   // in the order of their roots, so parts stay apart
@@ -228,7 +244,8 @@ SignedMsg Publisher::recordFor(const QByteArray &root, const QByteArray &target)
         if (!found) return {};
         const SharedRoot &f = *found;
         RecordMsg r;
-        r.expires = quint64(QDateTime::currentSecsSinceEpoch() + 24 * 3600);
+        const qint64 now = unixNow();
+        r.expires = quint64(now + signedLifeAt(now));        // 24 h, from 2026-12-20 7 days (10.3)
         r.file.emplace();
         r.file->root = f.root;
         r.file->size = quint64(f.file.size);
@@ -282,12 +299,13 @@ void Publisher::storeSource(int i)
     };
     m_node->kad()->lookup(op, {}, [this, op, target, done](const Kad::Result &r) {
         m_busy = false;
-        // stored once a responsible node answered other than BUSY or DECLINED, REJECTED and OLDER included
-        // (10.4 "Deadline"); else again in 10 min
-        done(target, r.judged > 0);
-        // the files whose place is close to this one go along with it, in one request to every node
+        // stored once a responsible node answered other than BUSY or DECLINED, REJECTED and OLDER included, or
+        // 4 distinct nodes declined it (10.4 "Deadline"); else (no answer, BUSY only, fewer declining) again in 10 min
+        done(target, r.settled());
+        // the files whose place is close to this one go along with it, in one request to every node, and to the
+        // one index node logged in to (11: one, not every one connected; second audit, 10)
         QList<Contact> to = r.closest;
-        const auto index = m_node->kad()->indexNodes();
+        const auto index = m_node->kad()->indexNodes().mid(0, 1);
         QByteArray furthest;
         for (const Contact &c : r.closest)
             furthest = qMax(furthest, distance(routingId(c.id, c.ep, m_node->named()), target));
@@ -348,15 +366,26 @@ void Publisher::storeKeyword(int i)
             m_busy = false;
             for (Item &x : m_words)
                 // judged over the nodes not answering BUSY or DECLINED; none: again in 10 min (10.3 "Publisher")
-                if (x.target == target && x.part == part) x.due = Node::now() + (counted ? 20 * kHour : 10 * kMin);
+                // again 2 h before the records end (10.3 "7-day switch": 22 h, from 2026-12-20 7 days less 2 h)
+                if (x.target == target && x.part == part)
+                    x.due = Node::now() + (counted ? (signedLifeAt(unixNow()) - kRestoreBeforeEnd) * 1000 : 10 * kMin);
         };
-        if (m_node->kad()->indexNodes().isEmpty()) return finish(r.judged > 0);
-        storeAtIndex(word, rootsFor(word, part), [finish, judged = r.judged > 0](bool counted) { finish(judged || counted); });
+        // 10.8 "Publisher": REJECTED counts (refused), 4 distinct nodes declining settle it too: next refresh
+        if (m_node->kad()->indexNodes().isEmpty()) return finish(r.settled());
+        storeAtIndex(word, rootsFor(word, part), [finish, judged = r.settled()](bool counted) { finish(judged || counted); });
     }, false);
+}
+
+void Publisher::useIndexNode(const QByteArray &id)
+{
+    if (id == m_levelsAt) return;
+    m_levels.clear();
+    m_levelsAt = id;
 }
 
 void Publisher::storeAtIndex(const QString &word, const QList<QByteArray> &roots, const std::function<void(bool)> &done)
 {
+    if (const QList<Contact> index = m_node->kad()->indexNodes(); !index.isEmpty()) useIndexNode(index[0].id);
     struct Job { int level; QList<QByteArray> roots; bool up; };
     struct State { QList<Job> jobs; QSet<QByteArray> placed; bool counted = false; };
     auto st = std::make_shared<State>();
@@ -487,12 +516,15 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     u->sentAt.clear();
     u->at = 0;
     u->reading = false;
-    ++u->readToken;
+    u->readToken = 0;
+    const qint64 held = u->holdUntil ? Node::now() - u->holdSince : 0;
     u->holdUntil = 0;                                          // a held slot goes on (12.5)
     u->mustAnswer = u->pinged = false;
     // a slot holder that changes files (one stream per uploader: its downloads take turns) is not asking for
-    // anything by that: the slot goes when the peer as a whole asked nothing for 30 s
+    // anything by that: the slot goes when the peer as a whole asked nothing for 30 s. During a hold that rule
+    // does not run (12.5): the time held is not counted (second audit, 10: a new stream late in the hold)
     if (!known || !u->slot) u->lastWant = Node::now();
+    else u->lastWant = qMin(Node::now(), u->lastWant + held);
     u->lastPing = Node::now();
     connect(x->stream(), &QuicStream::readyRead, this, [this, peer] { message(peer); });
     connect(x->stream(), &QuicStream::drained, this, [this, peer] { pump(peer); });
@@ -502,6 +534,7 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     status(u, true, m.brief);
     if (old && old->stream()) {                                // closed only after the new one is answered
         if (!unsent.isEmpty()) old->stream()->write(unsent);
+        old->holdFrames(false);
         old->stream()->leave();
     }
     promote();
@@ -589,7 +622,7 @@ void Uploads::message(const QByteArray &peer)
             const qint64 n = blockCount(size);
             if (!m.parse(body) || n <= 1 || m.count == 0 || m.count > 32000 || m.first > quint64(n) || m.count > quint64(n) - m.first)
                 return refuse(Err::Malformed);
-            qint64 &sent = m_valuesSent[peer + u->root];
+            const qint64 sent = lastDay(m_valuesSent, peer + u->root);
             const auto t = m_share->tree(u->root);
             if (!t || sent + m.count > 2 * n) {
                 ErrorMsg e;
@@ -597,7 +630,7 @@ void Uploads::message(const QByteArray &peer)
                 u->x->send(Msg::Error, e.encode());            // does not close the stream
                 break;
             }
-            sent += m.count;
+            addNow(m_valuesSent, peer + u->root, m.count);
             HashAnswerMsg a;
             a.cvs = t->values(qint64(m.first), m.count);
             a.proof = t->proof(qint64(m.first), m.count);
@@ -630,30 +663,33 @@ void Uploads::pump(const QByteArray &peer)
             if (!f) return drop(peer, QStringLiteral("No longer shared"));
             // the disk is read away from the main thread; the block comes back as it is sent
             const auto w = u->want.takeFirst();
-            if (!held(u->root, w.first)) continue;              // its piece became unreadable meanwhile
+            if (!held(u->root, w.first)) {                      // its piece became unreadable meanwhile: told now
+                tellHave(u, w.first);
+                if (!(u = of(peer)) || !u->x || !u->x->stream()) return;
+                continue;
+            }
             u->reading = true;
-            const int token = ++u->readToken;
+            const int token = ++m_nextRead;
+            u->readToken = token;
+            m_reads.insert(token, Read{u->root, qint64(w.first), peer});
             const QPointer<Uploads> self(this);
             const QPointer<Exchange> x = u->x;
-            // a hung disk: not read within 45 s counts as unreadable (12.2)
-            QTimer::singleShot(45 * Node::second(), this, [self, x, peer, w, token] {
-                Up *u = self ? self->of(peer) : nullptr;
-                if (!u || !x || u->x != x || u->readToken != token || !u->reading) return;
-                u->reading = false;
-                ++u->readToken;
-                self->unreadable(peer, w.first);
-            });
-            m_share->pool()->start([self, x, peer, w, token, lib = m_share->library(), h = f->file.hashes] {
+            // a hung disk: not read within 45 s of the read starting (not of its queueing behind hashing) counts
+            // as unreadable (12.2), also when the slot is held without a stream meanwhile (second audit, 7)
+            m_share->pool()->start([self, x, peer, w, token, root = u->root, lib = m_share->library(), h = f->file.hashes] {
+                QMetaObject::invokeMethod(qApp, [self, token] { if (self) self->readStarted(token); });
                 const QByteArray d = lib->read(h, qint64(w.first), w.second);
-                QMetaObject::invokeMethod(qApp, [self, x, peer, w, d, token] {
-                    Up *u = self ? self->of(peer) : nullptr;
+                QMetaObject::invokeMethod(qApp, [self, x, peer, w, d, token, root] {
+                    if (!self || !self->m_reads.remove(token)) return;   // gone, or counted unreadable already
+                    Up *u = self->of(peer);
+                    if (u && u->readToken == token) u->reading = false;
+                    if (d.size() != qsizetype(w.second)) return self->unreadable(root, w.first);
                     if (!u || !x || u->x != x || u->readToken != token) return;
-                    u->reading = false;
-                    if (d.size() != qsizetype(w.second)) return self->unreadable(peer, w.first);
                     BlockMsg b;
                     b.offset = w.first;
                     b.size = w.second;
                     x->send(Msg::Block, b.encode());
+                    x->holdFrames(true);                       // its payload follows; other frames wait (5.1, 12.3)
                     u->sentAt.insert(w.first, Node::now());
                     u->block = d;
                     u->at = 0;
@@ -678,7 +714,11 @@ void Uploads::pump(const QByteArray &peer)
         u->slotBytes += may;
         u->total += may;
         u->lastWant = Node::now();
-        if (u->at == u->block.size()) u->block.clear();
+        if (u->at == u->block.size()) {
+            u->block.clear();
+            u->x->holdFrames(false);                           // what waited goes out now, before the next Block
+            if (!u->x || !u->x->stream()) return;
+        }
     }
 }
 
@@ -716,6 +756,10 @@ void Uploads::detach(Up *u)
 {
     if (u->x && u->x->stream()) {
         QObject::disconnect(u->x->stream(), nullptr, this, nullptr);
+        // a Block being written is finished first (at most 256 KiB), so the frames that waited for it, an Error
+        // among them, arrive as frames and not inside its payload (5.1)
+        if (u->x->holding() && !u->block.isEmpty()) u->x->stream()->write(u->block.mid(u->at));
+        u->x->holdFrames(false);
         u->x->stream()->leave();
     }
     u->x = nullptr;
@@ -733,7 +777,8 @@ void Uploads::streamEnded(const QByteArray &peer, bool connectionLost)
     if (!u) return;
     if (u->slot && !connectionLost && u->c && u->c->isReady()) {
         detach(u);
-        u->holdUntil = Node::now() + 30 * Node::second();
+        u->holdSince = Node::now();
+        u->holdUntil = u->holdSince + 30 * Node::second();
         report(*u);
         return;
     }
@@ -761,18 +806,46 @@ std::optional<QByteArray> Uploads::haveOf(const QByteArray &root, qint64 size) c
     return b;
 }
 
-void Uploads::unreadable(const QByteArray &peer, quint64 offset)
+// The piece is cleared from `have` for 10 min; every peer of that file is told at once and its ranges there are
+// dropped, not only the one whose read failed (second audit, 7)
+void Uploads::unreadable(const QByteArray &root, quint64 offset)
 {
-    Up *u = of(peer);
-    if (!u || !u->x) return;
     const qint64 piece = qint64(offset / quint64(kPiece));
-    m_unreadable[u->root].insert(piece, Node::now() + 10 * 60 * Node::second());   // read again after 10 min
-    u->want.removeIf([&](const QPair<quint64, quint32> &w) { return qint64(w.first / quint64(kPiece)) == piece; });
+    m_unreadable[root].insert(piece, Node::now() + 10 * 60 * Node::second());   // read again after 10 min
+    const auto peers = m_ups.keys();
+    for (const QByteArray &p : peers) {
+        Up *u = of(p);
+        if (!u || u->root != root || !u->x) continue;
+        tellHave(u, offset);
+        if (of(p)) pump(p);
+    }
+}
+
+void Uploads::readStarted(int token)
+{
+    if (!m_reads.contains(token)) return;
+    QTimer::singleShot(45 * Node::second(), this, [this, token] {
+        const auto it = m_reads.find(token);
+        if (it == m_reads.end()) return;                       // it came in time
+        const Read r = *it;
+        m_reads.erase(it);
+        if (Up *u = of(r.peer); u && u->readToken == token) u->reading = false;
+        unreadable(r.root, quint64(r.offset));
+    });
+}
+
+// a FileStatus with what we hold now; the ranges of the piece of `offset` (-1: none) are dropped
+void Uploads::tellHave(Up *u, qint64 offset)
+{
+    if (offset >= 0) {
+        const qint64 piece = offset / kPiece;
+        u->want.removeIf([&](const QPair<quint64, quint32> &w) { return qint64(w.first / quint64(kPiece)) == piece; });
+    }
+    if (!u->x) return;
     const SharedRoot *f = m_share->find(u->root);
     FileStatusMsg s;
     s.have = haveOf(u->root, f ? f->file.size : 0).value_or(QByteArray());
     u->x->send(Msg::FileStatus, s.encode());
-    pump(peer);
 }
 
 // 12.3: a downloader says a block we sent failed. Checked only for a block sent to it on this stream in the last
@@ -787,8 +860,8 @@ void Uploads::badBlock(const QByteArray &peer, quint64 offset)
     if (offset % quint64(kBlock) || offset >= quint64(size) || !sent || Node::now() - sent > 600 * Node::second()) return;
     const QByteArray key = u->root + QByteArray::number(offset);
     if (m_badChecked.contains(key) && Node::now() - m_badChecked.value(key) < 3600 * Node::second()) return;
-    if (m_badReports.value(peer, 0) >= 16) return;
-    ++m_badReports[peer];
+    if (lastDay(m_badReports, peer) >= 16) return;
+    addNow(m_badReports, peer, 1);
     m_badChecked.insert(key, Node::now());
     if (m_badChecked.size() > 10000) m_badChecked.clear();
     ++m_badChecks;
@@ -815,6 +888,8 @@ void Uploads::drop(const QByteArray &peer, const QString &text, bool keepPlace)
     if (keepPlace) m_places.insert(peer, Place{u.slot || u.holdUntil ? Node::now() : u.queued, Node::now() + 1800 * Node::second()});
     if (u.x && u.x->stream()) {
         QObject::disconnect(u.x->stream(), nullptr, this, nullptr);
+        if (u.x->holding() && !u.block.isEmpty()) u.x->stream()->write(u.block.mid(u.at));   // as detach()
+        u.x->holdFrames(false);
         u.x->stream()->leave();
     }
     if (u.slot && m_ctx.uploadSlots) m_ctx.uploadSlots->release(u.id);
@@ -840,18 +915,42 @@ void Uploads::stopAll()
     for (const QByteArray &p : peers) drop(p, QStringLiteral("Stopped"));
 }
 
+qint64 Uploads::lastDay(Hourly &h, const QByteArray &key)
+{
+    const auto it = h.find(key);
+    if (it == h.end()) return 0;
+    const qint64 hour = Node::now() / kHour;
+    it->removeIf([hour](const auto &e) { return e.key() <= hour - 24; });
+    qint64 n = 0;
+    for (qint64 v : std::as_const(*it)) n += v;
+    if (it->isEmpty()) h.erase(it);
+    return n;
+}
+
+void Uploads::addNow(Hourly &h, const QByteArray &key, qint64 n) { h[key][Node::now() / kHour] += n; }
+
 void Uploads::tick()
 {
     const qint64 t = Node::now();
-    if (t - m_day > 24 * kHour) {
+    if (t - m_day > kHour) {                                   // counts of the last 24 h: nothing older kept
         m_day = t;
-        m_valuesSent.clear();
-        m_badReports.clear();
+        for (Hourly *h : {&m_valuesSent, &m_badReports}) {
+            const auto keys = h->keys();
+            for (const QByteArray &k : keys) lastDay(*h, k);
+        }
     }
     m_places.removeIf([t](const auto &it) { return it.value().until <= t; });
+    QList<QByteArray> readable;                                // files with a piece readable again: told (bug 7)
     for (auto it = m_unreadable.begin(); it != m_unreadable.end();) {
+        const qsizetype before = it->size();
         it->removeIf([t](const auto &p) { return p.value() <= t; });
+        if (it->size() != before) readable << it.key();
         it = it->isEmpty() ? m_unreadable.erase(it) : std::next(it);
+    }
+    for (Up &u : m_ups) {
+        if (readable.contains(u.root)) tellHave(&u, -1);
+        // only blocks of the last 10 min are checked when reported bad (12.3)
+        u.sentAt.removeIf([t](const auto &e) { return t - e.value() > 600 * Node::second(); });
     }
     const int queue = waiting();
     const auto peers = m_ups.keys();

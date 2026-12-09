@@ -8,6 +8,7 @@
 #include "ed3k_tree.h"
 #include "ed3k_wire.h"
 #include "ed3k_words.h"
+#include "ed3k_kinds.h"
 #include "ed3k_zstd.h"
 #include "mxhash/blake3.h"
 
@@ -158,7 +159,8 @@ private slots:
         QCOMPARE(out.file->name, rec.file->name);
         QVERIFY(!keywordRecordValid(s, keywordTarget("big"), 0, hx(kPub), now, true, nullptr));      // signed for another word
         QVERIFY(!keywordRecordValid(s, hx(kBunny), 0, hx(kPub), now + 7200, true, nullptr));         // expired
-        QVERIFY(!keywordRecordValid(s, hx(kBunny), 0, hx(kPub), now - 30 * 3600, true, nullptr));    // too far ahead
+        QVERIFY(keywordRecordValid(s, hx(kBunny), 0, hx(kPub), now - 30 * 3600, true, nullptr));     // 7 days now (10.3)
+        QVERIFY(!keywordRecordValid(s, hx(kBunny), 0, hx(kPub), now - 7 * 24 * 3600 - 7200, true, nullptr));   // too far ahead
         SignedMsg bad = s;
         bad.sigs = {{0, sig}};
         QVERIFY(!signatureValid(bad, Kind::Keyword, hx(kBunny), hx(kPub)));
@@ -242,6 +244,62 @@ private slots:
             QVERIFY(!zstdDecode(in + 'x', 1024 * 1024, &out));        // exactly one frame
         }
     }
+    // tests/vectors-v1.md at 523e20a, "zstd (5.3 and 12.3)": the libzstd frame, the hand-built frames read with a
+    // limit of 1 MiB (the checksum is verified, not only its length), and a Block's `plain` 16, 15, 17
+    void zstdVectors()
+    {
+        const QByteArray sample = hx("6564336b207465737420766563746f72");     // the sample file, 16 B
+        QByteArray out;
+        QVERIFY(zstdDecode(hx("0000bd0000806564336b207465737420766563746f720100daa47309"), 1024 * 1024, &out));
+        QCOMPARE(out, sample.repeated(8));
+        struct Case { const char *name, *frame; QByteArray want; };
+        const QList<Case> ok = {
+            {"raw block", "00008100006564336b207465737420766563746f72", sample},
+            {"RLE block", "000003020061", QByteArray(64, 'a')},
+            {"content size and checksum", "24108100006564336b207465737420766563746f72d4f3d754", sample},
+            {"dictionary ID 0 written", "0100008100006564336b207465737420766563746f72", sample},
+            {"window 1 MiB", "00508100006564336b207465737420766563746f72", sample},
+        };
+        for (const Case &c : ok) {
+            QVERIFY2(zstdDecode(hx(c.frame), 1024 * 1024, &out), c.name);
+            QCOMPARE(out, c.want);
+            QCOMPARE(mx::hash::Blake3::hash(out).left(8).toHex(), c.want == sample ? QByteArray("453b9482e0d4f14e")
+                                                                                   : QByteArray("472c51290d607f10"));
+        }
+        const QList<const char *> bad = {
+            "28b52ffd00008100006564336b207465737420766563746f72",        // magic first: reserved bit 3 of 28
+            "00588100006564336b207465737420766563746f72",                // window 2 MiB
+            "0100018100006564336b207465737420766563746f72",              // dictionary ID 1
+            "00008100006564336b207465737420766563746f7200",              // a byte after the frame
+            "24108100006564336b207465737420766563746f72d5f3d754",        // bad checksum
+            "0050020010610200106102001061020010610200106102001061020010610200106103001061",   // output > 1 MiB
+        };
+        for (const char *f : bad) QVERIFY2(!zstdDecode(hx(f), 1024 * 1024, &out), f);
+        QCOMPARE(zstdDictionaryId(hx("0100018100006564336b207465737420766563746f72")), 1);   // UNSUPPORTED, not MALFORMED
+        // as a Block (12.3) with `plain`: decoded with that limit, the output exactly that long (ed3k_source.cpp)
+        const QByteArray raw = hx("00008100006564336b207465737420766563746f72");
+        const auto block = [&](quint32 plain) { return zstdDecode(raw, plain, &out) && out.size() == qsizetype(plain); };
+        QVERIFY(block(16));
+        QCOMPARE(out, sample);
+        QVERIFY(!block(15));
+        QVERIFY(!block(17));
+    }
+
+    // vectors-v1.md at 523e20a, "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
+    void sealedEpochZero()
+    {
+        SealedRec x;
+        x.seq = 1;
+        x.data = hx("000102030405060708090a0b4b46892aec177c4e899469bc090717d73a839ec628637b6a192d801b9ffa86e13c4abac4e5d896aed73c8da8");
+        QCOMPARE(x.encode(), hx("0801123800010203040506070809" "0a0b4b46892aec177c4e899469bc090717d73a839ec628637b6a192d801b9ffa86e13c4abac4e5d896aed73c8da8"));
+        x.epoch = 0;
+        QCOMPARE(x.encode().toHex(), QByteArray("08011238000102030405060708090a0b4b46892aec177c4e899469bc090717d73a839ec628637b6a192d801b9ffa86e1"
+                                                "3c4abac4e5d896aed73c8da81800"));
+        SealedRec y;
+        QVERIFY(y.parse(x.encode()));
+        QCOMPARE(y.epoch, std::optional<quint64>(0));
+    }
+
     void hostileInput()
     {
         // cut and damaged input: no crash, no endless loop (run this with an address sanitizer too)

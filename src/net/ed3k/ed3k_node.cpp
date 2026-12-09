@@ -23,7 +23,7 @@ int recent(QList<qint64> *l, qint64 now, qint64 ms)
 qint64 Node::now()
 {
     static QElapsedTimer t = [] { QElapsedTimer x; x.start(); return x; }();
-    return t.elapsed() + 24 * kHour;           // never near 0, so "0 = never" stays far away
+    return t.elapsed() + 24 * kHour + s_nowShift;   // never near 0, so "0 = never" stays far away
 }
 
 // ---------------------------------------------------------------- addresses of a peer
@@ -54,6 +54,22 @@ PeerRec PeerAddr::rec() const
 
 // ---------------------------------------------------------------- an exchange
 Exchange::Exchange(QuicStream *s, QObject *parent) : QObject(parent), m_s(s) {}
+
+void Exchange::send(Msg type, const QByteArray &body, bool finish)
+{
+    if (!m_s) return;
+    if (m_hold) return m_held.append({frame(type, body), finish});
+    m_s->write(frame(type, body), finish);
+}
+
+void Exchange::holdFrames(bool hold)
+{
+    m_hold = hold;
+    if (hold) return;
+    const auto held = std::exchange(m_held, {});
+    for (const auto &f : held)
+        if (m_s) m_s->write(f.first, f.second);
+}
 
 void Exchange::error(Err code, quint32 retryAfter)
 {
@@ -469,16 +485,39 @@ void Node::reclassify()
     }
 }
 
-Node::Nat Node::nat() const
+int Node::closeDialledForTests(const QuicConn *keep)
 {
-    if (m_opt.assumeClosed) return NatCone;
-    if (named() && isPrivate(m_adopted)) return NatOpen;      // a local network: nothing in between
+    int left = 0;
+    for (const Session &s : std::as_const(m_sessions)) {
+        if (!s.conn || !s.conn->weDialled() || s.conn == keep) continue;
+        s.conn->close(CloseNormal);
+        ++left;
+    }
+    return left;
+}
+
+void Node::adoptForTests(const Endpoint &e)
+{
+    m_adopted = e;
+    if (e.isValid()) m_lastAdopted = e;
+    m_kad->ownAddressChanged();
+}
+
+bool Node::openEvidence() const
+{
     const auto fresh = [](const QHash<QByteArray, qint64> &h) {
         int n = 0;
         for (qint64 t : h) n += now() - t < kHour;
         return n;
     };
-    if (fresh(m_unasked) >= 2 || fresh(m_probed) >= 2) return NatOpen;
+    return fresh(m_unasked) >= 2 || fresh(m_probed) >= 2;
+}
+
+Node::Nat Node::nat() const
+{
+    if (m_opt.assumeClosed) return NatCone;
+    if (named() && isPrivate(m_adopted)) return NatOpen;      // a local network: nothing in between
+    if (openEvidence()) return NatOpen;
     if (m_adopted.isValid()) return NatCone;
     QHash<QByteArray, int> ips;
     int best = 0, second = 0;
@@ -549,22 +588,31 @@ void Node::askReachTest()
         m_testSites.insert(t.nonce, site);
         // a router tests itself more often, so it does not claim ROUTER long after it lost an open port
         m_nextTest = now() + (actsAsRouter() ? 20 * kMin : kHour);
-        request(s.conn, Msg::ReachTest, t.encode(), 10000, [this, nonce = t.nonce](int type, const QByteArray &b) {
+        request(s.conn, Msg::ReachTest, t.encode(), 10000, [this, nonce = t.nonce, asked = now()](int type, const QByteArray &b) {
             ReachTestMsg a;
             if (type != int(Msg::ReachTest) || !a.parse(b) || !a.ok) {
+                m_testNonces.remove(nonce);                    // no PROBE comes for it
+                m_testSites.remove(nonce);
                 // no prober was asked: another peer after 30 s, doubling up to 60 min
                 m_nextTest = qMin(m_nextTest, now() + m_testBackoff);
                 m_testBackoff = qMin<qint64>(m_testBackoff * 2, kHour);
                 return;
             }
             m_testBackoff = 30000;
-            QTimer::singleShot(5000, this, [this, nonce] {
+            QTimer::singleShot(5000, this, [this, nonce, asked] {
                 if (!m_testNonces.remove(nonce)) return;              // the PROBE came
                 m_testSites.remove(nonce);
                 // no PROBE while open: another peer's test soon, so a second failure (no longer open) is known in
                 // minutes. A node not open now waits as usual (9.2): behind a NAT it never gets a PROBE
                 if (nat() == NatOpen) m_nextTest = qMin(m_nextTest, now() + kMin);
-                if (++m_testsWithoutProbe >= 2) { m_probed.clear(); reclassify(); }
+                // two in a row: no longer open, unless unasked connections arrived since the first of the two (9.2
+                // "Testing again"); older ones are no evidence any more (second audit, 4)
+                if (!m_testsWithoutProbe) m_firstWithoutProbe = asked;
+                if (++m_testsWithoutProbe >= 2) {
+                    m_probed.clear();
+                    m_unasked.removeIf([this](const auto &it) { return it.value() < m_firstWithoutProbe; });
+                    reclassify();
+                }
             });
         });
         return;
@@ -674,10 +722,12 @@ void Node::onPunch(Exchange *x, QuicConn *c, const PunchMsg &p)
 {
     const auto limited = [this](const QByteArray &key, int max) { return m_rate.add("p" + key, now()) > max; };
     if (p.seen == 0) {                                         // we are asked as a relay
-        if (!m_opt.indexNode && !m_opt.router) return x->error(Err::Unsupported);
         QuicConn *leaf = nullptr;
         for (const Session &s : std::as_const(m_sessions))
             if (s.leafOfOurs && s.conn && s.conn->peerId() == p.peerId) leaf = s.conn;
+        // 9.5 "Who may ask": a node offering no relay service (9.4: no index node, no ROUTER now, a closed router
+        // too) answers UNSUPPORTED; a slot it still holds is served; NOT_FOUND only from a relay (second audit, 10)
+        if (!leaf && !m_opt.indexNode && !actsAsRouter()) return x->error(Err::Unsupported);
         if (!leaf) return x->error(Err::NotFound);
         if (limited("l" + p.peerId, 30) || limited("i" + p.peerId + groupKey(c->remote(), Group::Host), 3))
             return x->error(Err::Busy, 60);

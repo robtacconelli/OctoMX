@@ -1407,7 +1407,7 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
 * **Transfers**: the "Speed" column is "Network" (`BT+eD2k` on file rows, `eD2k, VDSL` on source rows);
   file rows count users from `sourcesTotal` (network / channel / "+ N more" rows are not users);
   completed downloads have "Open File" (default, = double-click; a bundle opens its folder) and
-  "Open Containing Folder" at the top of the menu; "Copy Link" is "Copy Magnet Link" / "Copy ed2k Link"
+  "Open Containing Folder" at the top of the menu; "Copy Link" is "Copy Magnet Link" / "Copy ed3k Link" / "Copy ed2k Link"
   / "Copy Name" (also in Search and Shared Files).
 * **Every list**: header right-click = column chooser + "Reset Columns"; columns stretch with the
   window (File takes the slack) until a column is resized by hand, then the layout keeps its

@@ -12,6 +12,7 @@ add_library(mxnet_ed3k STATIC
     ed3k_quic.h ed3k_quic.cpp
     ed3k_node.h ed3k_node.cpp
     ed3k_kad.h ed3k_kad.cpp
+    ed3k_kinds.h ed3k_kinds.cpp
     ed3k_share.h ed3k_share.cpp
     ed3k_source.h ed3k_source.cpp
     ed3k_plugin.h ed3k_plugin_impl.h ed3k_plugin.cpp

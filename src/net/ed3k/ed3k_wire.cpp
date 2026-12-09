@@ -404,8 +404,18 @@ QByteArray StoreMsg::encode() const
     if (source) w.alwaysBytes(1, source->encode());
     for (const SignedMsg &s : files) w.alwaysBytes(2, s.encode(false));
     if (note) w.alwaysBytes(3, note->encode(false));
-    w.bytes(6, signer); w.bytes(8, also);
+    if (head) w.alwaysBytes(5, head->encode(false));
+    w.bytes(6, signer);
+    for (const SignedMsg &s : members) w.alwaysBytes(7, s.encode(false));
+    w.bytes(8, also);
+    if (sealed) w.alwaysBytes(9, *sealed);                       // present: a record, also when empty
+    if (anon) w.alwaysBytes(10, anon->encode(false));
+    for (const SignedMsg &s : aliases) w.alwaysBytes(11, s.encode(false));
+    for (const SignedMsg &s : names) w.alwaysBytes(13, s.encode(false));
     for (const QString &s : fileNames) w.alwaysBytes(14, s.toUtf8());
+    for (const QByteArray &m : mail) w.alwaysBytes(15, m);
+    if (proxy) w.alwaysBytes(16, proxy->encode(false));
+    if (service) w.alwaysBytes(17, service->encode(false));
     return w.out;
 }
 bool StoreMsg::parse(QByteArrayView b)
@@ -420,9 +430,18 @@ bool StoreMsg::parse(QByteArrayView b)
         case 1: if (!sub(r, &source)) return false; break;
         case 2: if (!subList(r, &files, kMaxItems)) return false; break;
         case 3: if (!sub(r, &note)) return false; break;
+        case 5: if (!sub(r, &head)) return false; break;
         case 6: signer = r.bytes(); break;
+        case 7: if (!subList(r, &members, kMaxItems)) return false; break;
         case 8: also = r.bytes(); break;
+        case 9: sealed = r.bytes(); break;
+        case 10: if (!sub(r, &anon)) return false; break;
+        case 11: if (!subList(r, &aliases, kMaxItems)) return false; break;
+        case 13: if (!subList(r, &names, kMaxItems)) return false; break;
         case 14: if (!strList(r, &fileNames, kMaxItems)) return false; break;
+        case 15: if (mail.size() < kMaxItems) mail.append(r.bytes()); break;
+        case 16: if (!sub(r, &proxy)) return false; break;
+        case 17: if (!sub(r, &service)) return false; break;
         }
     }
     return r.ok();
@@ -469,7 +488,18 @@ QByteArray KadAnswerMsg::encode() const
     for (const QByteArray &k : keys) w.alwaysBytes(9, k);
     w.packed(10, results);
     w.num(11, spill);
+    w.packed(12, sites);
+    for (const SignedMsg &s : sets) w.alwaysBytes(14, s.encode());
+    for (const QByteArray &f : friends) w.alwaysBytes(15, f);
+    w.bytes(16, anon);
+    if (gate) w.alwaysBytes(17, gate->encode());
+    for (const SignedMsg &s : aliases) w.alwaysBytes(18, s.encode());
+    for (const SignedMsg &s : names) w.alwaysBytes(20, s.encode());
     for (const QString &s : fileNames) w.alwaysBytes(23, s.toUtf8());
+    for (const QByteArray &m : mail) w.alwaysBytes(24, m);
+    w.fixed64(25, mailEpoch);
+    for (const SignedMsg &s : proxies) w.alwaysBytes(26, s.encode());
+    for (const SignedMsg &s : services) w.alwaysBytes(27, s.encode());
     return w.out;
 }
 bool KadAnswerMsg::parse(QByteArrayView b)
@@ -478,6 +508,10 @@ bool KadAnswerMsg::parse(QByteArrayView b)
     while (r.next()) {
         if (r.field() == 10) {
             if (!r.packedInto(&results, kMaxItems)) return false;
+        } else if (r.field() == 12) {
+            if (!r.packedInto(&sites, kMaxItems)) return false;
+        } else if (r.field() == 25 && r.isFixed64()) {
+            mailEpoch = r.num();
         } else if (r.isNum()) {
             switch (r.field()) {
             case 3: responsible = r.num() != 0; break;
@@ -493,13 +527,22 @@ bool KadAnswerMsg::parse(QByteArrayView b)
             case 6: if (!subList(r, &files, kMaxItems)) return false; break;
             case 7: if (!subList(r, &notes, kMaxItems)) return false; break;
             case 9: if (keys.size() >= kMaxItems) return false; keys.append(r.bytes()); break;
+            case 14: if (!subList(r, &sets, kMaxItems)) return false; break;
+            case 15: if (friends.size() < kMaxItems) friends.append(r.bytes()); break;
+            case 16: anon = r.bytes(); break;
+            case 17: if (!sub(r, &gate)) return false; break;
+            case 18: if (!subList(r, &aliases, kMaxItems)) return false; break;
+            case 20: if (!subList(r, &names, kMaxItems)) return false; break;
             case 23: if (!strList(r, &fileNames, kMaxItems)) return false; break;
+            case 24: if (mail.size() < kMaxItems) mail.append(r.bytes()); break;
+            case 26: if (!subList(r, &proxies, kMaxItems)) return false; break;
+            case 27: if (!subList(r, &services, kMaxItems)) return false; break;
             }
         }
     }
     for (const QByteArray &k : std::as_const(keys))
         if (k.size() != 32) return false;
-    return r.ok() && nodes4.size() % 22 == 0 && nodes6.size() % 34 == 0;
+    return r.ok() && nodes4.size() % 22 == 0 && nodes6.size() % 34 == 0 && anon.size() % 16 == 0;
 }
 
 QByteArray FileRequestMsg::encode() const
@@ -734,7 +777,8 @@ bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QB
         || len(f.artist) > 128 || len(f.album) > 128 || len(f.title) > 128 || len(f.codec) > 32 || f.size > quint64(1) << 62)
         return false;
     const quint64 t = quint64(qMax<qint64>(0, now));
-    if (storing ? (rec.expires <= t || rec.expires > t + 25 * 3600) : rec.expires + 3600 <= t) return false;
+    // up to 7 days (10.3 "7-day switch"), an hour more for clocks that differ
+    if (storing ? (rec.expires <= t || rec.expires > t + kKeywordMaxLife + 3600) : rec.expires + 3600 <= t) return false;
     bool found = false;
     for (const QString &w : nameWords(f.name).keywords)
         if (keywordTarget(w, level) == target) { found = true; break; }

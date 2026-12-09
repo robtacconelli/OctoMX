@@ -50,6 +50,7 @@ public:
     void slotOffer(Exchange *x, QuicConn *c, const QByteArray &body);
     // an offer no source can take yet, for a download that wants the file: kept until a source opens for it
     std::function<QString(const QByteArray &root)> wantedBy;   // root -> download ID; empty: none wants it
+    std::function<PeerAddr()> ownAddr;                         // our relays go in the FileRequest that answers an offer
     bool takeParked(const QByteArray &node, const QByteArray &root, Exchange **x, QuicConn **c);
     // the engine let a source go and will not open it soon: an offer of that uploader for that file is
     // answered NOT_FOUND at once. Until the download looks for sources again (paused or removed), or until
@@ -156,6 +157,8 @@ private:
     QByteArray m_inData;
     qint64 m_hashFirst = -1, m_hashAt = 0;
     int m_hashCount = 0;
+    qint64 m_lateFirst = -1;                         // a HashRequest given up after 30 s: its answer may still come
+    int m_lateCount = 0;
     qint64 m_idleSince = 0;                          // nothing asked of the uploader since then
     qint64 m_askedSince = 0;                         // waiting for its turn, asked for ranges since then
     QTimer m_waitReqs;                               // requests taken while waiting go back before the engine's timeout

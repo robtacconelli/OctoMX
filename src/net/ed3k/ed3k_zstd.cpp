@@ -3,11 +3,49 @@
 
 #include <QtCore/QList>
 #include <QtCore/QtAlgorithms>
+#include <QtCore/QtEndian>
 #include <cstring>
 
 namespace mx::ed3k {
 
 namespace {
+
+// XXH64 with seed 0, of which a zstd frame's checksum is the low 4 bytes (RFC 8878 3.1.1)
+quint64 xxh64(QByteArrayView d)
+{
+    constexpr quint64 p1 = 11400714785074694791ULL, p2 = 14029467366897019727ULL, p3 = 1609587929392839161ULL,
+                      p4 = 9650029242287828579ULL, p5 = 2870177450012600261ULL;
+    const auto rotl = [](quint64 x, int r) { return (x << r) | (x >> (64 - r)); };
+    const auto round = [&](quint64 acc, quint64 in) { return rotl(acc + in * p2, 31) * p1; };
+    const auto rd64 = [&](qsizetype i) { return qFromLittleEndian<quint64>(d.data() + i); };
+    const auto rd32 = [&](qsizetype i) { return quint64(qFromLittleEndian<quint32>(d.data() + i)); };
+    const qsizetype n = d.size();
+    qsizetype i = 0;
+    quint64 h;
+    if (n >= 32) {
+        quint64 v[4] = {p1 + p2, p2, 0, 0 - p1};
+        for (; i + 32 <= n; i += 32)
+            for (int k = 0; k < 4; ++k) v[k] = round(v[k], rd64(i + 8 * k));
+        h = rotl(v[0], 1) + rotl(v[1], 7) + rotl(v[2], 12) + rotl(v[3], 18);
+        for (quint64 x : v) h = (h ^ round(0, x)) * p1 + p4;
+    } else {
+        h = p5;
+    }
+    h += quint64(n);
+    for (; i + 8 <= n; i += 8) h = rotl(h ^ round(0, rd64(i)), 27) * p1 + p4;
+    if (i + 4 <= n) {
+        h = rotl(h ^ (rd32(i) * p1), 23) * p2 + p3;
+        i += 4;
+    }
+    for (; i < n; ++i) h = rotl(h ^ (quint64(quint8(d[i])) * p5), 11) * p1;
+    h ^= h >> 33;
+    h *= p2;
+    h ^= h >> 29;
+    h *= p3;
+    h ^= h >> 32;
+    return h;
+}
+
 
 int highBit(quint32 v) { return 31 - int(qCountLeadingZeroBits(v)); }   // v > 0
 
@@ -413,6 +451,8 @@ bool zstdDecode(QByteArrayView in, qint64 maxOut, QByteArray *result)
         at += take;
     }
     if (in.size() - at != (checksum ? 4 : 0) || (sizeLen && quint64(z.out.size()) != size)) return false;
+    // the checksum: the low 4 bytes of XXH64 (seed 0) of the output, little-endian (5.3, RFC 8878 3.1.1)
+    if (checksum && qFromLittleEndian<quint32>(in.data() + at) != quint32(xxh64(z.out))) return false;
     *result = z.out;
     return true;
 }

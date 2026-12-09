@@ -64,6 +64,11 @@ public:
     void filesChanged();
     void addressChanged();
     int published() const { return m_published; }               // files whose source record is out
+    static inline qint64 s_clockShift = 0;                      // tests: seconds added to the wall clock
+    static qint64 unixNow();
+    qint64 keywordDueIn(const QString &word) const;             // tests: ms until the keyword is stored again, -1: none
+    qint64 sourceDueIn(const QByteArray &root) const;           // tests: likewise the file's source record
+    SignedMsg recordForTests(const QByteArray &root, const QByteArray &target) const { return recordFor(root, target); }
 private:
     // a keyword with more than 256 files goes in several Stores of 256 records (10.3): one item per part
     struct Item { QByteArray target; QByteArray root; QString word; qint64 due = 0; int part = 0; bool out = false; };
@@ -78,6 +83,9 @@ private:
     void storeAtIndex(const QString &word, const QList<QByteArray> &roots, const std::function<void(bool counted)> &done);
 public:
     int levelOf(const QString &word, const QByteArray &root) const { return m_levels.value(word + '\n' + root.toHex(), 0); }
+    // the levels belong to one index node: another one logged in to starts every file at level 0 (second audit, 10)
+    void useIndexNode(const QByteArray &id);
+    void setLevelForTests(const QString &word, const QByteArray &root, int level) { m_levels.insert(word + '\n' + root.toHex(), level); }
     QList<int> keywordParts(const QString &word) const         // tests: records in each Store of a keyword
     {
         QList<int> l;
@@ -90,6 +98,7 @@ private:
     ShareIndex *m_share;
     QList<Item> m_sources, m_words;
     QHash<QString, int> m_levels;                              // word and root -> level at the index node
+    QByteArray m_levelsAt;                                     // that index node's ID
     QTimer m_timer;
     qint64 m_lastRestore = 0, m_restoreWait = 0;
     bool m_busy = false;
@@ -107,6 +116,11 @@ public:
     int active() const;
     int waiting() const;
     int badChecks() const { return m_badChecks; }              // tests: BadBlock reports acted on
+    // counts over the last 24 h, sliding by the hour (second audit, 10): key -> hour -> count
+    using Hourly = QHash<QByteArray, QMap<qint64, qint64>>;
+    static qint64 lastDay(Hourly &h, const QByteArray &key);    // what counts now; older hours dropped
+    static void addNow(Hourly &h, const QByteArray &key, qint64 n);
+    int sentAtSize(const QByteArray &peer) { const Up *u = of(peer); return u ? int(u->sentAt.size()) : -1; }   // tests
     qint64 lastWantOf(const QByteArray &peer) { const Up *u = of(peer); return u ? u->lastWant : -1; }   // tests
 signals:
     void changed(const mx::TransferInfo &t);
@@ -123,6 +137,7 @@ private:
         qint64 at = 0;                                          // bytes of it handed to QUIC
         qint64 queued = 0, slotSince = 0, slotBytes = 0, total = 0, lastWant = 0, lastPing = 0, mark = 0, markAt = 0;
         qint64 holdUntil = 0;                                   // the slot waits this long for a new file stream (12.5)
+        qint64 holdSince = 0;
         int rate = 0, readToken = 0;
         QHash<quint64, qint64> sentAt;                          // block offset -> when its Block went out on this stream
         bool slot = false, mustAnswer = false, pinged = false, reading = false;
@@ -140,7 +155,12 @@ private:
     void tick();
     void report(const Up &u, const QString &endText = {});
     // 12.2: a piece that could not be read (or not within 45 s) is cleared from `have` until it reads again
-    void unreadable(const QByteArray &peer, quint64 offset);
+    void unreadable(const QByteArray &root, quint64 offset);
+    void readStarted(int token);
+    void tellHave(Up *u, qint64 offset);
+    struct Read { QByteArray root; qint64 offset = 0; QByteArray peer; };
+    QHash<int, Read> m_reads;                                   // reads on their way: token -> what
+    int m_nextRead = 0;
     bool held(const QByteArray &root, quint64 offset) const;
     std::optional<QByteArray> haveOf(const QByteArray &root, qint64 size) const;   // none: the complete file
     void badBlock(const QByteArray &peer, quint64 offset);
@@ -150,8 +170,8 @@ private:
     PluginContext m_ctx;
     QHash<QByteArray, Up> m_ups;                                // one per node ID
     QHash<QByteArray, Place> m_places;                          // a lost connection keeps its place for 30 min (12.5)
-    QHash<QByteArray, qint64> m_valuesSent;                     // peer + root -> hash values in this day
-    QHash<QByteArray, int> m_badReports;
+    Hourly m_valuesSent;                                         // peer + root -> hash values sent
+    Hourly m_badReports;                                         // peer -> BadBlock reports checked
     int m_badChecks = 0;
     QHash<QByteArray, qint64> m_badChecked;                     // root + block offset -> last check (1 per block and hour)
     QHash<QByteArray, QHash<qint64, qint64>> m_unreadable;      // root -> piece -> until (then read again)

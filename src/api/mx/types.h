@@ -70,8 +70,11 @@ struct FileHashes {
     void mergeFrom(const FileHashes &o);
     QVariantMap toVariant() const;                 // hex strings, for persistence / JSON
     static FileHashes fromVariant(const QVariantMap &m);
-    // "magnet:?xt=urn:btih:..&xt=urn:ed2k:..&xt=urn:sha1:..&xl=<size>&dn=<name>"
+    // "magnet:?xt=urn:btih:..&xt=urn:ed2k:..&xt=urn:sha1:..&xl=<size>&dn=<name>"; a BLAKE3 root is not written
+    // into a magnet (ed3k: the ed3k:file link is the form for it, toEd3kLink)
     QString toMagnet(const QString &name, qint64 size) const;
+    // [ed3k-1] "ed3k:file?b3=<root>&sz=<size>[&dn=][&ed2k=]" (ed3k Protocol.md 13.2); empty without a root or size
+    QString toEd3kLink(const QString &name, qint64 size) const;
 };
 
 enum class MediaType : int { Any = 0, Audio, Video, Image, Document, Software, Archive, Other };

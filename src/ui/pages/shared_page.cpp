@@ -380,8 +380,10 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
         menu->addAction(tr("Open Containing Folder"), this, [this, file] { launch(false, file.path); })
             ->setObjectName(QStringLiteral("actShowInFolder"));
         menu->addSeparator();
-        menu->addAction(tr("Copy Magnet Link"), this, [file] { QGuiApplication::clipboard()->setText(file.hashes.toMagnet(file.name, file.size)); })
-            ->setEnabled(!file.hashes.isEmpty());
+        const QString magnet = magnetLink(file.name, file.size, file.hashes), ed3k = ed3kLink(file.name, file.size, file.hashes);
+        menu->addAction(tr("Copy Magnet Link"), this, [magnet] { QGuiApplication::clipboard()->setText(magnet); })
+            ->setEnabled(!magnet.isEmpty());
+        menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
         menu->addAction(tr("Copy ed2k Link"), this, [file] { QGuiApplication::clipboard()->setText(ed2kLink(file.name, file.size, file.hashes)); })
             ->setEnabled(!file.hashes.ed2k.isEmpty());
         menu->addAction(tr("Copy Name"), this, [file] { QGuiApplication::clipboard()->setText(file.name); });

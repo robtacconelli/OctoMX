@@ -86,6 +86,11 @@ private slots:
         // ed3k/router: on by default; in the test network a local address counts as reachable from outside
         QVERIFY(settings.b(keys::ed3k::Router));
         QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(CapRouter | CapRelay), 10000);
+        // ed3k/declineKinds (hidden, operator setting): none by default, the kinds named are declined whole
+        QVERIFY(p->node()->options().declineKinds.isEmpty());
+        settings.setValue(keys::ed3k::DeclineKinds, QStringList{"13", " 4", "99", "x"});
+        QTRY_COMPARE_WITH_TIMEOUT(p->node() ? p->node()->options().declineKinds : QSet<int>(), QSet<int>({4, 13}), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(CapRouter | CapRelay), 10000);
         settings.setValue(keys::ed3k::Router, false);
         QTRY_COMPARE_WITH_TIMEOUT(capsSeen(), quint64(0), 20000);
         settings.setValue(keys::ed3k::IndexNode, true);

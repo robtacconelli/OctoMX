@@ -39,8 +39,7 @@ ParsedLink parseEd3kLink(const QString &uri);
 QString formatEd3kLink(const QString &name, qint64 size, const mx::FileHashes &h);   // empty without root and size
 bool isFileLink(const QString &s);              // [ed3k-1] magnet:, ed2k:// or ed3k:file (any case of the scheme)
 ParsedLink parseLink(const QString &uri);       // dispatches on scheme; Invalid otherwise
-// xt for every hash kind known, dn, xl, tr, ws, as, xs, so; a BLAKE3 root with a size as xs=<ed3k:file link>
-// (ed3k extensions/torrent.md 7), without a size as xt=urn:blake3:<hex>
+// xt for every hash kind known but BLAKE3 (its link is formatEd3kLink), dn, xl, tr, ws, as, xs, so
 QString formatMagnet(const ParsedLink &l);
 QString formatEd2kLink(const QString &name, qint64 size, const mx::FileHashes &h); // |h=AICH| when known
 
