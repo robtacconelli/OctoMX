@@ -13,6 +13,7 @@
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
 #include "ui/kit/format.h"
@@ -556,12 +557,18 @@ IgnoredWindow::IgnoredWindow(mx::Core *core, MainWindow *mw, QWidget *parent)
         menu->setObjectName(QStringLiteral("ignoredMenu"));
         menu->setAttribute(Qt::WA_DeleteOnClose);
         menu->setToolTipsVisible(true);
+        // [iss-3] both act on every selected user (the right click on a selected row kept the selection)
+        QStringList keys;
+        for (const UserRef &u : selectedUsers())
+            keys << u.key();
         QAction *w = menu->addAction(tr("Whois"), m_whois, &QPushButton::click);
         w->setToolTip(m_whois->toolTip());
         w->setStatusTip(w->toolTip());
+        selmenu::targets(w, keys);
         QAction *r = menu->addAction(tr("Remove"), this, &IgnoredWindow::removeSelected);
         r->setToolTip(m_remove->toolTip());
         r->setStatusTip(r->toolTip());
+        selmenu::targets(r, keys);
         menu->popup(g);
     });
     connect(core->users(), &UserService::ignoredChanged, this, &IgnoredWindow::reload);

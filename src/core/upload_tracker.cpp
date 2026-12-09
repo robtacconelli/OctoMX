@@ -201,8 +201,9 @@ bool UploadTracker::setPriority(const QString &id, int priority)
     const int p = qBound(-1, priority, 1);
     if (!it->plugin->setUploadPriority(it->pluginId, p)) return false;
     it->info.priority = p;
-    it->dirty = true;
-    if (!m_flush.isActive()) m_flush.start();
+    // [iss-3] the user's choice is shown at once (the Bandwidth Priority mark of the next menu), not at the next flush
+    it->dirty = false;
+    emit uploadChanged(it->info);
     return true;
 }
 

@@ -391,7 +391,7 @@ void EditTrackersDialog::accept()
 }
 
 // -------------------------------------------------------------------------- EditManyTrackersDialog
-EditManyTrackersDialog::EditManyTrackersDialog(TransferService *ts, const QList<TransferInfo> &torrents, QWidget *parent)
+EditManyTrackersDialog::EditManyTrackersDialog(TransferService *ts, const QList<TransferInfo> &torrents, QWidget *parent, int skipped)
     : QDialog(parent), m_ts(ts)
 {
     setObjectName(QStringLiteral("editManyTrackers"));
@@ -400,7 +400,14 @@ EditManyTrackersDialog::EditManyTrackersDialog(TransferService *ts, const QList<
     setAttribute(Qt::WA_DeleteOnClose);
     for (const TransferInfo &t : torrents) m_rows << Row{t.id, t.name, {}, false};
     auto *lay = column(this, 8);
-    lay->addWidget(title(this, tr("Trackers of %1 torrents").arg(m_rows.size())));
+    // [iss-3] how many torrents the change applies to, and the selected rows that are not torrents
+    QString head = countText(int(m_rows.size()), tr("Trackers of 1 torrent"), tr("Trackers of %1 torrents"));
+    if (skipped > 0)
+        head += QStringLiteral(" ") + countText(skipped, tr("(1 selected download is no torrent and stays as it is)"),
+                                                tr("(%1 selected downloads are no torrents and stay as they are)"));
+    QWidget *headLabel = title(this, head);
+    headLabel->setObjectName(QStringLiteral("trackersHead"));
+    lay->addWidget(headLabel);
 
     auto *pages = new QStackedWidget(this);
     m_list = new TrackerInput(false, pages);
@@ -500,7 +507,8 @@ void EditManyTrackersDialog::fillKnown()
     int row = 0;
     for (const auto &k : std::as_const(known)) {
         put(m_knownModel, row, 0, k.first, color(keys::colors::ListText), k.first);
-        put(m_knownModel, row++, 1, QString::number(k.second), color(keys::colors::ListText), QString(), true);
+        // [iss-3] "in 3 of 12": nothing looks common when it is not
+        put(m_knownModel, row++, 1, tr("%1 of %2").arg(k.second).arg(m_rows.size()), color(keys::colors::ListText), QString(), true);
         m_old->addItem(k.first);
     }
     m_old->setCurrentIndex(qMax(0, m_old->findText(old)));

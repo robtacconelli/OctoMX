@@ -68,7 +68,8 @@ class EditManyTrackersDialog : public QDialog {
     Q_OBJECT
 public:
     enum Way { Add = 0, Remove, Replace, Whole };
-    EditManyTrackersDialog(TransferService *ts, const QList<TransferInfo> &torrents, QWidget *parent = nullptr);
+    // [iss-3] skipped: selected downloads that are no torrents (named in the first line, left as they are)
+    EditManyTrackersDialog(TransferService *ts, const QList<TransferInfo> &torrents, QWidget *parent = nullptr, int skipped = 0);
     void accept() override;
 
 private:

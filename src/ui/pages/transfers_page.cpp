@@ -38,6 +38,7 @@
 #include "ui/dialogs/simple_dialogs.h"
 #include "ui/dialogs/trackers_dialog.h"
 #include "ui/kit/tips.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
 #include "ui/kit/list_view.h"
@@ -63,10 +64,11 @@ int prioOfItem(const char *item)
 {
     return item[0] == 'x' ? 1 : qstrcmp(item, "Normal") == 0 ? 0 : -1;
 }
-// the item shown checked for a priority (one representative per level)
+// the item shown checked for a priority (one representative per level); [iss-3] none for a value
+// outside -1 ... 1 (the rows of a multiple selection differ)
 const char *itemOfPrio(int p)
 {
-    return p > 0 ? "x2" : p < 0 ? "50%" : "Normal";
+    return p == 1 ? "x2" : p == -1 ? "50%" : p == 0 ? "Normal" : "";
 }
 void addPriorityMenu(QMenu *bp, int current, const std::function<void(int)> &apply)
 {
@@ -540,16 +542,45 @@ void TransfersPage::saveState()
 
 QList<TransferInfo> TransfersPage::selectedDownloads() const
 {
-    QList<TransferInfo> out;
-    QStringList seen;
+    // [iss-3] the selected file rows; their own source rows selected with them (Select All with
+    // expanded rows) add nothing. Only when no file row is selected do source rows stand for their
+    // downloads (Retry, Find Sources Now of a source row).
+    QList<TransferInfo> files, parents;
+    QStringList seenFiles, seenParents;
     for (const QModelIndex &i : m_down->selectedSourceRows()) {
         const TransferInfo t = m_downModel->transferFor(i);
-        if (!t.id.isEmpty() && !seen.contains(t.id)) {
+        if (t.id.isEmpty())
+            continue;
+        const bool source = m_downModel->isSourceRow(i);
+        QStringList &seen = source ? seenParents : seenFiles;
+        if (!seen.contains(t.id)) {
             seen << t.id;
-            out << t;
+            (source ? parents : files) << t;
         }
     }
-    return out;
+    return files.isEmpty() ? parents : files;
+}
+
+bool TransfersPage::fileRowSelected() const
+{
+    for (const QModelIndex &i : m_down->selectedSourceRows())
+        if (!m_downModel->isSourceRow(i))
+            return true;
+    return false;
+}
+
+// [iss-3] the downloads a menu entry acts on: every selected download when the clicked row is part of
+// the selection, else the clicked one (a right click on an unselected row selects it alone first,
+// so this is only the keyboard's menu on a current row outside the selection)
+QList<TransferInfo> TransfersPage::menuDownloads(const QModelIndex &viewIndex) const
+{
+    const QModelIndex first = viewIndex.sibling(viewIndex.row(), 0);
+    if (m_down->selectionModel()->isSelected(first)) {
+        const QList<TransferInfo> sel = selectedDownloads();
+        if (!sel.isEmpty())
+            return sel;
+    }
+    return {m_downModel->transferFor(m_down->mapToSource(viewIndex))};
 }
 
 QList<TransferInfo> TransfersPage::selectedUploads() const
@@ -717,21 +748,48 @@ void TransfersPage::reportDeletes()
         showNotice(parts.join(QLatin1Char(' ')));
 }
 
-void TransfersPage::changeDestination(const TransferInfo &t)
+// [iss-3] one folder chooser for every download the menu is for: it starts in their common folder
+// (the incoming folder when they differ), its title says how many it applies to, and the ones that
+// cannot move are named together afterwards
+void TransfersPage::changeDestination(const QList<TransferInfo> &items)
 {
-    const QString dir = s_dirHook ? s_dirHook(this, QFileInfo(t.savePath).absolutePath())
-                                  : QFileDialog::getExistingDirectory(this, tr("Change Destination"),
-                                                                      QFileInfo(t.savePath).absolutePath());
+    if (items.isEmpty())
+        return;
+    QString common;
+    bool same = true;
+    for (const TransferInfo &t : items) {
+        const QString folder = t.savePath.isEmpty() ? QString() : QFileInfo(t.savePath).absolutePath();
+        if (common.isEmpty() && same)
+            common = folder;
+        else if (folder != common)
+            same = false;
+    }
+    const QString start = same ? common : core()->transfers()->incomingDir();
+    s_dirTitle = items.size() == 1 ? tr("Change Destination") : tr("Change Destination of %1 Downloads").arg(items.size());
+    const QString dir = s_dirHook ? s_dirHook(this, start) : QFileDialog::getExistingDirectory(this, s_dirTitle, start);
     if (dir.isEmpty())
         return;
-    if (!core()->transfers()->setDownloadTarget(t.id, dir))
-        QMessageBox::information(this, tr("OctoMX"),
-                                 tr("The destination of '%1' cannot be changed (finished downloads and running torrents "
-                                    "keep their place).")
-                                     .arg(t.name));
+    QStringList failed;
+    for (const TransferInfo &t : items)
+        if (!core()->transfers()->setDownloadTarget(t.id, dir))
+            failed << t.name;
+    if (failed.isEmpty())
+        return;
+    const QString why = failed.size() == 1
+                            ? tr("The destination of '%1' cannot be changed (finished downloads and running torrents keep their place).")
+                                  .arg(failed.first())
+                            : tr("The destination of these %1 downloads cannot be changed (finished downloads and running torrents keep "
+                                 "their place):\n\n%2")
+                                  .arg(failed.size())
+                                  .arg(failed.mid(0, 10).join(QLatin1Char('\n')));
+    if (s_messageHook)
+        s_messageHook(why);
+    else
+        QMessageBox::information(this, tr("OctoMX"), why);
 }
 
 std::function<QString(QWidget *, const QString &)> TransfersPage::s_dirHook;
+QString TransfersPage::s_dirTitle;
 
 void TransfersPage::loadIncomplete()
 {
@@ -838,20 +896,28 @@ void TransfersPage::openTorrentFileTo(const QString &folder)
 
 // [qa-1] per-download Auto Find Sources / Auto Enter Queue (engine-4: TransferService::
 // setAutoFindSources / setAutoEnterQueue; TransferInfo carries the effective values, -1 = not
-// reported -> the global setting). The submenus show the clicked file's value and apply to every
-// selected download (menu_transfers_download_file_afs_submenu.png).
-void TransfersPage::addAfsAeqMenus(QMenu *menu, const TransferInfo &t)
+// reported -> the global setting). [iss-3] The submenus apply to every download the menu is for; the
+// check mark and the title show the value they all have, "(several)" and no mark when they differ.
+void TransfersPage::addAfsAeqMenus(QMenu *menu, const QList<TransferInfo> &sel)
 {
     Settings *st = core()->settings();
-    const int afs = t.autoFindSourcesMin >= 0 ? t.autoFindSourcesMin : st->i(kAfsKey);
-    const int aeq = t.autoEnterQueue >= 0 ? t.autoEnterQueue : st->i(kAeqKey);
-    QMenu *a = menu->addMenu(afs > 0 ? tr("Auto Find Sources - %1m").arg(afs) : tr("Auto Find Sources - Never"));
+    QSet<int> afsValues, aeqValues;
+    QStringList ids;
+    for (const TransferInfo &t : sel) {
+        afsValues.insert(t.autoFindSourcesMin >= 0 ? t.autoFindSourcesMin : st->i(kAfsKey));
+        aeqValues.insert(t.autoEnterQueue >= 0 ? t.autoEnterQueue : st->i(kAeqKey));
+        ids << t.id;
+    }
+    const int afs = afsValues.size() == 1 ? *afsValues.cbegin() : -1;
+    const int aeq = aeqValues.size() == 1 ? *aeqValues.cbegin() : -1;
+    QMenu *a = menu->addMenu(afs < 0 ? tr("Auto Find Sources - (several)") : afs > 0 ? tr("Auto Find Sources - %1m").arg(afs)
+                                                                                     : tr("Auto Find Sources - Never"));
     a->setObjectName(QStringLiteral("afsMenu"));
     auto *ga = new QActionGroup(a);
     auto addA = [&](const QString &text, int v) {
-        QAction *x = a->addAction(text, this, [this, v] {
-            for (const TransferInfo &d : selectedDownloads())
-                core()->transfers()->setAutoFindSources(d.id, v);
+        QAction *x = a->addAction(text, this, [this, ids, v] {
+            for (const QString &id : ids)
+                core()->transfers()->setAutoFindSources(id, v);
         });
         x->setCheckable(true);
         x->setChecked(v == afs);
@@ -860,13 +926,15 @@ void TransfersPage::addAfsAeqMenus(QMenu *menu, const TransferInfo &t)
     addA(tr("Never"), 0);
     for (int m : {10, 15, 20, 25, 30, 40, 50, 60})
         addA(tr("Every %1 min").arg(m), m);
-    QMenu *q = menu->addMenu(aeq > 0 ? tr("Auto Enter Queue - %1").arg(aeq) : tr("Auto Enter Queue - Never"));
+    selmenu::targetsAll(a, ids);
+    QMenu *q = menu->addMenu(aeq < 0 ? tr("Auto Enter Queue - (several)") : aeq > 0 ? tr("Auto Enter Queue - %1").arg(aeq)
+                                                                                    : tr("Auto Enter Queue - Never"));
     q->setObjectName(QStringLiteral("aeqMenu"));
     auto *gq = new QActionGroup(q);
     auto addQ = [&](const QString &text, int v) {
-        QAction *x = q->addAction(text, this, [this, v] {
-            for (const TransferInfo &d : selectedDownloads())
-                core()->transfers()->setAutoEnterQueue(d.id, v);
+        QAction *x = q->addAction(text, this, [this, ids, v] {
+            for (const QString &id : ids)
+                core()->transfers()->setAutoEnterQueue(id, v);
         });
         x->setCheckable(true);
         x->setChecked(v == aeq);
@@ -875,23 +943,12 @@ void TransfersPage::addAfsAeqMenus(QMenu *menu, const TransferInfo &t)
     addQ(tr("Never"), 0);
     for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100})
         addQ(QString::number(n), n);
+    selmenu::targetsAll(q, ids);
 }
 
-// [ver-1] Verify File / Restart Download... for the clicked download, or every selected one when the
-// clicked one is in the selection
-QList<TransferInfo> TransfersPage::actionTargets(const TransferInfo &clicked) const
-{
-    const QList<TransferInfo> sel = selectedDownloads();
-    for (const TransferInfo &x : sel)
-        if (x.id == clicked.id)
-            return sel;
-    return {clicked};
-}
-
-void TransfersPage::addVerifyEntries(QMenu *menu, const TransferInfo &t)
+void TransfersPage::addVerifyEntries(QMenu *menu, const QList<TransferInfo> &targets)
 {
     TransferService *ts = core()->transfers();
-    const QList<TransferInfo> targets = actionTargets(t);
     QStringList canVerify, canRestart;
     QString whyNotVerify, whyNotRestart;
     for (const TransferInfo &x : targets) {
@@ -909,47 +966,52 @@ void TransfersPage::addVerifyEntries(QMenu *menu, const TransferInfo &t)
     QAction *v = menu->addAction(tr("Verify File"), this, [this, canVerify] { verifyDownloads(canVerify); });
     v->setObjectName(QStringLiteral("actVerifyFile"));
     v->setEnabled(!canVerify.isEmpty());
+    selmenu::targets(v, canVerify);
     v->setToolTip(canVerify.isEmpty() ? tr("Cannot be verified now: %1").arg(whyNotVerify)
                                       : tr("Read the file on the disk again and check every part against its checksum; only damaged "
                                            "parts are downloaded again (a running download pauses for the check and goes on by itself)"));
     QAction *r = menu->addAction(tr("Restart Download..."), this, [this, canRestart] { restartDownloads(canRestart); });
     r->setObjectName(QStringLiteral("actRestartDownload"));
     r->setEnabled(!canRestart.isEmpty());
+    selmenu::targets(r, canRestart);
     r->setToolTip(canRestart.isEmpty() ? tr("Cannot be restarted now: %1").arg(whyNotRestart)
                                        : tr("Throw away what was received (a finished file goes to the %1) and download the whole file "
                                             "again from the beginning; you are asked first")
                                              .arg(trash::placeName()));
 }
 
-// [trk-1] Edit Trackers... for every selected download with a torrent
-void TransfersPage::addTrackersEntry(QMenu *menu, const TransferInfo &t)
+// [trk-1] Edit Trackers... for every selected download with a torrent; [iss-3] the others are
+// skipped, and the window says how many
+void TransfersPage::addTrackersEntry(QMenu *menu, const QList<TransferInfo> &targets)
 {
     QStringList ids;
     QString whyNot;
-    for (const TransferInfo &x : actionTargets(t)) {
+    for (const TransferInfo &x : targets) {
         QString why;
         if (core()->transfers()->canEditTrackers(x.id, &why))
             ids << x.id;
         else if (whyNot.isEmpty())
             whyNot = why;
     }
-    QAction *a = menu->addAction(tr("Edit Trackers..."), this, [this, ids] { editTrackers(ids); });
+    const int skipped = int(targets.size() - ids.size());
+    QAction *a = menu->addAction(tr("Edit Trackers..."), this, [this, ids, skipped] { editTrackers(ids, skipped); });
     a->setObjectName(QStringLiteral("actEditTrackers"));
     a->setEnabled(!ids.isEmpty());
+    selmenu::targets(a, ids);
     a->setToolTip(ids.isEmpty() ? tr("There are no trackers to edit: %1").arg(whyNot)
                                 : tr("See, add, change and remove the trackers of the torrent; with several selected, of all of them at once"));
 }
 
-void TransfersPage::editTrackers(const QStringList &ids)
+void TransfersPage::editTrackers(const QStringList &ids, int skipped)
 {
     QList<TransferInfo> items;
     for (const QString &id : ids)
         if (const TransferInfo t = core()->transfers()->transfer(id); !t.id.isEmpty())
             items << t;
-    if (items.size() == 1)
+    if (items.size() == 1 && skipped == 0)
         (new EditTrackersDialog(core()->transfers(), items.first(), this))->open();
     else if (!items.isEmpty())
-        (new EditManyTrackersDialog(core()->transfers(), items, this))->open();
+        (new EditManyTrackersDialog(core()->transfers(), items, this, skipped))->open();
 }
 
 void TransfersPage::verifyDownloads(const QStringList &ids)
@@ -1065,119 +1127,162 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     menu->setAttribute(Qt::WA_DeleteOnClose);
     TransferService *ts = core()->transfers();
     if (!viewIndex.isValid()) {
-        menu->addAction(tr("Paste Link..."), this, &TransfersPage::pasteLinks);
-        menu->addAction(tr("Open Torrent File..."), this, &TransfersPage::openTorrentFile);
-        savefolder::addMenu(menu, tr("Open Torrent File To"), tr("Choose the folder first, then the .torrent file: what it describes is saved there"),
-                            this, core()->settings(), [this](const QString &folder) { openTorrentFileTo(folder); });   // [ui-l]
+        selmenu::notRows(menu->addAction(tr("Paste Link..."), this, &TransfersPage::pasteLinks));
+        selmenu::notRows(menu->addAction(tr("Open Torrent File..."), this, &TransfersPage::openTorrentFile));
+        QMenu *to = savefolder::addMenu(menu, tr("Open Torrent File To"), tr("Choose the folder first, then the .torrent file: what it describes is saved there"),
+                                        this, core()->settings(), [this](const QString &folder) { openTorrentFileTo(folder); });   // [ui-l]
+        if (to)
+            for (QAction *a : to->actions())
+                selmenu::notRows(a);
+        if (to)
+            selmenu::notRows(to->menuAction());
         menu->addSeparator();
-        menu->addAction(tr("Pause All"), ts, &TransferService::pauseAll);
-        menu->addAction(tr("Resume All"), ts, &TransferService::resumeAll);
+        selmenu::notRows(menu->addAction(tr("Pause All"), ts, &TransferService::pauseAll));
+        selmenu::notRows(menu->addAction(tr("Resume All"), ts, &TransferService::resumeAll));
         tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
         menu->popup(globalPos);
         return;
     }
     const QModelIndex i = m_down->mapToSource(viewIndex);
-    const TransferInfo t = m_downModel->transferFor(i);
-    const bool finished = transfers::isFinished(t);
-    if (m_downModel->isSourceRow(i)) {
-        const TransferSource s = m_downModel->sourceFor(i);
-        const UserRef u = s.user;
-        // a source without an id (BitTorrent peer) cannot be addressed: its actions are disabled
-        const bool addressable = !s.id.isEmpty();
-        menu->addAction(tr("Cancel"), this, &TransfersPage::cancelSelected)->setEnabled(addressable);
-        menu->addAction(tr("Clear"), this, &TransfersPage::clearSelected)->setEnabled(addressable);
-        // [qa-1] original WinMX user row (menu_transfers_user_row.png): Cancel / Clear / - / Bandwidth Priority ...;
-        // "Retry" / "Enter Remote Queue" only appear when applicable (spec 3.6), i.e. a source that is not
-        // moving data: Retry after a failure, Enter Remote Queue when it is busy / waiting
-        if (!finished && s.rateBps == 0) {
-            const QString st = s.statusText.toLower();
-            const bool failed = st.contains(QLatin1String("timed out")) || st.contains(QLatin1String("refused")) ||
-                                st.contains(QLatin1String("unavailable")) || st.contains(QLatin1String("disconnected")) ||
-                                st.contains(QLatin1String("reset")) || st.contains(QLatin1String("firewalled"));
-            if (failed)
-                menu->addAction(tr("Retry"), this, &TransfersPage::retrySelected);
-            else if (!st.contains(QLatin1String("queued")))
-                menu->addAction(tr("Enter Remote Queue"), this, &TransfersPage::retrySelected);
-        }
-        menu->addSeparator();
-        QMenu *bp = menu->addMenu(tr("Bandwidth Priority"));
-        bp->setObjectName(QStringLiteral("sourcePriorityMenu"));
-        addPriorityMenu(bp, s.priority, [ts, tid = t.id, sid = s.id](int p) { ts->setSourcePriority(tid, sid, p); });
-        bp->setEnabled(addressable && !finished);
-        menu->addSeparator();
-        const bool hasUser = u.isValid() && s.net != Net::BitTorrent && s.net != Net::Http;
-        menu->addAction(tr("Browse"), this, [this, u] { mainWindow()->openBrowse(u); })->setEnabled(hasUser);
-        menu->addAction(tr("Send Message"), this, [this, u] { mainWindow()->openPrivateMessage(u); })->setEnabled(hasUser);
-        menu->addAction(tr("Whois"), this, [this, u] { mainWindow()->openWhois(u); })->setEnabled(hasUser);
-        menu->addAction(tr("Add To Hotlist"), this, [this, u] { core()->users()->addToHotlist(u); })->setEnabled(hasUser);
-        menu->addAction(tr("Ping"), this, [this, u] { mainWindow()->pingUser(u); })->setEnabled(u.isValid());
-        menu->addSeparator();
-        menu->addAction(tr("Open"), this, [this, t] { openTransfer(t); })->setEnabled(finished);
-        addLaunchEntries(menu, t, finished);   // [ui-h] Settings > File Launching (was Play / Enqueue = Open)
-        tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
+    const QModelIndex first = viewIndex.sibling(viewIndex.row(), 0);
+    const bool clickedSelected = m_down->selectionModel()->isSelected(first);
+    // [iss-3] a source row is its own menu only when no file row is selected with it: after Select All
+    // with expanded downloads the downloads count, whichever row the right click was on
+    if (m_downModel->isSourceRow(i) && !(clickedSelected && fileRowSelected())) {
+        showSourceMenu(menu, viewIndex, clickedSelected);
+        tips::explainMenu(menu);
         menu->popup(globalPos);
         return;
     }
-    // [ui-j] Cancel, Clear and Delete File... remove the row(s) through the same question
-    QAction *cancelAct = menu->addAction(tr("Cancel"), this, &TransfersPage::cancelSelected);
-    cancelAct->setEnabled(!finished);
+    const QList<TransferInfo> sel = menuDownloads(viewIndex);
+    const TransferInfo t = m_downModel->transferFor(i);   // the clicked one (of a source row: its download)
+    const int n = int(sel.size());
+    QStringList ids, unfinished, errored, paused, pausable;
+    for (const TransferInfo &x : sel) {
+        ids << x.id;
+        if (transfers::isFinished(x))
+            continue;
+        unfinished << x.id;
+        if (x.state == TransferState::Paused)
+            paused << x.id;
+        else
+            pausable << x.id;
+        if (x.state == TransferState::Error || x.state == TransferState::TimedOut)
+            errored << x.id;
+    }
+    const bool finished = transfers::isFinished(t);
+    auto byIds = [this](const QStringList &want) {
+        QList<TransferInfo> out;
+        for (const QString &id : want)
+            if (const TransferInfo x = core()->transfers()->transfer(id); !x.id.isEmpty())
+                out << x;
+        return out;
+    };
+    // [ui-j] Cancel, Clear and Delete File... remove the row(s) through the same question (one, with the number)
+    QAction *cancelAct = menu->addAction(tr("Cancel"), this, [this, unfinished, byIds] { removeDownloads(byIds(unfinished), RemoveWay::Cancel); });
+    cancelAct->setEnabled(!unfinished.isEmpty());
+    selmenu::targets(cancelAct, unfinished);
     cancelAct->setToolTip(tr("Stop the download and remove it from the list; you choose whether its partial file stays or is deleted"));
-    menu->addAction(tr("Clear"), this, &TransfersPage::clearSelected)
-        ->setToolTip(tr("Remove the download from the list; you choose whether its file stays or is deleted"));
+    QAction *clearAct = menu->addAction(tr("Clear"), this, [this, ids, byIds] { removeDownloads(byIds(ids), RemoveWay::Clear); });
+    clearAct->setToolTip(tr("Remove the download from the list; you choose whether its file stays or is deleted"));
+    selmenu::targets(clearAct, ids);
     menu->addSeparator();
-    QAction *delAct = menu->addAction(tr("Delete File..."), this, [this, t] {
-        QList<TransferInfo> sel = selectedDownloads();
-        bool inSel = false;
-        for (const TransferInfo &x : std::as_const(sel))
-            inSel = inSel || x.id == t.id;
-        removeDownloads(inSel ? sel : QList<TransferInfo>{t}, RemoveWay::DeleteFile);
-    });
+    QAction *delAct = menu->addAction(n > 1 ? tr("Delete %1 Files...").arg(n) : tr("Delete File..."), this,
+                                      [this, ids, byIds] { removeDownloads(byIds(ids), RemoveWay::DeleteFile); });
     delAct->setObjectName(QStringLiteral("actDeleteFile"));
+    selmenu::targets(delAct, ids);
     delAct->setToolTip(tr("Remove the download from the list and choose to delete its file (finished or partial); you are "
                           "always asked first"));
     menu->addAction(tr("Trim 10K from end of file"))->setEnabled(false);
     menu->addSeparator();
-    menu->addAction(tr("Find Sources Now"), this, &TransfersPage::findSourcesSelected)->setEnabled(!finished);
+    QAction *find = menu->addAction(tr("Find Sources Now"), this, [this, unfinished] {
+        for (const QString &id : unfinished)
+            core()->transfers()->findMoreSources(id);
+    });
+    find->setEnabled(!unfinished.isEmpty());
+    selmenu::targets(find, unfinished);
     // [diag-1] the Connection Test, scrolled to this download (UI_SPEC 8.11)
-    menu->addAction(tr("Why Is This Slow?..."), this, [this, id = t.id] { ConnectionTestDialog::open(core(), this, id); })->setEnabled(!finished);
+    QAction *slow = menu->addAction(tr("Why Is This Slow?..."), this, [this, id = t.id] { ConnectionTestDialog::open(core(), this, id); });
+    slow->setEnabled(!finished);
+    selmenu::oneRow(slow, n);
     // [qa-1] not in the original WinMX file-row menu: only offered for a failed download (revives it into the queues)
-    if (t.state == TransferState::Error || t.state == TransferState::TimedOut)
-        menu->addAction(tr("Enter Queue"), this, &TransfersPage::retrySelected);
-    addAfsAeqMenus(menu, t);
+    if (!errored.isEmpty())
+        selmenu::targets(menu->addAction(tr("Enter Queue"), this, [this, errored] {
+            for (const QString &id : errored)
+                core()->transfers()->enterQueue(id);
+        }), errored);
+    addAfsAeqMenus(menu, sel);
     menu->addSeparator();
-    menu->addAction(tr("Search For Alternates..."), this, [this, t] { searchAlternates(t); });
-    menu->addAction(tr("Search For Similar..."), this, [this, t] { mainWindow()->startSearch(QFileInfo(t.name).completeBaseName()); });
+    QAction *alt = menu->addAction(tr("Search For Alternates..."), this, [this, t] { searchAlternates(t); });
+    selmenu::oneRow(alt, n);
+    QAction *similar = menu->addAction(tr("Search For Similar..."), this, [this, t] { mainWindow()->startSearch(QFileInfo(t.name).completeBaseName()); });
+    selmenu::oneRow(similar, n);
     menu->addSeparator();
-    // OctoMX additions: pause / resume / priority / bundles / links
-    if (t.state == TransferState::Paused)
-        menu->addAction(tr("Resume"), this, [ts, t] { ts->resume(t.id); });
-    else
-        menu->addAction(tr("Pause"), this, [this] {
-            for (const TransferInfo &x : selectedDownloads())
-                core()->transfers()->pause(x.id);
-        })->setEnabled(!finished);
-    addVerifyEntries(menu, t);   // [ver-1] Verify File / Restart Download...
+    // OctoMX additions: pause / resume / priority / bundles / links. [iss-3] A selection with paused and
+    // running downloads offers both, each for the downloads it fits.
+    if (!paused.isEmpty())
+        selmenu::targets(menu->addAction(tr("Resume"), this, [ts, paused] {
+            for (const QString &id : paused)
+                ts->resume(id);
+        }), paused);
+    if (!pausable.isEmpty() || paused.isEmpty()) {
+        QAction *p = menu->addAction(tr("Pause"), this, [ts, pausable] {
+            for (const QString &id : pausable)
+                ts->pause(id);
+        });
+        p->setEnabled(!pausable.isEmpty());
+        selmenu::targets(p, pausable);
+    }
+    addVerifyEntries(menu, sel);   // [ver-1] Verify File / Restart Download...
     QMenu *prio = menu->addMenu(tr("Priority"));
+    prio->setObjectName(QStringLiteral("priorityMenu"));
     const struct { const char *t; int v; } prios[] = {{QT_TR_NOOP("High"), 1}, {QT_TR_NOOP("Normal"), 0}, {QT_TR_NOOP("Low"), -1}};
     for (const auto &p : prios) {
-        QAction *a = prio->addAction(tr(p.t), this, [this, v = p.v] {
-            for (const TransferInfo &x : selectedDownloads())
-                core()->transfers()->setPriority(x.id, v);
+        QAction *a = prio->addAction(tr(p.t), this, [ts, ids, v = p.v] {
+            for (const QString &id : ids)
+                ts->setPriority(id, v);
         });
         a->setCheckable(true);
-        a->setChecked(t.priority == p.v);
+        bool all = true;   // [iss-3] checked = every one of them has it
+        for (const TransferInfo &x : sel)
+            all = all && x.priority == p.v;
+        a->setChecked(all);
     }
-    addTrackersEntry(menu, t);   // [trk-1] Edit Trackers...
-    addOrderEntries(menu, t, finished);   // [dl-1] Download In Sequential Order / First And Last Pieces First
-    addI2pMenu(menu, t);
-    if (t.isBundle)
-        menu->addAction(tr("Select Files..."), this, [this, t] { selectBundleFiles(t); })->setEnabled(!t.files.isEmpty());
-    menu->addAction(tr("Change Destination..."), this, [this, t] { changeDestination(t); })->setEnabled(!finished);
-    // [ui-e] Copy Magnet Link / Copy ed2k Link / Copy Name
-    const QString magnet = magnetLink(t.name, t.size, t.hashes), ed2k = ed2kLink(t.name, t.size, t.hashes);
-    menu->addAction(tr("Copy Magnet Link"), this, [magnet] { QGuiApplication::clipboard()->setText(magnet); })->setEnabled(!magnet.isEmpty());
-    menu->addAction(tr("Copy ed2k Link"), this, [ed2k] { QGuiApplication::clipboard()->setText(ed2k); })->setEnabled(!ed2k.isEmpty());
-    menu->addAction(tr("Copy Name"), this, [n = t.name] { QGuiApplication::clipboard()->setText(n); });
+    selmenu::targetsAll(prio, ids);
+    addTrackersEntry(menu, sel);   // [trk-1] Edit Trackers...
+    addOrderEntries(menu, sel);   // [dl-1] Download In Sequential Order / First And Last Pieces First
+    addI2pMenu(menu, sel);
+    if (t.isBundle) {
+        // the files of one torrent: a choice that means nothing for another torrent
+        QAction *files = menu->addAction(tr("Select Files..."), this, [this, t] { selectBundleFiles(t); });
+        files->setEnabled(!t.files.isEmpty());
+        selmenu::oneRow(files, n);
+    }
+    QAction *dest = menu->addAction(n > 1 ? tr("Change Destination of %1...").arg(unfinished.size()) : tr("Change Destination..."), this,
+                                    [this, unfinished, byIds] { changeDestination(byIds(unfinished)); });
+    dest->setEnabled(!unfinished.isEmpty());
+    selmenu::targets(dest, unfinished);
+    // [ui-e] Copy Magnet Link / Copy ed2k Link / Copy Name; [iss-3] of all, one per line
+    QStringList magnets, ed2ks, names, magnetIds, ed2kIds;
+    for (const TransferInfo &x : sel) {
+        names << x.name;
+        if (const QString m = magnetLink(x.name, x.size, x.hashes); !m.isEmpty()) {
+            magnets << m;
+            magnetIds << x.id;
+        }
+        if (const QString e = ed2kLink(x.name, x.size, x.hashes); !e.isEmpty()) {
+            ed2ks << e;
+            ed2kIds << x.id;
+        }
+    }
+    auto copy = [](const QStringList &lines) { QGuiApplication::clipboard()->setText(lines.join(QLatin1Char('\n'))); };
+    QAction *cm = menu->addAction(tr("Copy Magnet Link"), this, [copy, magnets] { copy(magnets); });
+    cm->setEnabled(!magnets.isEmpty());
+    selmenu::targets(cm, magnetIds);
+    QAction *ce = menu->addAction(tr("Copy ed2k Link"), this, [copy, ed2ks] { copy(ed2ks); });
+    ce->setEnabled(!ed2ks.isEmpty());
+    selmenu::targets(ce, ed2kIds);
+    selmenu::targets(menu->addAction(tr("Copy Name"), this, [copy, names] { copy(names); }), ids);
     if (!finished) {
         // the classic bottom block of a download that is not complete yet: Open / Play stay greyed
         menu->addSeparator();
@@ -1185,21 +1290,23 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
         const bool exe = suffix == QLatin1String("exe") || suffix == QLatin1String("msi");
         menu->addAction(tr("Open"))->setEnabled(false);
         menu->addAction(exe ? tr("Start") : tr("Play"))->setEnabled(false);
-        addPreviewEntry(menu, t);   // [dl-1] Preview of the partial audio / video file
-        menu->addAction(tr("Open Containing Folder"), this, [this, t] { showTransferInFolder(t); });
+        addPreviewEntry(menu, t, n);   // [dl-1] Preview of the partial audio / video file
+        selmenu::oneRow(menu->addAction(tr("Open Containing Folder"), this, [this, t] { showTransferInFolder(t); }), n);
     } else {
         // [qa-2] complete: only the two entries at the top. The classic Open / Play did the same as
         // Open File, and a second Open Containing Folder was a duplicate.
         // [ui-e] a completed download: Open File (default, = double-click) / Open Containing Folder first
-        QAction *first = menu->actions().value(0);
+        QAction *top = menu->actions().value(0);
         QAction *openFile = new QAction(t.isBundle ? tr("Open Folder") : tr("Open File"), menu);
         openFile->setObjectName(QStringLiteral("actOpenFile"));
         connect(openFile, &QAction::triggered, this, [this, t] { openTransfer(t); });
+        selmenu::oneRow(openFile, n);
         QAction *showIt = new QAction(tr("Open Containing Folder"), menu);
         showIt->setObjectName(QStringLiteral("actShowInFolder"));
         connect(showIt, &QAction::triggered, this, [this, t] { showTransferInFolder(t); });
-        menu->insertAction(first, openFile);
-        menu->insertAction(first, showIt);
+        selmenu::oneRow(showIt, n);
+        menu->insertAction(top, openFile);
+        menu->insertAction(top, showIt);
         // [ui-h] the File Launching entries (Settings) that have a program, or a Windows verb
         if (!t.isBundle && !t.savePath.isEmpty()) {
             for (const QVariantMap &e : launcher::menuEntries(core()->settings(), t.savePath)) {
@@ -1210,17 +1317,20 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
                     if (!launcher::runEntry(this, core()->settings(), e, path, &why) && !why.isEmpty())
                         launchFailed(why);
                 });
-                menu->insertAction(first, a);
+                selmenu::oneRow(a, n);
+                menu->insertAction(top, a);
             }
         }
-        QAction *afterTop = menu->insertSeparator(first);
-        menu->setDefaultAction(openFile);
+        QAction *afterTop = menu->insertSeparator(top);
+        if (n == 1)
+            menu->setDefaultAction(openFile);
         // [dl-1] a completed audio / video file: the preview player too (Open File keeps the system default)
         if (!t.isBundle && preview::isMediaFile(t.name) && !t.savePath.isEmpty()) {
             QAction *withPlayer = new QAction(tr("Open With Preview Player"), menu);
             withPlayer->setObjectName(QStringLiteral("actOpenWithPreviewPlayer"));
             withPlayer->setToolTip(tr("Play the file with the player chosen for previews (Settings, File Launching, Preview Player)."));
             connect(withPlayer, &QAction::triggered, this, [this, t] { previewTransfer(t, -1); });
+            selmenu::oneRow(withPlayer, n);
             menu->insertAction(afterTop, withPlayer);   // after Open Containing Folder
         }
     }
@@ -1228,16 +1338,128 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     menu->popup(globalPos);
 }
 
-// [dl-1] the two order flags of qBittorrent, for every selected download (checked = all of them
+// [iss-3] the menu of source (user) rows: every selected source when the clicked one is selected
+void TransfersPage::showSourceMenu(QMenu *menu, const QModelIndex &viewIndex, bool clickedSelected)
+{
+    TransferService *ts = core()->transfers();
+    const QModelIndex i = m_down->mapToSource(viewIndex);
+    const TransferInfo t = m_downModel->transferFor(i);
+    const TransferSource s = m_downModel->sourceFor(i);
+    const UserRef u = s.user;
+    const bool finished = transfers::isFinished(t);
+    struct Src { QString tid; TransferSource s; bool finished; };
+    QList<Src> srcs;
+    const QModelIndexList rows = clickedSelected ? m_down->selectedSourceRows() : QModelIndexList{i};
+    for (const QModelIndex &r : rows)
+        if (m_downModel->isSourceRow(r))
+            srcs << Src{m_downModel->transferFor(r).id, m_downModel->sourceFor(r), transfers::isFinished(m_downModel->transferFor(r))};
+    const int n = int(srcs.size());
+    QStringList addressable, downloadIds;
+    QList<QPair<QString, QString>> pairs;   // (download, source) of the addressable ones
+    QList<UserRef> users;
+    QStringList userKeys, userRows;
+    for (const Src &x : srcs) {
+        if (!downloadIds.contains(x.tid))
+            downloadIds << x.tid;
+        if (!x.s.id.isEmpty() && !x.finished) {
+            addressable << x.tid + QLatin1Char('/') + x.s.id;
+            pairs << qMakePair(x.tid, x.s.id);
+        }
+        const bool hasUser = x.s.user.isValid() && x.s.net != Net::BitTorrent && x.s.net != Net::Http;
+        if (hasUser) {
+            userRows << x.tid + QLatin1Char('/') + x.s.id;
+            if (!userKeys.contains(x.s.user.key())) {
+                userKeys << x.s.user.key();
+                users << x.s.user;
+            }
+        }
+    }
+    // a source without an id (BitTorrent peer) cannot be addressed: its actions are disabled
+    QList<QPair<QString, QString>> removable;
+    QStringList removableKeys;
+    for (const Src &x : srcs)
+        if (!x.s.id.isEmpty()) {
+            removable << qMakePair(x.tid, x.s.id);
+            removableKeys << x.tid + QLatin1Char('/') + x.s.id;
+        }
+    auto drop = [ts, removable] {
+        for (const auto &v : removable)
+            ts->cancelSource(v.first, v.second);
+    };
+    QAction *c = menu->addAction(tr("Cancel"), this, drop);
+    c->setEnabled(!removable.isEmpty());
+    selmenu::targets(c, removableKeys);
+    QAction *cl = menu->addAction(tr("Clear"), this, drop);
+    cl->setEnabled(!removable.isEmpty());
+    selmenu::targets(cl, removableKeys);
+    // [qa-1] original WinMX user row (menu_transfers_user_row.png): Cancel / Clear / - / Bandwidth Priority ...;
+    // "Retry" / "Enter Remote Queue" only appear when applicable (spec 3.6), i.e. a source that is not
+    // moving data: Retry after a failure, Enter Remote Queue when it is busy / waiting
+    if (!finished && s.rateBps == 0) {
+        const QString st = s.statusText.toLower();
+        const bool failed = st.contains(QLatin1String("timed out")) || st.contains(QLatin1String("refused")) ||
+                            st.contains(QLatin1String("unavailable")) || st.contains(QLatin1String("disconnected")) ||
+                            st.contains(QLatin1String("reset")) || st.contains(QLatin1String("firewalled"));
+        auto retry = [ts, downloadIds] {
+            for (const QString &id : downloadIds)
+                ts->enterQueue(id);
+        };
+        if (failed)
+            selmenu::targets(menu->addAction(tr("Retry"), this, retry), downloadIds);
+        else if (!st.contains(QLatin1String("queued")))
+            selmenu::targets(menu->addAction(tr("Enter Remote Queue"), this, retry), downloadIds);
+    }
+    menu->addSeparator();
+    QMenu *bp = menu->addMenu(tr("Bandwidth Priority"));
+    bp->setObjectName(QStringLiteral("sourcePriorityMenu"));
+    QSet<int> prios;
+    for (const Src &x : srcs)
+        if (!x.s.id.isEmpty())
+            prios.insert(x.s.priority);
+    addPriorityMenu(bp, prios.size() == 1 ? *prios.cbegin() : 99, [ts, pairs](int p) {
+        for (const auto &v : pairs)
+            ts->setSourcePriority(v.first, v.second, p);
+    });
+    bp->setEnabled(!pairs.isEmpty());
+    selmenu::targetsAll(bp, addressable);
+    menu->addSeparator();
+    const bool hasUser = u.isValid() && s.net != Net::BitTorrent && s.net != Net::Http;
+    QAction *b = menu->addAction(tr("Browse"), this, [this, u] { mainWindow()->openBrowse(u); });
+    b->setEnabled(hasUser);
+    selmenu::oneRow(b, n);
+    QAction *m = menu->addAction(tr("Send Message"), this, [this, u] { mainWindow()->openPrivateMessage(u); });
+    m->setEnabled(hasUser);
+    selmenu::oneRow(m, n);
+    QAction *w = menu->addAction(tr("Whois"), this, [this, u] { mainWindow()->openWhois(u); });
+    w->setEnabled(hasUser);
+    selmenu::oneRow(w, n);
+    QAction *h = menu->addAction(tr("Add To Hotlist"), this, [this, users] {
+        for (const UserRef &x : users)
+            core()->users()->addToHotlist(x);
+    });
+    h->setEnabled(!users.isEmpty());
+    selmenu::targets(h, userRows);   // the rows whose user is added
+    QAction *pg = menu->addAction(tr("Ping"), this, [this, u] { mainWindow()->pingUser(u); });
+    pg->setEnabled(u.isValid());
+    selmenu::oneRow(pg, n);
+    menu->addSeparator();
+    QAction *o = menu->addAction(tr("Open"), this, [this, t] { openTransfer(t); });
+    o->setEnabled(finished);
+    selmenu::oneRow(o, n);
+    const int before = int(menu->actions().size());
+    addLaunchEntries(menu, t, finished);   // [ui-h] Settings > File Launching (was Play / Enqueue = Open)
+    for (int k = before; k < menu->actions().size(); ++k)
+        selmenu::oneRow(menu->actions().at(k), n);
+}
+
+// [dl-1] the two order flags of qBittorrent, for every download of the menu (checked = all of them
 // have it; a click switches it for all). Priorities, never conditions (TransferService).
-void TransfersPage::addOrderEntries(QMenu *menu, const TransferInfo &t, bool finished)
+void TransfersPage::addOrderEntries(QMenu *menu, const QList<TransferInfo> &all)
 {
     QList<TransferInfo> sel;
-    for (const TransferInfo &x : selectedDownloads())
+    for (const TransferInfo &x : all)
         if (!transfers::isFinished(x))
             sel << x;
-    if (sel.isEmpty() && !finished)
-        sel << t;
     bool allSeq = !sel.isEmpty(), allFl = !sel.isEmpty();
     for (const TransferInfo &x : std::as_const(sel)) {
         allSeq = allSeq && x.sequential;
@@ -1254,6 +1476,7 @@ void TransfersPage::addOrderEntries(QMenu *menu, const TransferInfo &t, bool fin
     seq->setCheckable(true);
     seq->setChecked(allSeq);
     seq->setEnabled(!ids.isEmpty());
+    selmenu::targets(seq, ids);
     seq->setToolTip(tr("Fetch the file from its beginning to its end, as far as the sources allow: each source is asked for the "
                        "lowest part it has that is still missing. A priority only: parts no source has right now never hold the "
                        "download up."));
@@ -1265,15 +1488,34 @@ void TransfersPage::addOrderEntries(QMenu *menu, const TransferInfo &t, bool fin
     fl->setCheckable(true);
     fl->setChecked(allFl);
     fl->setEnabled(!ids.isEmpty());
+    selmenu::targets(fl, ids);
     fl->setToolTip(tr("Fetch the beginning and the end of the file first (1 %, at least 4 MB each), where players and video "
                       "containers keep what they need to start, so the file can be previewed early."));
 }
 
-// [i2p-1] how the selected torrents use I2P (only while I2P is on, or for a torrent that uses it)
-void TransfersPage::addI2pMenu(QMenu *menu, const TransferInfo &t)
+// [i2p-1] how the downloads of the menu use I2P (only while I2P is on, or for a torrent that uses it);
+// [iss-3] a mark = all of them use it that way; a refused change is said in the status line
+void TransfersPage::addI2pMenu(QMenu *menu, const QList<TransferInfo> &all)
 {
-    if (t.i2pMode < 0 || (t.i2pMode == 0 && !core()->settings()->b(keys::i2p::Enabled)))
+    const bool on = core()->settings()->b(keys::i2p::Enabled);
+    QList<TransferInfo> sel;
+    QSet<int> modes;
+    bool anyClosed = false, allClosed = true;
+    for (const TransferInfo &x : all) {
+        if (x.i2pMode < 0 || (x.i2pMode == 0 && !on))
+            continue;
+        sel << x;
+        modes.insert(x.i2pMode);
+        const bool closed = x.i2pMode != 2 && x.i2pOnlyClosed;
+        anyClosed = anyClosed || closed;
+        allClosed = allClosed && closed;
+    }
+    if (sel.isEmpty())
         return;
+    const int mode0 = modes.size() == 1 ? *modes.cbegin() : -1;
+    QStringList ids;
+    for (const TransferInfo &x : std::as_const(sel))
+        ids << x.id;
     QMenu *m = menu->addMenu(tr("I2P"));
     m->setObjectName(QStringLiteral("i2pMenu"));
     m->setToolTipsVisible(true);
@@ -1284,20 +1526,23 @@ void TransfersPage::addI2pMenu(QMenu *menu, const TransferInfo &t)
                                "can also tie it to your other torrents that are only over I2P, since those use the same I2P address. "
                                "It runs again 10 to 30 minutes after the change.");
     for (int mode = 0; mode < 3; ++mode) {
-        QAction *a = m->addAction(texts[mode], this, [this, mode, leaving] {
-            const QList<TransferInfo> sel = selectedDownloads();
+        QAction *a = m->addAction(texts[mode], this, [this, mode, leaving, sel] {
             bool leaves = false;
             for (const TransferInfo &x : sel)
                 leaves = leaves || (x.i2pMode == 2 && mode != 2);
             if (leaves && ask(tr("Leave I2P"), leaving + QStringLiteral("\n\n") + tr("Change it all the same?"), int(QMessageBox::Warning)) != QMessageBox::Yes)
                 return;
+            QStringList refused;
             for (const TransferInfo &x : sel)
-                if (mode != 2 || !x.i2pOnlyClosed || x.i2pMode == 2)
-                    core()->transfers()->setI2pMode(x.id, mode);
+                if ((mode != 2 || !x.i2pOnlyClosed || x.i2pMode == 2) && !core()->transfers()->setI2pMode(x.id, mode))
+                    refused << x.name;
+            if (!refused.isEmpty())
+                showNotice(refused.size() == 1 ? tr("\"%1\" keeps how it used I2P: the change was refused.").arg(refused.first())
+                                               : tr("%1 torrents keep how they used I2P: the change was refused.").arg(refused.size()));
         });
         a->setCheckable(true);
-        a->setChecked(mode == t.i2pMode);
-        if (mode == 2 && t.i2pMode != 2 && t.i2pOnlyClosed) {
+        a->setChecked(mode == mode0);
+        if (mode == 2 && mode0 != 2 && allClosed) {
             // it ran openly: what it showed there could tie it to the I2P address and to the other "only" torrents
             a->setEnabled(false);
             a->setToolTip(tr("This torrent already ran on the normal network, or its files were on the disk before it, so it cannot be "
@@ -1306,15 +1551,17 @@ void TransfersPage::addI2pMenu(QMenu *menu, const TransferInfo &t)
                              "link again with Only over I2P."));
         } else if (mode == 2) {
             a->setToolTip(i2pTorrentTip() + QLatin1Char(' ') + tr("Possible only while it has not run on the normal network. "
-                                                                  "It runs 10 to 30 minutes after the change."));
+                                                                  "It runs 10 to 30 minutes after the change.") +
+                          (anyClosed ? QLatin1Char(' ') + tr("The selected torrents that already ran on the normal network stay as they are.") : QString()));
         } else {
-            a->setToolTip(t.i2pMode == 2 ? leaving : i2pTorrentTip());
+            a->setToolTip(modes.contains(2) ? leaving : i2pTorrentTip());
         }
         g->addAction(a);
     }
+    selmenu::targetsAll(m, ids);
 }
 
-void TransfersPage::addPreviewEntry(QMenu *menu, const TransferInfo &t)
+void TransfersPage::addPreviewEntry(QMenu *menu, const TransferInfo &t, int selectedCount)
 {
     const previewui::MenuEntry e = previewui::menuEntry(core(), t);
     if (!e.show)
@@ -1324,6 +1571,7 @@ void TransfersPage::addPreviewEntry(QMenu *menu, const TransferInfo &t)
     a->setEnabled(e.enabled);
     a->setToolTip(e.tip);
     a->setStatusTip(e.tip);
+    selmenu::oneRow(a, selectedCount);
     if (e.ready) {
         connect(a, &QAction::triggered, this, [this, t] { previewTransfer(t, -2); });
     } else {
@@ -1403,29 +1651,84 @@ void TransfersPage::showUploadMenu(const QModelIndex &viewIndex, const QPoint &g
         return;
     const TransferInfo t = m_upModel->transferFor(m_up->mapToSource(viewIndex));
     const UserRef u = t.peer;
+    // [iss-3] every selected upload when the clicked one is selected
+    QList<TransferInfo> sel;
+    if (m_up->selectionModel()->isSelected(viewIndex.sibling(viewIndex.row(), 0)))
+        sel = selectedUploads();
+    if (sel.isEmpty())
+        sel << t;
+    const int n = int(sel.size());
+    QStringList ids, queued, active, userKeys, userRows;
+    QList<UserRef> users;
+    QSet<int> prios;
+    for (const TransferInfo &x : sel) {
+        ids << x.id;
+        if (x.state == TransferState::Queued || x.state == TransferState::RemotelyQueued)
+            queued << x.id;
+        if (!transfers::isFinished(x)) {
+            active << x.id;
+            prios.insert(x.priority);
+        }
+        if (x.peer.isValid()) {
+            userRows << x.id;
+            if (!userKeys.contains(x.peer.key())) {
+                userKeys << x.peer.key();
+                users << x.peer;
+            }
+        }
+    }
     auto *menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("uploadMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
     TransferService *ts = core()->transfers();
-    const bool queued = t.state == TransferState::Queued || t.state == TransferState::RemotelyQueued;
-    const bool active = !transfers::isFinished(t);
-    menu->addAction(tr("Start Transfer"), this, [this, t] { startUpload(t); })->setEnabled(queued);
-    menu->addAction(tr("Cancel"), this, [ts, t] { ts->cancelUpload(t.id); })->setEnabled(active);
-    menu->addAction(tr("Clear"), this, [ts, t] { ts->clearUpload(t.id); });
+    QAction *start = menu->addAction(tr("Start Transfer"), this, [this, queued] {
+        for (const QString &id : queued)
+            startUpload(core()->transfers()->transfer(id));
+    });
+    start->setEnabled(!queued.isEmpty());
+    selmenu::targets(start, queued);
+    QAction *cancel = menu->addAction(tr("Cancel"), this, [ts, active] {
+        for (const QString &id : active)
+            ts->cancelUpload(id);
+    });
+    cancel->setEnabled(!active.isEmpty());
+    selmenu::targets(cancel, active);
+    selmenu::targets(menu->addAction(tr("Clear"), this, [ts, ids] {
+        for (const QString &id : ids)
+            ts->clearUpload(id);
+    }), ids);
     menu->addSeparator();
     QMenu *bp = menu->addMenu(tr("Bandwidth Priority"));
     bp->setObjectName(QStringLiteral("uploadPriorityMenu"));
-    addPriorityMenu(bp, t.priority, [this, t](int p) {
-        if (!core()->transfers()->setUploadPriority(t.id, p))
-            showNotice(tr("The priority of this upload cannot be changed on %1.").arg(netName(t.peer.net)));
+    addPriorityMenu(bp, prios.size() == 1 ? *prios.cbegin() : 99, [this, active](int p) {
+        QStringList refused;
+        for (const QString &id : active)
+            if (!core()->transfers()->setUploadPriority(id, p))
+                refused << id;
+        if (refused.size() == 1)
+            showNotice(tr("The priority of this upload cannot be changed on %1.").arg(netName(core()->transfers()->transfer(refused.first()).peer.net)));
+        else if (!refused.isEmpty())
+            showNotice(tr("The priority of %1 of these uploads cannot be changed on their network.").arg(refused.size()));
     });
-    bp->setEnabled(active);
+    bp->setEnabled(!active.isEmpty());
+    selmenu::targetsAll(bp, active);
     menu->addSeparator();
     const bool hasUser = u.isValid();
-    menu->addAction(tr("Browse"), this, [this, u] { mainWindow()->openBrowse(u); })->setEnabled(hasUser);
-    menu->addAction(tr("Send Message"), this, [this, u] { mainWindow()->openPrivateMessage(u); })->setEnabled(hasUser);
-    menu->addAction(tr("Whois"), this, [this, u] { mainWindow()->openWhois(u); })->setEnabled(hasUser);
-    menu->addAction(tr("Add To Hotlist"), this, [this, u] { core()->users()->addToHotlist(u); })->setEnabled(hasUser);
+    QAction *b = menu->addAction(tr("Browse"), this, [this, u] { mainWindow()->openBrowse(u); });
+    b->setEnabled(hasUser);
+    selmenu::oneRow(b, n);
+    QAction *m = menu->addAction(tr("Send Message"), this, [this, u] { mainWindow()->openPrivateMessage(u); });
+    m->setEnabled(hasUser);
+    selmenu::oneRow(m, n);
+    QAction *w = menu->addAction(tr("Whois"), this, [this, u] { mainWindow()->openWhois(u); });
+    w->setEnabled(hasUser);
+    selmenu::oneRow(w, n);
+    QAction *h = menu->addAction(tr("Add To Hotlist"), this, [this, users] {
+        for (const UserRef &x : users)
+            core()->users()->addToHotlist(x);
+    });
+    h->setEnabled(!users.isEmpty());
+    selmenu::targets(h, userRows);   // the rows whose user is added
     menu->addSeparator();
     menu->addAction(tr("Open"))->setEnabled(false);
     menu->addAction(tr("Play"))->setEnabled(false);

@@ -22,6 +22,7 @@
 #include "mx/settings_keys.h"
 #include "ui/dialogs/server_messages.h"
 #include "ui/dialogs/simple_dialogs.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/tips.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/list_view.h"
@@ -417,34 +418,79 @@ void NetworksPage::showServerMenu(const QModelIndex &viewIndex, const QPoint &gl
     const Net n = m_model->netAt(i);
     const bool isNet = m_model->isNetworkRow(i);
     const ServerEntry e = m_model->serverAt(i);
+    // [iss-3] the rows every entry acts on: the selection when the clicked row is part of it
+    struct Row { Net net; bool isNet; QString id; QString key; };
+    QList<Row> rows;
+    if (i.isValid()) {
+        const QModelIndexList sel = m_list->selectionModel()->isSelected(viewIndex.sibling(viewIndex.row(), 0)) ? m_list->selectedSourceRows()
+                                                                                                                : QModelIndexList{i};
+        for (const QModelIndex &r : sel) {
+            const bool rn = m_model->isNetworkRow(r);
+            const QString id = rn ? QString() : m_model->serverAt(r).id;
+            rows << Row{m_model->netAt(r), rn, id, QStringLiteral("%1/%2").arg(int(m_model->netAt(r))).arg(id)};
+        }
+    }
+    const int count = int(rows.size());
+    QStringList keys, serverKeys, netKeys;
+    QList<QPair<Net, QString>> servers;
+    QList<Net> nets;
+    bool allEnabled = true;
+    for (const Row &r : std::as_const(rows)) {
+        keys << r.key;
+        if (r.isNet) {
+            nets << r.net;
+            netKeys << r.key;
+            allEnabled = allEnabled && net->isEnabled(r.net);
+        } else {
+            servers << qMakePair(r.net, r.id);
+            serverKeys << r.key;
+        }
+    }
     auto *menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("serverMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
-    QAction *c = menu->addAction(tr("Connect"), this, [=] {
-        if (isNet) net->connectNetwork(n); else net->connectServer(n, e.id);
+    QAction *c = menu->addAction(tr("Connect"), this, [net, rows] {
+        for (const Row &r : rows) {
+            if (r.isNet) net->connectNetwork(r.net); else net->connectServer(r.net, r.id);
+        }
     });
-    QAction *d = menu->addAction(tr("Disconnect"), this, [=] {
-        if (isNet) net->disconnectNetwork(n); else net->disconnectServer(n, e.id);
+    QAction *d = menu->addAction(tr("Disconnect"), this, [net, rows] {
+        for (const Row &r : rows) {
+            if (r.isNet) net->disconnectNetwork(r.net); else net->disconnectServer(r.net, r.id);
+        }
     });
     c->setEnabled(i.isValid());
     d->setEnabled(i.isValid());
+    selmenu::targets(c, keys);
+    selmenu::targets(d, keys);
     menu->addSeparator();
-    menu->addAction(tr("Add"), this, &NetworksPage::addServer);
-    menu->addAction(tr("Edit"), this, &NetworksPage::editServer)->setEnabled(i.isValid() && !isNet);
-    menu->addAction(tr("Remove"), this, &NetworksPage::removeServer)->setEnabled(i.isValid() && !isNet);
+    selmenu::notRows(menu->addAction(tr("Add"), this, &NetworksPage::addServer));
+    QAction *ed = menu->addAction(tr("Edit"), this, &NetworksPage::editServer);
+    ed->setEnabled(i.isValid() && !isNet);
+    selmenu::oneRow(ed, count);
+    QAction *rm = menu->addAction(tr("Remove"), this, &NetworksPage::removeServer);
+    rm->setEnabled(!servers.isEmpty());
+    selmenu::targets(rm, serverKeys);
     menu->addSeparator();
-    if (isNet) {
+    if (!nets.isEmpty()) {
+        // [iss-3] checked = every selected network is on; a click sets it for all of them
         QAction *en = menu->addAction(tr("Enabled"));
         en->setCheckable(true);
-        en->setChecked(net->isEnabled(n));
-        connect(en, &QAction::toggled, this, [net, n](bool on) { net->setEnabled(n, on); });
+        en->setChecked(allEnabled);
+        connect(en, &QAction::triggered, this, [net, nets, allEnabled] {
+            for (Net x : nets)
+                net->setEnabled(x, !allEnabled);
+        });
+        selmenu::targets(en, netKeys);
         menu->addSeparator();
     }
-    menu->addAction(tr("View Server Messages"), this, [this, n, e, isNet] {
+    QAction *msgs = menu->addAction(tr("View Server Messages"), this, [this, n, e, isNet] {
         viewServerMessages(n, isNet ? QString() : e.id);
-    })->setEnabled(i.isValid());
+    });
+    msgs->setEnabled(i.isValid());
+    selmenu::oneRow(msgs, count);
     menu->addSeparator();
-    menu->addAction(tr("Select All"), m_list, &QTreeView::selectAll);
+    selmenu::notRows(menu->addAction(tr("Select All"), m_list, &QTreeView::selectAll));
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);
 }
@@ -489,7 +535,8 @@ void NetworksPage::removeServer()
             victims << m_model->serverAt(i);
     if (victims.isEmpty())
         return;
-    if (QMessageBox::question(this, tr("OctoMX"), tr("Remove the selected server(s)?"), QMessageBox::Ok | QMessageBox::Cancel) !=
+    if (QMessageBox::question(this, tr("OctoMX"), victims.size() == 1 ? tr("Remove the server %1?").arg(victims.first().name.isEmpty() ? victims.first().address : victims.first().name)
+                                                        : tr("Remove these %1 servers?").arg(victims.size()), QMessageBox::Ok | QMessageBox::Cancel) !=
         QMessageBox::Ok)
         return;
     for (const ServerEntry &e : victims)

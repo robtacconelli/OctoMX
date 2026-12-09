@@ -11,6 +11,7 @@
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/tips.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/theme.h"
@@ -128,37 +129,62 @@ void HotlistPane::showContextMenu(int row, const QPoint &globalPos)
     if (kind == HotlistModel::SectionRow)
         return;
     const UserRef u = m_model->user(row);
+    // [iss-3] the users every entry acts on: the selected ones when the clicked row is selected
+    QList<int> rows;
+    if (m_list->selectionModel()->isSelected(m_model->index(row, 0)))
+        for (const QModelIndex &i : m_list->selectionModel()->selectedRows())
+            if (m_model->kind(i.row()) != HotlistModel::SectionRow)
+                rows << i.row();
+    if (rows.isEmpty())
+        rows << row;
+    const int n = int(rows.size());
+    QStringList keys, tempKeys, ignoreKeys;
+    QList<UserRef> temps, toIgnore;
+    for (int r : std::as_const(rows)) {
+        const UserRef x = m_model->user(r);
+        keys << x.key();
+        if (m_model->kind(r) == HotlistModel::TemporaryRow) {
+            temps << x;
+            tempKeys << x.key();
+        }
+        toIgnore << x;
+        ignoreKeys << x.key();
+    }
     auto *menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("hotlistMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
     QAction *send = menu->addAction(tr("Send Message"), this, [this, u] { m_main->openPrivateMessage(u); });
-    menu->setDefaultAction(send);
-    menu->addAction(tr("Chat"), this, [this, u] { m_main->openChat(u); });
+    selmenu::oneRow(send, n);
+    if (n == 1)
+        menu->setDefaultAction(send);
+    selmenu::oneRow(menu->addAction(tr("Chat"), this, [this, u] { m_main->openChat(u); }), n);
     menu->addSeparator();
-    QAction *perm = menu->addAction(tr("Perm add to list"), this, [this, u] { m_core->users()->addToHotlist(u); });
-    perm->setEnabled(kind == HotlistModel::TemporaryRow);
+    QAction *perm = menu->addAction(tr("Perm add to list"), this, [this, temps] {
+        for (const UserRef &x : temps)
+            m_core->users()->addToHotlist(x);
+    });
+    perm->setEnabled(!temps.isEmpty());
+    selmenu::targets(perm, tempKeys);
     menu->addSeparator();
-    menu->addAction(tr("Browse"), this, [this, u] { m_main->openBrowse(u); });
-    menu->addAction(tr("Whois"), this, [this, u] { m_main->openWhois(u); });
+    selmenu::oneRow(menu->addAction(tr("Browse"), this, [this, u] { m_main->openBrowse(u); }), n);
+    selmenu::oneRow(menu->addAction(tr("Whois"), this, [this, u] { m_main->openWhois(u); }), n);
     menu->addSeparator();
-    menu->addAction(tr("Ignore"), this, [this, u] { m_core->users()->ignore(u, true); });
+    selmenu::targets(menu->addAction(tr("Ignore"), this, [this, toIgnore] {
+        for (const UserRef &x : toIgnore)
+            m_core->users()->ignore(x, true);
+    }), ignoreKeys);
     menu->addSeparator();
     QAction *ren = menu->addAction(tr("Rename on list"), this, [this, u] {
         bool ok = false;
-        const QString n = QInputDialog::getText(this, tr("Rename on list"), tr("Display name:"), QLineEdit::Normal, u.name, &ok);
+        const QString nm = QInputDialog::getText(this, tr("Rename on list"), tr("Display name:"), QLineEdit::Normal, u.name, &ok);
         if (ok)
-            m_core->users()->setNote(u, n == u.name ? QString() : n);
+            m_core->users()->setNote(u, nm == u.name ? QString() : nm);
     });
     ren->setEnabled(kind != HotlistModel::TemporaryRow);
+    selmenu::oneRow(ren, n);
     menu->addSeparator();
-    // [qa-1] Remove acts on every selected entry (the clicked row is part of the selection)
-    menu->addAction(tr("Remove"), this, [this, row] {
-        // the clicked row is normally part of the selection (right click selects); otherwise only that row
-        if (m_list->selectionModel()->isRowSelected(row, QModelIndex()))
-            removeSelected();
-        else
-            removeRows({row});
-    });
+    // [qa-1] Remove acts on every selected entry (one question with the number)
+    selmenu::targets(menu->addAction(tr("Remove"), this, [this, rows] { removeRows(rows); }), keys);
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);
 }

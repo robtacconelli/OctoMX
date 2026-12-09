@@ -12,6 +12,7 @@
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/format.h"
 #include "ui/kit/icons.h"
 #include "ui/kit/launcher.h"
@@ -374,6 +375,18 @@ void BrowseWindow::showContextMenu(const QModelIndex &vi, const QPoint &globalPo
     const QModelIndex s = m_list->mapToSource(vi);
     if (!s.isValid())
         return;
+    // [iss-3] the rows the download entries act on: the selection when the clicked row is part of it
+    const bool inSel = m_list->selectionModel()->isSelected(vi.sibling(vi.row(), 0));
+    const QModelIndexList rows = inSel ? m_list->selectedSourceRows() : QModelIndexList{s};
+    QList<int> entries;
+    for (const QModelIndex &r : rows)
+        for (int e : m_model->entriesOf(r))
+            if (!entries.contains(e))
+                entries << e;
+    QStringList keys;
+    for (int e : std::as_const(entries))
+        keys << QString::number(e);
+    const int n = int(rows.size());
     auto *menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("browseMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
@@ -381,23 +394,31 @@ void BrowseWindow::showContextMenu(const QModelIndex &vi, const QPoint &globalPo
         const QModelIndex first = vi.sibling(vi.row(), 0);
         const bool exp = m_list->isExpanded(first);
         QAction *e = menu->addAction(exp ? tr("Collapse") : tr("Expand"), this, [this, first, exp] { m_list->setExpanded(first, !exp); });
-        menu->setDefaultAction(e);
-        QAction *df = menu->addAction(tr("Download Folder"), this, [this, s] { download(m_model->entriesOf(s)); });
-        df->setToolTip(tr("Download every file in this folder and its sub folders."));
+        selmenu::oneRow(e, n);
+        if (n == 1)
+            menu->setDefaultAction(e);
+        QAction *df = menu->addAction(n > 1 ? tr("Download Selected") : tr("Download Folder"), this, [this, entries] { download(entries); });
+        df->setToolTip(n > 1 ? tr("Download every selected file and every file in the selected folders and their sub folders.")
+                             : tr("Download every file in this folder and its sub folders."));
         df->setStatusTip(df->toolTip());
+        selmenu::targets(df, keys);
     } else {
-        QAction *d = menu->addAction(tr("Download"), this, &BrowseWindow::downloadSelected);
+        QAction *d = menu->addAction(tr("Download"), this, [this, entries] { download(entries); });
+        selmenu::targets(d, keys);
         menu->setDefaultAction(d);
         QAction *md = menu->addAction(tr("Manually Download"), this, [this] { m_row2[1]->click(); });
         md->setToolTip(m_row2[1]->toolTip());
         md->setStatusTip(md->toolTip());
+        selmenu::targets(md, keys);
     }
     menu->addSeparator();
-    menu->addAction(tr("Send Message"), this, [this] { m_main->openPrivateMessage(m_user); });
-    menu->addAction(tr("Whois"), this, [this] { m_main->openWhois(m_user); });
+    // the browsed user: one user, whatever rows are selected
+    selmenu::notRows(menu->addAction(tr("Send Message"), this, [this] { m_main->openPrivateMessage(m_user); }));
+    selmenu::notRows(menu->addAction(tr("Whois"), this, [this] { m_main->openWhois(m_user); }));
     QAction *hot = menu->addAction(tr("Add To Hotlist"), this, [this] { m_core->users()->addToHotlist(m_user); });
     hot->setToolTip(m_row1[3]->toolTip());
     hot->setStatusTip(hot->toolTip());
+    selmenu::notRows(hot);
     menu->setToolTipsVisible(true);
     menu->popup(globalPos);
 }

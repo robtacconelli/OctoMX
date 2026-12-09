@@ -1387,12 +1387,17 @@ void MxListView::mousePressEvent(QMouseEvent *e)
         // [ui-g] Without scrolling: selectRow() scrolled a partly visible row (the last one, often at a
         // larger scale) fully into view, the rows moved under the mouse, and the context menu that
         // follows at the same screen point then belonged to the row below the highlighted one.
+        // [iss-3] A selected row keeps the whole selection: only the current row moves (NoUpdate).
+        // QAbstractItemView::setCurrentIndex() used here before asks selectionCommand(), which for an
+        // extended selection without modifiers is ClearAndSelect: after Select All a right click left
+        // only the clicked row selected, so every menu entry acted on that row alone. Selected = column
+        // 0 selected, as drawRow() paints it.
         const QModelIndex first = idx.sibling(idx.row(), 0);
-        if (!selectionModel()->isRowSelected(idx.row(), idx.parent())) {
+        if (!selectionModel()->isSelected(first)) {
             setCurrentIndex(first);
             selectionModel()->select(first, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         } else {
-            setCurrentIndex(idx);
+            selectionModel()->setCurrentIndex(first, QItemSelectionModel::NoUpdate);
         }
         m_rightPressRow = QPersistentModelIndex(first);
         m_rightPressTimer.start();

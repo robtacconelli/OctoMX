@@ -20,6 +20,7 @@
 #include "mx/settings_keys.h"
 #include "ui/dialogs/chat_warning_dialog.h"
 #include "ui/dialogs/user_windows.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/tips.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
@@ -285,15 +286,31 @@ void ChannelListView::showRowMenu(const QModelIndex &vi, const QPoint &globalPos
     const QModelIndex s = m_list->mapToSource(vi);
     if (!s.isValid())
         return;
-    const QString name = m_model->room(s.row()).name;
+    // [iss-3] the channels every entry acts on: the selected ones when the clicked row is selected
+    QStringList names;
+    const QModelIndexList rows = m_list->selectionModel()->isSelected(vi.sibling(vi.row(), 0)) ? m_list->selectedSourceRows()
+                                                                                                : QModelIndexList{s};
+    for (const QModelIndex &r : rows)
+        if (r.isValid() && !names.contains(m_model->room(r.row()).name))
+            names << m_model->room(r.row()).name;
+    if (names.isEmpty())
+        names << m_model->room(s.row()).name;
     auto *menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("channelMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
-    QAction *join = menu->addAction(tr("Join Channel"), this, [this, name] { emit joinRequested(name); });
+    QAction *join = menu->addAction(names.size() > 1 ? tr("Join %1 Channels").arg(names.size()) : tr("Join Channel"), this, [this, names] {
+        for (const QString &nm : names)
+            emit joinRequested(nm);
+    });
+    selmenu::targets(join, names);
     menu->setDefaultAction(join);
     menu->addSeparator();
-    menu->addAction(tr("Add To Favorites"), this, [this, name] { m_core->chat()->setFavouriteRoom(name, true); });
-    menu->addAction(tr("Copy Channel Name"), this, [name] { QGuiApplication::clipboard()->setText(name); });
+    selmenu::targets(menu->addAction(tr("Add To Favorites"), this, [this, names] {
+        for (const QString &nm : names)
+            m_core->chat()->setFavouriteRoom(nm, true);
+    }), names);
+    selmenu::targets(menu->addAction(tr("Copy Channel Name"), this, [names] { QGuiApplication::clipboard()->setText(names.join(QLatin1Char('\n'))); }),
+                     names);
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);
 }
@@ -701,19 +718,54 @@ void ChatRoomView::showUserMenu(const QModelIndex &vi, const QPoint &globalPos)
     const UserRef u = userAt(vi);
     if (!u.isValid())
         return;
+    // [iss-3] the users every entry acts on: the selected ones when the clicked row is selected
+    QList<UserRef> users;
+    QStringList keys;
+    if (m_users->selectionModel()->isSelected(vi.sibling(vi.row(), 0)))
+        for (const QModelIndex &i : m_users->selectionModel()->selectedRows(0))
+            if (const UserRef x = userAt(i); x.isValid() && !keys.contains(x.key())) {
+                users << x;
+                keys << x.key();
+            }
+    if (users.isEmpty()) {
+        users << u;
+        keys << u.key();
+    }
+    const int n = int(users.size());
+    QList<UserRef> others;   // without ourselves: hotlist, ignore make no sense for us
+    QStringList otherKeys, names;
+    bool allIgnored = true;
+    for (const UserRef &x : std::as_const(users)) {
+        names << (x.name.isEmpty() ? x.id : x.name);
+        if (m_core->users()->isSelf(x))
+            continue;
+        others << x;
+        otherKeys << x.key();
+        allIgnored = allIgnored && m_core->users()->isIgnored(x);
+    }
     auto *menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("chatUserMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
     QAction *send = menu->addAction(tr("Send Message"), this, [this, u] { m_main->openPrivateMessage(u); });
-    menu->setDefaultAction(send);
+    if (n == 1)
+        menu->setDefaultAction(send);
     menu->addSeparator();
-    menu->addAction(tr("Browse"), this, [this, u] { m_main->openBrowse(u); });
-    menu->addAction(tr("Whois"), this, [this, u] { m_main->openWhois(u); });
+    QAction *browse = menu->addAction(tr("Browse"), this, [this, u] { m_main->openBrowse(u); });
+    QAction *whois = menu->addAction(tr("Whois"), this, [this, u] { m_main->openWhois(u); });
     menu->addSeparator();
-    QAction *hot = menu->addAction(tr("Add To Hotlist"), this, [this, u] { m_core->users()->addToHotlist(u); });
-    const bool ign = m_core->users()->isIgnored(u);
-    QAction *ignA = menu->addAction(ign ? tr("Unignore") : tr("Ignore"), this, [this, u, ign] { m_core->users()->ignore(u, !ign); });
-    if (m_core->users()->isSelf(u)) {
+    QAction *hot = menu->addAction(tr("Add To Hotlist"), this, [this, others] {
+        for (const UserRef &x : others)
+            m_core->users()->addToHotlist(x);
+    });
+    selmenu::targets(hot, otherKeys);
+    // [iss-3] Unignore when every one of them is ignored, else Ignore for all
+    const bool ign = !others.isEmpty() && allIgnored;
+    QAction *ignA = menu->addAction(ign ? tr("Unignore") : tr("Ignore"), this, [this, others, ign] {
+        for (const UserRef &x : others)
+            m_core->users()->ignore(x, !ign);
+    });
+    selmenu::targets(ignA, otherKeys);
+    if (others.isEmpty()) {
         // [ovl-2] our own row: Browse shows our own shared files, Whois what others see; the rest makes
         // no sense for ourselves
         for (QAction *a : {send, hot, ignA}) {
@@ -722,18 +774,28 @@ void ChatRoomView::showUserMenu(const QModelIndex &vi, const QPoint &globalPos)
         }
         menu->setDefaultAction(nullptr);
     }
+    selmenu::oneRow(send, n);
+    selmenu::oneRow(browse, n);
+    selmenu::oneRow(whois, n);
     menu->addSeparator();
-    const QString name = u.name.isEmpty() ? u.id : u.name;
-    menu->addAction(tr("Copy Name"), this, [name] { QGuiApplication::clipboard()->setText(name); });
+    selmenu::targets(menu->addAction(tr("Copy Name"), this, [names] { QGuiApplication::clipboard()->setText(names.join(QLatin1Char('\n'))); }), keys);
     if (weAreOp()) {
         menu->addSeparator();
-        menu->addAction(tr("Kick"), this, [this, name] { m_core->chat()->sendMessage(m_room.id, QStringLiteral("/kick ") + name); });
-        menu->addAction(tr("Ban"), this, [this, name] { m_core->chat()->sendMessage(m_room.id, QStringLiteral("/ban ") + name); });
-        menu->addAction(tr("Kick/Ban"), this, [this, name] { m_core->chat()->sendMessage(m_room.id, QStringLiteral("/kickban ") + name); });
-        menu->addAction(tr("Set Level..."), this, [this, name] {
+        auto command = [this, names](const QString &verb) {
+            return [this, names, verb] {
+                for (const QString &nm : names)
+                    m_core->chat()->sendMessage(m_room.id, verb + nm);
+            };
+        };
+        selmenu::targets(menu->addAction(tr("Kick"), this, command(QStringLiteral("/kick "))), keys);
+        selmenu::targets(menu->addAction(tr("Ban"), this, command(QStringLiteral("/ban "))), keys);
+        selmenu::targets(menu->addAction(tr("Kick/Ban"), this, command(QStringLiteral("/kickban "))), keys);
+        const QString name = names.first();
+        QAction *lvl = menu->addAction(tr("Set Level..."), this, [this, name] {
             m_input->setText(QStringLiteral("/setuserlevel %1 ").arg(name));
             m_input->setFocus();
         });
+        selmenu::oneRow(lvl, n);
     }
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);

@@ -436,10 +436,10 @@ private slots:
         click("dlCancel");
         QCOMPARE(m_asked.size(), 0);
         QVERIFY(hasRow(QStringLiteral("d5")));
-        // the context menu's Delete File... on a selected row takes the whole selection
+        // the context menu's Delete File... on a selected row takes the whole selection (it says how many [iss-3])
         select({QStringLiteral("d5"), QStringLiteral("d7")});
         m_answer = RemoveDownloadDialog::Cancel;
-        menuPick(QStringLiteral("d7"), QStringLiteral("Delete File..."));
+        menuPick(QStringLiteral("d7"), QStringLiteral("Delete 2 Files..."));
         QCOMPARE(m_asked.size(), 1);
         QVERIFY(m_asked.first().question.contains(QStringLiteral("these 2 downloads")));
         QVERIFY(hasRow(QStringLiteral("d5")) && hasRow(QStringLiteral("d7")));

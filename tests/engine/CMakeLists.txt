@@ -24,6 +24,7 @@ mx_engine_test(tst_engine)
 mx_engine_test(tst_engine_torrent)
 mx_engine_test(tst_engine_sources)   # [engine-4] source rows, discovery, per-download AFS/AEQ
 mx_engine_test(tst_engine_order)     # [dl-1] sequential / first and last pieces first, preview
+mx_engine_test(tst_engine_userstate) # [iss-3] a state chosen in the menu is reported at once, per network
 mx_engine_test(tst_engine_merge)     # [merge-1] copies matched by name and size: judge, confirm, drop, waste cap
 mx_engine_test(tst_engine_map)       # [ui-i] the map of the file for the Transfers bar
 mx_engine_test(tst_engine_join)      # [eng-1] torrents that hold the same file: ranking, no file list, restart, row

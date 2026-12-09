@@ -28,6 +28,7 @@
 #include "ui/dialogs/save_folder.h"
 #include "ui/dialogs/simple_dialogs.h"
 #include "ui/dialogs/file_download_dialog.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/tips.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/file_types.h"
@@ -1255,40 +1256,104 @@ void SearchTab::showContextMenu(const QModelIndex &viewIndex, const QPoint &glob
     const SearchHit h = m_model->hitFor(src);
     const SearchSource s = h.sources.size() == 1 ? h.sources.first() : SearchSource();
     const UserRef u = s.user;
+    // [iss-3] the results every entry acts on: the selection (the right click on a selected row kept it)
+    QList<SearchHit> hits;
+    QStringList keys;
+    if (m_list->selectionModel()->isSelected(viewIndex.sibling(viewIndex.row(), 0)))
+        for (const QPersistentModelIndex &i : selectedResults()) {
+            const QModelIndex si = m_list->mapToSource(i);
+            const SearchHit x = m_model->hitFor(si.sibling(si.row(), 0));
+            if (!keys.contains(x.key)) {
+                keys << x.key;
+                hits << x;
+            }
+        }
+    if (hits.isEmpty()) {
+        hits << h;
+        keys << h.key;
+    }
+    const int n = int(hits.size());
     auto *menu = new QMenu(this);
     menu->setObjectName(QStringLiteral("searchMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
     QAction *dl = menu->addAction(tr("Download"), this, &SearchTab::downloadSelected);
+    selmenu::targets(dl, keys);
     menu->setDefaultAction(dl);
-    savefolder::addMenu(menu, tr("Download To"), tr("Download the selected results into a folder you choose, instead of the incoming folder"),
-                        this, m_core->settings(), [this](const QString &folder) { downloadSelectedTo(folder); });   // [ui-l]
-    menu->addAction(tr("Manually Download"), this, &SearchTab::manuallyResumeSelected);
+    QMenu *to = savefolder::addMenu(menu, tr("Download To"), tr("Download the selected results into a folder you choose, instead of the incoming folder"),
+                                    this, m_core->settings(), [this](const QString &folder) { downloadSelectedTo(folder); });   // [ui-l]
+    selmenu::targetsAll(to, keys);
+    // one result: the window that picks the partial file to resume from is about one file
+    selmenu::oneRow(menu->addAction(tr("Manually Download"), this, &SearchTab::manuallyResumeSelected), n);
     menu->addSeparator();
     const bool hasUser = u.isValid();
-    menu->addAction(tr("Browse"), this, [this, u] { m_main->openBrowse(u); })->setEnabled(hasUser);
-    menu->addAction(tr("Add To Hotlist"), this, [this, u] { m_core->users()->addToHotlist(u); })->setEnabled(hasUser);
-    menu->addAction(tr("Whois"), this, [this, u] { m_main->openWhois(u); })->setEnabled(hasUser);
-    menu->addAction(tr("Send Message"), this, [this, u] { m_main->openPrivateMessage(u); })->setEnabled(hasUser);
-    menu->addAction(tr("Chat"), this, [this, u] { m_main->openChat(u); })->setEnabled(hasUser);
-    // [ui-e] links and name for the clipboard; a result that is already on this computer opens
+    QStringList userKeys, userRows;   // the results whose user is added
+    QList<UserRef> users;
+    for (const SearchHit &x : std::as_const(hits))
+        if (x.sources.size() == 1 && x.sources.first().user.isValid()) {
+            userRows << x.key;
+            if (!userKeys.contains(x.sources.first().user.key())) {
+                userKeys << x.sources.first().user.key();
+                users << x.sources.first().user;
+            }
+        }
+    QAction *b = menu->addAction(tr("Browse"), this, [this, u] { m_main->openBrowse(u); });
+    b->setEnabled(hasUser);
+    selmenu::oneRow(b, n);
+    QAction *hot = menu->addAction(tr("Add To Hotlist"), this, [this, users] {
+        for (const UserRef &x : users)
+            m_core->users()->addToHotlist(x);
+    });
+    hot->setEnabled(!users.isEmpty());
+    selmenu::targets(hot, userRows);
+    QAction *w = menu->addAction(tr("Whois"), this, [this, u] { m_main->openWhois(u); });
+    w->setEnabled(hasUser);
+    selmenu::oneRow(w, n);
+    QAction *pm = menu->addAction(tr("Send Message"), this, [this, u] { m_main->openPrivateMessage(u); });
+    pm->setEnabled(hasUser);
+    selmenu::oneRow(pm, n);
+    QAction *chat = menu->addAction(tr("Chat"), this, [this, u] { m_main->openChat(u); });
+    chat->setEnabled(hasUser);
+    selmenu::oneRow(chat, n);
+    // [ui-e] links and name for the clipboard ([iss-3] of every result, one per line); a result that is
+    // already on this computer opens
     menu->addSeparator();
-    const QString magnet = magnetLinkOf(h), ed2k = ed2kLink(h.fileName, h.size, h.hashes);
-    menu->addAction(tr("Copy Magnet Link"), this, [magnet] { QGuiApplication::clipboard()->setText(magnet); })->setEnabled(!magnet.isEmpty());
-    menu->addAction(tr("Copy ed2k Link"), this, [ed2k] { QGuiApplication::clipboard()->setText(ed2k); })->setEnabled(!ed2k.isEmpty());
-    menu->addAction(tr("Copy Name"), this, [n = h.fileName] { QGuiApplication::clipboard()->setText(n); });
+    QStringList magnets, ed2ks, names, magnetKeys, ed2kKeys;
+    for (const SearchHit &x : std::as_const(hits)) {
+        names << x.fileName;
+        if (const QString m = magnetLinkOf(x); !m.isEmpty()) {
+            magnets << m;
+            magnetKeys << x.key;
+        }
+        if (const QString e = ed2kLink(x.fileName, x.size, x.hashes); !e.isEmpty()) {
+            ed2ks << e;
+            ed2kKeys << x.key;
+        }
+    }
+    auto copy = [](const QStringList &lines) { QGuiApplication::clipboard()->setText(lines.join(QLatin1Char('\n'))); };
+    QAction *cm = menu->addAction(tr("Copy Magnet Link"), this, [copy, magnets] { copy(magnets); });
+    cm->setEnabled(!magnets.isEmpty());
+    selmenu::targets(cm, magnetKeys);
+    QAction *ce = menu->addAction(tr("Copy ed2k Link"), this, [copy, ed2ks] { copy(ed2ks); });
+    ce->setEnabled(!ed2ks.isEmpty());
+    selmenu::targets(ce, ed2kKeys);
+    selmenu::targets(menu->addAction(tr("Copy Name"), this, [copy, names] { copy(names); }), keys);
     const QString local = localPathFor(h);
     if (!local.isEmpty()) {
         menu->addSeparator();
-        menu->addAction(tr("Open File"), this, [this, local] {
+        QAction *of = menu->addAction(tr("Open File"), this, [this, local] {
             QString why;
             if (!launcher::openFile(this, m_core->settings(), local, &why) && !why.isEmpty())
                 m_main->showNotice(why);
-        })->setObjectName(QStringLiteral("actOpenFile"));
-        menu->addAction(tr("Open Containing Folder"), this, [this, local] {
+        });
+        of->setObjectName(QStringLiteral("actOpenFile"));
+        selmenu::oneRow(of, n);
+        QAction *sf = menu->addAction(tr("Open Containing Folder"), this, [this, local] {
             QString why;
             if (!launcher::showInFolder(local, &why))
                 m_main->showNotice(why);
-        })->setObjectName(QStringLiteral("actShowInFolder"));
+        });
+        sf->setObjectName(QStringLiteral("actShowInFolder"));
+        selmenu::oneRow(sf, n);
     }
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);

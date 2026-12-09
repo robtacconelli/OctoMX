@@ -59,6 +59,10 @@ quint64 infoSignature(const TransferInfo &t)
     add(t.name); add(t.savePath); add(t.statusText); add(t.errorText); add(t.diagnosis);   // [diag-1] diagnosis
     num(t.size); num(t.done); num(t.rateDownBps); num(t.rateUpBps); num(t.etaSec); num(int(t.state));
     num(t.sourcesTotal); num(t.sourcesActive); num(t.priority); num(t.autoFindSourcesMin); num(t.autoEnterQueue);
+    // [iss-3] the states the menu shows with a check mark: a change of only these is a change of the row
+    // (before, choosing "Download First And Last Pieces First" was never reported on a quiet download)
+    num(t.sequential ? 1 : 0); num(t.firstLastFirst ? 1 : 0); num(t.i2pMode); num(t.i2pOnlyClosed ? 1 : 0);
+    for (Net n : t.orderFollowedBy) num(100 + int(n));
     for (Net n : t.networks) num(int(n));
     b += t.pieceMap;
     b += t.pieceFill;   // [ui-i]
@@ -1337,11 +1341,14 @@ QHash<QString, FileTraffic> DownloadEngine::fileTraffic() const   // [ui-l]
     return engine::fileTraffic(rows, uploads(), d->ctx.torrents, *d->uploadTotals);
 }
 
+// [iss-3] what the user chose in a menu is reported at once (emitNow, before the call returns): the
+// list, the next menu and the buttons show it while the networks apply it on their own time. The
+// Download object holds the chosen value from this moment; the backends follow it.
 void DownloadEngine::setAutoFindSources(const QString &id, int minutes)
 {
     if (Download *x = d->byId.value(id)) {
         x->setAutoFindSources(minutes);
-        d->changed(x, true);
+        d->emitNow(x, true);
     }
 }
 
@@ -1352,6 +1359,7 @@ void DownloadEngine::setSequentialDownload(const QString &id, bool on)
         if (x->isFinished()) return;
         x->setOrder(on, x->firstLast());
         x->persist(false);
+        d->emitNow(x, true);   // [iss-3]
     }
 }
 
@@ -1361,6 +1369,7 @@ void DownloadEngine::setFirstLastPiecesFirst(const QString &id, bool on)
         if (x->isFinished()) return;
         x->setOrder(x->sequential(), on);
         x->persist(false);
+        d->emitNow(x, true);   // [iss-3]
     }
 }
 
@@ -1456,7 +1465,7 @@ void DownloadEngine::setAutoEnterQueue(const QString &id, int n)
 {
     if (Download *x = d->byId.value(id)) {
         x->setAutoEnterQueue(n);
-        d->changed(x, true);
+        d->emitNow(x, true);   // [iss-3]
     }
 }
 
@@ -1659,7 +1668,7 @@ void DownloadEngine::pause(const QString &id)
 {
     if (Download *x = d->byId.value(id)) {
         x->setUserPaused(true);
-        d->emitNow(x);
+        d->emitNow(x, true);   // [iss-3]
         d->requestRebalance();
     }
 }
@@ -1669,7 +1678,7 @@ void DownloadEngine::resume(const QString &id)
     if (Download *x = d->byId.value(id)) {
         x->setUserPaused(false);
         d->rebalance();
-        d->emitNow(x);
+        d->emitNow(x, true);   // [iss-3]
     }
 }
 
@@ -1746,6 +1755,7 @@ void DownloadEngine::setPriority(const QString &id, int priority)
     if (Download *x = d->byId.value(id)) {
         x->setPriority(priority);
         d->rebalance();
+        d->emitNow(x, true);   // [iss-3]
     }
 }
 
@@ -1853,7 +1863,7 @@ void DownloadEngine::cancelSource(const QString &id, const QString &sourceId)
 
 void DownloadEngine::setSourcePriority(const QString &id, const QString &sourceId, int priority)
 {
-    if (Download *x = d->byId.value(id); x && x->setSourcePriority(sourceId, priority)) d->emitNow(x);
+    if (Download *x = d->byId.value(id); x && x->setSourcePriority(sourceId, priority)) d->emitNow(x, true);   // [iss-3]
 }
 
 bool DownloadEngine::setDownloadTarget(const QString &id, const QString &dir, const QString &name)

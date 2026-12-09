@@ -22,6 +22,7 @@
 #include "mx/trash.h"
 #include "ui/dialogs/remove_dialogs.h"
 #include "ui/dialogs/share_dialogs.h"
+#include "ui/kit/selection_menu.h"
 #include "ui/kit/tips.h"
 #include "ui/kit/format.h"
 #include "ui/kit/list_view.h"
@@ -348,27 +349,49 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
     menu->setAttribute(Qt::WA_DeleteOnClose);
     const QModelIndex si = m_list->mapToSource(vi);
     if (!si.isValid()) {
-        menu->addAction(tr("Share Folder..."), this, &SharedPage::shareFolder);
-        menu->addAction(tr("Refresh"), core()->library(), &LibraryService::rescan);
-    } else if (m_model->isFolderRow(si)) {
+        selmenu::notRows(menu->addAction(tr("Share Folder..."), this, &SharedPage::shareFolder));
+        selmenu::notRows(menu->addAction(tr("Refresh"), core()->library(), &LibraryService::rescan));
+        tips::explainMenu(menu);
+        menu->popup(globalPos);
+        return;
+    }
+    // [iss-3] the rows every entry acts on: the selection when the clicked row is part of it (folders by
+    // their folder, files by their path), else the clicked row
+    QStringList folders, files, all;
+    const bool inSel = m_list->selectionModel()->isSelected(vi.sibling(vi.row(), 0));
+    const QModelIndexList rows = inSel ? m_list->selectedSourceRows() : QModelIndexList{si.sibling(si.row(), 0)};
+    for (const QModelIndex &s : rows) {
+        if (m_model->isFolderRow(s))
+            folders << m_model->folderKey(s);
+        else if (const SharedFile *sf = m_model->fileAt(s))
+            files << sf->path;
+    }
+    all = folders + files;
+    const int n = int(all.size());
+    auto unshareAll = [this, folders, files] {
+        for (const QString &p : files)
+            core()->library()->unshareFile(p);
+        for (const QString &k : folders)
+            unshareFolderKey(k);
+        reloadSoon();
+    };
+    if (m_model->isFolderRow(si)) {
         const QModelIndex first = vi.sibling(vi.row(), 0);
         const bool exp = m_list->isExpanded(first);
         const QString key = m_model->folderKey(si);
         QAction *e = menu->addAction(exp ? tr("Collapse") : tr("Expand"), this, [this, first, exp] { m_list->setExpanded(first, !exp); });
         e->setEnabled(m_model->hasChildren(si));
-        menu->setDefaultAction(e);
+        selmenu::oneRow(e, n);
+        if (n == 1)
+            menu->setDefaultAction(e);
         menu->addSeparator();
-        menu->addAction(tr("Open Folder"), this, [this, key] { launch(false, key); });
+        selmenu::oneRow(menu->addAction(tr("Open Folder"), this, [this, key] { launch(false, key); }), n);
         menu->addSeparator();
-        menu->addAction(tr("Un-share Folder"), this, [this, key] { unshareFolderKey(key); });
+        selmenu::targets(menu->addAction(n > 1 ? tr("Un-share %1 Items").arg(n) : tr("Un-share Folder"), this, unshareAll), all);
         // [ui-j] the folder (or the selection it belongs to) from the disk
-        QAction *del = menu->addAction(tr("Delete Folder..."), this, [this, key] {
-            bool inSel = false;
-            for (const QModelIndex &s : m_list->selectedSourceRows())
-                inSel = inSel || (m_model->isFolderRow(s) && m_model->folderKey(s) == key);
-            deleteSelected(inSel ? QStringList() : QStringList{key});
-        });
+        QAction *del = menu->addAction(n > 1 ? tr("Delete %1 Items...").arg(n) : tr("Delete Folder..."), this, [this, all] { deleteSelected(all); });
         del->setObjectName(QStringLiteral("actDeleteFolder"));
+        selmenu::targets(del, all);
         del->setToolTip(tr("Delete this folder and everything in it from the disk (to the trash or Recycle Bin where there is "
                            "one); it also leaves the share. You are asked first."));
     } else if (const SharedFile *f = m_model->fileAt(si)) {
@@ -376,37 +399,44 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
         // [ui-e] Open File / Open Containing Folder (the file selected in the file manager)
         QAction *open = menu->addAction(tr("Open File"), this, [this, file] { launch(true, file.path); });
         open->setObjectName(QStringLiteral("actOpenFile"));
-        menu->setDefaultAction(open);
-        menu->addAction(tr("Open Containing Folder"), this, [this, file] { launch(false, file.path); })
-            ->setObjectName(QStringLiteral("actShowInFolder"));
+        selmenu::oneRow(open, n);
+        if (n == 1)
+            menu->setDefaultAction(open);
+        QAction *show = menu->addAction(tr("Open Containing Folder"), this, [this, file] { launch(false, file.path); });
+        show->setObjectName(QStringLiteral("actShowInFolder"));
+        selmenu::oneRow(show, n);
         menu->addSeparator();
-        menu->addAction(tr("Copy Magnet Link"), this, [file] { QGuiApplication::clipboard()->setText(file.hashes.toMagnet(file.name, file.size)); })
-            ->setEnabled(!file.hashes.isEmpty());
-        menu->addAction(tr("Copy ed2k Link"), this, [file] { QGuiApplication::clipboard()->setText(ed2kLink(file.name, file.size, file.hashes)); })
-            ->setEnabled(!file.hashes.ed2k.isEmpty());
-        menu->addAction(tr("Copy Name"), this, [file] { QGuiApplication::clipboard()->setText(file.name); });
+        // [iss-3] the links and names of every selected file, one per line
+        QStringList magnets, ed2ks, names, magnetKeys, ed2kKeys;
+        for (const QModelIndex &s : rows)
+            if (const SharedFile *sf = m_model->fileAt(s)) {
+                names << sf->name;
+                if (!sf->hashes.isEmpty()) {
+                    magnets << sf->hashes.toMagnet(sf->name, sf->size);
+                    magnetKeys << sf->path;
+                }
+                if (!sf->hashes.ed2k.isEmpty()) {
+                    ed2ks << ed2kLink(sf->name, sf->size, sf->hashes);
+                    ed2kKeys << sf->path;
+                }
+            }
+        auto copy = [](const QStringList &lines) { QGuiApplication::clipboard()->setText(lines.join(QLatin1Char('\n'))); };
+        QAction *cm = menu->addAction(tr("Copy Magnet Link"), this, [copy, magnets] { copy(magnets); });
+        cm->setEnabled(!magnets.isEmpty());
+        selmenu::targets(cm, magnetKeys);
+        QAction *ce = menu->addAction(tr("Copy ed2k Link"), this, [copy, ed2ks] { copy(ed2ks); });
+        ce->setEnabled(!ed2ks.isEmpty());
+        selmenu::targets(ce, ed2kKeys);
+        selmenu::targets(menu->addAction(tr("Copy Name"), this, [copy, names] { copy(names); }), files);
         menu->addSeparator();
-        // every selected file
-        QStringList paths;
-        for (const QModelIndex &s : m_list->selectedSourceRows())
-            if (const SharedFile *sf = m_model->fileAt(s))
-                paths << sf->path;
-        if (paths.isEmpty())
-            paths << file.path;
-        menu->addAction(paths.size() > 1 ? tr("Un-share %1 Files").arg(paths.size()) : tr("Un-share File"), this, [this, paths] {
-            for (const QString &p : paths)
-                core()->library()->unshareFile(p);
-            reloadSoon();
-        });
+        selmenu::targets(menu->addAction(n > 1 ? (folders.isEmpty() ? tr("Un-share %1 Files").arg(n) : tr("Un-share %1 Items").arg(n))
+                                               : tr("Un-share File"),
+                                         this, unshareAll),
+                         all);
         // [ui-j] the file (or the selection) from the disk
-        bool inSel = false;
-        for (const QModelIndex &s : m_list->selectedSourceRows())
-            if (const SharedFile *sf = m_model->fileAt(s))
-                inSel = inSel || sf->path == file.path;
-        const int selCount = int(m_list->selectedSourceRows().size());
-        QAction *del = menu->addAction(inSel && selCount > 1 ? tr("Delete %1 Items...").arg(selCount) : tr("Delete File..."), this,
-                                       [this, inSel, path = file.path] { deleteSelected(inSel ? QStringList() : QStringList{path}); });
+        QAction *del = menu->addAction(n > 1 ? tr("Delete %1 Items...").arg(n) : tr("Delete File..."), this, [this, all] { deleteSelected(all); });
         del->setObjectName(QStringLiteral("actDeleteFile"));
+        selmenu::targets(del, all);
         del->setToolTip(tr("Delete the file from the disk (to the trash or Recycle Bin where there is one); it also leaves the "
                            "share. You are asked first."));
     }

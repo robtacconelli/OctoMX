@@ -47,6 +47,7 @@ public:
     // tests: answer Yes/No questions, the folder chooser and the Load Incomplete dialog
     static std::function<int(const QString &title, const QString &text)> s_askHook;
     static std::function<QString(QWidget *, const QString &dir)> s_dirHook;
+    static QString s_dirTitle;   // [iss-3] the title of the last folder chooser ("... of 3 Downloads")
     // [ui-e] replaces the message box of an open / show-in-folder that failed (tests)
     static std::function<void(const QString &why)> s_messageHook;
     static std::function<bool(LoadIncompleteDialog *)> s_loadIncompleteHook;
@@ -61,19 +62,22 @@ private:
     QWidget *buildUploadHalf();
     void layoutDownloadHalf();
     void layoutUploadHalf();
-    QList<mx::TransferInfo> selectedDownloads() const;   // file rows (or the parents of source rows)
+    // [iss-3] the selected file rows; only when none is selected, the downloads of the selected source rows
+    QList<mx::TransferInfo> selectedDownloads() const;
+    bool fileRowSelected() const;
+    QList<mx::TransferInfo> menuDownloads(const QModelIndex &viewIndex) const;   // what a menu entry acts on
+    void showSourceMenu(QMenu *menu, const QModelIndex &viewIndex, bool clickedSelected);
     QList<mx::TransferInfo> selectedUploads() const;
-    void addAfsAeqMenus(QMenu *menu, const mx::TransferInfo &t);   // [qa-1] per download
+    void addAfsAeqMenus(QMenu *menu, const QList<mx::TransferInfo> &sel);   // [qa-1] per download
     // [dl-1] download order flags and Preview
-    void addOrderEntries(QMenu *menu, const mx::TransferInfo &t, bool finished);
-    void addPreviewEntry(QMenu *menu, const mx::TransferInfo &t);
+    void addOrderEntries(QMenu *menu, const QList<mx::TransferInfo> &sel);
+    void addPreviewEntry(QMenu *menu, const mx::TransferInfo &t, int selectedCount);
     // [ver-1] Verify File / Restart Download... (every selected download that can)
-    QList<mx::TransferInfo> actionTargets(const mx::TransferInfo &clicked) const;
-    void addVerifyEntries(QMenu *menu, const mx::TransferInfo &t);
+    void addVerifyEntries(QMenu *menu, const QList<mx::TransferInfo> &targets);
     void verifyDownloads(const QStringList &ids);
     QString restartQuestion(const QList<mx::TransferInfo> &items) const;
-    void addTrackersEntry(QMenu *menu, const mx::TransferInfo &t);   // [trk-1]
-    void editTrackers(const QStringList &ids);
+    void addTrackersEntry(QMenu *menu, const QList<mx::TransferInfo> &targets);   // [trk-1]
+    void editTrackers(const QStringList &ids, int skipped = 0);   // [iss-3] skipped: selected rows that are no torrent
     bool restartDownloads(const QStringList &ids, int answer = 0);   // answer: 0 = ask (default No)
     void previewTransfer(const mx::TransferInfo &t, int fileIndex);
     void cancelSelected();
@@ -81,7 +85,7 @@ private:
     void retrySelected();
     void findSourcesSelected();
     bool cancelSelectedSources();
-    void changeDestination(const mx::TransferInfo &t);
+    void changeDestination(const QList<mx::TransferInfo> &items);   // [iss-3] one chooser for all
     void startUpload(const mx::TransferInfo &t);
     void showNotice(const QString &text);
     int ask(const QString &title, const QString &text, int icon);
@@ -101,7 +105,7 @@ private:
     void searchAlternates(const mx::TransferInfo &t);
     void selectBundleFiles(const mx::TransferInfo &t);
     void addLinksTo(const QStringList &links, const QString &folder, bool sequential, bool firstLast, int i2pMode = -1);
-    void addI2pMenu(QMenu *menu, const mx::TransferInfo &t);   // [i2p-1]
+    void addI2pMenu(QMenu *menu, const QList<mx::TransferInfo> &sel);   // [i2p-1]
       // [ui-l]
     void updateSummary();
     void updateTraffic();                      // [ui-l] the speed / uploaded columns, while one is shown

@@ -302,7 +302,7 @@ private slots:
         auto *known = part<MxListView>(d, "knownTrackers");
         const int row = rowOf(known, fresh);
         QVERIFY(row >= 0);
-        QCOMPARE(cell(known, row, 1), QStringLiteral("2"));
+        QCOMPARE(cell(known, row, 1), QStringLiteral("2 of 3"));   // [iss-3] "in 2 of 3"
         pick(known, row);
         QCOMPARE(part<WrapLabel>(d, "trackersSummary")->text(), QStringLiteral("Changes 2 of 3 torrents: 0 trackers added, 2 removed."));
         click(d, "dlgOk");

@@ -3,6 +3,8 @@
 # [ui-g] Real mouse / keyboard input through the X server's XTEST extension (what xdotool does; the
 # TightVNC Xvnc here has no XKEYBOARD, which crashes xdotool). Commands, as xdotool's:
 #   xtest_input.py mousemove X Y | click BUTTON | key Escape|Return
+# [iss-3] also: key with modifiers ("ctrl+a", "shift+End", "Menu", "Delete"), keydown / keyup NAME (hold Shift
+# or Control around a click)
 import ctypes
 import sys
 
@@ -18,7 +20,8 @@ x11.XKeysymToKeycode.restype = ctypes.c_ubyte
 xt.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
 xt.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
 xt.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
-KEYSYMS = {'Escape': 0xff1b, 'Return': 0xff0d}
+KEYSYMS = {'Escape': 0xff1b, 'Return': 0xff0d, 'Delete': 0xffff, 'Menu': 0xff67, 'End': 0xff57, 'Home': 0xff50,
+           'Down': 0xff54, 'Up': 0xff52, 'shift': 0xffe1, 'ctrl': 0xffe3, 'a': 0x61}
 
 d = x11.XOpenDisplay(None)
 if not d:
@@ -32,9 +35,13 @@ elif a and a[0] == 'click':
     x11.XSync(d, 0)
     xt.XTestFakeButtonEvent(d, b, 0, 30)
 elif a and a[0] == 'key':
-    kc = x11.XKeysymToKeycode(d, KEYSYMS[a[1]])
-    xt.XTestFakeKeyEvent(d, kc, 1, 0)
-    xt.XTestFakeKeyEvent(d, kc, 0, 20)
+    codes = [x11.XKeysymToKeycode(d, KEYSYMS[k]) for k in a[1].split('+')]
+    for kc in codes:
+        xt.XTestFakeKeyEvent(d, kc, 1, 0)
+    for kc in reversed(codes):
+        xt.XTestFakeKeyEvent(d, kc, 0, 20)
+elif a and a[0] in ('keydown', 'keyup'):
+    xt.XTestFakeKeyEvent(d, x11.XKeysymToKeycode(d, KEYSYMS[a[1]]), 1 if a[0] == 'keydown' else 0, 0)
 else:
     sys.exit('usage: xtest_input.py mousemove X Y | click N | key NAME')
 x11.XSync(d, 0)

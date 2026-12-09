@@ -202,6 +202,39 @@ Standard Win32 popup menus (classic): `#D4D0C8` bg, 1-px raised border, separato
 default item **bold** where the screenshot shows it (double-click action), submenu arrows `▸`,
 radio bullets `●` for the current choice, check marks `✔` for toggles.
 
+#### 1.7.1 Menus of a multiple selection [iss-3, issue #28]
+
+Every list with a multiple selection (downloads with their source rows, uploads, search results, shared
+files, browse, hotlist, chat users, channel list, networks, ignored users) follows one rule
+(`src/ui/kit/selection_menu.h`; test `tests/ui/tst_iss3.cpp` walks every menu):
+
+1. A right click on a row that is part of the selection keeps the selection (only the current row
+   moves); every entry acts on all selected rows. A right click on a row outside the selection selects
+   that row alone first.
+2. An entry that opens a window opens it once for all rows and applies the result to all: Change
+   Destination (one folder chooser, its title says how many, it starts in their common folder or the
+   incoming folder; the ones that cannot move are named together), Edit Trackers (one window: the union
+   of the trackers with "in n of N" for each, add / remove / replace where it fits, the rows that are no
+   torrents skipped and counted in the first line; untouched trackers keep their place and tier order).
+   Select Files is about the files of one torrent and works on one row.
+3. A check mark or a radio entry shows the state of all: checked when all have it, no mark when they
+   differ (the AFS / AEQ titles then say "(several)"); a click sets it for all.
+4. An entry that works on one row only (Open, Open Containing Folder, Preview, Why Is This Slow, Search
+   For Alternates / Similar, Browse, Whois, Send Message, Chat, Ping, Rename, Edit, View Server Messages,
+   Set Level, Expand) is greyed while more than one row is selected, with the tool tip "Works on one item
+   at a time". Copy entries copy all, one per line.
+5. Pause and Resume: a selection with paused and running downloads offers both, each for the rows it fits.
+6. A download row selected together with its own source rows (Select All with expanded rows): the download
+   counts, also when the right click is on a source row. The source menu is shown only when no download
+   row is selected; its entries then act on every selected source.
+7. Cancel, Clear and Delete File ask once, with the number of items, and act on all.
+8. The buttons above the lists and the keys follow the same rule: Delete and the buttons act on the
+   selection; the Menu key opens the menu of the selection; Enter (= double-click, the default entry)
+   acts on the current row only.
+9. A state chosen in a menu shows at once in the list and in the next menu, also while the network still
+   applies it (the core reports the row before the call returns); a change the network refuses stays as
+   it was and the status line says so.
+
 ### 1.8 Sizing/splitters
 
 * Transfers: horizontal splitter between the download half and the upload half (help text: "hover
