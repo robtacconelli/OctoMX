@@ -910,7 +910,8 @@ qint64 Kad::answerBytesPerHost() const
 
 qint64 Kad::answeredBytesTo(const Endpoint &e) const
 {
-    return m_rate.count("B" + groupKey(e, Group::Host), Node::now());
+    const QByteArray host = groupKey(e, Group::Host);
+    return m_rate.count("B" + host, Node::now()) + m_rate.count("b" + host, Node::now());
 }
 
 qint64 Kad::storesBlockedFor(const QByteArray &host) const
@@ -937,45 +938,59 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     // every node answers a host a limited number of requests a minute; a storing node also a limited number
     // of all its answers and their bytes, so others' queries never take more than it can give
     while (!m_load.isEmpty() && now - m_load.first().first >= kMin) m_loadBytes -= m_load.takeFirst().second;
-    // an answer about records counts against what this node answers a minute, in all, to this host and to its
-    // site, by its bytes on the wire and as one answer. A Store's answer has one result per record (10.3), so one
-    // of very many records (a few hundred bytes compressed) would be as long: it goes compressed (5.3), a run of
-    // equal results in a few bytes (fix round, 1 and 2). Whether it fits is asked before the work (below), so a
-    // Store that was applied is always answered (second fix round, N2)
-    const auto counted = [&](const KadAnswerMsg &a) {
+    // the BUSY answer of a Store from a sender over one of its limits (10.3: BUSY for every record; 10.8 "sender
+    // over its request rate") counts against this host's own allowance for such answers only, never what this
+    // node answers all hosts, so a sender past its limits takes nothing from the others (second fix round, N1;
+    // third, L1); one that does not fit what is left of that allowance is Error{BUSY}
+    const auto busyPerRecord = [&](KadAnswerMsg a, quint32 retryAfter) {
+        a.results.clear();
+        for (int i = 0; i < m.store->records; ++i) a.results << quint64(BusyResult);
         const QByteArray f = packedFrame(Msg::KadAnswer, a.encode());
-        const qint64 n = frameBodyBytes(f);                       // the body as sent, compressed or not
-        m_load << qMakePair(now, n);
-        m_loadBytes += n;
-        m_rate.add("B" + host, now, n);
-        m_rate.add("S" + site, now, n);
-        m_rate.add("N" + host, now);
-        m_rate.add("n" + site, now);
+        const qint64 n = frameBodyBytes(f);
+        if (m_rate.count("b" + host, now) + n > answerBytesPerHost()) return x->error(Err::Busy, retryAfter);
+        m_rate.add("b" + host, now, n);
         x->sendFrame(f, true);
     };
     if (m_rate.add("h" + host, now) > maxPerHost) {
         // second audit, 10: a Store is answered BUSY for each record (10.3), a search and a request for contacts
-        // Error{BUSY}. That answer counts against this host's own bytes only, never what this node answers all
-        // hosts, so a host past its requests takes nothing from the others (second fix round, N1); one that does
-        // not fit what is left of the host's bytes is Error{BUSY}
+        // Error{BUSY}; nothing more is done for a host past its requests (no contacts looked up)
         if (!m.store || !m.store->records) return x->error(Err::Busy, 60);
-        KadAnswerMsg busy;
-        for (int i = 0; i < m.store->records; ++i) busy.results << quint64(BusyResult);
-        const QByteArray f = packedFrame(Msg::KadAnswer, busy.encode());
-        const qint64 n = frameBodyBytes(f);
-        if (m_rate.count("B" + host, now) + n > answerBytesPerHost()) return x->error(Err::Busy, 60);
-        m_rate.add("B" + host, now, n);
-        return x->sendFrame(f, true);
+        return busyPerRecord(KadAnswerMsg(), 60);
     }
     // records cost bytes, and stores a signature check each: bounded in all and per host (below); a request for
     // contacts only (routing), or one this node is not responsible for, is answered whatever the records took
     const bool records = m.search || m.store;
     ++m_answered;
+    // second audit, 5: only answers about records count against the budget; routing (contacts only: no search
+    // and no store, kind NONE, an unknown kind, or not responsible, 10.3 step 3) never does, so it cannot use up
+    // what searches and stores have. An answer counts only once admit() let it in: admit() checks what this
+    // node, the host and its site may still have, and takes the answer's place in the minute; send() adds its
+    // bytes on the wire. Nothing else counts, so no path counts an answer the checks did not see (third fix
+    // round, M1). Whether it fits is asked before the work, so a Store that was applied is always answered
+    // (second fix round, N2); its bytes may then pass the bounds by that one answer
+    qsizetype slot = -1;
     const auto send = [&](const KadAnswerMsg &a) {
-        // second audit, 5: only answers about records count against the budget; routing (contacts only, or not
-        // responsible) never does, so it cannot use up what searches and stores have
-        if (m_store && records && a.responsible) return counted(a);
-        x->sendFrame(packedFrame(Msg::KadAnswer, a.encode()), true);
+        const QByteArray f = packedFrame(Msg::KadAnswer, a.encode());
+        if (slot >= 0) {
+            const qint64 n = frameBodyBytes(f);                   // the body as sent, compressed or not
+            m_load[slot].second += n;
+            m_loadBytes += n;
+            m_rate.add("B" + host, now, n);
+            m_rate.add("S" + site, now, n);
+        }
+        x->sendFrame(f, true);
+    };
+    enum class Admit { Yes, NodeBusy, SenderBusy };
+    const auto admit = [&] {
+        if (m_load.size() >= maxAnswers || m_loadBytes >= answerBytesPerMinute()) return Admit::NodeBusy;
+        if (m_rate.count("B" + host, now) >= answerBytesPerHost() || m_rate.count("S" + site, now) >= answerBytesPerSite()
+            || m_rate.count("N" + host, now) >= answersPerHost() || m_rate.count("n" + site, now) >= answersPerSite())
+            return Admit::SenderBusy;
+        m_load << qMakePair(now, qint64(0));
+        slot = m_load.size() - 1;
+        m_rate.add("N" + host, now);
+        m_rate.add("n" + site, now);
+        return Admit::Yes;
     };
 
     KadAnswerMsg a;
@@ -1005,10 +1020,13 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     if (kind == int(Kind::Keyword)) a.load = m_store->load(m.target);                // 10.8, every answer
     if (kept) a.spill = m_store->spill(m.target, kind, t);
     if (kind == int(Kind::None) || !records) return send(a);
-    if (m_load.size() >= maxAnswers || m_loadBytes >= answerBytesPerMinute() || m_rate.count("B" + host, now) >= answerBytesPerHost()
-        || m_rate.count("S" + site, now) >= answerBytesPerSite() || m_rate.count("N" + host, now) >= answersPerHost()
-        || m_rate.count("n" + site, now) >= answersPerSite())
+    // the node as a whole out of room: Error{BUSY}; a sender over its share (host or site): a Store BUSY for every
+    // record, with the contacts, `load` and `spill` of a responsible answer (10.3, 10.8), a search Error{BUSY}
+    // (third fix round, L1)
+    if (const Admit in = admit(); in != Admit::Yes) {
+        if (in == Admit::SenderBusy && m.store && m.store->records) return busyPerRecord(a, 30);
         return x->error(Err::Busy, 30);
+    }
     if (m.store && (kind == int(Kind::Keyword) || KindStore::isSigned(kind)))   // its records failed the signature check lately
         if (const qint64 ms = storesBlockedFor(host); ms > 0) return x->error(Err::Busy, quint32(ms / 1000 + 1));
     // requests per source host and kind: beyond, a store gets BUSY for every record, a search Error{BUSY}

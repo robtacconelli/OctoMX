@@ -182,13 +182,13 @@ public:
     int maxVerifiesPerHost = -1;                                // -1: an eighth of maxVerifies, at least 50
     int verifiesPerHost() const { return maxVerifiesPerHost >= 0 ? maxVerifiesPerHost : qMax(50, maxVerifies / 8); }
     // of each bound over all hosts a host has an eighth of the answers, a site (an IPv4 /24, an IPv6 /48) a
-    // quarter of everything, and never less than one host: no host and no site fills a bound for the others
-    // (second fix round, N1 and N4)
-    static constexpr int kSiteShare = 4, kHostShare = 8;
+    // quarter of everything, and never less than two hosts: no host and no site fills a bound for the others
+    // (second fix round, N1 and N4; third, L4). Local policy, as all these bounds (10.3)
+    static constexpr int kSiteShare = 4, kHostShare = 8, kSiteHosts = 2;
     int answersPerHost() const { return qMax(1, maxAnswers / kHostShare); }
-    int answersPerSite() const { return qMax(answersPerHost(), maxAnswers / kSiteShare); }
-    int recordsPerSite() const { return qMax(maxRecordsPerHost, maxRecordsInAll / kSiteShare); }
-    int verifiesPerSite() const { return qMax(verifiesPerHost(), maxVerifies / kSiteShare); }
+    int answersPerSite() const { return qMax(kSiteHosts * answersPerHost(), maxAnswers / kSiteShare); }
+    int recordsPerSite() const { return qMax(kSiteHosts * maxRecordsPerHost, maxRecordsInAll / kSiteShare); }
+    int verifiesPerSite() const { return qMax(kSiteHosts * verifiesPerHost(), maxVerifies / kSiteShare); }
     qint64 storesBlockedFor(const QByteArray &host) const;     // ms its stores are refused yet (bad signatures)
     // bytes of record answers (searches and stores) a minute, in all and per host: by default a part of the
     // user's upload limit (`upLimit`, bytes/s, 0 = none) and a modest amount without one; answers with
@@ -197,10 +197,10 @@ public:
     std::function<int()> upLimit;
     qint64 answerBytesPerMinute() const;
     qint64 answerBytesPerHost() const;
-    qint64 answerBytesPerSite() const { return qMax(answerBytesPerHost(), answerBytesPerMinute() / kSiteShare); }
+    qint64 answerBytesPerSite() const { return qMax(kSiteHosts * answerBytesPerHost(), answerBytesPerMinute() / kSiteShare); }
     qint64 answeredBytes() const { return m_loadBytes; }      // in the last minute
     int answersCounted() const { return int(m_load.size()); }   // in the last minute (tests)
-    qint64 answeredBytesTo(const Endpoint &e) const;           // to its host in the last minute (tests)
+    qint64 answeredBytesTo(const Endpoint &e) const;           // to its host in the last minute, BUSY answers too (tests)
 signals:
     void changed();
 private:

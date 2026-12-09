@@ -11,6 +11,7 @@ namespace mx::ed3k {
 namespace {
 constexpr qint64 kMin = 60 * 1000, kHour = 60 * kMin;
 constexpr int kProbeAsksPerHost = 20;          // reach tests one host may ask of us as B in a minute
+constexpr int kProbesInAll = 60, kProbesPerSite = 15;   // PROBEs we send a minute, in all and to one site
 
 // how many of the times in l lie within the last `ms`; older ones are removed
 int recent(QList<qint64> *l, qint64 now, qint64 ms)
@@ -634,14 +635,16 @@ void Node::onReachTest(Exchange *x, QuicConn *c, const ReachTestMsg &t)
         if (!actsAsRouter() || t.tcpPort || t.targetId.size() != 16 || !acceptable(to, named()))
             return x->send(Msg::ReachTest, a.encode(), true);
         // the asking host first (every request counts, so one A flooding us is cut off at once); then 2 a minute
-        // per target address, whichever A asks, and 60 in all, so no A makes us a prober for many. The target and
-        // the total count only PROBEs sent: every key belongs to a connected host or a PROBE of this minute
+        // per target address, whichever A asks, 15 per target site (a quarter: one /24 does not take them all,
+        // third fix round, L3) and 60 in all, so no A makes us a prober for many. The target, its site and the
+        // total count only PROBEs sent: every key belongs to a connected host or a PROBE of this minute
         const qint64 ms = now();
-        const QByteArray target = "b" + groupKey(to, Group::Host);
+        const QByteArray target = "b" + groupKey(to, Group::Host), site = "s" + groupKey(to, Group::Site);
         if (m_rate.add("a" + groupKey(c->remote(), Group::Host), ms) > kProbeAsksPerHost || m_rate.count(target, ms) >= 2
-            || m_rate.count(QByteArrayLiteral("b"), ms) >= 60)
+            || m_rate.count(site, ms) >= kProbesPerSite || m_rate.count(QByteArrayLiteral("b"), ms) >= kProbesInAll)
             return x->error(Err::Busy, 60);
         m_rate.add(target, ms);
+        m_rate.add(site, ms);
         m_rate.add(QByteArrayLiteral("b"), ms);
         m_quic->sendProbe(t.targetId, to, t.nonce);
         m_sentTo.insert(groupKey(to, Group::Host), now());

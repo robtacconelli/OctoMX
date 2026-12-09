@@ -669,7 +669,7 @@ private slots:
         for (int i = 0; i < 25; ++i) {
             ReachTestMsg f;
             f.targetId = randomBytes(16);
-            f.targetEp = Endpoint::parse(QString("127.0.%1.%2:4999").arg(10 + i / 200).arg(1 + i % 200)).wire();
+            f.targetEp = Endpoint::parse(QString("127.0.%1.1:4999").arg(10 + i)).wire();   // a site each (proberSiteBound)
             f.nonce = quint64(i + 1);
             const Asked a = ask(leaf.get(), c, Msg::ReachTest, f.encode());
             ReachTestMsg got;
@@ -679,7 +679,32 @@ private slots:
         QCOMPARE(ok, 20);
         QCOMPARE(busy, 5);
         QCOMPARE(r.n->probesSent(), 20);
-        QVERIFY(r.n->rateKeysForTests() < 40);
+        QVERIFY(r.n->rateKeysForTests() < 64);
+    }
+
+    // third fix round, L3: of the 60 PROBEs a minute a target site (/24) gets 15, so one network block does not
+    // use up what reach tests of others need
+    void proberSiteBound()
+    {
+        Router r;
+        auto leaf = leafNode();
+        QPointer<QuicConn> c = connectTo(leaf.get(), r.contact);
+        QVERIFY(c);
+        int ok = 0, busy = 0;
+        const auto test = [&](const QString &ep, int i) {
+            ReachTestMsg f;
+            f.targetId = randomBytes(16);
+            f.targetEp = Endpoint::parse(ep).wire();
+            f.nonce = quint64(i + 1);
+            const Asked a = ask(leaf.get(), c, Msg::ReachTest, f.encode());
+            ReachTestMsg got;
+            return a.type == int(Msg::ReachTest) && got.parse(a.body) && got.ok;
+        };
+        for (int i = 0; i < 18; ++i) (test(QString("127.0.30.%1:4999").arg(1 + i), i) ? ok : busy)++;
+        QCOMPARE(ok, 15);
+        QCOMPARE(busy, 3);
+        QVERIFY(test("127.0.31.1:4999", 18));                       // another site
+        QCOMPARE(r.n->probesSent(), 16);
     }
 
     // review of fdcbe51, 2: records are counted, not requests; bounds and OLDER cost no signature check; the
@@ -1324,29 +1349,32 @@ private slots:
     void siteSharesOfBytesAndChecks()
     {
         Router r;
-        auto a = leafNode(), b = leafNode(false, QHostAddress("127.0.0.2")), d = leafNode(false, QHostAddress("127.0.1.1"));
-        if (!b || !d) QSKIP("needs the loopback addresses 127.0.0.2 and 127.0.1.1");
-        QPointer<QuicConn> ca = connectTo(a.get(), r.contact), cb = connectTo(b.get(), r.contact), cd = connectTo(d.get(), r.contact);
-        QVERIFY(ca && cb && cd);
+        auto a = leafNode(), b = leafNode(false, QHostAddress("127.0.0.2")), c = leafNode(false, QHostAddress("127.0.0.3")),
+             d = leafNode(false, QHostAddress("127.0.1.1"));
+        if (!b || !c || !d) QSKIP("needs the loopback addresses 127.0.0.2, 127.0.0.3 and 127.0.1.1");
+        QPointer<QuicConn> ca = connectTo(a.get(), r.contact), cb = connectTo(b.get(), r.contact), cc = connectTo(c.get(), r.contact),
+                           cd = connectTo(d.get(), r.contact);
+        QVERIFY(ca && cb && cc && cd);
         Kad *k = r.n->kad();
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
-        // checks: a host 10, a site 15
+        // checks: a host 10, a site 25 (never less than two hosts)
         k->maxVerifiesPerHost = 10;
-        k->maxVerifies = 60;
-        QCOMPARE(k->verifiesPerSite(), 15);
+        k->maxVerifies = 100;
+        QCOMPARE(k->verifiesPerSite(), 25);
         const auto store = [&](Node *n, QuicConn *x, const QString &word) {
             return resultsOf(ask(n, x, Msg::KadRequest, keywordStore(*id, word, 10, t + 3600)));
         };
         QCOMPARE(store(a.get(), ca, "checkword").count(quint64(Stored)), 10);
-        const QList<quint64> second = store(b.get(), cb, "checkword");
-        QCOMPARE(second.count(quint64(Stored)), 5);                  // the site's 15
-        QCOMPARE(second.count(quint64(BusyResult)), 5);
+        QCOMPARE(store(b.get(), cb, "checkword").count(quint64(Stored)), 10);
+        const QList<quint64> third = store(c.get(), cc, "checkword");
+        QCOMPARE(third.count(quint64(Stored)), 5);                   // the site's 25
+        QCOMPARE(third.count(quint64(BusyResult)), 5);
         QCOMPARE(store(d.get(), cd, "checkword").count(quint64(Stored)), 10);   // another site
-        // bytes: a host 60, a site 100
+        // bytes: a host 60, a site 140
         k->maxAnswerBytesPerHost = 60;
-        k->maxAnswerBytes = 400;
-        QCOMPARE(k->answerBytesPerSite(), qint64(100));
+        k->maxAnswerBytes = 560;
+        QCOMPARE(k->answerBytesPerSite(), qint64(140));
         KadRequestMsg find;
         find.kind = int(Kind::Source);
         find.target = randomBytes(16);
@@ -1356,11 +1384,110 @@ private slots:
             while (answered < 200 && ask(n, x, Msg::KadRequest, find.encode()).type == int(Msg::KadAnswer)) ++answered;
             return answered;
         };
-        const Endpoint eb = Endpoint::from(QHostAddress("127.0.0.2"), 1);
+        const Endpoint ec = Endpoint::from(QHostAddress("127.0.0.3"), 1);
         QVERIFY(until(a.get(), ca) < 200);
         QVERIFY(until(b.get(), cb) < 200);
-        QVERIFY2(k->answeredBytesTo(eb) < 60, qPrintable(QString::number(k->answeredBytesTo(eb))));   // its site's bytes
+        QVERIFY(until(c.get(), cc) < 200);
+        QVERIFY2(k->answeredBytesTo(ec) < 60, qPrintable(QString::number(k->answeredBytesTo(ec))));   // its site's bytes
         QCOMPARE(ask(d.get(), cd, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+    }
+
+    // third fix round, M1 (10.3 step 3): a request of kind NONE with a search or a store is answered with
+    // contacts only, as routing, and never counted as an answer about records: 20 hosts of one site asking so
+    // for a target this node is responsible for take nothing from another site's search and store
+    void kindNoneIsRouting()
+    {
+        Router r;
+        auto other = leafNode(false, QHostAddress("127.0.1.1"));
+        if (!other) QSKIP("needs the loopback address 127.0.1.1");
+        QPointer<QuicConn> co = connectTo(other.get(), r.contact);
+        QVERIFY(co);
+        Kad *k = r.n->kad();
+        k->maxAnswers = 2000;                          // 20 hosts of 100 answers fill it, were they counted
+        KadRequestMsg none;
+        none.kind = int(Kind::None);
+        none.target = randomBytes(16);
+        none.search.emplace();
+        std::vector<std::unique_ptr<Node>> leaves;
+        for (int h = 0; h < 20; ++h) {
+            leaves.push_back(leafNode(false, QHostAddress(QString("127.0.0.%1").arg(1 + h))));
+            if (!leaves.back()) QSKIP("needs the loopback addresses 127.0.0.1 to 127.0.0.20");
+            QPointer<QuicConn> c = connectTo(leaves.back().get(), r.contact);
+            QVERIFY(c);
+            QCOMPARE(flood(leaves.back().get(), c, none.encode(), 100).value(int(Msg::KadAnswer)), 100);
+        }
+        KadAnswerMsg got;
+        const Asked one = ask(leaves.front().get(), connectTo(leaves.front().get(), r.contact), Msg::KadRequest, none.encode());
+        QVERIFY(one.type == int(Msg::KadAnswer) && got.parse(one.body));
+        QVERIFY(got.responsible && got.results.isEmpty() && got.sources.isEmpty());   // contacts only
+        KadRequestMsg find;
+        find.kind = int(Kind::Source);
+        find.target = none.target;
+        find.search.emplace();
+        QCOMPARE(ask(other.get(), co, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+        const auto id = Identity::generate();
+        QCOMPARE(resultsOf(ask(other.get(), co, Msg::KadRequest, keywordStore(*id, "routingword", 2, QDateTime::currentSecsSinceEpoch() + 3600))),
+                 QList<quint64>(2, quint64(Stored)));
+        QCOMPARE(k->answersCounted(), 2);              // the other site's two
+    }
+
+    // third fix round, L1 (10.3, 10.8): a sender over its share (host or site) gets BUSY for every record of a
+    // Store, in a responsible answer with its contacts, and Error{BUSY} for a search; the node as a whole out of
+    // room answers Error{BUSY}
+    void senderLimitsBusyPerRecord()
+    {
+        Router r;
+        auto a = leafNode(), d = leafNode(false, QHostAddress("127.0.1.1"));
+        if (!d) QSKIP("needs the loopback address 127.0.1.1");
+        QPointer<QuicConn> ca = connectTo(a.get(), r.contact), cd = connectTo(d.get(), r.contact);
+        QVERIFY(ca && cd);
+        Kad *k = r.n->kad();
+        k->maxAnswers = 80;                            // a host 10 a minute
+        // a contact of the table at the target itself: closer than this node, so in every answer's contacts
+        const Contact atTarget{randomBytes(16), Endpoint::parse("127.0.5.5:4680")};
+        k->insertForTests(atTarget);
+        const QByteArray target = routingId(atTarget.id, atTarget.ep, r.n->named());
+        KadRequestMsg find;
+        find.kind = int(Kind::Keyword);
+        find.target = target;
+        find.want = 1;
+        find.search.emplace();
+        for (int i = 0; i < 10; ++i) QCOMPARE(ask(a.get(), ca, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+        QCOMPARE(ask(a.get(), ca, Msg::KadRequest, find.encode()).type, int(Msg::Error));   // a search: Error{BUSY}
+        KadRequestMsg st;                              // 3 records (never looked at: the sender is over its share)
+        QVERIFY(st.parse(keywordStore(*Identity::generate(), "shareword", 3, QDateTime::currentSecsSinceEpoch() + 3600)));
+        st.target = target;
+        st.want = 1;
+        const Asked over = ask(a.get(), ca, Msg::KadRequest, st.encode());
+        KadAnswerMsg got;
+        QCOMPARE(over.type, int(Msg::KadAnswer));
+        QVERIFY(got.parse(over.body));
+        QCOMPARE(got.results, QList<quint64>(3, quint64(BusyResult)));
+        QVERIFY(got.responsible);
+        QList<Contact> contacts;
+        QVERIFY(parseContacts(got.nodes4, false, &contacts));
+        QCOMPARE(contacts.size(), qsizetype(1));
+        QCOMPARE(contacts[0].id, atTarget.id);
+        // the node as a whole: no room for another answer, Error{BUSY} also for another site's Store
+        k->maxAnswers = k->answersCounted();
+        QCOMPARE(ask(d.get(), cd, Msg::KadRequest, st.encode()).type, int(Msg::Error));
+    }
+
+    // third fix round, L4: a site's share is never less than two hosts', also at the floor of the answer bytes
+    void siteFloorTwoHosts()
+    {
+        Router r;
+        Kad *k = r.n->kad();
+        k->upLimit = [] { return 1; };                 // a very low upload limit: the budget at its floor, 256 KiB
+        QCOMPARE(k->answerBytesPerMinute(), qint64(256 * 1024));
+        QCOMPARE(k->answerBytesPerHost(), qint64(64 * 1024));
+        QCOMPARE(k->answerBytesPerSite(), 2 * k->answerBytesPerHost());
+        k->maxAnswers = 16;
+        QCOMPARE(k->answersPerSite(), 2 * k->answersPerHost());
+        k->maxRecordsInAll = 100;
+        QCOMPARE(k->recordsPerSite(), 2 * k->maxRecordsPerHost);
+        k->maxVerifies = 100;
+        QCOMPARE(k->verifiesPerSite(), 2 * k->verifiesPerHost());
     }
 
     // second fix round, N4: of the records offered a minute by all hosts a site has a quarter (never less than
@@ -1368,25 +1495,30 @@ private slots:
     void siteShareOfRecords()
     {
         Router r;
-        auto a = leafNode(), b = leafNode(false, QHostAddress("127.0.0.2")), c = leafNode(false, QHostAddress("127.0.1.1"));
-        if (!b || !c) QSKIP("needs the loopback addresses 127.0.0.2 and 127.0.1.1");
-        QPointer<QuicConn> ca = connectTo(a.get(), r.contact), cb = connectTo(b.get(), r.contact), cc = connectTo(c.get(), r.contact);
-        QVERIFY(ca && cb && cc);
+        auto a = leafNode(), b = leafNode(false, QHostAddress("127.0.0.2")), c = leafNode(false, QHostAddress("127.0.0.3")),
+             d = leafNode(false, QHostAddress("127.0.1.1"));
+        if (!b || !c || !d) QSKIP("needs the loopback addresses 127.0.0.2, 127.0.0.3 and 127.0.1.1");
+        QPointer<QuicConn> ca = connectTo(a.get(), r.contact), cb = connectTo(b.get(), r.contact), cc = connectTo(c.get(), r.contact),
+                           cd = connectTo(d.get(), r.contact);
+        QVERIFY(ca && cb && cc && cd);
         Kad *k = r.n->kad();
-        k->maxRecordsInAll = 2400;                     // a site 600 a minute, as much as a host
+        k->maxRecordsInAll = 4800;                     // a site 1,200 a minute, two hosts' bound
         k->maxVerifies = 30000;                        // every record's signature checked
-        QCOMPARE(k->recordsPerSite(), 600);
+        QCOMPARE(k->recordsPerSite(), 1200);
         const qint64 t = QDateTime::currentSecsSinceEpoch();
-        const auto id = Identity::generate();
+        QHash<Node *, std::shared_ptr<Identity>> ids;                 // a publisher each (1,000 files a key and word)
         const auto store = [&](Node *n, QuicConn *x, int records) {
-            return resultsOf(ask(n, x, Msg::KadRequest, keywordStore(*id, "siteword", records, t + 3600)));
+            if (!ids.contains(n)) ids.insert(n, Identity::generate());
+            return resultsOf(ask(n, x, Msg::KadRequest, keywordStore(*ids.value(n), "siteword", records, t + 3600)));
         };
-        QCOMPARE(store(a.get(), ca, 300), QList<quint64>(256, quint64(Stored)) + QList<quint64>(44, quint64(Rejected)));
-        QCOMPARE(store(a.get(), ca, 256), QList<quint64>(256, quint64(Stored)));
-        QCOMPARE(store(a.get(), ca, 256), QList<quint64>(256, quint64(BusyResult)));   // past its own 600
-        // the site has had its 600: a second host of it gets BUSY, a host of another site is taken
-        QCOMPARE(store(b.get(), cb, 10), QList<quint64>(10, quint64(BusyResult)));
-        QCOMPARE(store(c.get(), cc, 10), QList<quint64>(10, quint64(Stored)));
+        for (const auto &[n, x] : {std::pair{a.get(), ca.data()}, std::pair{b.get(), cb.data()}}) {
+            QCOMPARE(store(n, x, 300), QList<quint64>(256, quint64(Stored)) + QList<quint64>(44, quint64(Rejected)));
+            QCOMPARE(store(n, x, 256), QList<quint64>(256, quint64(Stored)));
+            QCOMPARE(store(n, x, 256), QList<quint64>(256, quint64(BusyResult)));   // past its own 600
+        }
+        // the site has had its 1,200: a third host of it gets BUSY, a host of another site is taken
+        QCOMPARE(store(c.get(), cc, 10), QList<quint64>(10, quint64(BusyResult)));
+        QCOMPARE(store(d.get(), cd, 10), QList<quint64>(10, quint64(Stored)));
     }
 
     // second fix round, N2: whether the answer fits is asked before the work, so a Store that was applied is
