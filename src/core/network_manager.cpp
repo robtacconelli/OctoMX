@@ -29,7 +29,9 @@ NetworkManager::NetworkManager(Settings *settings, const QList<NetworkPlugin *> 
         connect(p, &NetworkPlugin::statusChanged, this, [this, p](const NetworkStatus &) { onPluginStatus(p); });
         connect(p, &NetworkPlugin::serversChanged, this, [this, p] { emit serversChanged(p->net()); });
         connect(p, &NetworkPlugin::logMessage, this, [this, p](const QString &t) {
-            qCInfo(lcNet).noquote() << netName(p->net()) + QLatin1String(": ") + t;
+            // [iss-6] the one line of the log for a plugin message ("eD2k: eD2k: ..." named the network twice)
+            const QString prefix = netName(p->net()) + QLatin1String(": ");
+            qCInfo(lcNet).noquote() << (t.startsWith(prefix) ? t : prefix + t);
             emit logMessage(p->net(), t);
         });
         // [glue-2] server messages + incoming search counter

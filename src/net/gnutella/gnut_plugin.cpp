@@ -115,11 +115,9 @@ int GnutellaPlugin::connectTimeoutMs() const
     return qBound(3, setting(QString(keys::connection::ConnectTimeoutSec), 20).toInt(), 120) * 1000;
 }
 
-void GnutellaPlugin::log(const QString &s)
-{
-    qCInfo(lcGnut).noquote() << s;
-    emit logMessage(QStringLiteral("Gnutella: ") + s);
-}
+// [iss-6] the core writes the line to the log (NetworkManager, "mx.net: Gnutella: ..."): writing it here too
+// put every line in the log twice
+void GnutellaPlugin::log(const QString &s) { emit logMessage(s); }
 
 void GnutellaPlugin::sourceLog(const QString &line) { qCInfo(lcGnut).noquote() << line; }
 
@@ -215,6 +213,7 @@ void GnutellaPlugin::stop()
 {
     if (!m_started) return;
     m_started = false;
+    logAnsweredSummary();   // [iss-6] what was answered since the last summary line
     if (m_ctx.uploadSlots) m_ctx.uploadSlots->setWaiting(mx::Net::Gnutella, 0, 1000);   // [net-3] nobody waits here now
     m_maintainTimer.stop();
     m_saveTimer.stop();

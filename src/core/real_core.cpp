@@ -146,10 +146,7 @@ RealCore::RealCore(const QString &profileDir, const QList<NetworkPlugin *> &plug
     connect(m_library, &Library::sharedFilesUpdated, m_network, &NetworkManager::setSharedFiles);
     m_network->setSourceCounter([this] { return m_engine->knownSourceCount(); });
     m_network->setSecondaryCounter([this] {   // [engine-4] S=: sources in contact + uploads
-        int n = m_engine->connectedSourceCount();
-        for (const TransferInfo &u : m_uploads->uploads())
-            if (u.state == TransferState::Transferring || u.state == TransferState::Queued || u.state == TransferState::Connecting) ++n;
-        return n;
+        return m_engine->connectedSourceCount() + m_uploads->inContactCount();   // [iss-6] no copy of the upload list
     });
     m_search->setLocalFlagger([this](SearchHit &h) { flagHit(h); });
     // [glue-2] pings (search results, users) and the own-searches-per-minute figure

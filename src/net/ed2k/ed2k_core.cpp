@@ -260,11 +260,9 @@ quint32 Ed2kCore::serverIp() const { auto *c = m_servers ? m_servers->current() 
 quint16 Ed2kCore::serverPort() const { auto *c = m_servers ? m_servers->current() : nullptr; return c ? c->info().port : 0; }
 quint32 Ed2kCore::publicIp() const { auto *c = m_servers ? m_servers->current() : nullptr; return c ? c->reportedIp() : 0; }
 
-void Ed2kCore::log(const QString &text)
-{
-    qCInfo(lcEd2k).noquote() << text;
-    emit logMessage(QStringLiteral("eD2k: ") + text);
-}
+// [iss-6] the core writes the line to the log (NetworkManager): writing it here too put it there twice
+// (the eD2k core also serves the Kad plugin: the prefix says which network a line is about)
+void Ed2kCore::log(const QString &text) { emit logMessage(QStringLiteral("eD2k: ") + text); }
 
 // ---------------------------------------------------------------- UDP
 bool Ed2kCore::sendUdp(quint32 ip, quint16 port, const QByteArray &d)

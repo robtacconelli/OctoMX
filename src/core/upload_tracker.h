@@ -34,6 +34,7 @@ public:
     void setLibrary(Library *library) { m_library = library; }   // per-file upload statistics
 
     QList<TransferInfo> uploads() const;
+    int inContactCount() const;   // [iss-6] transferring, queued or connecting, without copying the list
     bool upload(const QString &id, TransferInfo *out) const;
     void clearUpload(const QString &id);         // remove a finished row (or cancel + remove a running one)
     void cancelUpload(const QString &id);        // ask the plugin to abort, then remove

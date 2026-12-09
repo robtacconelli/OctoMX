@@ -167,8 +167,22 @@ void UploadTracker::remove(const QString &id)
 QList<TransferInfo> UploadTracker::uploads() const
 {
     QList<TransferInfo> out;
-    for (const QString &id : m_order) out << m_items.value(id).info;
+    out.reserve(m_order.size());
+    for (const QString &id : m_order) {   // [iss-6] one copy of each (value() copied the whole item first)
+        const auto it = m_items.constFind(id);
+        if (it != m_items.constEnd()) out << it->info;
+    }
     return out;
+}
+
+int UploadTracker::inContactCount() const
+{
+    int n = 0;
+    for (const Item &item : m_items) {
+        const TransferState s = item.info.state;
+        if (s == TransferState::Transferring || s == TransferState::Queued || s == TransferState::Connecting) ++n;
+    }
+    return n;
 }
 
 bool UploadTracker::upload(const QString &id, TransferInfo *out) const

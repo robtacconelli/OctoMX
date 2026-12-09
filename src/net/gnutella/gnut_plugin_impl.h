@@ -76,6 +76,8 @@ public:
     quint16 listenPort() const { return m_port; }
     QStringList connectionLines() const;
     int connectedCount() const;
+    // [iss-6] the queries answered since the last summary line go to the log as one line a minute
+    void logAnsweredSummary();
 
     // ---- ServeHost
     mx::LibraryAccess *library() override { return m_ctx.library; }
@@ -284,6 +286,8 @@ private:
             uhcReplies = 0, pushProxyAcks = 0, tcpConnectBacksRequested = 0, droppedMessages = 0;
         QStringList incomingAgents;
     } m_stats;
+    int m_answeredSinceLog = 0, m_hitsSinceLog = 0;   // [iss-6] for the summary line
+    qint64 m_answeredLogSecs = 0;
 };
 
 } // namespace mx::gnut

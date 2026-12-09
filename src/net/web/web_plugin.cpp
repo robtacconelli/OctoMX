@@ -115,10 +115,8 @@ void WebSearchPlugin::reloadProviders()
         for (const QString &f : d.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) files << d.filePath(f);
     }
     const ProviderSet set = loadProviders(files, m_builtinOverride);
-    for (const QString &m : set.messages) {
-        qCWarning(lcWeb) << m;
-        emit logMessage(QStringLiteral("Web search: ") + m);
-    }
+    for (const QString &m : set.messages)
+        qCWarning(lcWeb) << m;   // [iss-6] once: logMessage would put it in the log a second time (NetworkManager)
     QList<SearchBackend *> keep;
     QSet<QString> ids;
     for (const ProviderDef &def : set.providers) {

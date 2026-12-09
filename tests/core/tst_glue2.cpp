@@ -1025,6 +1025,25 @@ private slots:
         QTest::qWait(50);
         QVERIFY(!e.engine->startUploadNow(uid));        // finished
     }
+
+    // [iss-6] a plugin message is one log line, and names its network once
+    void pluginMessageIsOneLogLine()
+    {
+        static QStringList lines;
+        lines.clear();
+        const QtMessageHandler prev = qInstallMessageHandler([](QtMsgType, const QMessageLogContext &c, const QString &m) {
+            if (m.contains(QLatin1String("iss6 marker"))) lines << QString::fromLatin1(c.category) + QStringLiteral(": ") + m;
+        });
+        auto *ed = new GluePlugin(Net::ED2K, NetworkPlugin::CanSearch);
+        auto *gn = new GluePlugin(Net::Gnutella, NetworkPlugin::CanSearch);
+        {
+            Net2 env({ed, gn});
+            emit ed->logMessage(QStringLiteral("eD2k: iss6 marker one"));   // the eD2k core names its network
+            emit gn->logMessage(QStringLiteral("iss6 marker two"));
+        }
+        qInstallMessageHandler(prev);
+        QCOMPARE(lines, QStringList({QStringLiteral("mx.net: eD2k: iss6 marker one"), QStringLiteral("mx.net: Gnutella: iss6 marker two")}));
+    }
 };
 
 QTEST_GUILESS_MAIN(TestGlue2)

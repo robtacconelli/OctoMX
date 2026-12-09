@@ -68,6 +68,24 @@ private slots:
         m_mw->setHotlistVisible(false);
     }
 
+    // [iss-6] a burst of upload reports (one for each peer a torrent uploads to) builds the title once,
+    // not once for each report: with hundreds of peers that was most of the program's time
+    void titleOncePerBurst()
+    {
+        QTRY_VERIFY(!m_core->transfers()->uploads().isEmpty());
+        TransferInfo up = m_core->transfers()->uploads().first();
+        QCoreApplication::processEvents();
+        const int before = m_mw->titleUpdates();
+        for (int i = 0; i < 300; ++i) {
+            up.done = i;
+            emit m_core->transfers()->transferChanged(up);
+        }
+        QCOMPARE(m_mw->titleUpdates(), before);   // nothing built while the reports arrive
+        QTRY_VERIFY(m_mw->titleUpdates() > before);
+        QVERIFY2(m_mw->titleUpdates() <= before + 2, qPrintable(QString::number(m_mw->titleUpdates() - before)));
+        QVERIFY(m_mw->windowTitle().contains(QStringLiteral(" UL @ ")));
+    }
+
     // the terms of use: asked once per profile, I Agree only after the check box, Exit refuses
     void termsOfUse()
     {

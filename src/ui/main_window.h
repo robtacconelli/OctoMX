@@ -68,6 +68,7 @@ public:
     NewsBar *newsBar() const { return m_news; }
     QString titleText() const;
     QString stateText() const;                 // the "<Online P=5 S=12 spm=4284>" part (NetworkService::summary)
+    int titleUpdates() const { return m_titleUpdates; }   // [iss-6] how often the title was built (tests)
     // Ping a user (hotlist / chat / transfer source "Ping"); the answer shows in the status bar.
     void pingUser(const mx::UserRef &u);
     // A transient status-bar note (8 s), after the current page's fields.
@@ -153,6 +154,13 @@ private:
     StatusBar *m_status = nullptr;
     QString m_current;
     QTimer *m_titleTimer = nullptr;
+    // [iss-6] the title and the news bar follow the core's signals once per pass of the event loop: an upload
+    // report or a network status came several hundred times a second with many peers, and each one
+    // rebuilt the title from the whole upload list and every network's status
+    QTimer *m_titleSoon = nullptr;
+    bool m_newsDirty = false;
+    int m_titleUpdates = 0;
+    void titleSoon(bool news = false);
     FreeSpace m_freeSpace;                      // [ui-l] of the disk with the incoming folder
     QElapsedTimer m_freeSpaceRead;
     QString m_freeSpaceOf;

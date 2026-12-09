@@ -29,10 +29,23 @@ QList<UltrapeerConnection *> GnutellaPlugin::connectedUps() const
     return l;
 }
 
+void GnutellaPlugin::logAnsweredSummary()
+{
+    if (m_answeredSinceLog > 0)
+        log(QStringLiteral("answered %1 quer%2 with %3 result%4 in the last %5 s")
+                .arg(m_answeredSinceLog).arg(m_answeredSinceLog == 1 ? "y" : "ies")
+                .arg(m_hitsSinceLog).arg(m_hitsSinceLog == 1 ? "" : "s")
+                .arg(m_answeredLogSecs > 0 ? qMax<qint64>(1, nowSecs() - m_answeredLogSecs) : 60));
+    m_answeredSinceLog = m_hitsSinceLog = 0;
+    m_answeredLogSecs = nowSecs();
+}
+
 void GnutellaPlugin::maintain()
 {
     if (!m_started) return;
     const qint64 now = nowSecs();
+    if (m_answeredLogSecs == 0) m_answeredLogSecs = now;
+    else if (now - m_answeredLogSecs >= 60) logAnsweredSummary();
     int connected = 0, connecting = 0;
     QSet<quint64> busy;
     for (UltrapeerConnection *c : m_conns) {

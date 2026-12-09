@@ -455,7 +455,9 @@ void GnutellaPlugin::onQuery(UltrapeerConnection *c, const Message &m)
     flush();
     ++m_stats.queriesAnswered;
     m_stats.hitsSent += sent;
-    log(QStringLiteral("answered query \"%1\" from %2 with %3 results").arg(q.effectiveText().left(60), c->id()).arg(sent));
+    // [iss-6] one line a minute in the log (logAnsweredSummary), not one line per query (several a second)
+    ++m_answeredSinceLog;
+    m_hitsSinceLog += sent;
     qCDebug(lcGnut).noquote() << "answered query" << q.effectiveText().left(60) << "with" << sent << "results via" << c->id();
 }
 

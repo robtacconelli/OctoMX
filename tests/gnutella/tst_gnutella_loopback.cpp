@@ -391,6 +391,7 @@ mx::SearchHit TstGnutellaLoopback::searchFor(const QString &text, bool wantFirew
 void TstGnutellaLoopback::searchAndHit()
 {
     const int routedBefore = m_up->queriesRouted;
+    QSignalSpy bLog(m_b->plugin, &mx::NetworkPlugin::logMessage);
     const mx::SearchHit h = searchFor(QStringLiteral("testfile alpha"), false);
     QCOMPARE(h.fileName, QStringLiteral("loopback testfile alpha.bin"));
     QCOMPARE(h.size, qint64(m_data1.size()));
@@ -407,6 +408,19 @@ void TstGnutellaLoopback::searchAndHit()
     QVERIFY(s.uri.startsWith(QLatin1String("gnutella://127.0.0.1:")));
     QVERIFY(m_up->queriesRouted > routedBefore);
     QVERIFY(m_b->plugin->debugStats().value(QStringLiteral("queriesAnswered")).toInt() >= 1);
+    // [iss-6] no log line for each answered query (a busy ultrapeer routes several a second): one summary a minute
+    auto answeredLines = [&bLog] {
+        QStringList l;
+        for (const QList<QVariant> &a : std::as_const(bLog))
+            if (a.value(0).toString().contains(QLatin1String("answered"))) l << a.value(0).toString();
+        return l;
+    };
+    QVERIFY2(answeredLines().isEmpty(), qPrintable(answeredLines().join(QLatin1Char('\n'))));
+    m_b->plugin->logAnsweredSummary();
+    QCOMPARE(answeredLines().size(), 1);
+    QVERIFY2(answeredLines().first().startsWith(QLatin1String("answered 1 query with 1 result in the last ")), qPrintable(answeredLines().first()));
+    m_b->plugin->logAnsweredSummary();   // nothing answered since: no line
+    QCOMPARE(answeredLines().size(), 1);
     // a query that does not match B's QRP table is not even routed to it
     const int routed = m_up->queriesRouted;
     mx::SearchQuery q;

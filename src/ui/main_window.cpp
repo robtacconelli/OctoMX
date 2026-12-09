@@ -208,9 +208,19 @@ MainWindow::MainWindow(mx::Core *core, QWidget *parent) : QWidget(parent), m_cor
     connect(core->transfers(), &TransferService::downloadNotStarted, this, &MainWindow::reportDownloadProblem);
 
     NetworkService *net = core->network();
-    connect(net, &NetworkService::overallChanged, this, [this] { updateTitle(); updateNews(); });
-    connect(net, &NetworkService::networkChanged, this, [this] { updateTitle(); updateNews(); });
-    connect(net, &NetworkService::summaryChanged, this, &MainWindow::updateTitle);
+    m_titleSoon = new QTimer(this);   // [iss-6]
+    m_titleSoon->setSingleShot(true);
+    m_titleSoon->setInterval(0);
+    connect(m_titleSoon, &QTimer::timeout, this, [this] {
+        updateTitle();
+        if (m_newsDirty) {
+            m_newsDirty = false;
+            updateNews();
+        }
+    });
+    connect(net, &NetworkService::overallChanged, this, [this] { titleSoon(true); });
+    connect(net, &NetworkService::networkChanged, this, [this] { titleSoon(true); });
+    connect(net, &NetworkService::summaryChanged, this, [this] { titleSoon(); });
     connect(net, &NetworkService::userPinged, this, [this](const UserRef &u, int ms) {
         if (!m_pinging.remove(u.key()))
             return;   // somebody else's ping
@@ -219,7 +229,7 @@ MainWindow::MainWindow(mx::Core *core, QWidget *parent) : QWidget(parent), m_cor
     });
     connect(core->transfers(), &TransferService::transferChanged, this, [this](const TransferInfo &t) {
         if (t.isUpload)
-            updateTitle();
+            titleSoon();
     });
     m_titleTimer = new QTimer(this);
     m_titleTimer->setInterval(1000);
@@ -601,8 +611,16 @@ void MainWindow::reportDownloadProblem(const QString &what, const QString &reaso
     m_problemBox->show();
 }
 
+void MainWindow::titleSoon(bool news)
+{
+    m_newsDirty = m_newsDirty || news;
+    if (!m_titleSoon->isActive())
+        m_titleSoon->start();
+}
+
 void MainWindow::updateTitle()
 {
+    ++m_titleUpdates;
     const QString t = titleText();
     if (windowTitle() != t)
         setWindowTitle(t);
