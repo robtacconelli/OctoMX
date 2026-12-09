@@ -805,6 +805,31 @@ private slots:
         QVERIFY(!b.more);
     }
 
+    // fix round, 4: the sites remembered for a group (up to 255) count in the store's bytes while kept, and come
+    // off when they end: 300 sites rotating through one set keep the counted bytes equal to what is held
+    void rememberedSitesCounted()
+    {
+        RecordStore rs(false);
+        KindStore &k = *rs.kinds();
+        const QByteArray target = randomBytes(16), set(32, 'r');
+        QList<std::shared_ptr<Identity>> ids;
+        for (int i = 0; i < 4; ++i) ids << Identity::generate();
+        int most = 0;
+        for (int i = 0; i < 300; ++i) {
+            const qint64 now = T + i;
+            const auto &who = ids[i % 4];
+            k.putSigned(Kind::Member, target, sign(*who, Kind::Member, target, memberBody(set, now + 270)), who->publicKey(), at(16 + i), now);
+            if (i % 10 == 9) k.expire(now);
+            most = qMax(most, k.sites(Kind::Member, target, set, now));
+            QCOMPARE(rs.bytes(), k.heldBytesForTests());
+        }
+        QCOMPARE(most, 255);                            // the count saturated, older sites ended meanwhile
+        QVERIFY(rs.bytes() > 255 * 64);
+        k.expire(T + 300 + 271);
+        QCOMPARE(k.heldBytesForTests(), 0);
+        QCOMPARE(rs.bytes(), 0);
+    }
+
     // file-set.md 6: MEMBER records: sizes, 3 a set by the rules of 10.8, 4 sets a key and 16 a site, 64 sets
     // a target, site counts (a Store with signer adds none), answers by sites, then page order, 16 an answer
     void memberRules()

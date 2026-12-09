@@ -16,6 +16,7 @@ namespace mx::ed3k {
 namespace {
 constexpr qint64 kHour = 3600, kDay = 24 * kHour;
 constexpr int kMaxSites = 255;                  // a site count saturates (10.8, keyword-load.md 2.1)
+constexpr int kSiteBytes = 64, kGroupBytes = 96;   // heap of one remembered site (map node, key) and of its group
 constexpr int kMaxSigned = 1024;                // 10.7
 constexpr int kStoreMax = 256;                  // records of one Store (10.3)
 constexpr qint64 kSlot = 224;                   // a record's map node and its counts
@@ -653,6 +654,35 @@ StoreResult KindStore::verify(const QByteArray &host, const std::function<bool()
     return Rejected;
 }
 
+// fix round, 4: the sites remembered per group (up to 255 a group, 64 groups a target) take heap too; they count in
+// the store's bytes from the moment they are kept until they end
+qint64 KindStore::siteBytesOf(const Bucket &b)
+{
+    qint64 n = 0;
+    for (const auto &g : b.groupSites) n += kGroupBytes + qint64(g.size()) * kSiteBytes;
+    for (const Refused &r : b.refused) n += kGroupBytes + qint64(r.sites.size()) * kSiteBytes;
+    return n;
+}
+
+void KindStore::charge(Bucket &b)
+{
+    const qint64 n = siteBytesOf(b);
+    m_rs.m_bytes += n - b.siteBytes;
+    b.siteBytes = n;
+}
+
+bool KindStore::roomForSite() const { return m_rs.m_bytes + kSiteBytes + kGroupBytes <= m_rs.maxBytes; }
+
+qint64 KindStore::heldBytesForTests() const
+{
+    qint64 n = 0;
+    for (const Bucket &b : m_buckets) {
+        n += RecordStore::kTargetBytes + siteBytesOf(b);
+        for (const Item &x : b.items) n += x.bytes;
+    }
+    return n;
+}
+
 void KindStore::add(const QByteArray &bk, Bucket &b, const QByteArray &id, const Item &e)
 {
     m_rs.count(e.host, e.site, e.bytes, 1);
@@ -924,7 +954,8 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
             Refused &r = b.refused[e.group];
             if (fresh) r.since = t;
             // only kMaxSites count (lifted is cut there): more sites are not kept, so many sites cost no memory
-            if (r.sites.contains(e.site) || r.sites.size() < kMaxSites) r.sites[e.site] = qMax(r.sites.value(e.site, 0), e.end);
+            if (r.sites.contains(e.site) || (r.sites.size() < kMaxSites && roomForSite()))
+                r.sites[e.site] = qMax(r.sites.value(e.site, 0), e.end);
             while (b.refused.size() > refusedPerTarget) {      // the one with fewest sites goes, the earliest remembered
                 auto worst = b.refused.begin();
                 for (auto it = b.refused.begin(); it != b.refused.end(); ++it)
@@ -934,6 +965,7 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
                         worst = it;
                 b.refused.erase(worst);
             }
+            charge(b);
         }
         return Full;
     }
@@ -955,8 +987,9 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
     add(bk, b, e.key + e.group, e);
     if (!signer) {                                             // the sites of STORED stores, a Store with signer adds none
         QMap<QByteArray, qint64> &m = b.groupSites[e.group];
-        if (m.contains(e.site) || siteCount(b, e.group, t) < kMaxSites) m[e.site] = qMax(m.value(e.site, 0), e.end);
+        if (m.contains(e.site) || (siteCount(b, e.group, t) < kMaxSites && roomForSite())) m[e.site] = qMax(m.value(e.site, 0), e.end);
     }
+    charge(b);
     return Stored;
 }
 
@@ -1419,6 +1452,7 @@ void KindStore::expire(qint64 t)
             r->sites.removeIf([t](const auto &s) { return s.value() <= t; });
             r = r->sites.isEmpty() ? b.refused.erase(r) : std::next(r);
         }
+        charge(b);
         if (b.items.isEmpty() && b.groupSites.isEmpty() && b.refused.isEmpty()) {
             m_rs.m_bytes -= RecordStore::kTargetBytes;
             it = m_buckets.erase(it);
@@ -1505,6 +1539,7 @@ bool KindStore::answer(const KadRequestMsg &m, const From &from, bool over, KadA
     for (const SignedMsg &x : s.aliases) put(k == int(Kind::Alias), [&] { return one(x); });
     for (const SignedMsg &x : s.names) put(names, [&] { return one(x); });
     for (const QByteArray &x : s.mail) put(k == int(Kind::Mail), [&] { return putMail(m.target, x, from.ep, t); });
+    while (i < s.records) put(false, no);              // past the items read of a field: all after the 256th
     a->spill = spill(m.target, k, t);
     return true;
 }

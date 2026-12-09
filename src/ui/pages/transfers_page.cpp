@@ -1178,7 +1178,8 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     const QString magnet = magnetLink(t.name, t.size, t.hashes), ed2k = ed2kLink(t.name, t.size, t.hashes);
     const QString ed3k = t.isBundle ? QString() : ed3kLink(t.name, t.size, t.hashes);
     menu->addAction(tr("Copy Magnet Link"), this, [magnet] { QGuiApplication::clipboard()->setText(magnet); })->setEnabled(!magnet.isEmpty());
-    menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
+    if (core()->settings()->b(keys::ed3k::Enabled))                   // [ed3k-1] only while ed3k is on
+        menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
     menu->addAction(tr("Copy ed2k Link"), this, [ed2k] { QGuiApplication::clipboard()->setText(ed2k); })->setEnabled(!ed2k.isEmpty());
     menu->addAction(tr("Copy Name"), this, [n = t.name] { QGuiApplication::clipboard()->setText(n); });
     if (!finished) {

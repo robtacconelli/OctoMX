@@ -152,6 +152,7 @@ private:
     void drop(const QByteArray &peer, const QString &text, bool keepPlace = false);
     void streamEnded(const QByteArray &peer, bool connectionLost);
     void detach(Up *u);
+    void finishBlock(Up &u);                            // the rest of a Block in writing, counted (detach, drop)
     void tick();
     void report(const Up &u, const QString &endText = {});
     // 12.2: a piece that could not be read (or not within 45 s) is cleared from `have` until it reads again

@@ -383,7 +383,8 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
         const QString magnet = magnetLink(file.name, file.size, file.hashes), ed3k = ed3kLink(file.name, file.size, file.hashes);
         menu->addAction(tr("Copy Magnet Link"), this, [magnet] { QGuiApplication::clipboard()->setText(magnet); })
             ->setEnabled(!magnet.isEmpty());
-        menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
+        if (core()->settings()->b(keys::ed3k::Enabled))               // [ed3k-1] only while ed3k is on
+            menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
         menu->addAction(tr("Copy ed2k Link"), this, [file] { QGuiApplication::clipboard()->setText(ed2kLink(file.name, file.size, file.hashes)); })
             ->setEnabled(!file.hashes.ed2k.isEmpty());
         menu->addAction(tr("Copy Name"), this, [file] { QGuiApplication::clipboard()->setText(file.name); });

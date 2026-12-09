@@ -40,6 +40,7 @@ public:
     QuicStream *stream() const { return m_s; }
     FrameReader reader;
     void send(Msg type, const QByteArray &body, bool finish = false);
+    void sendFrame(const QByteArray &frame, bool finish = false);   // a frame made already (packedFrame)
     void error(Err code, quint32 retryAfter = 0);                // an Error, then the end
     // while the payload of a Block is written (outside of frames, 12.3), every other frame waits for its end
     // and goes out then, in order (5.1: frames never interleave)
@@ -121,7 +122,7 @@ public:
     void addReport(const Endpoint &site, const Endpoint &seen);   // what a peer of that site sees as our address
     // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
     void askReachTestForTests() { askReachTest(); }
-    int closeDialledForTests(const QuicConn *keep);             // closes the others we dialled; returns how many are left
+    int closeDialledForTests(const QuicConn *keep);             // closes the others we dialled; returns how many it closed
     qint64 nextReachTestIn() const { return m_nextTest - now(); }
     int rateKeysForTests() const { return m_rate.size(); }
     void dropProbesForTests(bool drop) { m_dropProbes = drop; }   // as if a NAT dropped them
@@ -192,7 +193,7 @@ private:
     QHash<quint64, qint64> m_testNonces;                       // reach tests of ours: nonce -> expires
     QHash<quint64, QByteArray> m_testSites;
     int m_testsWithoutProbe = 0, m_forwarded = 0, m_probes = 0;
-    qint64 m_firstWithoutProbe = 0;                             // when the first of the tests without PROBE was asked
+    qint64 m_lastWithoutProbe = 0;                              // when the last test without PROBE was asked
     bool m_wasRouter = false, m_dropProbes = false;
     qint64 m_testBackoff = 30000;                              // 9.2: a test that asked no prober is retried after this
     QHash<QByteArray, qint64> m_testAsked;                     // site -> when a test was last asked there (in turn)

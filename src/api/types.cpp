@@ -97,8 +97,13 @@ Net netFromName(const QString &name)
 // ---------------------------------------------------------------- FileHashes
 bool FileHashes::isEmpty() const
 {
+    return emptyButBlake3() && blake3.isEmpty();
+}
+
+bool FileHashes::emptyButBlake3() const
+{
     return btih.isEmpty() && btFileRoot.isEmpty() && ed2k.isEmpty() && aich.isEmpty()
-        && sha1.isEmpty() && tth.isEmpty() && sha256.isEmpty() && md5.isEmpty() && blake3.isEmpty();
+        && sha1.isEmpty() && tth.isEmpty() && sha256.isEmpty() && md5.isEmpty();
 }
 
 namespace {

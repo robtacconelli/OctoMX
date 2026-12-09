@@ -102,8 +102,9 @@ struct SlowUp : RateLimiter {
         last = clock.elapsed();
         return qMin<qint64>(bytes, 16 * 1024);
     }
+    qint64 sent = 0;                                   // upload counted as traffic
     void account(Dir, Net, qint64) override {}
-    void accountTraffic(Dir, Net, qint64, qint64) override {}
+    void accountTraffic(Dir d, Net, qint64, qint64 bytes) override { sent += d == Up ? bytes : 0; }
     int limitBps(Dir d) const override { return d == Up ? 320 * 1024 : 0; }
 };
 
@@ -837,6 +838,8 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(a.p->share()->files().size() == 1, 120000);
         const QByteArray root = a.p->share()->files().cbegin()->root;
         QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + root.toHex())), 10000);
+        qint64 fileUp = 0;
+        QObject::connect(a.p->uploads(), &Uploads::fileBytes, a.p->uploads(), [&](qint64 n) { fileUp += n; });
         Node::Options o;
         o.network = kNet;
         Node d(Identity::generate(), o);
@@ -935,6 +938,9 @@ private slots:
         QCOMPARE(in[in.size() - 2].raw.size(), kBlock);
         QVERIFY(blocksOk());
         QCOMPARE(a.p->uploads()->badChecks(), 0);
+        // the rest of the Block, written when the stream ended, is counted like the rest (fix round, 7b)
+        QCOMPARE(fileUp, 4 * kBlock);
+        QCOMPARE(slow.sent, 4 * kBlock);
     }
 
     // second audit, bug 7 (12.2): a piece that could not be read is told to every peer of the file at once, and

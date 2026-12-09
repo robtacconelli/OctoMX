@@ -9,6 +9,7 @@
 #include <QtWidgets/QMessageBox>
 
 #include "mx/services.h"
+#include "mx/settings_keys.h"
 #include "ui/hotlist_pane.h"
 #include "ui/kit/list_view.h"
 #include "ui/kit/widgets.h"
@@ -258,6 +259,55 @@ private slots:
         QCOMPARE(d.autoFindSourcesMin, 30);
         QCOMPARE(d.autoEnterQueue, 5);
         QTRY_VERIFY(l->model()->index(0, 1).data().toString().endsWith(QStringLiteral("30m - 5")));
+    }
+
+    // [ed3k-1] with ed3k off nothing of it shows: no "Copy ed3k Link" in the download and search menus, no ed3k in
+    // the networks a new search tab offers; with it on, both are there
+    void ed3kItemsOnlyWhileOn()
+    {
+        Settings *st = m_app.core->settings();
+        MainWindow *mw = m_app.mw;
+        const auto downloadMenu = [&] {
+            mw->showPage(QStringLiteral("transfers"));
+            auto *tp = qobject_cast<TransfersPage *>(mw->page(QStringLiteral("transfers")));
+            MxListView *l = tp->downloadList();
+            const QModelIndex first = l->model()->index(0, 0);
+            l->selectionModel()->select(first, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+            tp->showDownloadMenu(first, QPoint(5, 5));
+            QTest::qWait(10);
+            QMenu *menu = uib::openMenu();
+            const bool magnet = uib::menuAction(menu, QStringLiteral("Copy Magnet Link")), ed3k = uib::menuAction(menu, QStringLiteral("Copy ed3k Link"));
+            uib::closeMenus();
+            return magnet ? (ed3k ? 2 : 1) : 0;
+        };
+        const auto searchMenu = [&] {
+            SearchTab *t = searchArtist();
+            t->showContextMenu(t->list()->model()->index(0, 0), QPoint(5, 5));
+            QTest::qWait(10);
+            QMenu *menu = uib::openMenu();
+            const bool magnet = uib::menuAction(menu, QStringLiteral("Copy Magnet Link")), ed3k = uib::menuAction(menu, QStringLiteral("Copy ed3k Link"));
+            uib::closeMenus();
+            return magnet ? (ed3k ? 2 : 1) : 0;
+        };
+        const auto tabOffersEd3k = [&] {
+            mw->showPage(QStringLiteral("search"));
+            auto *sp = qobject_cast<SearchPage *>(mw->page(QStringLiteral("search")));
+            SearchTab *t = sp->newTab();
+            auto *b = t->findChild<MenuButton *>(QStringLiteral("searchNetworks"));
+            bool found = false;
+            for (QAction *a : b->menu()->actions()) found = found || a->text().contains(QStringLiteral("ed3k"));
+            sp->closeTab(t);
+            return found;
+        };
+        QVERIFY(!st->b(keys::ed3k::Enabled));
+        QCOMPARE(downloadMenu(), 1);
+        QCOMPARE(searchMenu(), 1);
+        QVERIFY(!tabOffersEd3k());
+        st->setValue(keys::ed3k::Enabled, true);
+        QCOMPARE(downloadMenu(), 2);
+        QCOMPARE(searchMenu(), 2);
+        QVERIFY(tabOffersEd3k());
+        st->setValue(keys::ed3k::Enabled, false);
     }
 
     void floatAndDockBack()

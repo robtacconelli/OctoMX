@@ -172,6 +172,7 @@ public:
     int held(Kind kind, const QByteArray &target) const;                         // tests
     int sites(Kind kind, const QByteArray &target, const QByteArray &group, qint64 nowSec) const;   // tests
     int refusedSites(Kind kind, const QByteArray &target, const QByteArray &group) const;          // tests
+    qint64 heldBytesForTests() const;                   // counted afresh: targets, records, remembered sites
     // per target (initial values of the documents)
     int notesPerTarget = 64, peersPerTarget = 10000, partsPerTarget = 1024, friendsPerTarget = 32, anonPerTarget = 64,
         groupsPerTarget = 64, mailPerTarget = 4096, adsPerTarget = 64, refusedPerTarget = 64;
@@ -198,6 +199,7 @@ private:
         QMap<QByteArray, int> hosts, sites;             // items per host and site under the target
         QMap<QByteArray, QMap<QByteArray, qint64>> groupSites;     // group -> site -> until (sites of STORED stores)
         QMap<QByteArray, Refused> refused;              // CLAIM: zones answered FULL
+        qint64 siteBytes = 0;                           // what groupSites and refused take, in the store's bytes
         QList<QByteArray> arrival;                      // MAIL: order of arrival
         qint64 mailEnd = 0;
         quint64 epoch = 0;
@@ -208,6 +210,9 @@ private:
     int overall(int kind) const;                        // the class of a limit over all targets, -1 none
     bool overAll(int kind, const Item &e, bool hostHeld, bool siteHeld) const;
     bool busy(bool fresh, qint64 goes, qint64 bytes, bool newBucket) const;
+    static qint64 siteBytesOf(const Bucket &b);         // the remembered sites (groupSites, refused) of a target
+    void charge(Bucket &b);                             // their bytes into the store's, after a change
+    bool roomForSite() const;                           // a further remembered site within the store's bytes
     StoreResult verify(const QByteArray &host, const std::function<bool()> &valid);
     void add(const QByteArray &bk, Bucket &b, const QByteArray &id, const Item &e);
     void drop(Bucket &b, int kind, const QByteArray &id);

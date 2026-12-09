@@ -62,6 +62,7 @@ struct FileHashes {
     QByteArray blake3;        // [ed3k-1] 32 bytes: BLAKE3 of the whole file (the ed3k root)
 
     bool isEmpty() const;
+    bool emptyButBlake3() const;                   // [ed3k-1] isEmpty() as before ed3k: no hash a magnet carries
     // true if both sides carry at least one hash of the same kind and it is equal (same file)
     bool matches(const FileHashes &o) const;
     // true if some hash kind is present on both sides and DIFFERENT (definitely not the same file)

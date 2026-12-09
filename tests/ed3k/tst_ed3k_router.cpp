@@ -264,16 +264,33 @@ private slots:
     }
 
     // second audit, answer 3 (10.4 "Deadline", 10.8 "Publisher", decided 2026-12-07): a store no node took but
-    // 4 distinct nodes declined is settled until the next refresh; fewer declining: again after 10 min
+    // 4 distinct nodes declined is settled until the next refresh; fewer declining: again after 10 min. Fix round:
+    // for a KEYWORD, REJECTED (a per-address or per-publisher limit) counts as declining, not as settled
+    // (keyword-load.md 3); the routers then hold a record of another publisher under each word and take no
+    // further file of a key
     void declinedStores()
     {
-        const QSet<int> both{int(Kind::Source), int(Kind::Keyword)};
+        const QSet<int> both{int(Kind::Source), int(Kind::Keyword)}, sources{int(Kind::Source)};
+        const auto other = Identity::generate();
+        const QString name = "Declined.sample.mkv";
+        const QStringList words = nameWords(name).words;
+        for (const bool rejecting : {false, true})
         for (const int routers : {5, 2}) {
             std::vector<std::unique_ptr<Router>> rs;
-            for (int i = 0; i < routers; ++i) rs.push_back(std::make_unique<Router>(16, false, both));
+            for (int i = 0; i < routers; ++i) {
+                rs.push_back(std::make_unique<Router>(16, false, rejecting ? sources : both));
+                if (!rejecting) continue;
+                RecordStore *m = rs.back()->n->kad()->records();
+                m->filesPerKey = 0;
+                const qint64 t = QDateTime::currentSecsSinceEpoch();
+                for (const QString &w : words)
+                    QCOMPARE(m->putKeyword(keywordTarget(w), 0, keywordRecord(*other, w, randomBytes(32), w + " other.dat", t + 3600),
+                                           other->publicKey(), site(1), t),
+                             Stored);
+            }
             User a;
             const QByteArray content = randomBytes(300000), root = mx::hash::Blake3::hash(content);
-            a.p->setSharedFiles({a.lib.add("Declined.sample.mkv", content)});
+            a.p->setSharedFiles({a.lib.add(name, content)});
             a.p->start();
             QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(a.dir.filePath("ed3k/trees/" + root.toHex())), 10000);
             for (const auto &r : rs) a.p->addServer(nodeLink(r->contact), {});
@@ -288,7 +305,7 @@ private slots:
                 QTRY_VERIFY_WITH_TIMEOUT(a.p->publisher()->keywordDueIn("declined") > 5 * minute, 30000);
                 QVERIFY(a.p->publisher()->keywordDueIn("declined") <= 10 * minute);
             }
-            for (const auto &r : rs) QCOMPARE(r->n->kad()->records()->records(), 0);
+            for (const auto &r : rs) QCOMPARE(r->n->kad()->records()->records(), rejecting ? int(words.size()) : 0);
         }
     }
 
@@ -918,6 +935,22 @@ private slots:
             QTRY_VERIFY2_WITH_TIMEOUT(b.n->probesSent() == 2, qPrintable(QString("%1 %2 %3 %4 %5 %6").arg(between).arg(b.n->probesSent()).arg(other.n->reachTestsForwarded()).arg(n.testBackoff()).arg(forwarder.n->probesSent()).arg(n.sessions())), 10000);
             QTRY_COMPARE_WITH_TIMEOUT(n.pendingTestsForTests(), 0, 8000);
             QCOMPARE(n.openEvidence(), between);
+            if (!between) continue;
+            // a third test without PROBE: the last two are the second and the third, so the unasked connections
+            // that came between the first and the second count no more (fix round, 6). B has sent two PROBEs to
+            // this host this minute (9.3), so another B sends the third, asked by a third peer that knows only it
+            Router b2, third;
+            third.n->kad()->insertForTests(b2.contact);
+            QPointer<QuicConn> c3;
+            n.reach(PeerAddr{third.n->id(), third.n->adopted(), {}}, [&](QuicConn *x) { c3 = x; });
+            QTRY_VERIFY_WITH_TIMEOUT(c3 && c3->isReady(), 10000);
+            c2->close(CloseNormal);
+            QTRY_VERIFY_WITH_TIMEOUT(!c2 && n.session(c3) && n.session(c3)->helloDone, 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(n.closeDialledForTests(c3), 0, 10000);
+            n.askReachTestForTests();
+            QTRY_VERIFY_WITH_TIMEOUT(b.n->probesSent() + b2.n->probesSent() == 3, 10000);
+            QTRY_COMPARE_WITH_TIMEOUT(n.pendingTestsForTests(), 0, 8000);
+            QVERIFY(!n.openEvidence());
         }
         // a test without prober (the peer knows no router to ask): answered ok = false, nothing kept
         Node::Options o;
@@ -1110,6 +1143,82 @@ private slots:
         QCOMPARE(answer(route, &a), int(Msg::Error));
     }
 
+    // fix round, 1 and 2: a Store of very many (empty) records is answered per record (10.3: REJECTED after the
+    // 256th), compressed, so the answer takes a few bytes on the wire; what one host offers beyond its own bound
+    // does not count toward the bound over all hosts, so honest stores of others are still taken. The BUSY answer
+    // of a host over its requests is compressed too and counts against the budget
+    void storeFloodSparesOthers()
+    {
+        Router r;
+        auto bad = leafNode(), filler = leafNode(false, QHostAddress("127.0.1.1")), other = leafNode(false, QHostAddress("127.0.0.2"));
+        if (!filler || !other) QSKIP("needs the loopback addresses 127.0.1.1 and 127.0.0.2");
+        QPointer<QuicConn> cb = connectTo(bad.get(), r.contact), cf = connectTo(filler.get(), r.contact),
+                           co = connectTo(other.get(), r.contact);
+        QVERIFY(cb && cf && co);
+        Kad *k = r.n->kad();
+        k->maxRecordsInAll = 1500;                     // 600 a host: two hosts at their bound leave room for a third
+        const qint64 t = QDateTime::currentSecsSinceEpoch();
+        const auto id = Identity::generate();
+        int named = 0;
+        const auto storeOf = [&](int n, int empty = 0) {
+            KadRequestMsg kw;
+            kw.kind = int(Kind::Keyword);
+            kw.target = keywordTarget("floodword");
+            kw.store.emplace();
+            kw.store->signer = id->publicKey();
+            for (int i = 0; i < n; ++i) {
+                const QString name = QString("floodword %1.dat").arg(++named);
+                kw.store->files << keywordRecord(*id, "floodword", randomBytes(32), name, t + 3600);
+            }
+            for (int i = 0; i < empty; ++i) kw.store->members << SignedMsg();
+            return kw.encode();
+        };
+        const auto results = [&](Node *leaf, QuicConn *c, const QByteArray &req) {
+            const Asked a = ask(leaf, c, Msg::KadRequest, req);
+            QList<quint64> l;
+            PbReader r(a.body);                        // field 10 of KadAnswer, read without its 4,096 bound
+            while (a.type == int(Msg::KadAnswer) && r.next())
+                if (r.field() == 10 && !r.packedInto(&l, 1 << 20)) return QList<quint64>();
+            return l;
+        };
+        // 200,000 empty records (400 KB; a few hundred bytes compressed): a result each, the file STORED, the
+        // rest REJECTED, in under 1,000 bytes on the wire
+        const qint64 before = k->answeredBytes();
+        QList<quint64> l = results(bad.get(), cb, storeOf(1, 200000));
+        QCOMPARE(l.size(), 200001);
+        QCOMPARE(l[0], quint64(Stored));
+        QCOMPARE(l.count(quint64(Rejected)), 200000);
+        QVERIFY(k->answeredBytes() - before < 1000);
+        // the same host floods with Stores of 256 records; the filler stores honestly up to its bound
+        const QByteArray same = storeOf(256);
+        for (int i = 0; i < 10; ++i) results(bad.get(), cb, same);
+        for (int i = 0; i < 3; ++i) results(filler.get(), cf, storeOf(256));
+        // a third host's Store is still taken
+        const QList<quint64> taken = results(other.get(), co, storeOf(256));
+        QCOMPARE(taken.size(), 256);
+        QCOMPARE(taken.count(quint64(BusyResult)), 0);
+        QCOMPARE(taken.count(quint64(Stored)), 256);
+        // the other kinds likewise: a result for each of 5,000 MEMBER records (4,096 of a field are read)
+        KadRequestMsg mem;
+        mem.kind = int(Kind::Member);
+        mem.target = randomBytes(16);
+        mem.store.emplace();
+        for (int i = 0; i < 5000; ++i) mem.store->members << SignedMsg();
+        QCOMPARE(results(other.get(), co, mem.encode()).size(), 5000);
+        // a host over its requests a minute: BUSY for each record, counted in the budget; a Store too big for the
+        // budget gets Error{BUSY}
+        k->maxPerHost = 0;
+        const qint64 counted = k->answeredBytes();
+        QCOMPARE(results(other.get(), co, storeOf(3)), QList<quint64>(3, quint64(BusyResult)));
+        QVERIFY(k->answeredBytes() > counted);
+        const qint64 small = k->answeredBytes();
+        QCOMPARE(results(other.get(), co, storeOf(1, 200000)), QList<quint64>(200001, quint64(BusyResult)));
+        QVERIFY(k->answeredBytes() - small < 1000);
+        // an answer that does not fit what is left of the host's budget: Error{BUSY}
+        k->maxAnswerBytesPerHost = 1;
+        QVERIFY(results(other.get(), co, storeOf(3)).isEmpty());
+    }
+
     // second audit, 10 and head drift: the routing table. ROUTER only with an adopted endpoint; a contact's port
     // is Hello's; a Hello verifies no contact (only a KadAnswer); a new own routing ID places the table again,
     // oldest first, and removes what no longer fits
@@ -1146,6 +1255,25 @@ private slots:
         };
         k->onSession(c, h);
         QVERIFY(has(claimed));
+        // one that dialled us: Hello's port only when it is the one observed; another one waits until we dial it
+        Kad *bk = b.n->kad();
+        bk->setPassiveForTests();
+        QuicConn *incoming = b.n->connectionTo(leaf->id());
+        QVERIFY(incoming && !incoming->weDialled());
+        const auto heldAt = [&] {
+            for (const Contact &x : bk->tableForTests())
+                if (x.id == leaf->id()) return x.ep;
+            return Endpoint();
+        };
+        HelloMsg hi = h;
+        Endpoint elsewhere = incoming->remote();
+        elsewhere.port = quint16(elsewhere.port == 4000 ? 4001 : 4000);
+        hi.ep4 = elsewhere.wire();
+        bk->onSession(incoming, hi);
+        QVERIFY(!heldAt().isValid());
+        hi.ep4 = incoming->remote().wire();
+        bk->onSession(incoming, hi);
+        QCOMPARE(heldAt(), incoming->remote());
         // a Hello again: verified stays when it was (only a KadAnswer verifies)
         k->ageForTests(61 * 60000);
         const qint64 aged = k->verifiedForTests(b.n->id());

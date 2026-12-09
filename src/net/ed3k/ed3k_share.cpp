@@ -365,12 +365,15 @@ void Publisher::storeKeyword(int i)
         const auto finish = [this, target, part](bool counted) {
             m_busy = false;
             for (Item &x : m_words)
-                // judged over the nodes not answering BUSY or DECLINED; none: again in 10 min (10.3 "Publisher")
+                // judged over the nodes not answering BUSY, DECLINED or REJECTED; none: again in 10 min (10.3
+                // "Publisher")
                 // again 2 h before the records end (10.3 "7-day switch": 22 h, from 2026-12-20 7 days less 2 h)
                 if (x.target == target && x.part == part)
                     x.due = Node::now() + (counted ? (signedLifeAt(unixNow()) - kRestoreBeforeEnd) * 1000 : 10 * kMin);
         };
-        // 10.8 "Publisher": REJECTED counts (refused), 4 distinct nodes declining settle it too: next refresh
+        // keyword-load.md 3: counted are STORED, OLDER and FULL; 4 distinct nodes answering DECLINED or REJECTED
+        // settle it too (next refresh); otherwise again in 10 min. REJECTED counts no more than that here, unlike
+        // for a SOURCE (10.8)
         if (m_node->kad()->indexNodes().isEmpty()) return finish(r.settled());
         storeAtIndex(word, rootsFor(word, part), [finish, judged = r.settled()](bool counted) { finish(judged || counted); });
     }, false);
@@ -752,13 +755,28 @@ void Uploads::takeSlot(Up *u, const QByteArray &)
     status(u, false, true);
 }
 
+// A Block being written is finished first (at most 256 KiB), so the frames that waited for it, an Error among them,
+// arrive as frames and not inside its payload (5.1). It goes at once, past the limiter's turn, but is counted as
+// upload like every other byte: traffic, file bytes and the slot's turn (fix round, 7b)
+void Uploads::finishBlock(Up &u)
+{
+    if (!u.x || !u.x->stream() || !u.x->holding() || u.block.isEmpty() || u.at >= u.block.size()) return;
+    const qint64 n = u.block.size() - u.at;
+    u.x->stream()->write(u.block.mid(u.at));
+    RateLimiter *l = m_ctx.limiter;
+    if (l && u.c && l->exempt(u.c->remote().address())) l->accountExempt(RateLimiter::Up, Net::Ed3k, n, n);
+    else if (l) l->accountTraffic(RateLimiter::Up, Net::Ed3k, n, n);
+    emit fileBytes(n);
+    u.at += n;
+    u.slotBytes += n;
+    u.total += n;
+}
+
 void Uploads::detach(Up *u)
 {
     if (u->x && u->x->stream()) {
         QObject::disconnect(u->x->stream(), nullptr, this, nullptr);
-        // a Block being written is finished first (at most 256 KiB), so the frames that waited for it, an Error
-        // among them, arrive as frames and not inside its payload (5.1)
-        if (u->x->holding() && !u->block.isEmpty()) u->x->stream()->write(u->block.mid(u->at));
+        finishBlock(*u);
         u->x->holdFrames(false);
         u->x->stream()->leave();
     }
@@ -882,13 +900,13 @@ void Uploads::drop(const QByteArray &peer, const QString &text, bool keepPlace)
 {
     Up *p = of(peer);
     if (!p) return;
-    const Up u = *p;
+    Up u = *p;
     m_ups.remove(peer);
     // a slot holder had its turn: back within 30 min it waits behind those who waited meanwhile (12.5)
     if (keepPlace) m_places.insert(peer, Place{u.slot || u.holdUntil ? Node::now() : u.queued, Node::now() + 1800 * Node::second()});
     if (u.x && u.x->stream()) {
         QObject::disconnect(u.x->stream(), nullptr, this, nullptr);
-        if (u.x->holding() && !u.block.isEmpty()) u.x->stream()->write(u.block.mid(u.at));   // as detach()
+        finishBlock(u);                                        // as detach()
         u.x->holdFrames(false);
         u.x->stream()->leave();
     }

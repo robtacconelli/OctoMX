@@ -18,8 +18,7 @@ QString ed2kLink(const QString &name, qint64 size, const FileHashes &h)
 
 QString magnetLink(const QString &name, qint64 size, const FileHashes &h)
 {
-    const QString m = h.isEmpty() ? QString() : h.toMagnet(name, size);
-    return m.contains(QLatin1String("xt=")) ? m : QString();
+    return h.emptyButBlake3() ? QString() : h.toMagnet(name, size);   // [ed3k-1] never a magnet without xt
 }
 
 QString ed3kLink(const QString &name, qint64 size, const FileHashes &h)

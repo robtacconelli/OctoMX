@@ -285,6 +285,36 @@ private slots:
         QVERIFY(!block(17));
     }
 
+    // fix round, 1: the frames this client writes (runs as RLE blocks, the rest raw) are read back exactly, in the
+    // profile (no magic, window 1 MiB, blocks of at most 128 KiB), and a frame only where it is smaller
+    void zstdRunsWritten()
+    {
+        QByteArray out;
+        const QByteArray mixed = QByteArray("\x52\x80\x08", 3) + QByteArray(200000, '\x03') + QByteArray("tail", 4)
+                                 + QByteArray(31, 'x') + QByteArray(300000, '\0');
+        for (const QByteArray &in : {QByteArray(), QByteArray("ed3k"), QByteArray(64, 'a'), QByteArray(131073, 'b'), mixed,
+                                     QByteArray(QByteArray(1000, '\x7f') + QByteArray(1000, '\x7e'))}) {
+            const QByteArray z = zstdEncodeRuns(in);
+            QCOMPARE(z.left(2), QByteArray("\x00\x50", 2));
+            QVERIFY(zstdDecode(z, 1024 * 1024, &out));
+            QCOMPARE(out, in);
+        }
+        QVERIFY(zstdEncodeRuns(mixed).size() < 100);
+        QCOMPARE(zstdEncodeRuns(QByteArray(64, 'a')).toHex(), QByteArray("005003020061"));   // one RLE block, the last
+        // a frame: compressed (tag bit 0) only where smaller
+        FrameReader r;
+        r.feed(packedFrame(Msg::KadAnswer, mixed));
+        r.feed(packedFrame(Msg::KadAnswer, QByteArray("short")));
+        int t = 0;
+        QByteArray body;
+        QCOMPARE(r.next(&t, &body), FrameReader::Frame);
+        QCOMPARE(body, mixed);
+        QCOMPARE(r.next(&t, &body), FrameReader::Frame);
+        QCOMPARE(body, QByteArray("short"));
+        QVERIFY(quint8(packedFrame(Msg::KadAnswer, mixed)[0]) & 1);
+        QCOMPARE(packedFrame(Msg::KadAnswer, QByteArray("short")), frame(Msg::KadAnswer, QByteArray("short")));
+    }
+
     // vectors-v1.md at 523e20a, "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
     void sealedEpochZero()
     {

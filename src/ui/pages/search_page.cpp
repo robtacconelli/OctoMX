@@ -391,7 +391,8 @@ void SearchTab::buildControls()
     m_networks->addChoice(tr("Kad"), netName(Net::Kad));
     m_networks->addChoice(tr("Gnutella"), netName(Net::Gnutella));
     m_networks->addChoice(tr("Soulseek"), netName(Net::Soulseek));   // [slsk-1]
-    m_networks->addChoice(tr("ed3k (experimental)"), netName(Net::Ed3k));   // [ed3k-1]
+    if (st->b(keys::ed3k::Enabled))                                   // [ed3k-1] only while it is on
+        m_networks->addChoice(tr("ed3k (experimental)"), netName(Net::Ed3k));
     m_networks->addChoice(tr("Web Torrent Indexes"), netName(Net::Web));
     m_networks->setCurrentData(st->s(keys::ui::SearchNetworkFilter));
     m_networks->setToolTip(tr("Which network the next search asks: all networks that are online, or only one of them"));
@@ -1275,7 +1276,8 @@ void SearchTab::showContextMenu(const QModelIndex &viewIndex, const QPoint &glob
     menu->addSeparator();
     const QString magnet = magnetLinkOf(h), ed2k = ed2kLink(h.fileName, h.size, h.hashes), ed3k = ed3kLinkOf(h);
     menu->addAction(tr("Copy Magnet Link"), this, [magnet] { QGuiApplication::clipboard()->setText(magnet); })->setEnabled(!magnet.isEmpty());
-    menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
+    if (m_core->settings()->b(keys::ed3k::Enabled))                   // [ed3k-1] only while ed3k is on
+        menu->addAction(tr("Copy ed3k Link"), this, [ed3k] { QGuiApplication::clipboard()->setText(ed3k); })->setEnabled(!ed3k.isEmpty());
     menu->addAction(tr("Copy ed2k Link"), this, [ed2k] { QGuiApplication::clipboard()->setText(ed2k); })->setEnabled(!ed2k.isEmpty());
     menu->addAction(tr("Copy Name"), this, [n = h.fileName] { QGuiApplication::clipboard()->setText(n); });
     const QString local = localPathFor(h);

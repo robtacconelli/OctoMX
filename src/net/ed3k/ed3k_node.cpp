@@ -55,11 +55,13 @@ PeerRec PeerAddr::rec() const
 // ---------------------------------------------------------------- an exchange
 Exchange::Exchange(QuicStream *s, QObject *parent) : QObject(parent), m_s(s) {}
 
-void Exchange::send(Msg type, const QByteArray &body, bool finish)
+void Exchange::send(Msg type, const QByteArray &body, bool finish) { sendFrame(frame(type, body), finish); }
+
+void Exchange::sendFrame(const QByteArray &f, bool finish)
 {
     if (!m_s) return;
-    if (m_hold) return m_held.append({frame(type, body), finish});
-    m_s->write(frame(type, body), finish);
+    if (m_hold) return m_held.append({f, finish});
+    m_s->write(f, finish);
 }
 
 void Exchange::holdFrames(bool hold)
@@ -487,13 +489,13 @@ void Node::reclassify()
 
 int Node::closeDialledForTests(const QuicConn *keep)
 {
-    int left = 0;
+    int closed = 0;
     for (const Session &s : std::as_const(m_sessions)) {
         if (!s.conn || !s.conn->weDialled() || s.conn == keep) continue;
         s.conn->close(CloseNormal);
-        ++left;
+        ++closed;
     }
-    return left;
+    return closed;
 }
 
 void Node::adoptForTests(const Endpoint &e)
@@ -606,11 +608,13 @@ void Node::askReachTest()
                 // minutes. A node not open now waits as usual (9.2): behind a NAT it never gets a PROBE
                 if (nat() == NatOpen) m_nextTest = qMin(m_nextTest, now() + kMin);
                 // two in a row: no longer open, unless unasked connections arrived since the first of the two (9.2
-                // "Testing again"); older ones are no evidence any more (second audit, 4)
-                if (!m_testsWithoutProbe) m_firstWithoutProbe = asked;
+                // "Testing again"); older ones are no evidence any more (second audit, 4). The two are always the
+                // last two: at a third failure the first of them is the second test (fix round, 6)
+                const qint64 since = m_testsWithoutProbe ? m_lastWithoutProbe : asked;
+                m_lastWithoutProbe = asked;
                 if (++m_testsWithoutProbe >= 2) {
                     m_probed.clear();
-                    m_unasked.removeIf([this](const auto &it) { return it.value() < m_firstWithoutProbe; });
+                    m_unasked.removeIf([since](const auto &it) { return it.value() < since; });
                     reclassify();
                 }
             });

@@ -245,6 +245,9 @@ bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QB
 
 // ---------------------------------------------------------------- frames (5.1)
 QByteArray frame(Msg type, QByteArrayView body);
+// the frame compressed (5.3) where that makes it smaller: a body of 64 bytes or more with long runs of one byte
+QByteArray packedFrame(Msg type, QByteArrayView body);
+qint64 frameBodyBytes(QByteArrayView frame);            // the `len` of a frame's header
 class FrameReader {
 public:
     enum Result { NeedMore, Frame, BadHeader, Malformed, Unsupported };

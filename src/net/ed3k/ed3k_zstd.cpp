@@ -406,6 +406,46 @@ qint64 zstdDictionaryId(QByteArrayView in)
     return id;
 }
 
+QByteArray zstdEncodeRuns(QByteArrayView in)
+{
+    constexpr qint64 kMaxBlock = 128 * 1024, kRun = 32;
+    struct Part { int type; qint64 at, n; };
+    QList<Part> parts;
+    const auto add = [&](int type, qint64 at, qint64 n) {
+        for (qint64 done = 0; done < n;) {
+            const qint64 take = qMin(kMaxBlock, n - done);
+            parts << Part{type, at + done, take};
+            done += take;
+        }
+    };
+    qint64 raw = 0;
+    for (qint64 i = 0; i < in.size();) {
+        qint64 r = 1;
+        while (i + r < in.size() && in[i + r] == in[i]) ++r;
+        if (r >= kRun) {
+            add(0, raw, i - raw);
+            add(1, i, r);
+            raw = i + r;
+        }
+        i += r;
+    }
+    add(0, raw, in.size() - raw);
+    QByteArray out;
+    out.append(char(0x00));                            // no single segment, no content size, no checksum, no dictionary
+    out.append(char(10 << 3));                         // window 1 MiB
+    if (parts.isEmpty()) parts << Part{0, 0, 0};
+    for (qsizetype p = 0; p < parts.size(); ++p) {
+        const Part &x = parts[p];
+        const quint32 h = quint32(x.n) << 3 | quint32(x.type) << 1 | quint32(p == parts.size() - 1);
+        out.append(char(h & 0xff));
+        out.append(char(h >> 8 & 0xff));
+        out.append(char(h >> 16 & 0xff));
+        if (x.type == 1) out.append(in[x.at]);
+        else out.append(in.sliced(x.at, x.n));
+    }
+    return out;
+}
+
 bool zstdDecode(QByteArrayView in, qint64 maxOut, QByteArray *result)
 {
     if (in.isEmpty()) return false;

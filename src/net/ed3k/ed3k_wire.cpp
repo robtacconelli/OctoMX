@@ -797,6 +797,28 @@ QByteArray frame(Msg type, QByteArrayView body)
     return b;
 }
 
+QByteArray packedFrame(Msg type, QByteArrayView body)
+{
+    if (body.size() >= 64) {
+        const QByteArray z = zstdEncodeRuns(body);
+        if (z.size() < body.size()) {
+            QByteArray b;
+            PbWriter::varint(&b, quint64(type) << 1 | 1);
+            PbWriter::varint(&b, quint64(z.size()));
+            b.append(z);
+            return b;
+        }
+    }
+    return frame(type, body);
+}
+
+qint64 frameBodyBytes(QByteArrayView f)
+{
+    quint64 tag = 0, len = 0;
+    const int a = PbReader::varint(f, &tag);
+    return a > 0 && PbReader::varint(f.sliced(a), &len) > 0 ? qint64(len) : 0;
+}
+
 void FrameReader::compact()
 {
     if (m_pos == m_buf.size()) m_buf.clear();

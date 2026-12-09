@@ -440,7 +440,8 @@ QJsonObject StreamService::downloadJson(const TransferInfo &t, bool full, bool w
     if (!full) return o;
     o.insert(QStringLiteral("path"), t.savePath.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(native(t.savePath)));
     o.insert(QStringLiteral("hashes"), hashesJson(t.hashes));
-    if (!t.hashes.isEmpty()) o.insert(QStringLiteral("magnet"), t.hashes.toMagnet(t.name, t.size));
+    // [ed3k-1] a magnet only with a hash it carries (a BLAKE3 root it does not): never a link without xt
+    if (!t.hashes.emptyButBlake3()) o.insert(QStringLiteral("magnet"), t.hashes.toMagnet(t.name, t.size));
     o.insert(QStringLiteral("diagnosis"), t.diagnosis.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(t.diagnosis));
     o.insert(QStringLiteral("sequential"), t.sequential);
     o.insert(QStringLiteral("firstLastFirst"), t.firstLastFirst);
