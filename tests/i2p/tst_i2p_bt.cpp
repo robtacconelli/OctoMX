@@ -10,6 +10,7 @@
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QUrlQuery>
+#include <QtTest/QSignalSpy>
 
 using namespace bttest;
 using i2ptest::FakeSam;
@@ -321,6 +322,48 @@ private slots:
         QVERIFY(QFileInfo::exists(dir + QStringLiteral("/got/g.bin")));
         get.be->removeTorrent(id, false);
         QTRY_COMPARE(get.removed.count(id), 1);
+    }
+
+    // [iss-4] bt/autoTrackers: never for a torrent only over I2P (they would be asked over I2P, and must never be asked
+    // directly), also not when the list changes; a torrent also over I2P gets them and asks them directly
+    void autoTrackersNeverOnlyOverI2p()
+    {
+        FakeSam sam;
+        Canary tracker;
+        const QString dir = freshDir(QStringLiteral("i2p-auto"));
+        makeFile(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 300000, 21);
+        makeFile(dir + QStringLiteral("/seed/debian.iso"), 300000, 22);
+        const QByteArray only = makeTorrent(dir + QStringLiteral("/seed/big_buck_bunny.bin"), 32768),
+                         also = makeTorrent(dir + QStringLiteral("/seed/debian.iso"), 32768);
+        const QString onlyId = infoHashOf(only), alsoId = infoHashOf(also);
+        // (libtorrent asks a tracker on 127.0.0.1 only at /announce: SSRF mitigation)
+        const QString every = tracker.url(QStringLiteral("announce?k=every")), more = tracker.url(QStringLiteral("announce?k=more"));
+        I2pNode n(dir + QStringLiteral("/a"), sam.address());
+        n.settings.setValue(QString(mx::keys::bt::AutoTrackers), true);
+        n.settings.setValue(QString(mx::keys::bt::AutoTrackerList), every);
+        n.up({sam.tracker()});
+        QTRY_VERIFY(n.i2p->ready());
+        const auto has = [&n](const QString &id, const QString &url) {
+            QSignalSpy spy(n.ev, &mx::TorrentEvents::torrentTrackers);
+            if (!n.be->requestTrackers(id) || !QTest::qWaitFor([&] { return !spy.isEmpty(); }, 10000)) return -1;
+            int c = 0;
+            for (const mx::Tracker &t : spy.last().at(1).value<mx::TorrentTrackers>().list) c += mx::trackerKey(t.url) == mx::trackerKey(url);
+            return c;
+        };
+        QString err;
+        QCOMPARE(n.be->addTorrentI2p(QString(), only, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err), onlyId);
+        QCOMPARE(n.be->addTorrentI2p(QString(), also, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Also, &err), alsoId);
+        QCOMPARE(n.be->torrentI2pMode(onlyId), mx::I2pMode::Only);
+        QTRY_COMPARE_WITH_TIMEOUT(has(alsoId, every), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(tracker.hits > 0, 15000);   // asked directly, as its other trackers
+        QTRY_VERIFY_WITH_TIMEOUT(n.snap(onlyId).hasMetadata, 10000);
+        QTest::qWait(1000);
+        QCOMPARE(has(onlyId, every), 0);
+        n.settings.setValue(QString(mx::keys::bt::AutoTrackerList), every + QStringLiteral("\n") + more);
+        QTRY_COMPARE_WITH_TIMEOUT(has(alsoId, more), 1, 10000);
+        QTest::qWait(500);
+        QCOMPARE(has(onlyId, every), 0);
+        QCOMPARE(has(onlyId, more), 0);
     }
 
     // [iss-1] issue 26: the default trackers inside I2P are HTTP trackers named by their b32 address (a new router

@@ -272,6 +272,10 @@ private:
     void checkListening(qint64 nowMs);             // [lt-1] nothing listens: another port
     void writeResume(const lt::add_torrent_params &p);
     void onMetadata(Torrent &t);
+    // [iss-4] bt/autoTrackers: what the torrent lacks of the list, in a tier after its own trackers (never a private torrent,
+    // never one only over I2P, never one the user removed); for all torrents when the list changed against `old`
+    void applyAutoTrackers(Torrent &t);
+    void applyAutoTrackersToAll(const QStringList &old);
     void applyWanted(Torrent &t, const QList<int> &indexes);
     void applyStreamPriorities(Torrent &t, bool force = false);   // [str-1] every piece by naturalPiecePriority()
     void askOnDisk(Torrent &t, int piece);                         // [str-1]

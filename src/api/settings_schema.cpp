@@ -275,6 +275,8 @@ QList<SettingDef> buildSchema()
                                "udp://tracker.torrent.eu.org:451/announce",
                                "udp://exodus.desync.com:6969/announce"}),
          "Extra trackers added to magnet links");
+    B.b(bt::AutoTrackers, false, "Add these trackers to every torrent");   // [iss-4]
+    B.s(bt::AutoTrackerList, QString(), "Trackers added to every torrent (one per line)");
     B.sl(bt::DhtBootstrapNodes, L({"router.bittorrent.com:6881", "dht.transmissionbt.com:6881",
                                    "router.utorrent.com:6881", "dht.libtorrent.org:25401"}),
          "DHT bootstrap nodes", true);

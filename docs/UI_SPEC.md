@@ -1737,6 +1737,21 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   other servers are added. A torrent only over I2P [i2p-1] keeps only trackers inside I2P (`.i2p` addresses): others
   the user adds are not used by it (also not after a restart or a move there); its planned list shows those inside I2P
   and those of `Trackers inside I2P`.
+* **Trackers Added To Every Torrent** [iss-4] (Settings, BitTorrent, `Trackers and Peers`, a group under the check boxes):
+  `Add these trackers to every torrent` (`bt/autoTrackers`, off) and a box with one tracker per line
+  (`bt/autoTrackerList`, empty; a list pasted from a site works: blank lines are skipped, trackers separated by `;` or
+  blanks are read, pieces that are no tracker address OctoMX can announce to (udp://, http://, https://; no ws://) are
+  ignored), a line under it counts them (`3 trackers, 2 ignored (no tracker address), 1 written twice`); the box is
+  written when it loses the focus or the window closes. While it is on, every torrent gets the trackers of the list it
+  does not have yet (compared as tracker addresses, `trackerKey`: case of scheme and host, a default port, a last slash),
+  in a tier of their own after its own trackers: new ones however they come (magnet link, .torrent file, web search,
+  link, a file shared as a torrent), and those in the list when it is turned on, when the list changes, and at every
+  start. Never a private torrent (a magnet link gets them only when its metadata shows it is not private, the trackers
+  of the link itself stay), never one only over I2P; one also over I2P asks them directly, as its other trackers.
+  Taking one out of the list or turning it off leaves them in the torrents (the text says so and names `Edit
+  Trackers...`); one removed there for a torrent is not added to it again (kept with the torrent). The proxy and
+  anonymous mode apply to them as to every tracker. `Extra trackers for magnet links only` (`bt/extraTrackers`) stays
+  as it was: magnet links only, when they are added.
 * **[ui-h] No control that does nothing.** Every visible setting either works (proven by a test or
   a reader the settings registry `tests/ui/settings_registry.h` names) or is off the UI; its key stays
   readable (hidden in the schema) so old profiles load. Removed from the original pages, because

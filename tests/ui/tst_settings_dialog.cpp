@@ -10,6 +10,7 @@
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDoubleSpinBox>
+#include <QtWidgets/QGroupBox>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QMessageBox>
@@ -498,6 +499,54 @@ private slots:
         emit c->activated(0);
         QTRY_COMPARE(s->s(keys::gnutella::Encryption), QStringLiteral("enabled"));
         closeDialog(d);
+    }
+
+    // [iss-4] BitTorrent, Trackers and Peers, "Trackers Added To Every Torrent": the box counts what it reads as it is typed,
+    // is written when it loses the focus (closing the window), and the group fits the page
+    void autoTrackersBox()
+    {
+        Settings *s = m_core->settings();
+        QVERIFY(!s->b(keys::bt::AutoTrackers));
+        QVERIFY(s->s(keys::bt::AutoTrackerList).isEmpty());
+        SettingsDialog *d = open(QStringLiteral("bt/trackers"));
+        QWidget *page = d->pageWidget(QStringLiteral("bt/trackers"));
+        auto *on = page->findChild<QCheckBox *>(QStringLiteral("set_bt_autoTrackers"));
+        auto *box = page->findChild<TextBox *>(QStringLiteral("set_bt_autoTrackerList"));
+        auto *note = page->findChild<StaticText *>(QStringLiteral("autoTrackersNote"));
+        QVERIFY(on && box && note);
+        QVERIFY(on->toolTip().contains(QLatin1String("private")));
+        QVERIFY(box->toolTip().contains(QLatin1String("One tracker per line")));
+        QVERIFY(!note->toolTip().isEmpty());
+        QCOMPARE(note->text(), QStringLiteral("No trackers in the list."));
+        QGroupBox *group = nullptr;
+        for (QGroupBox *g : page->findChildren<QGroupBox *>())
+            if (g->title() == QLatin1String("Trackers Added To Every Torrent")) group = g;
+        QVERIFY(group);
+        QVERIFY2(group->geometry().bottom() < page->height(), qPrintable(QStringLiteral("%1 > %2").arg(group->geometry().bottom()).arg(page->height())));
+        for (WrapLabel *w : page->findChildren<WrapLabel *>()) {
+            QFont f;
+            int pitch = 0;
+            QStringList lines;
+            QVERIFY2(w->fitText(&f, &pitch, &lines), qPrintable(w->text()));
+        }
+        d->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(d));
+        box->setFocus();
+        QTRY_VERIFY(box->hasFocus());
+        box->setPlainText(QStringLiteral("udp://a.example:1\nList of trackers\nUDP://A.example:1/announce;http://b.example/announce\n\n"));
+        QCOMPARE(note->text(), QStringLiteral("2 trackers, 3 ignored (no tracker address), 1 written twice"));
+        QVERIFY(s->s(keys::bt::AutoTrackerList).isEmpty());   // not while it is typed
+        on->click();
+        QVERIFY(s->b(keys::bt::AutoTrackers));
+        closeDialog(d);
+        QCOMPARE(s->s(keys::bt::AutoTrackerList), QStringLiteral("udp://a.example:1\nList of trackers\nUDP://A.example:1/announce;http://b.example/announce\n\n"));
+        d = open(QStringLiteral("bt/trackers"));
+        page = d->pageWidget(QStringLiteral("bt/trackers"));
+        QCOMPARE(page->findChild<TextBox *>(QStringLiteral("set_bt_autoTrackerList"))->toPlainText(), s->s(keys::bt::AutoTrackerList));
+        QCOMPARE(page->findChild<StaticText *>(QStringLiteral("autoTrackersNote"))->text(), QStringLiteral("2 trackers, 3 ignored (no tracker address), 1 written twice"));
+        closeDialog(d);
+        s->setValue(QString(keys::bt::AutoTrackers), false);
+        s->setValue(QString(keys::bt::AutoTrackerList), QString());
     }
 
     void colorsApplyLive()

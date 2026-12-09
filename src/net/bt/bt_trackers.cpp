@@ -151,6 +151,46 @@ void Worker::editTrackers(const QString &id, const TrackerEdit &edit)
     requestTrackers(id);
 }
 
+// [iss-4] bt/autoTrackers. Only once the info dictionary is known (a magnet link: when its metadata came), because a private
+// torrent must never get them: they would learn of it, and its tracker may ban the user.
+void Worker::applyAutoTrackers(Torrent &t)
+{
+    if (m_cfg.autoTrackers.isEmpty() || m_cfg.i2pOnly || !t.inSession || t.removing || !t.ti || t.ti->priv())
+        return;
+    // a tier after the last one it has: its own trackers keep their order and are asked as before (a list that grows later
+    // gets the tier after that; which of its trackers came from an earlier list is not known after a restart)
+    QSet<QString> have;
+    int tier = 0;
+    for (const lt::announce_entry &ae : t.h.trackers()) {
+        have.insert(trackerKey(QString::fromStdString(ae.url)));
+        tier = qMax(tier, int(ae.tier) + 1);
+    }
+    int added = 0;
+    for (const QString &u : m_cfg.autoTrackers) {
+        const QString key = trackerKey(u);
+        if (have.contains(key) || !t.rec.trackers.allows(u))   // the same tracker written otherwise; one the user removed
+            continue;
+        lt::announce_entry ae(u.toStdString());
+        ae.tier = std::uint8_t(qMin(tier, 255));
+        t.h.add_tracker(ae);
+        have.insert(key);
+        ++added;
+    }
+    if (added == 0)
+        return;
+    qCInfo(lcBt) << "torrent" << t.id.left(8) << "got" << added << "of the trackers added to every torrent";
+    t.trackerRows.clear();   // told with the next status
+    t.resumeDirty = true;
+}
+
+void Worker::applyAutoTrackersToAll(const QStringList &old)
+{
+    if (m_cfg.autoTrackers == old)
+        return;
+    for (auto &kv : m_t)
+        applyAutoTrackers(kv.second);
+}
+
 // ------------------------------------------------------------------------------------------------ facade
 TorrentTrackers BtPlugin::trackersIn(const QString &uri) const
 {
@@ -164,6 +204,9 @@ TorrentTrackers BtPlugin::trackersIn(const QString &uri) const
     QList<Tracker> everywhere;
     if (!r.isPrivate)
         for (const QString &u : m_userTrackers)
+            everywhere << Tracker{u};
+    if (atp->ti && !r.isPrivate)   // [iss-4] a magnet link gets them when its metadata shows that it is not private
+        for (const QString &u : m_cfg.autoTrackers)
             everywhere << Tracker{u};
     r.list = trackersAdded(trackersOf(*atp), everywhere);
     return r;

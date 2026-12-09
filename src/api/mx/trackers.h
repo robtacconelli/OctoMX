@@ -54,6 +54,14 @@ struct TrackerText {
     QStringList errors;            // "Line 3: ..." for the others
 };
 TrackerText trackersFromText(const QString &text);
+// [iss-4] bt/autoTrackerList, the trackers added to every torrent: one per line, also several on a line between ";" or
+// blanks (a list pasted from a site). Blank lines are skipped; a piece that is no tracker address is ignored and counted.
+struct AutoTrackers {
+    QStringList urls;              // each once (trackerKey), in the order written
+    int ignored = 0;               // pieces that are no tracker address OctoMX can announce to
+    int twice = 0;                 // the same tracker written again
+};
+AutoTrackers autoTrackersFromText(const QString &text);
 
 // The changes the windows offer, on one list
 QList<Tracker> trackersAdded(const QList<Tracker> &list, const QList<Tracker> &add);   // new ones go into tiers of their own, last

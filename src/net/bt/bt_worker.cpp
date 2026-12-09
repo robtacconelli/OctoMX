@@ -696,9 +696,11 @@ void Worker::goOnline(const Config &cfg)
     if (!m_ses)
         return;
     const bool portChanged = cfg.listenPort != m_cfg.listenPort || cfg.randomizePorts != m_cfg.randomizePorts;
+    const QStringList oldAuto = m_cfg.autoTrackers;
     m_cfg = cfg;
     if (portChanged)
         m_port = listenPortFor(cfg);
+    applyAutoTrackersToAll(oldAuto);   // [iss-4]
     m_online = true;
     m_listenSinceMs = m_clock.elapsed();
     applySettingsNow();
@@ -793,6 +795,7 @@ void Worker::applyConfig(const Config &cfg)
     applySettingsNow();
     if (lanChanged)
         applyPeerClassFilter();
+    applyAutoTrackersToAll(old.autoTrackers);   // [iss-4] turned on, or the list changed
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
         if (!t.inSession)
@@ -1939,6 +1942,7 @@ void Worker::onMetadata(Torrent &t)
         return;
     t.ti = ti;
     t.metadataReported = true;
+    applyAutoTrackers(t);   // [iss-4] now it is known whether the torrent is private
     if (t.rec.takeNothing) {   // [i2p-1] libtorrent has started it without a check of the files: from now on as any other
         t.rec.takeNothing = false;
         persistRecord(t);

@@ -18,6 +18,7 @@
 #include <QtCore/QPointer>
 #include <QtCore/QSet>
 #include <QtCore/QVariant>
+#include <QtWidgets/QPlainTextEdit>
 #include <QtWidgets/QWidget>
 
 #include <functional>
@@ -202,6 +203,23 @@ private:
     QStringList m_defaults;
     QTreeWidget *m_list;
     PushButton *m_new, *m_edit, *m_up, *m_defaultsBtn, *m_remove, *m_down;
+};
+
+// [iss-4] A text of several lines (a String setting, Settings ▸ BitTorrent "Trackers Added To Every Torrent"). Written when it
+// loses the focus (closing the window takes it), not with every key, so a half typed line never takes effect.
+class TextBox : public QPlainTextEdit, public BoundWidget {
+    Q_OBJECT
+public:
+    explicit TextBox(QWidget *parent = nullptr);
+    QVariant boundValue() const override { return toPlainText(); }
+    void setBoundValue(const QVariant &v) override;
+    void setValueByUser(const QVariant &v) override;
+signals:
+    void valueEdited(const QVariant &v);
+protected:
+    void focusOutEvent(QFocusEvent *e) override;
+private:
+    QString m_stored;   // what the setting holds
 };
 
 } // namespace mx::ui

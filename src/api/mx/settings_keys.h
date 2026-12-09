@@ -164,6 +164,8 @@ inline constexpr K SeedCompleted{"bt/seedCompleted"};      // keep seeding finis
 inline constexpr K SeedLibrary{"bt/seedLibrary"};          // also seed library files as single-file torrents
 inline constexpr K AnnounceToAllTrackers{"bt/announceToAllTrackers"};
 inline constexpr K ExtraTrackers{"bt/extraTrackers"};      // StringList appended to magnets
+inline constexpr K AutoTrackers{"bt/autoTrackers"};        // [iss-4] Bool: bt/autoTrackerList is added to every torrent
+inline constexpr K AutoTrackerList{"bt/autoTrackerList"};  // [iss-4] String: one tracker per line (mx::autoTrackersFromText)
 inline constexpr K DhtBootstrapNodes{"bt/dhtBootstrapNodes"};
 inline constexpr K AnonymousMode{"bt/anonymousMode"};
 inline constexpr K SuperSeeding{"bt/superSeeding"};

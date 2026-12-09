@@ -768,6 +768,34 @@ void StringListEditor::resizeEvent(QResizeEvent *)
     m_down->setGeometry(w - bw, y2, bw, bh);
 }
 
+// ------------------------------------------------------------------------------------------- TextBox [iss-4]
+TextBox::TextBox(QWidget *parent) : QPlainTextEdit(parent)
+{
+    setLineWrapMode(QPlainTextEdit::NoWrap);
+    setTabChangesFocus(true);
+}
+
+void TextBox::setBoundValue(const QVariant &v)
+{
+    m_stored = v.toString();
+    if (toPlainText() != m_stored) setPlainText(m_stored);
+}
+
+void TextBox::setValueByUser(const QVariant &v)
+{
+    setPlainText(v.toString());
+    m_stored = toPlainText();
+    emit valueEdited(m_stored);
+}
+
+void TextBox::focusOutEvent(QFocusEvent *e)
+{
+    QPlainTextEdit::focusOutEvent(e);
+    if (toPlainText() == m_stored) return;
+    m_stored = toPlainText();
+    emit valueEdited(m_stored);
+}
+
 } // namespace mx::ui
 
 #include "settings_binding.moc"

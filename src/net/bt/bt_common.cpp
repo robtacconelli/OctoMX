@@ -78,6 +78,8 @@ Config Config::fromSettings(const Settings *s)
     c.seedCompleted = get(s, k::bt::SeedCompleted, c.seedCompleted).toBool();
     c.announceToAllTrackers = get(s, k::bt::AnnounceToAllTrackers, c.announceToAllTrackers).toBool();
     c.extraTrackers = get(s, k::bt::ExtraTrackers, QStringList()).toStringList();
+    if (get(s, k::bt::AutoTrackers, false).toBool())   // [iss-4]
+        c.autoTrackers = autoTrackersFromText(get(s, k::bt::AutoTrackerList, QString()).toString()).urls;
     c.bootstrapNodes = get(s, k::bt::DhtBootstrapNodes,
                            QStringList{QStringLiteral("router.bittorrent.com:6881"),
                                        QStringLiteral("dht.transmissionbt.com:6881"),

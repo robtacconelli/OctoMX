@@ -2,6 +2,7 @@
 #include "mx/trackers.h"
 
 #include <QtCore/QObject>
+#include <QtCore/QRegularExpression>
 #include <QtCore/QUrl>
 
 #include <algorithm>
@@ -126,6 +127,21 @@ TrackerText trackersFromText(const QString &text)
         r.list << Tracker{url, tier};
     }
     r.list = trackersSorted(r.list);
+    return r;
+}
+
+AutoTrackers autoTrackersFromText(const QString &text)
+{
+    static const QRegularExpression between(QStringLiteral("[;\\s]+"));
+    const QStringList pieces = text.split(between, Qt::SkipEmptyParts);
+    const TrackerText read = trackersFromText(pieces.join(QLatin1Char('\n')));
+    AutoTrackers r;
+    for (const Tracker &t : read.list) {   // the scheme in small letters: libtorrent knows "udp", not "UDP"
+        const int colon = int(t.url.indexOf(QLatin1String("://")));
+        r.urls << t.url.left(colon).toLower() + t.url.mid(colon);
+    }
+    r.ignored = int(read.errors.size());
+    r.twice = int(pieces.size()) - r.ignored - int(r.urls.size());
     return r;
 }
 

@@ -16,6 +16,7 @@
 
 #include "mx/services.h"
 #include "mx/soulseek_account.h"
+#include "mx/trackers.h"
 #include "ui/dialogs/connection_test.h"
 #include "ui/dialogs/settings_dialog.h"
 #include "ui/kit/theme.h"
@@ -487,6 +488,44 @@ void buildPeerNetworkPages(SettingsDialog *d)
 
 // ================================================================== Other Networks + protocols
 
+namespace {
+
+QString autoTrackersNote(const AutoTrackers &r)
+{
+    QString t = r.urls.isEmpty() ? QObject::tr("No trackers in the list.")
+                : r.urls.size() == 1 ? QObject::tr("1 tracker")
+                                     : QObject::tr("%1 trackers").arg(r.urls.size());
+    if (r.ignored > 0)
+        t += QStringLiteral(", ") + QObject::tr("%1 ignored (no tracker address)").arg(r.ignored);
+    if (r.twice > 0)
+        t += QStringLiteral(", ") + (r.twice == 1 ? QObject::tr("1 written twice") : QObject::tr("%1 written twice").arg(r.twice));
+    return t;
+}
+
+void addAutoTrackersGroup(Form &f)
+{
+    PageKit &k = f.k;
+    f.group(QObject::tr("Trackers Added To Every Torrent"));
+    f.check(bt::AutoTrackers);
+    auto *box = k.place(new TextBox, f.left(), f.y + 1, f.width(), 44);
+    box->setObjectName(PageKit::nameFor(QString(bt::AutoTrackerList)));
+    box->setToolTip(settingTip(QString(bt::AutoTrackerList)));
+    f.y += 47;
+    StaticText *note = k.label(QString(), f.left(), f.y, f.width());
+    note->setObjectName(QStringLiteral("autoTrackersNote"));
+    note->setToolTip(QObject::tr("How many trackers of the list are added, how many pieces of it are no tracker address, and how many are there twice."));
+    f.y += 15;
+    f.text(QObject::tr("Added after each torrent's own trackers, only those it lacks; a magnet link gets them with its metadata. "
+                       "Taken out of the list or turned off, they stay in the torrents: use Edit Trackers... (a tracker removed "
+                       "there stays away)."), 4);
+    f.endGroup();
+    QObject::connect(box, &QPlainTextEdit::textChanged, note, [box, note] { note->setText(autoTrackersNote(autoTrackersFromText(box->toPlainText()))); });
+    k.b->bind(box, QString(bt::AutoTrackerList));
+    note->setText(autoTrackersNote(autoTrackersFromText(box->toPlainText())));
+}
+
+} // namespace
+
 void buildOtherNetworkPages(SettingsDialog *d)
 {
     // [obs: settings_opennap_networks.png], "OpenNap Networks" → "Other Networks" (UI_SPEC §8.9)
@@ -546,7 +585,7 @@ void buildOtherNetworkPages(SettingsDialog *d)
     {
         PageKit k(d, d->addPage(QStringLiteral("bt/trackers"), QObject::tr("Trackers and Peers"), QStringLiteral("bt")));
         Form f(k);
-        f.edit(bt::ExtraTrackers, QObject::tr("Extra trackers added to magnet links (separated by ;)"));
+        f.edit(bt::ExtraTrackers, QObject::tr("Extra trackers for magnet links only (separated by ;)"));
         f.edit(bt::DhtBootstrapNodes, QObject::tr("DHT bootstrap nodes (host:port; separated by ;)"));
         f.check(bt::AnnounceToAllTrackers);
         f.check(bt::ValidateHttpsTrackers);
@@ -554,6 +593,7 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.check(bt::AllowMultipleConnectionsPerIp);
         f.check(bt::AnonymousMode);
         f.check(bt::Preallocate, QObject::tr("Pre-allocate disk space for torrents"));
+        addAutoTrackersGroup(f);   // [iss-4]
     }
     // ---- [i2p-1] I2P
     {

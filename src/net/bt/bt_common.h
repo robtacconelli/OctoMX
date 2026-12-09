@@ -47,6 +47,7 @@ struct Config {
     bool seedCompleted = true;
     bool announceToAllTrackers = true;
     QStringList extraTrackers;
+    QStringList autoTrackers;       // [iss-4] bt/autoTrackers on: bt/autoTrackerList read, each once (off: empty)
     QStringList bootstrapNodes;     // "host:port" (settings), user-added ones live in dataDir
     bool anonymousMode = false;
     bool superSeeding = false;

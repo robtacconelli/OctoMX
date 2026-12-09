@@ -246,6 +246,7 @@ void BtPlugin::applyI2pConfig()
     m_cfg.i2pTrackers = m_ctx.settings ? m_ctx.settings->sl(keys::i2p::Trackers) : QStringList();
     if (m_isHidden) {
         m_cfg.extraTrackers.clear();
+        m_cfg.autoTrackers.clear();   // [iss-4] never for a torrent only over I2P (they would be asked over I2P)
         m_cfg.webSeeds = m_cfg.dht = m_cfg.lsd = false;
         m_cfg.pex = true;      // between I2P peers only
         m_cfg.announcePort = 0;

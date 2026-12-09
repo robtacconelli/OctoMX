@@ -60,6 +60,8 @@ inline const Proof kProofs[] = {
     {"bt/seedLibrary", "test", "tests/netpolicy/tst_netsettings_bt.cpp", "libraryFilesSeededAsTorrents", ""},   // [net-3]
     {"bt/announceToAllTrackers", "test", "tests/netpolicy/tst_netsettings.cpp", "btSessionSettingsReachLibtorrent", ""},   // [net-2]
     {"bt/extraTrackers", "test", "tests/netpolicy/tst_netsettings_bt.cpp", "extraTrackersAnnouncedTo", ""},   // [net-3]
+    {"bt/autoTrackers", "test", "tests/bt/tst_bt_autotrackers.cpp", "existingTorrentsWhenTurnedOn", ""},   // [iss-4]
+    {"bt/autoTrackerList", "test", "tests/bt/tst_bt_autotrackers.cpp", "listGrowsNothingTwice", ""},   // [iss-4]
     {"bt/dhtBootstrapNodes", "test", "tests/netpolicy/tst_netpolicy_bt.cpp", "adapterBindsPeersAndDht", ""},   // [net-2]
     {"bt/anonymousMode", "test", "tests/netpolicy/tst_netsettings.cpp", "btSessionSettingsReachLibtorrent", ""},   // [net-2]
     {"bt/superSeeding", "test", "tests/netpolicy/tst_netsettings_bt.cpp", "superSeedingRevealsPiecesOneByOne", ""},   // [net-3]
