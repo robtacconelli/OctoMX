@@ -428,6 +428,11 @@ svg.px { image-rendering: pixelated; }
 .foot-links a:hover { color: var(--green-soft); }
 .foot-note { grid-column: 1 / -1; margin: 6px 0 0; color: var(--muted); font-size: 13.5px; max-width: 60em; }
 .foot-note a { color: var(--muted); }
+.privacy { grid-column: 1 / -1; margin: 0; padding: 14px 18px; max-width: 60em; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 13.5px; }
+.privacy h2 { margin: 0 0 6px; color: var(--text); font-size: 14px; font-weight: 600; }
+.privacy p { margin: 0 0 6px; }
+.privacy p:last-child { margin-bottom: 0; }
+.privacy a { color: var(--muted); }
 
 /* ---------------------------------------------------------------- 404 */
 .e404 { min-height: 100vh; display: grid; place-items: center; padding: 40px var(--pad); background: radial-gradient(ellipse 60% 50% at 50% 45%, rgba(10, 36, 106, .7), transparent 70%), var(--ink); }
@@ -437,6 +442,10 @@ svg.px { image-rendering: pixelated; }
 .e404 p { margin: 0 0 8px; }
 .e404 .btns { grid-column: 1 / -1; display: flex; justify-content: center; gap: 8px; margin-top: 6px; }
 .e404 .btns .btn95 { min-width: 110px; }
+.e404 { grid-template-rows: 1fr auto; }
+.e404 .win95 { align-self: center; justify-self: center; }
+.e404-note { margin: 0; color: var(--muted); font-size: 13px; text-align: center; }
+.e404-note a { color: var(--muted); }
 
 /* ---------------------------------------------------------------- responsive */
 @media (min-width: 1700px) {

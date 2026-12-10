@@ -36,11 +36,22 @@ DirectoryIndex index.html
 </FilesMatch>
 
 <IfModule mod_headers.c>
+  # Content-Security-Policy: the build keeps one of the two blocks below. Without a Google tag id
+  # (website/site.json "gtm", or tools/site/build.sh --gtm ""), only this site:
+  # BEGIN csp-strict
   Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+  # END csp-strict
+  # With a tag id: the hosts Google's guide on the Content-Security-Policy of the Google tag lists
+  # for Google Analytics 4 (script from googletagmanager.com, the measurement requests to
+  # google-analytics.com and analytics.google.com), and nothing else: no 'unsafe-inline', because
+  # the inline part of the tag is the file js/gtag.<hash>.js. The build removes the "# " in front.
+  # BEGIN csp-google-tag
+  # Header always set Content-Security-Policy "default-src 'self'; script-src 'self' https://*.googletagmanager.com; style-src 'self'; img-src 'self' https://*.google-analytics.com https://*.googletagmanager.com; font-src 'self'; connect-src 'self' https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+  # END csp-google-tag
   Header always set X-Content-Type-Options "nosniff"
   Header always set Referrer-Policy "no-referrer"
   Header always set X-Frame-Options "DENY"
-  Header always set Permissions-Policy "camera=(), microphone=(), geolocation=(), interest-cohort=()"
+  Header always set Permissions-Policy "camera=(), microphone=(), geolocation=()"
   Header always set Cross-Origin-Opener-Policy "same-origin"
   # Header always set Strict-Transport-Security "max-age=31536000"
   Header unset ETag

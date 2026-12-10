@@ -20,6 +20,12 @@ mirrors file (website/mirrors.json is the one that ships):
   "github" is required and comes first: it is the main source (the big button, SHA256SUMS and
   SHA256SUMS.sig) and the first web seed; the other entries are listed as "Also from".
 
+Google tag: website/site.json {"gtm": "GTM-XXXXXXX"} (or --gtm <id>, which wins; "" for none). With
+an id, both pages load /js/gtag.<hash>.js and then https://www.googletagmanager.com/gtm.js?id=<id>
+(async), .htaccess gets the Content-Security-Policy of the block "csp-google-tag" instead of
+"csp-strict", and the footer says that the site counts visits with Google Analytics. Without an id
+the site has no tag, the strict policy and the line that it sets no cookies.
+
 torrents: one single-file BitTorrent v1 torrent per archive (tools/site/make-torrent.py), served as
 /torrents/<archive>.torrent, with the web seeds above in url-list and a magnet link next to it.
 """
@@ -589,6 +595,67 @@ def make_images(assets, out):
 
 # ------------------------------------------------------------------------------------------------
 
+GTM_RE = re.compile(r"GTM-[A-Z0-9]{4,12}")
+GTM_SCRIPT = "https://www.googletagmanager.com/gtm.js?id={id}"
+
+FOOT_NOTE_PLAIN = ("This site sets no cookies and stores nothing about you, so there is no banner to click. "
+                   "Every file comes from octomx.com; downloads come from the sources named next to them.")
+FOOT_NOTE_TAG = ("This site counts visits with Google Analytics (through Google Tag Manager), which sets cookies "
+                 "(<a href=\"#privacy\">Privacy</a>). Everything else comes from octomx.com; downloads come from "
+                 "the sources named next to them.")
+PRIVACY_TAG = """    <section class="privacy" id="privacy" aria-labelledby="privacy-h">
+      <h2 id="privacy-h">Privacy</h2>
+      <p>The pages of octomx.com load Google Tag Manager, which starts Google Analytics. Your browser then
+      sends Google the address of the page, the time, the page it came from, the language and the size of
+      the screen, and Google Analytics sets cookies to tell one visit from another. It also counts
+      scrolling to the end of the page and clicks on links that lead away from the site, the download
+      buttons included. The site gets only the statistics: how many visits, from which countries, which
+      pages and links. The data is collected and kept by Google:
+      <a href="https://policies.google.com/technologies/partner-sites">how Google uses it</a>.</p>
+      <p>Nothing else is collected: the site has no accounts and no forms. The downloads come from GitHub
+      (or the sources named next to them), and the torrent, magnet and eD2k links go to the networks
+      themselves; none of them pass through octomx.com. A content blocker or the browser's tracking
+      protection stops the counting; the site and the downloads work the same.</p>
+    </section>
+"""
+E404_NOTE_TAG = ('  <p class="e404-note">This site counts visits with Google Analytics, which sets cookies: '
+                 '<a href="/#privacy">Privacy</a>.</p>\n')
+
+
+def read_gtm(opt):
+    """The tag id: --gtm when given (empty: no tag), else website/site.json, else none."""
+    if opt is not None:
+        gid = opt.strip()
+    else:
+        p = WEB / "site.json"
+        try:
+            gid = (json.loads(p.read_text(encoding="utf-8")).get("gtm") or "").strip() if p.is_file() else ""
+        except ValueError:
+            die("website/site.json is not JSON")
+    if gid and not GTM_RE.fullmatch(gid):
+        die(f"{gid!r} is not a Google Tag Manager id (GTM-XXXXXXX)")
+    return gid
+
+
+def htaccess_csp(ht, gtm):
+    """Keep one of the two Content-Security-Policy blocks of website/htaccess: csp-google-tag
+    (uncommented) with a tag id, csp-strict without. The other block is left out."""
+    blocks = {}
+    for name in ("csp-strict", "csp-google-tag"):
+        m = re.search(rf"^  # BEGIN {name}\n(.*?)^  # END {name}\n", ht, re.S | re.M)
+        if not m:
+            die(f"website/htaccess has no {name} block")
+        blocks[name] = m
+    keep, drop = ("csp-google-tag", "csp-strict") if gtm else ("csp-strict", "csp-google-tag")
+    body = blocks[keep].group(1)
+    if keep == "csp-google-tag":
+        body = "".join(re.sub(r"^  # (Header )", r"  \1", l) + "\n" for l in body.splitlines())
+    out = ht
+    for name, m in sorted(blocks.items(), key=lambda kv: -kv[1].start()):
+        out = out[:m.start()] + (body if name == keep else "") + out[m.end():]
+    return out
+
+
 def render(template, tokens, assets, arts):
     def rep(m):
         key = m.group(1)
@@ -615,7 +682,9 @@ def main():
     ap.add_argument("--notes")
     ap.add_argument("--force-https", action="store_true")
     ap.add_argument("--ed2k-web-source", action="store_true")
+    ap.add_argument("--gtm", help="Google Tag Manager id (default: website/site.json; empty: no tag)")
     args = ap.parse_args()
+    gtm = read_gtm(args.gtm)
 
     rel = read_release(args.release_dir, args.tag)
     date = release_date(rel["tag"], args.date)
@@ -657,6 +726,12 @@ def main():
         die("site.css has a url(../...) the build does not know")
     assets.add_bytes("css/site.css", css.encode("utf-8"))
     assets.add_file("js/site.js", WEB / "js/site.js")
+    if gtm:
+        assets.add_file("js/gtag.js", WEB / "js/gtag.js")
+        gtag_html = (f'<script src="{assets.url("js/gtag.js")}"></script>\n'
+                     f'<script async src="{esc(GTM_SCRIPT.format(id=gtm))}"></script>\n')
+    else:
+        gtag_html = ""
     manifest = (WEB / "site.webmanifest").read_text(encoding="utf-8")
     manifest = manifest.replace("{{ASSET:img/icon-192.png}}", assets.url("img/icon-192.png"))
     manifest = manifest.replace("{{ASSET:img/icon-512.png}}", assets.url("img/icon-512.png"))
@@ -684,6 +759,11 @@ def main():
         "SOURCES_NOTE": esc("GitHub or a mirror" if len(mirrors) > 1 else mirrors[0]["name"]),
         "BASE_URL": BASE_URL,
         "OG_IMAGE": BASE_URL + "og.png",
+        "GTAG": gtag_html,
+        "FOOT_NOTE": FOOT_NOTE_TAG if gtm else FOOT_NOTE_PLAIN,
+        "PRIVACY": PRIVACY_TAG if gtm else "",
+        "PRIVACY_LINK": '\n      <li><a href="#privacy">Privacy</a></li>' if gtm else "",
+        "E404_NOTE": E404_NOTE_TAG if gtm else "",
     }
     tokens.update(check_cmds(rel))
     for name in ("index.html", "404.html"):
@@ -702,6 +782,7 @@ def main():
     if args.force_https:
         block = "".join(l[2:] + "\n" if l.startswith("# ") else l + "\n" for l in m.group(1).splitlines())
         ht = ht[:m.start(1)] + block + ht[m.end(1):]
+    ht = htaccess_csp(ht, gtm)
     (out / ".htaccess").write_text(ht, encoding="utf-8")
     # what the build was made from (read by check.sh; no machine paths)
     (out / "release.json").write_text(json.dumps({
@@ -713,12 +794,13 @@ def main():
         "sources": [m["id"] for m in mirrors],
         "force_https": bool(args.force_https),
         "ed2k_web_source": bool(args.ed2k_web_source),
+        "gtm": gtm,
     }, indent=1) + "\n", encoding="utf-8")
     write_release_links(rel, date, mirrors, out.parent / "release-links.md")
     total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
     nfiles = sum(1 for f in out.rglob("*") if f.is_file())
     print(f"build: OctoMX {rel['version']} ({date.isoformat()}), {len(mirrors)} source(s), "
-          f"{nfiles} files, {total:,} bytes in {out}")
+          f"{nfiles} files, {total:,} bytes, {'Google tag ' + gtm if gtm else 'no tag'}, in {out}")
 
 
 if __name__ == "__main__":

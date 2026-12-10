@@ -23,6 +23,19 @@ TEXT_EXT = {".html", ".css", ".js", ".txt", ".xml", ".json", ".webmanifest", ".h
 
 problems = []
 
+# The Google tag (a build with a tag id, release.json "gtm"): the one address from another host a page
+# may load, and the hosts the Content-Security-Policy may name for it (Google's guide for the Google
+# tag with Google Analytics 4). A build without a tag id allows no other host at all.
+GTM_RE = re.compile(r"GTM-[A-Z0-9]{4,12}")
+GTM_SCRIPT = "https://www.googletagmanager.com/gtm.js?id={id}"
+CSP_BASE = {"default-src": ["'self'"], "script-src": ["'self'"], "style-src": ["'self'"], "img-src": ["'self'"],
+            "font-src": ["'self'"], "connect-src": ["'self'"], "manifest-src": ["'self'"], "object-src": ["'none'"],
+            "base-uri": ["'self'"], "form-action": ["'none'"], "frame-ancestors": ["'none'"]}
+CSP_TAG_ADD = {"script-src": ["https://*.googletagmanager.com"],
+               "img-src": ["https://*.google-analytics.com", "https://*.googletagmanager.com"],
+               "connect-src": ["https://*.google-analytics.com", "https://*.analytics.google.com",
+                               "https://*.googletagmanager.com"]}
+
 
 def bad(msg):
     problems.append(msg)
@@ -51,6 +64,7 @@ class Page(html.parser.HTMLParser):
         self.refs = []      # (kind, url, tag)
         self.in_script = False
         self.texts = []
+        self.scripts = []   # (attributes, inside <head>)
 
     def handle_starttag(self, tag, attrs):
         self._start(tag, attrs, closed=False)
@@ -78,6 +92,7 @@ class Page(html.parser.HTMLParser):
         if tag == "script":
             if "src" not in a:
                 bad(f"{self.name}: inline <script>: the Content-Security-Policy forbids it")
+            self.scripts.append((a, self.stack == ["html", "head"]))
             self.in_script = True
         if tag in ("iframe", "object", "embed", "frame", "form"):
             bad(f"{self.name}: <{tag}> is not expected on this site")
@@ -208,6 +223,17 @@ def main():
         if f.suffix in (".zip", ".xz", ".gz", ".dmg", ".exe", ".7z") or f.stat().st_size > 1_000_000:
             bad(f"{f.relative_to(site)}: an archive or a large file in the site")
 
+    # ---- the Google tag of the build (release.json "gtm"; empty or missing: no tag)
+    gtm = ""
+    try:
+        gtm = json.loads((site / "release.json").read_text(encoding="utf-8")).get("gtm") or ""
+    except (OSError, ValueError):
+        pass
+    if gtm and not GTM_RE.fullmatch(gtm):
+        bad(f"release.json: {gtm!r} is not a Google Tag Manager id")
+        gtm = ""
+    gtm_url = GTM_SCRIPT.format(id=gtm) if gtm else None
+
     # ---- pages: parse, references
     pages = {}
     for f in sorted(site.rglob("*.html")):
@@ -231,6 +257,16 @@ def main():
                     "localStorage", "sessionStorage", "document.cookie", "indexedDB"):
             if pat in t:
                 bad(f"{f.relative_to(site)}: contains {pat!r}")
+    tag_js = sorted(site.glob("js/gtag.*.js"))
+    if gtm and len(tag_js) != 1:
+        bad(f"js/: {len(tag_js)} gtag.<hash>.js files, expected 1")
+    if not gtm and tag_js:
+        bad("js/gtag.<hash>.js in a build without a tag id")
+    for f in tag_js:
+        code = re.sub(r"//[^\n]*", "", f.read_text(encoding="utf-8")).split()
+        if " ".join(code) != ('window.dataLayer = window.dataLayer || []; function gtag() { dataLayer.push(arguments); } '
+                              'gtag("js", new Date());'):
+            bad(f"{f.relative_to(site)}: not the first half of the Google tag (dataLayer, gtag, 'js') alone")
     manifest = site / "site.webmanifest"
     if manifest.is_file():
         try:
@@ -282,11 +318,36 @@ def main():
                     bad(f"{name}: {u} in <{tag}> is not an address of https://{OWN_HOST}/")
                 continue
             if is_external(u):
-                bad(f"{name}: <{tag}> loads from another host: {u}")
+                if not (tag == "script" and gtm_url and u == gtm_url):
+                    bad(f"{name}: <{tag}> loads from another host: {u}")
                 continue
             t = local_target(base, u)
             if t is None or not t.is_file():
                 bad(f"{name}: <{tag}> needs {u}, which is missing")
+        # the tag: with an id, each page has /js/gtag.<hash>.js (a plain script: it runs before the
+        # parser goes on) right before the one async gtm.js of that id, both in <head>; without, none
+        ext = [(i, sa, head) for i, (sa, head) in enumerate(p.scripts) if is_external(sa.get("src", ""))]
+        own_tag = [(i, sa) for i, (sa, head) in enumerate(p.scripts)
+                   if re.fullmatch(r"/js/gtag\.[0-9a-f]{10}\.js", sa.get("src", ""))]
+        if not gtm:
+            if own_tag:
+                bad(f"{name}: loads the Google tag, but the build has no tag id")
+            continue
+        if len(ext) != 1:
+            bad(f"{name}: {len(ext)} scripts from another host, expected only {gtm_url}")
+        for i, sa, head in ext:
+            if sa.get("src") != gtm_url:
+                continue
+            if not head:
+                bad(f"{name}: the Google tag script is not in <head>")
+            if "async" not in sa or "defer" in sa:
+                bad(f"{name}: the Google tag script must be async (and not defer)")
+            if len(own_tag) != 1 or own_tag[0][0] != i - 1:
+                bad(f"{name}: /js/gtag.<hash>.js must come right before {gtm_url}")
+            elif "async" in own_tag[0][1] or "defer" in own_tag[0][1] or not p.scripts[i - 1][1]:
+                bad(f"{name}: /js/gtag.<hash>.js must be a plain script in <head> (no async, no defer)")
+        if not any(sa.get("src") == gtm_url for _, sa, _ in ext):
+            bad(f"{name}: the build has the tag id {gtm} but the page does not load {gtm_url}")
     for f, u in css_refs:
         if is_external(u) or u.startswith("//"):
             bad(f"{f.relative_to(site)}: loads from another host: {u}")
@@ -305,6 +366,24 @@ def main():
         if need not in ht:
             bad(f".htaccess lacks {need!r}")
     redirect_on = bool(re.search(r"^\s*RewriteRule \^ https://", ht, re.M))
+    csps = re.findall(r'^\s*Header always set Content-Security-Policy "([^"]*)"', ht, re.M)
+    if len(csps) != 1:
+        bad(f".htaccess: {len(csps)} Content-Security-Policy lines in force, expected 1")
+    else:
+        want = {k: list(v) for k, v in CSP_BASE.items()}
+        if gtm:
+            for k, v in CSP_TAG_ADD.items():
+                want[k] += v
+        got = {}
+        for part in csps[0].split(";"):
+            w = part.split()
+            if w:
+                got[w[0]] = w[1:]
+        if got != want:
+            bad(f".htaccess: the Content-Security-Policy is not the one of a build "
+                f"{'with the Google tag' if gtm else 'without a tag'}: {csps[0]}")
+    if "unsafe-" in " ".join(csps):
+        bad(".htaccess: 'unsafe-...' in the Content-Security-Policy")
 
     # ---- the release: version, checksums, torrents
     info = {}
@@ -315,6 +394,18 @@ def main():
     if info and redirect_on != bool(info.get("force_https")):
         bad(".htaccess: the https redirect does not match the --force-https of the build")
     index = (site / "index.html").read_text(encoding="utf-8") if (site / "index.html").is_file() else ""
+    # the footer must say what the build does: Google Analytics with a tag, no cookies without
+    for name in ("index.html", "404.html"):
+        t = (site / name).read_text(encoding="utf-8") if (site / name).is_file() else ""
+        says_none = bool(re.search(r"no cookies|stores nothing|no analytics|every file comes from", t, re.I))
+        says_ga = "Google Analytics" in t
+        if gtm and (says_none or not says_ga):
+            bad(f"{name}: the build has the Google tag, but the page does not say it counts visits with "
+                f"Google Analytics, or still says it sets no cookies")
+        if not gtm and says_ga:
+            bad(f"{name}: names Google Analytics, but the build has no tag")
+    if gtm and 'id="privacy"' not in index:
+        bad("index.html: no Privacy section (id=privacy) in a build with the Google tag")
     mt = load_make_torrent()
     ek = load_ed2k()
     rel_pkgs = {}

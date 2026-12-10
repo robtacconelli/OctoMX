@@ -31,7 +31,7 @@
 <link rel="preload" href="{{ASSET:fonts/tahoma.ttf}}" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="{{ASSET:css/site.css}}">
 <script src="{{ASSET:js/site.js}}" defer></script>
-</head>
+{{GTAG}}</head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
 
@@ -389,10 +389,10 @@ curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
       <li><a href="https://github.com/robtacconelli/OctoMX">GitHub</a></li>
       <li><a href="https://github.com/robtacconelli/OctoMX/releases">Releases</a></li>
       <li><a href="https://github.com/robtacconelli/OctoMX/issues">Issues</a></li>
-      <li><a href="https://github.com/robtacconelli/OctoMX/blob/main/LICENSE">GPL-3.0-or-later</a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX/blob/main/LICENSE">GPL-3.0-or-later</a></li>{{PRIVACY_LINK}}
     </ul>
-    <p class="foot-note">This site sets no cookies and stores nothing about you, so there is no banner to click. Every file comes from octomx.com; downloads come from the sources named next to them. The window font is Wine's Tahoma (<a href="/fonts/README.txt">LGPL-2.1-or-later</a>).</p>
-  </div>
+    <p class="foot-note">{{FOOT_NOTE}} The window font is Wine's Tahoma (<a href="/fonts/README.txt">LGPL-2.1-or-later</a>).</p>
+{{PRIVACY}}  </div>
 </footer>
 </body>
 </html>

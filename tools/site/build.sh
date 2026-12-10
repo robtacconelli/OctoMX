@@ -4,7 +4,7 @@
 #
 #   tools/site/build.sh <release dir> --out <dir> [--mirrors <file>] [--date YYYY-MM-DD]
 #                       [--tag vX.Y.Z] [--notes <release notes .md>] [--force-https]
-#                       [--ed2k-web-source] [--no-check]
+#                       [--ed2k-web-source] [--gtm <id>] [--no-check]
 #
 #   <release dir>  a folder with the three archives, SHA256SUMS and SHA256SUMS.sig, for example
 #                  build/published-5.14. Version, file names, sizes and checksums come from there
@@ -17,6 +17,9 @@
 #                  <release dir>/../release-notes/<tag>.md when it exists
 #   --force-https  turn on the http to https redirect in .htaccess (once the certificate is live)
 #   --ed2k-web-source  the eD2k links carry |s=<GitHub address>| (default: the plain link)
+#   --gtm          the Google Tag Manager id of the Google tag on both pages (default: "gtm" in
+#                  website/site.json). --gtm "" builds the site without any tag: then the strict
+#                  Content-Security-Policy and the footer line that the site sets no cookies
 #   --no-check     do not run tools/site/check.sh on the result
 #
 # Besides the site: <out>/../release-links.md, the links of every package for the GitHub release
@@ -40,6 +43,8 @@ while [ $# -gt 0 ]; do
     --out) OUT=${2:?--out needs a folder}; ARGS+=("$1" "$2"); shift ;;
     --mirrors|--date|--tag|--notes) ARGS+=("$1" "${2:?$1 needs a value}"); shift ;;
     --force-https|--ed2k-web-source) ARGS+=("$1") ;;
+    --gtm) [ $# -ge 2 ] || { echo "build.sh: --gtm needs a value (\"\" for no tag)" >&2; exit 2; }
+           ARGS+=("--gtm=$2"); shift ;;
     -h|--help) sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "build.sh: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$RELEASE" ] || { echo "build.sh: one release folder only" >&2; exit 2; }; RELEASE=$1 ;;
