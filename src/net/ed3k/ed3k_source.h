@@ -125,6 +125,9 @@ public:
     QByteArray root() const { return m_f->root; }
     qint64 comeBackIn() const;                       // ms until it asks the uploader again; -1 = no such wait
     bool waitsForValues() const { return m_hashFirst >= 0; }   // tests: a HashRequest is outstanding
+    int heldForTests() const { return int(m_unverified.size()); }   // tests: blocks held unchecked
+    // tests: blocks of one part of hash values (12.4: 4,096, 1 GiB of file)
+    static void setPartBlocksForTests(qint64 blocks) { s_partBlocks = blocks; }
 signals:
     void ed2kHashSeen(const QByteArray &ed2k);       // a claim of the uploader
     void fileBytes(qint64 down);
@@ -184,6 +187,10 @@ private:
     bool servesFinal() const;                        // can serve block n-1 now: a slot, a stream, asked, not failed at it
     bool finalOnDisk();                              // block n-1 is on disk already (a resumed download)
     bool holdsForProof(qint64 t) const;              // blocks wait unchecked for the size proof (sixth fix round)
+    bool finalInFlight() const;                      // block n-1 asked here and not in yet (seventh fix round)
+    bool finalOnCourse(qint64 t) const;              // its block n-1 comes fast enough to keep fetching it
+    qint64 m_finalAskedAt = 0;                       // when this source asked block n-1
+    inline static qint64 s_partBlocks = 4096;
     void diskProof();                                // with its values, block n-1 on disk proves the size
     void leaveFinal();                               // gone: not the fetcher of block n-1 any more
     QTimer m_watch;

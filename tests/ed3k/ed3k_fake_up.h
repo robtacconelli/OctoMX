@@ -44,6 +44,11 @@ struct FakeUp {
     bool hold = false;                                 // blocks wait for release()
     QByteArray have;                                   // a partial source: its `have` (4 MiB a bit); empty: all
     bool takeIdle = false;                             // 12.5: a slot with no range asked for 30 s is taken back
+    qint64 trickleBlock = -1;                          // this block goes out slowly: its bytes over trickleSecs
+    int trickleSecs = 0;                               // (Node::second() each, in tenths)
+    QList<quint64> hashFirsts;                         // HashRequest.first of every request
+    bool trickling = false;                            // blocks asked meanwhile wait for its end
+    QList<std::function<void()>> afterTrickle;
     int slotsTaken = 0;
     QList<std::function<void()>> held;
     // the answer to the first FileRequest of a stream; unset: a slot
@@ -128,6 +133,10 @@ struct FakeUp {
     void sendBlock(const QPointer<Exchange> &x, qint64 b)
     {
         if (!x || !x->stream()) return;
+        if (trickling) {
+            afterTrickle << [this, x, b] { sendBlock(x, b); };
+            return;
+        }
         QByteArray d = content.mid(b * kBlock, blockLength(content.size(), b));
         if (b == corrupt) d[7] = char(d[7] ^ 1);
         BlockMsg m;
@@ -139,6 +148,27 @@ struct FakeUp {
         }
         m.size = quint32(d.size());
         x->send(Msg::Block, m.encode());
+        if (b == trickleBlock && trickleSecs > 0) {
+            auto *t = new QTimer(x.data());
+            const qint64 step = qMax<qint64>(1, d.size() / (10 * trickleSecs));
+            auto at = std::make_shared<qint64>(0);
+            x->holdFrames(true);                       // no frame inside the payload (12.3)
+            trickling = true;
+            QObject::connect(t, &QTimer::timeout, t, [this, t, x, d, step, at] {
+                if (!x || !x->stream()) return t->stop();
+                x->stream()->write(d.mid(*at, step));
+                *at += step;
+                if (*at >= d.size()) {
+                    t->stop();
+                    x->holdFrames(false);
+                    trickling = false;
+                    const auto next = std::exchange(afterTrickle, {});
+                    for (const auto &f : next) f();
+                }
+            });
+            t->start(int(qMax<qint64>(1, Node::second() / 10)));
+            return;
+        }
         x->stream()->write(d);
     }
     void release()
@@ -180,6 +210,7 @@ struct FakeUp {
                     HashRequestMsg m;
                     m.parse(body);
                     ++hashRequests;
+                    hashFirsts << m.first;
                     if (hashMode == 1) continue;
                     if (hashMode == 2) {
                         ErrorMsg e;
