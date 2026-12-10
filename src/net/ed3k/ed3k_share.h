@@ -127,12 +127,18 @@ public:
     int sentAtSize(const QByteArray &peer) { const Up *u = of(peer); return u ? int(u->sentAt.size()) : -1; }   // tests
     qint64 lastWantOf(const QByteArray &peer) { const Up *u = of(peer); return u ? u->lastWant : -1; }   // tests
     bool queuedForTests(const QByteArray &peer) { return of(peer); }
+    bool slotForTests(const QByteArray &peer) { const Up *u = of(peer); return u && u->slot; }
     qint64 holdUntilForTests(const QByteArray &peer) { const Up *u = of(peer); return u ? u->holdUntil : -1; }
     bool placeKeptForTests(const QByteArray &peer) const { return m_places.contains(peer); }
     // 12.5 entries per host and site, 12.4 hash values per minute (spec 334c62b), and a global cap of our own;
     // tests lower them and set privateExempt false (a private address of a named network is exempt, 4.6)
     int entriesPerHost = 16, entriesPerSite = 64;
+    int maxQueue = 100;                                         // peers that wait here at the same time
     qint64 valuesPerHost = 64000, valuesPerSite = 256000, valuesAll = 2000000;
+    // 12.4 leaves the cap over all hosts to the uploader (fourth fix round, 8): with an upload limit, HashAnswers
+    // (32 B a value, sent outside the limiter) take at most a quarter of it, at least 8,000 values a minute (the
+    // values of a 2 GiB file); never more than valuesAll
+    qint64 valuesOverall() const;
     bool privateExempt = true;
     int unackedForTests = 0;                                    // so many next looks read the barrier as not acked
 signals:
@@ -158,7 +164,8 @@ private:
         // 12.2: a FileRequest came while the FileStatus taking the slot was not acknowledged: it may have crossed
         bool lateAnswer = false;
         qint64 barrierAt = 0;                                   // the stream's bytes up to that FileStatus
-        bool slot = false, mustAnswer = false, pinged = false, reading = false, done = false, exempt = false;
+        int barrierMark = 0;                                    // that FileStatus waits behind a Block: its mark
+        bool slot = false, mustAnswer = false, pinged = false, reading = false, exempt = false;
     };
     struct Place { qint64 queued = 0, until = 0; };
     Up *of(const QByteArray &peer);
@@ -193,7 +200,7 @@ private:
     // 12.4 (spec 334c62b): hash values per minute per host, per site and over all; key -> (minute, count)
     QHash<QByteArray, QPair<qint64, qint64>> m_valuesMinute;
     bool valuesAllowed(const Up &u, qint64 n);
-    bool barrierAcked(const Up &u);                             // 12.2: the FileStatus taking the slot acknowledged
+    bool barrierAcked(Up &u);                             // 12.2: the FileStatus taking the slot acknowledged
     Hourly m_valuesSent;                                         // peer + root -> hash values sent
     Hourly m_badReports;                                         // peer -> BadBlock reports checked
     int m_badChecks = 0;

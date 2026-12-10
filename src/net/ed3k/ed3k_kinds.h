@@ -172,6 +172,7 @@ public:
     void rePage();                                      // the paging salt changed
     int held(Kind kind, const QByteArray &target) const;                         // tests
     QSet<QByteArray> heldKeysForTests(Kind kind, const QByteArray &target) const;
+    QByteArray siteForTests(Kind kind, const QByteArray &target, const QByteArray &id = {}) const;   // of a held record
     int sites(Kind kind, const QByteArray &target, const QByteArray &group, qint64 nowSec) const;   // tests
     int refusedSites(Kind kind, const QByteArray &target, const QByteArray &group) const;          // tests
     int refusedZones(Kind kind, const QByteArray &target) const;                                   // tests
@@ -211,6 +212,10 @@ private:
     static QByteArray bucketKey(int kind, const QByteArray &target) { return char(kind) + target; }
     static int itemBytes(const Item &e);
     static bool newer(int kind, const Item &n, const Item &h);
+    // 10.7: a direct Store of a record matching one held from a Store with signer (same publisher, equal expires or
+    // bytes) is STORED: the held record takes this Store's host and site (fourth fix round, 3: every kind)
+    static bool corroborates(const Item &held, const Item &n, bool signer);
+    static Item corroborated(const Item &held, const Item &n);
     int overall(int kind) const;                        // the class of a limit over all targets, -1 none
     bool overAll(int kind, const Item &e, bool hostHeld, bool siteHeld) const;
     bool busy(bool fresh, qint64 goes, qint64 bytes, bool newBucket) const;
@@ -226,9 +231,9 @@ private:
     bool bind(PeerRec *p, const Endpoint &remote) const;
     Item fromStore(const Endpoint &from, qint64 t) const;
     QByteArray pageOf(int kind, const Item &e) const;
-    StoreResult placeOne(int kind, const QByteArray &target, Item e, const QList<std::function<bool()>> &sigs);
+    StoreResult placeOne(int kind, const QByteArray &target, Item e, bool signer, const QList<std::function<bool()>> &sigs);
     StoreResult placeOwn(int kind, const QByteArray &target, const QByteArray &id, Item e, bool ordered,
-                         const QList<std::function<bool()>> &sigs);
+                         const QList<std::function<bool()>> &sigs, bool signer = false);
     StoreResult placeShared(int kind, const QByteArray &target, Item e, bool signer, const QList<std::function<bool()>> &sigs);
     void findGroups(int kind, const Bucket &b, quint32 offset, KadAnswerMsg *a, qint64 t) const;
     RecordStore &m_rs;

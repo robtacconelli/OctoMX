@@ -718,12 +718,44 @@ void Ed3kSource::askMore()
     // 16 blocks outstanding; 2 while another download of this uploader waits with ranges, so its turn is not
     // held up by many blocks in flight (they cannot be taken back, 12.1)
     const int window = m_hub && m_hub->othersAskedSince(m_peer.id, this) ? 2 : 16;
+    // fourth fix round, 2 (12.3): until the size is proven, a bad block counts against nobody and drops the values
+    // with their sources for 4 h. So the final block and its values come first, before what the engine asked, and
+    // other blocks wait the one round trip; the block is kept for the engine's own request of it later
+    const qint64 last = n - 1;
+    if (n > 1 && !m_f->sizeProven && m_f->lastBlock.isEmpty()) {
+        bool has = false;
+        for (const auto &x : ranges) has = has || (last * kBlock >= x.first && last * kBlock < x.second);
+        if (has && !m_f->cv.contains(last) && !m_noHashes) {
+            if (m_hashFirst < 0) {
+                m_hashFirst = last / 4096 * 4096;
+                m_hashCount = int(qMin<qint64>(4096, n - m_hashFirst));
+                m_hashAt = Node::now();
+                HashRequestMsg h;
+                h.first = quint64(m_hashFirst);
+                h.count = quint32(m_hashCount);
+                m_x->send(Msg::HashRequest, h.encode());
+            }
+            m_noValuesSince = 0;
+            return;
+        }
+        if (has && m_f->cv.contains(last)) {
+            if (!m_asked.contains(last) && !m_unverified.contains(last)) {
+                BlockRequestMsg f;
+                f.offset << quint64(last * kBlock);
+                f.length << quint64(blockLength(m_f->size, last));
+                if (m_asked.isEmpty()) m_lastBytes = Node::now();
+                m_asked << last;
+                m_x->send(Msg::BlockRequest, f.encode());
+            }
+            return;
+        }
+    }
     BlockRequestMsg m;                               // compressed blocks are welcome (12.3)
     bool lacking = false;
     for (int k = 0; k < m_reqs.size(); ++k) {
         const Req r = m_reqs[k];
         for (qint64 b = (r.off + r.done) / kBlock; b * kBlock < r.off + r.len; ++b) {
-            if (m_asked.contains(b) || m_blocks.contains(b)) continue;
+            if (m_asked.contains(b) || m_blocks.contains(b) || (b == last && !m_f->lastBlock.isEmpty())) continue;
             bool has = false;
             for (const auto &x : ranges) has = has || (b * kBlock >= x.first && b * kBlock < x.second);
             if (!has && !m_unverified.contains(b)) {
@@ -789,7 +821,10 @@ bool Ed3kSource::takeBlock(qint64 b, const QByteArray &d)
     if (verifyBlock(m_f->root, m_f->size, b, d, m_f->cv.value(b))) {
         // 12.3 (spec 334c62b): only the final block, at its exact counter and trailing length, proves the size;
         // an interior block can verify under a false size
-        if (b == blockCount(m_f->size) - 1) m_f->sizeProven = true;
+        if (b == blockCount(m_f->size) - 1) {
+            m_f->sizeProven = true;
+            m_f->lastBlock = d;                      // fetched first (askMore): kept for the engine's request of it
+        }
         m_blocks.insert(b, d);
         return true;
     }
@@ -834,6 +869,7 @@ void Ed3kSource::deliver()
     for (int i = 0; i < m_reqs.size();) {
         Req &r = m_reqs[i];
         const qint64 at = r.off + r.done, b = at / kBlock;
+        if (b == blockCount(m_f->size) - 1 && !m_f->lastBlock.isEmpty() && !m_blocks.contains(b)) m_blocks.insert(b, m_f->lastBlock);
         const auto it = m_blocks.constFind(b);
         if (it == m_blocks.constEnd()) { ++i; continue; }
         const QByteArray part = it->mid(at - b * kBlock, r.len - r.done);

@@ -24,6 +24,7 @@ struct FileValues {
     QHash<qint64, QByteArray> cv;                    // block -> value
     QSet<QByteArray> valuesFrom;                     // node IDs whose values are in cv
     bool sizeProven = false;                         // the final block passed under this size (12.3)
+    QByteArray lastBlock;                            // that final block, fetched first, until the engine asks for it
 };
 
 // What the sources of all downloads share (Protocol.md 12, 12.3 to 12.5):

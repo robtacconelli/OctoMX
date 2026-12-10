@@ -16,7 +16,6 @@ namespace mx::ed3k {
 
 namespace {
 constexpr qint64 kSec = 1000, kMin = 60 * kSec, kHour = 60 * kMin;
-constexpr int kMaxQueue = 100;                                 // peers that wait here at the same time
 
 // FileRequest.have: LSB first, missing bits 0; the complete file has every piece's bit
 bool complete(const QByteArray &have, qint64 size)
@@ -513,13 +512,18 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
 {
     FileRequestMsg m;
     if (!m.parse(body) || m.root.size() != 32) return x->error(Err::Malformed);
-    if (!m_share->find(m.root)) return x->error(Err::NotFound);
+    // 12.1 (spec 334c62b): with more frames already behind the FileRequest (a pipelined HashRequest may be among
+    // them, unanswered), the stream closes with DENIED, never a bare NOT_FOUND or BUSY a downloader would read as
+    // the answer to that HashRequest
+    const bool pipelined = x->reader.buffered() > 0 || (x->stream() && x->stream()->available() > 0);
+    const auto closing = [&](Err e, quint32 retryAfter = 0) { return pipelined ? x->error(Err::Denied) : x->error(e, retryAfter); };
+    if (!m_share->find(m.root)) return closing(Err::NotFound);
     const QByteArray peer = c->peerId();
     Up *u = of(peer);
     const bool known = u;
     QPointer<Exchange> old;
     if (!u) {
-        if (m_ups.size() >= kMaxQueue) return x->error(Err::Busy, 1800);
+        if (m_ups.size() >= maxQueue) return closing(Err::Busy, 1800);
         Up n;
         n.host = groupKey(c->remote(), Group::Host);
         n.site = groupKey(c->remote(), Group::Site);
@@ -531,7 +535,9 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
                 host += o.host == n.host;
                 site += o.site == n.site;
             }
-            if (host >= entriesPerHost || site >= entriesPerSite) return x->error(Err::Busy, 60);
+            // the queue's size is the uploader's (12.5 sets only the 16 and 64): one site stays under half of it,
+            // so two sites never fill it (fourth fix round, 9)
+            if (host >= entriesPerHost || site >= qMin(entriesPerSite, (maxQueue - 1) / 2)) return closing(Err::Busy, 60);
         }
         n.id = QStringLiteral("ed3k-%1").arg(m_next++);
         n.peer = peer;
@@ -555,7 +561,7 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
     const qint64 held = u->holdUntil ? Node::now() - u->holdSince : 0;
     u->holdUntil = 0;                                          // a held slot goes on (12.5)
     u->mustAnswer = u->pinged = u->lateAnswer = false;
-    u->done = false;                                           // a switch: an earlier `done` is void (12.5)
+    u->barrierMark = 0;
     u->have = m.have.value_or(QByteArray());
     // a slot holder that changes files (one stream per uploader: its downloads take turns) is not asking for
     // anything by that: the slot goes when the peer as a whole asked nothing for 30 s. During a hold that rule
@@ -621,7 +627,9 @@ void Uploads::message(const QByteArray &peer)
         if (r == FrameReader::Unsupported) return refuse(Err::Unsupported);
         if (r != FrameReader::Frame) return refuse(Err::Malformed);
         const SharedRoot *f = m_share->find(u->root);
-        if (!f) return refuse(Err::NotFound);
+        // no longer shared: DENIED, not NOT_FOUND, which answering a HashRequest would not close the stream (12.1,
+        // spec 334c62b: while one is unanswered, never a bare NOT_FOUND or BUSY that closes)
+        if (!f) return refuse(Err::Denied);
         const qint64 size = f->file.size;
         switch (Msg(type)) {
         case Msg::FileRequest: {
@@ -633,7 +641,8 @@ void Uploads::message(const QByteArray &peer)
             if (u->mustAnswer && !barrierAcked(*u)) u->lateAnswer = true;
             else u->mustAnswer = u->lateAnswer = false;
             if (m.have) u->have = *m.have;
-            if (m.done) u->done = true;                        // 12.5: at the stream's end, no hold, no entry
+            // 12.5: the slot and the entry go when it arrives, no hold (fourth fix round, 10: not at the stream's end)
+            if (m.done) return drop(peer, QStringLiteral("Finished"), false);
             if (m.wantSources) u->x->send(Msg::FileStatus, FileStatusMsg().encode());
             break;
         }
@@ -797,7 +806,9 @@ void Uploads::takeSlot(Up *u, const QByteArray &)
     if (m_ctx.uploadSlots) m_ctx.uploadSlots->release(u->id);
     status(u, false, true);
     u->lateAnswer = false;
-    u->barrierAt = u->x && u->x->stream() ? u->x->stream()->written() : 0;
+    // fourth fix round, 1: a FileStatus that waits behind the rest of a Block ends where holdFrames(false) writes it
+    u->barrierMark = u->x ? u->x->markLast() : 0;
+    u->barrierAt = !u->barrierMark && u->x && u->x->stream() ? u->x->stream()->written() : 0;
 }
 
 // A Block being written is finished first (at most 256 KiB), so the frames that waited for it, an Error among them,
@@ -843,9 +854,10 @@ void Uploads::streamEnded(const QByteArray &peer, bool connectionLost)
 {
     Up *u = of(peer);
     if (!u) return;
-    // 12.5 (spec 334c62b): after FileRequest{done}, or a `have` showing the complete file, no hold and no entry kept
+    // 12.5 (spec 334c62b): after a `have` showing the complete file, no hold and no entry kept (FileRequest{done} went
+    // at once)
     const SharedRoot *f = m_share->find(u->root);
-    if (u->done || (f && complete(u->have, f->file.size))) return drop(peer, QStringLiteral("Finished"), false);
+    if (f && complete(u->have, f->file.size)) return drop(peer, QStringLiteral("Finished"), false);
     if (u->slot && !connectionLost && u->c && u->c->isReady()) {
         detach(u);
         u->holdSince = Node::now();
@@ -856,10 +868,24 @@ void Uploads::streamEnded(const QByteArray &peer, bool connectionLost)
     drop(peer, connectionLost ? QStringLiteral("Connection closed") : QStringLiteral("Finished"), true);
 }
 
-bool Uploads::barrierAcked(const Up &u)
+bool Uploads::barrierAcked(Up &u)
 {
     if (unackedForTests > 0) return !(unackedForTests-- > 0);
-    return !u.x || !u.x->stream() || u.x->stream()->acked() >= u.barrierAt;
+    if (!u.x || !u.x->stream()) return true;
+    if (u.barrierMark) {
+        const qint64 end = u.x->markEnd(u.barrierMark);
+        if (end < 0) return false;                             // not even written: still behind the Block
+        u.barrierAt = end;
+        u.barrierMark = 0;
+    }
+    return u.x->stream()->acked() >= u.barrierAt;
+}
+
+qint64 Uploads::valuesOverall() const
+{
+    const int up = m_ctx.limiter ? m_ctx.limiter->limitBps(RateLimiter::Up) : 0;
+    if (up <= 0) return valuesAll;
+    return qBound<qint64>(qMin<qint64>(8000, valuesAll), qint64(up) * 60 / 4 / 32, valuesAll);
 }
 
 bool Uploads::valuesAllowed(const Up &u, qint64 n)
@@ -867,7 +893,7 @@ bool Uploads::valuesAllowed(const Up &u, qint64 n)
     if (u.exempt) return true;
     const qint64 minute = Node::now() / (60 * Node::second());
     const QByteArray keys[3] = {"h" + u.host, "s" + u.site, "*"};
-    const qint64 caps[3] = {valuesPerHost, valuesPerSite, valuesAll};
+    const qint64 caps[3] = {valuesPerHost, valuesPerSite, valuesOverall()};
     for (int i = 0; i < 3; ++i) {
         auto &e = m_valuesMinute[keys[i]];
         if (e.first != minute) e = {minute, 0};

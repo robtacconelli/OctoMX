@@ -46,10 +46,17 @@ public:
     // and goes out then, in order (5.1: frames never interleave)
     void holdFrames(bool hold);
     bool holding() const { return m_hold; }
+    // the stream offset at the end of the frame sent last (fourth fix round, 1): 0 when it is written already (its end
+    // is stream()->written()), else a mark whose end markEnd() gives once holdFrames(false) wrote it, -1 before
+    int markLast();
+    qint64 markEnd(int mark) const { return m_markEnds.value(mark, -1); }
 private:
+    struct Held { QByteArray frame; bool finish = false; int mark = 0; };
     QPointer<QuicStream> m_s;
     bool m_hold = false;
-    QList<QPair<QByteArray, bool>> m_held;
+    QList<Held> m_held;
+    int m_marks = 0;
+    QHash<int, qint64> m_markEnds;
 };
 
 class Node : public QObject {
@@ -125,12 +132,15 @@ public:
     void addReport(const Endpoint &site, const Endpoint &seen);   // what a peer of that site sees as our address
     // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
     void askReachTestForTests() { askReachTest(); }
+    bool relaysHeldForTests() const { return relaysHeld(); }
     QuicConn *dialForTests(const QByteArray &id, const Endpoint &to);   // a dial of its own, as in a dial race
     int closeDialledForTests(const QuicConn *keep);             // closes the others we dialled; returns how many it closed
     qint64 nextReachTestIn() const { return m_nextTest - now(); }
     int rateKeysForTests() const { return m_rate.size(); }
     void dropProbesForTests(bool drop) { m_dropProbes = drop; }   // as if a NAT dropped them
     void declinePunchesForTests(bool d) { m_declinePunches = d; } // as a relay, a declining answer for every target
+    void answerPunchesForTests(const Endpoint &e) { m_punchAnswer = e; }   // as a relay, this endpoint for every target
+    int redialsForTests() const { return m_redials; }
     void unaskedForTests(const QByteArray &site) { m_unasked.insert(site, now()); }   // a connection we did not ask for
     void ageForTests(qint64 ms);                                // evidence and reports as if that much older
     bool openEvidence() const;                                  // unasked connections or PROBEs of 2 sites, < 60 min
@@ -179,6 +189,7 @@ private:
     void reclassify();
     void askReachTest();
     void wantRelays();
+    bool relaysHeld() const;
     bool relayRoom() const;                                    // a free slot for one more leaf
     void sweep();
 
@@ -201,12 +212,17 @@ private:
     int m_testsWithoutProbe = 0, m_forwarded = 0, m_probes = 0;
     qint64 m_lastWithoutProbe = 0;                              // when the last test without PROBE was asked
     mutable bool m_open = false;
-    bool m_declinePunches = false;                                // `open` once evidence came, until testing again ends it
+    bool m_declinePunches = false;
+    Endpoint m_punchAnswer;
+    qint64 m_startedAt = 0;
+    bool m_firstTestDone = false;
+    int m_redials = 0;                                // `open` once evidence came, until testing again ends it
     bool m_wasRouter = false, m_dropProbes = false;
     qint64 m_testBackoff = 30000;                              // 9.2: a test that asked no prober is retried after this
     QHash<QByteArray, qint64> m_testAsked;                     // site -> when a test was last asked there (in turn)
     QHash<QByteArray, qint64> m_probed;                        // site of the asked peer -> a PROBE arrived
     Endpoint m_adopted, m_lastAdopted;
+    QByteArray m_lastAddress;                                   // a symmetric node: the address that had the lead last
     qint64 m_signalAt = 0;
     quint16 m_mapped = 0;
     int m_incoming = 0;
@@ -225,6 +241,7 @@ public:
     QList<Node::Connected> waiting;
 private:
     void dial(const Endpoint &to, int timeoutMs);
+    void dialAnswer(const Endpoint &to, int timeoutMs);   // the relay's answer: a silent dial to it starts again
     void punch();
     void nextRelay(bool declined);     // this relay of the try did not give a way
     void finish(QuicConn *c);
@@ -241,7 +258,7 @@ private:
     QHash<QByteArray, qint64> m_relayBusy;   // relay node ID -> retry_after of a BUSY, scoped to (R, T)
     bool m_allDeclined = true, m_probeDialled = false;
     bool m_asking = false, m_done = false;
-    QSet<QByteArray> m_dialled;
+    QHash<QByteArray, QPointer<QuicConn>> m_dialled;   // endpoint -> its handshake
     QTimer m_punchTimer;
 };
 

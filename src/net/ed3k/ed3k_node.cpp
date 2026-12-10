@@ -64,7 +64,7 @@ void Exchange::send(Msg type, const QByteArray &body, bool finish) { sendFrame(f
 void Exchange::sendFrame(const QByteArray &f, bool finish)
 {
     if (!m_s) return;
-    if (m_hold) return m_held.append({f, finish});
+    if (m_hold) return m_held.append({f, finish, 0});
     m_s->write(f, finish);
 }
 
@@ -73,8 +73,18 @@ void Exchange::holdFrames(bool hold)
     m_hold = hold;
     if (hold) return;
     const auto held = std::exchange(m_held, {});
-    for (const auto &f : held)
-        if (m_s) m_s->write(f.first, f.second);
+    for (const Held &f : held) {
+        if (!m_s) break;
+        m_s->write(f.frame, f.finish);
+        if (f.mark) m_markEnds.insert(f.mark, m_s->written());
+    }
+}
+
+int Exchange::markLast()
+{
+    if (!m_hold || m_held.isEmpty()) return 0;
+    if (!m_held.last().mark) m_held.last().mark = ++m_marks;
+    return m_held.last().mark;
 }
 
 void Exchange::error(Err code, quint32 retryAfter)
@@ -162,6 +172,7 @@ void Node::start(QUdpSocket *s)
     const Endpoint local = Endpoint::from(s->localAddress(), s->localPort());
     if (named() && isPrivate(local)) m_adopted = local;
     m_nextTest = now() + 20000;
+    m_startedAt = now();
     m_sweep.start(2000);
     m_kad->start();
 }
@@ -470,19 +481,31 @@ void Node::reclassify()
     // 9.2 "Address moved": within 10 min after a local signal, the 3 newest reports, from 3 sites, naming one
     // endpoint other than the one adopted last make older reports of other endpoints stop counting
     // spec 334c62b: all 3 arrived after that signal
-    if (m_lastAdopted.isValid() && m_signalAt && now() - m_signalAt <= 10 * kMin && m_reports.size() >= 3) {
+    // fourth fix round, 10: a symmetric node (an address has the lead, no endpoint) moves the same way when the 3
+    // newest name one address, their ports varying
+    if ((m_lastAdopted.isValid() || !m_lastAddress.isEmpty()) && m_signalAt && now() - m_signalAt <= 10 * kMin
+        && m_reports.size() >= 3) {
         QList<qint64> times;
         for (const Report &r : std::as_const(m_reports)) times << r.at;
         std::sort(times.begin(), times.end(), std::greater<qint64>());
         const qint64 third = times[2] >= m_signalAt ? times[2] : std::numeric_limits<qint64>::max();
-        QSet<QByteArray> newest;                               // a tie at the third: all of that time count
+        QSet<QByteArray> newest, newestIps;                    // a tie at the third: all of that time count
         for (const Report &r : std::as_const(m_reports))
-            if (r.at >= third) newest.insert(r.ep.wire());
+            if (r.at >= third) {
+                newest.insert(r.ep.wire());
+                newestIps.insert(r.ep.ip);
+            }
         const Endpoint moved = newest.size() == 1 ? Endpoint::fromWire(*newest.cbegin()) : Endpoint();
-        if (moved.isValid() && moved != m_lastAdopted) {
+        if (moved.isValid() && m_lastAdopted.isValid() && moved != m_lastAdopted) {
             m_reports.removeIf([&](const auto &it) { return it.value().ep != moved; });
             n.clear();
             n.insert(moved, int(m_reports.size()));
+        } else if (!m_adopted.isValid() && newestIps.size() == 1 && !m_lastAddress.isEmpty()
+                   && *newestIps.cbegin() != m_lastAddress) {
+            const QByteArray ip = *newestIps.cbegin();
+            m_reports.removeIf([&](const auto &it) { return it.value().ep.ip != ip; });
+            n.clear();
+            for (const Report &r : std::as_const(m_reports)) ++n[r.ep];
         }
     }
     Endpoint lead;
@@ -499,6 +522,17 @@ void Node::reclassify()
     // or the node is offline
     if (!m_adopted.isValid() && was.isValid() && !m_kad->offline()) m_adopted = was;
     if (m_adopted.isValid()) m_lastAdopted = m_adopted;
+    else {                                                     // the address with the lead, as nat() finds it
+        QHash<QByteArray, int> ips;
+        int top = 0, next = 0;
+        QByteArray ip;
+        for (const Report &r : std::as_const(m_reports)) ++ips[r.ep.ip];
+        for (auto it = ips.cbegin(); it != ips.cend(); ++it) {
+            if (it.value() > top) { next = top; top = it.value(); ip = it.key(); }
+            else next = qMax(next, it.value());
+        }
+        if (top >= 3 && top >= 2 * next) m_lastAddress = ip;
+    }
     if (m_adopted != was) {
         if (m_adopted.isValid()) m_unreachable.clear();       // the failure may have been our old network
         m_nextTest = 0;                                        // tested again at once (9.2)
@@ -631,6 +665,7 @@ void Node::askReachTest()
         m_nextTest = now() + (actsAsRouter() ? 20 * kMin : kHour);
         request(s.conn, Msg::ReachTest, t.encode(), 10000, [this, nonce = t.nonce, asked = now()](int type, const QByteArray &b) {
             ReachTestMsg a;
+            m_firstTestDone = m_firstTestDone || type != int(Msg::ReachTest) || !a.parse(b) || !a.ok;
             if (type != int(Msg::ReachTest) || !a.parse(b) || !a.ok) {
                 m_testNonces.remove(nonce);                    // no PROBE comes for it
                 m_testSites.remove(nonce);
@@ -641,6 +676,7 @@ void Node::askReachTest()
             }
             m_testBackoff = 30000;
             QTimer::singleShot(5000, this, [this, nonce, asked] {
+                m_firstTestDone = true;                               // its PROBE came or not: the test is over
                 if (!m_testNonces.remove(nonce)) return;              // the PROBE came
                 m_testSites.remove(nonce);
                 // no PROBE while open: another peer's test soon, so a second failure (no longer open) is known in
@@ -750,9 +786,17 @@ int Node::relayedLeaves() const
 
 bool Node::relayRoom() const { return relayedLeaves() < (m_opt.indexNode ? 200 : m_opt.relaySlots); }
 
+bool Node::relaysHeld() const
+{
+    // 9.3 (SHOULD): a node starting as `unknown` runs its first reach test before it takes relays, so it has not
+    // contacted routers A could pick as B; at most 60 s after the start when no test can be asked (fourth fix
+    // round, 10). Where no test runs (a named network) nothing is held
+    return nat() == NatUnknown && !m_firstTestDone && (!named() || m_opt.testAnyAddress) && now() - m_startedAt < kMin;
+}
+
 void Node::wantRelays()
 {
-    if (nat() == NatOpen || m_down) return;
+    if (nat() == NatOpen || m_down || relaysHeld()) return;
     int have = 0;
     for (const Session &s : std::as_const(m_sessions)) have += s.relayForUs;
     for (auto it = m_sessions.begin(); it != m_sessions.end() && have < 2; ++it) {
@@ -777,10 +821,11 @@ void Node::onPunch(Exchange *x, QuicConn *c, const PunchMsg &p)
 {
     const auto limited = [this](const QByteArray &key, int max) { return m_rate.add("p" + key, now()) > max; };
     if (p.seen == 0) {                                         // we are asked as a relay
-        if (m_declinePunches) {
+        if (m_declinePunches || m_punchAnswer.isValid()) {
             PunchMsg a;
             a.peerId = p.peerId;
             a.seen = c->remote().v4() ? 1 : 2;
+            if (m_punchAnswer.isValid()) a.ep4 = m_punchAnswer.wire();
             return x->send(Msg::Punch, a.encode(), true);
         }
         QuicConn *leaf = nullptr;
@@ -955,9 +1000,9 @@ PeerDial::PeerDial(Node *n, const PeerAddr &p, int timeoutMs, bool outbound)
 void PeerDial::dial(const Endpoint &to, int timeoutMs)
 {
     if (m_done || m_dialled.contains(to.wire()) || !m_node->mayDial(to, {})) return;
-    m_dialled.insert(to.wire());
     ++m_open;
     QuicConn *c = m_node->m_quic->dial(m_peer.id, to, timeoutMs);
+    m_dialled.insert(to.wire(), c);
     m_node->addConn(c);
     connect(c, &QuicConn::closed, this, [this, c, to] {
         if (c->peerId().isEmpty()) m_node->dialFailed(to, {});
@@ -965,6 +1010,26 @@ void PeerDial::dial(const Endpoint &to, int timeoutMs)
         --m_open;
         checkOver();
     });
+}
+
+// 9.5 step 4: one handshake per address; a dial to the answer's address already running starts again when the
+// answer arrives, only while no packet came from T on it, so its Initials fall into T's 5 s of PROBEs and a
+// progressing handshake is never killed (fourth fix round, 10)
+void PeerDial::dialAnswer(const Endpoint &to, int timeoutMs)
+{
+    const auto it = m_dialled.constFind(to.wire());
+    if (it != m_dialled.constEnd()) {
+        const QPointer<QuicConn> c = it.value();
+        if (m_done || (c && (c->bytesIn() > 0 || c->isReady())) || !m_node->mayDial(to, {})) return;
+        m_dialled.remove(to.wire());
+        if (c) {
+            QObject::disconnect(c, &QuicConn::closed, this, nullptr);
+            --m_open;
+            c->close(CloseNormal);
+        }
+        ++m_node->m_redials;
+    }
+    dial(to, timeoutMs);
 }
 
 void PeerDial::punch()
@@ -1008,7 +1073,7 @@ void PeerDial::punch()
             if (type != int(Msg::Punch) || !a.parse(body) || a.peerId != self->m_peer.id) return self->nextRelay(false);
             const Endpoint to = Endpoint::fromWire(a.ep4);
             if (!acceptable(to, self->m_node->named())) return self->nextRelay(true);   // declined through this relay
-            self->dial(to, 8000);                                  // its probes open the way for these packets
+            self->dialAnswer(to, 8000);                            // its probes open the way for these packets
             // a way through this relay: the try ends with it; failed when no handshake came 8 s after the answer
             self->m_allDeclined = false;
             self->m_inTry = int(self->m_peer.relays.size());

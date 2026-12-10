@@ -1,12 +1,56 @@
 # ed3k in OctoMX: answers to the review of the ed3k authors
 
 This branch answers the review in ed3k-protocol/ed3k-spec issue 3. Every item has a test that failed with the fix
-taken out again (the line it failed at is in brackets). After the fixes for your review, four more rounds of our own
+taken out again (the line it failed at is in brackets). After the fixes for your review, five more rounds of our own
 review went over the queue, slot and router code; their fixes are in the same commits (see the commit messages).
 The answers to the second audit and to your answers on our questions are in the next section.
 Router mode is on by default and takes effect only while the node is reachable from outside.
 
 ed3k is still experimental in OctoMX: it is not in OctoMX's main branch and not in any release.
+
+## Fourth fix round (our reviewer, after 6c90917)
+The authors' head was checked first: still 334c62b, nothing to follow. Each finding below was posted to you as a
+known fault; each now has a fix, a test, and a mutation proof (the fix taken out alone, the test rebuilt, the one
+function run: it failed at the line in brackets).
+
+| finding | done | test (failing line without the fix) |
+|---|---|---|
+| 1 (medium) 12.2 barrier when a turn ends inside a Block | while a Block payload is going out, the `FileStatus` that takes the slot waits in the exchange's held frames behind the rest of the Block; the barrier offset was the stream's written count when it was queued, so before the `FileStatus`. Now the held `FileStatus` gets a mark, and the barrier is the stream offset where it is really written (when the held frames go out); until then every `FileRequest` counts as crossing it | queue barrierBehindABlock: a 256 KiB Block paced at 4 KiB, the turn ends mid-block, a `have` update and a `BlockRequest` cross the `FileStatus`, real stream offsets (1660) |
+| 2 (medium) 12.3 only the final block proves the size | the download asks the hash values of the part holding block n−1 and then block n−1 before any other block, so the window in which a bad block counts against nobody is the time of one value answer and one block. The verified final block is kept (one copy per root) and handed to the engine when it asks for it. No change outside src/net/ed3k: the engine's order is untouched; the ed3k source only holds its other blocks back until the final one is in | queue hostileEarlyBlockCountsAgainstItsSender: a source that sends a corrupt block 0 early is asked block n−1 first, so its bad block 0 comes after the size is proved: it is avoided and told (`BadBlock`), the value source is not (799); core engineDownloadsByRoot: the kept final block reaches the engine (159) |
+| 2, "retries with another size" | does not apply as written: OctoMX sizes a download once, from the link or record (the size 12.3 prefers), and a source whose `FileStatus.size` differs is not used ("Different size"). So there is no other size to retry: after a failed final block, the values are dropped and fetched again from sources not excluded, under the same size. A source with another size is never mixed in | (the existing 12.3 tests: badFirstBlockSparesHonestSources, wrongDataIsNeverDelivered) |
+| 3 10.7 corroboration | as the text, for every kind: a direct `Store` of a record matching one held from a `Store` with `signer` (same publisher, and equal `expires` or equal bytes) is `STORED`: the held record stays and takes this `Store`'s host and site (under the per-host and per-site limits), so the third party's host no longer holds it. One a target (`HEAD`, `HIDDEN`, `GATE`, `NAME`), one a publisher key (`NOTE`, `PART`, `ANON`), the shared kinds (`MEMBER`, `ALIAS`, `CLAIM`), `KEYWORD`. Records stored from a connection (`SOURCE`, `LIVE`, `SUB`, `FRIEND`, `PROXY`, `SVC`) have no `signer` | kinds corroborationEveryKind (552 one a target, 559 one a publisher); router storeRules (688, `KEYWORD` with equal `expires` and another name) |
+| 4 "kind lifetime / 2" | the kind's lifetime of the table, 7 days for `KEYWORD`, `MEMBER`, `ALIAS`, `CLAIM`, both for the short-`expires` guard and for how long a file counts for its key and site. The text, read again: 10.3 "Storing nodes accept 7 days at once; publishers sign 24 h until 2026-12-20 00:00 UTC, 7 days from then"; 10.8 rule 2 "not shorter than `min(existing remaining lifetime, kind lifetime / 2)`"; 10.8 "for at least `kind lifetime / 2` (12 h *(initial)* for 24 h kinds) from its store time"; the table: "Record lifetimes: ... keyword, note, member and alias and claim ... 7 days". We read "24 h kinds" as kinds whose lifetime is 24 h, of which the table has none now. Question to you: if the signed 24 h until 2026-12-20 is what is meant, the 12 h are back for 11 days | kinds memberQuotaHeld (1061 guard, 1029 quota); router storeRules (725 guard, 710 quota) |
+| 5 expired files held for the quota | count for their key and site only: not toward the files of a level (`FULL`) nor toward `load`; for the shared kinds not toward the groups of a target | router heldForQuotaOnly (768 `FULL`, 767 `load`); kinds memberQuotaHeld (1060 groups) |
+| 6 routing requests per site at an index node | ×10 like the node's other bounds: 24,000 a minute at the default 600 a host, so the leaves behind one carrier NAT are answered | router routingSiteBound (1672) |
+| 7 the site bound counted refused requests | only requests the host and site bounds let in are counted | router routingSiteBound (1669) |
+| 8 hash values over all hosts | 12.4 gives 64,000 per host and 256,000 per site and calls the overall one "a local global cap", so it is ours to set. With an upload limit it follows that limit: a quarter of a minute's upload in 32-byte values, at least 8,000 and at most 2,000,000 a minute; without one, 2,000,000 | queue hashValuesFollowTheUploadLimit (1597) |
+| 9 queue size against 64 a site | 12.5 bounds the entries per host (16) and per site (64) and says nothing of the queue's size, which is local. So one site now holds less than half the queue: min(64, (queue − 1) / 2), 49 of 100 | queue entriesPerHostAndSite (1540) |
+| 10 9.5 a running dial and the relay's answer | built: one handshake per address; a dial to the answer's address already running starts again when the answer arrives, only while no packet came from T on it (a progressing handshake is never cut) | network dialRestartsOnTheAnswer: T's address silent, the relay answers with it (281) |
+| 10 9.2 address moved, symmetric | built: for a `symmetric` node (ports vary) 3 newest reports after a local signal that agree on the address, whatever the ports, move it | network addressMoved (748) |
+| 10 9.3 initial reach tests before relays (SHOULD) | built for relays: a node starting as `unknown` takes no relay before its first reach test is over, at most 60 s after the start (a node no one can test still gets relays). Broad lookups are not held: the first lookups are what give it the connections a test is asked over | network relaysAfterTheFirstTest (295; 297 the 60 s) |
+| 10 `FileRequest.done` | takes effect when it arrives: slot released without hold, entry dropped, not at the stream's end | queue doneReleasesAtOnce (1427) |
+
+**Read for the first time (11).** Against 334c62b:
+
+| § (document) | Text | OctoMX | Now (test) |
+|---|---|---|---|
+| bootstrap.md 1, 3 | Fetched node lists: auto-fetch under 10 contacts, at most every 6 h; HTTPS only with the http-source.md §5 address checks, 15 s and 30 s, 3 redirects | OctoMX fetches no list (a list is imported by the user, see Not done) | does not apply |
+| bootstrap.md 4 | One entry per host address, 2 a site and 8 a block, 50 a list; at most half the dials from one list while a second is expected | already so for one list; OctoMX has no second list in flight | unchanged |
+| bootstrap.md 4.1 | Rejoin of an emptied table: 5 min after it was first seen empty, then 15 min doubling up to 6 h while it stays empty; reset at 10 contacts | the seeds every minute while empty | as the text (network rejoinBackoff 326, 331); before the table ever held a contact the seeds are still tried every minute (no fetch stands behind them) |
+| service.md | unchanged at 334c62b; required of every `ROUTER`: storing `SVC` | stored with the 5.1 checks and the `PROXY` limits | unchanged |
+| 6.4 | the identity key in a key agreement: strict key check, y ≠ ±1, no all-zero shared key | OctoMX converts no identity key (the extensions that do are not built) | does not apply |
+| 10.1 | Thai, Lao, Khmer, Myanmar digits are code points of the pairs; the extension after Cf removal; invalid UTF-8 on the wire refused, in local names replaced by U+FFFD; 40 keywords after dropping 2-byte ones | already so: Nd is a word character inside the unspaced ranges; the extension is taken from the normalised name; `PbReader::str` refuses invalid UTF-8; names come in as QString (U+FFFD); `publishKeywords` | unchanged (vectors words) |
+| 10.3 | Query bounds inclusive; duration or bitrate 0 fails a minimum above 0; target from the longest word of 3 bytes or more, the first if equally long | already so | unchanged |
+| 10.4 Declined stores | MAY ask up to 4 further nodes; a batch uses them | not built (MAY): stores go to the closest set | does not apply |
+| keyword-load.md 3 | placed: half of the closest set; full: more than half `FULL`; `REJECTED` stays in the count; stay: again in 10 min or at the next refresh | levels only at the index node, one node: `STORED`/`OLDER` places, `FULL` moves down, the rest stay; Kad at level 0, settled as the text says | unchanged |
+| keyword-load.md 4 | popularity: lower median over the closest set, 2 nodes above 1, the shallowest level with a quorum | OctoMX shows no popularity from `sites` | does not apply |
+| 12.1 | a stream closed with a file-level error while a `HashRequest` is unanswered: answer it first or `DENIED`/`MALFORMED`, never a bare `NOT_FOUND`/`BUSY` | `NOT_FOUND` when the file was no longer shared; `NOT_FOUND`/`BUSY` to a `FileRequest` with a `HashRequest` behind it | `DENIED` in both (queue closingErrorWithAHashRequest 1458, 1480) |
+
+**Found on the way (not fixed, transport).** With 3 blocks the test lateHashAnswer stalled: the fake uploader writes
+512 KiB at once after the final block, its write buffer drains to nothing (all acknowledged at QUIC level), and the
+downloader's `SSL_read` waits for about 197 KB that never come (OpenSSL 3.5). The uploader of OctoMX never has more
+than 128 KiB pending, so only the unpaced fake reaches it; the test now uses 2 blocks. To be looked at in the QUIC
+layer.
 
 ## Spec 334c62b
 The branch now follows Protocol.md at 334c62b (2026-12-10; `ed3k_version.h`), the extension documents and the
@@ -58,7 +102,7 @@ change taken out again, the list is at the end of this section):
 | 10.1 | Words: Thai digits, the extension after Cf removal, invalid UTF-8 replaced, 40 keywords at most | already so | vector row "joiner in ext" added (vectors) |
 | 10.3 | Query `ext`/`exts`, inclusive bounds; `spill` "strictly less" | already so | unchanged |
 | 12.2 | After the `FileStatus` that took the slot, only a `FileRequest` received after that `FileStatus` was acknowledged ends the barrier | any `FileRequest` | as the text; one that came earlier is followed by a ping (queue barrierAfterTheAck) |
-| 12.3 | Only the final block, at its exact counter and length, proves the size; before, a bad block counts against nobody | any verified block proved it | the final block (queue onlyTheFinalBlockProvesTheSize, network wrongDataIsNeverDelivered) |
+| 12.3 | Only the final block, at its exact counter and length, proves the size; before, a bad block counts against nobody | any verified block proved it | the final block, fetched first since the fourth fix round (queue hostileEarlyBlockCountsAgainstItsSender, which replaced onlyTheFinalBlockProvesTheSize; network wrongDataIsNeverDelivered) |
 | 12.3 | Compressed bytes answering `raw = true` are a protocol fault | (no change needed) | does not apply: OctoMX never asks `raw` and never compresses |
 | 12.4 | Hash values a minute: 64,000 per host, 256,000 per site, a local global cap; `BUSY` beyond | per node ID and file only | added, global 2,000,000 a minute (queue hashValuesPerMinute) |
 | 12.5 | `FileRequest.done` (12): the slot released without hold, the queue entry dropped; also when the last `have` shows the complete file. A downloader that no longer wants the file SHOULD send it | 30 s hold, the place kept 30 min | both sides (queue doneReleasesAtOnce, downloaderSaysDone) |
@@ -110,7 +154,7 @@ brackets):
 - queue: done releases (doneReleasesAtOnce); complete have releases (doneReleasesAtOnce); entries per host
   (entriesPerHostAndSite); entries per site (entriesPerHostAndSite); hash values a minute (hashValuesPerMinute);
   barrier after the ack (barrierAfterTheAck); downloader says done (downloaderSaysDone); final block proves size
-  (onlyTheFinalBlockProvesTheSize).
+  (onlyTheFinalBlockProvesTheSize, now hostileEarlyBlockCountsAgainstItsSender).
 - transport: fragments per flow (datagramVectors).
 
 **Without a mutation proof** (built as the text says; a test could not tell the change from the old code):

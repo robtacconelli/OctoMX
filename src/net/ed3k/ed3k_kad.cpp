@@ -240,7 +240,7 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     // H("ed3k v1 keep", salt || target || root || site), lowest kept; a record whose time left is shorter than
     // min(the victim's, half the kind's lifetime) never takes the place of one that has not expired. A record kept
     // after its expiry (for the quota, below) gives its place first
-    const qint64 life = signedLifeAt(t);                       // 24 h until 2026-12-20, then 7 days (10.3)
+    const qint64 life = kKeywordMaxLife;                       // the kind's lifetime, 7 days (16; fourth fix round, 4)
     const auto expired = [t](const Entry &x) { return qint64(x.rec.expires) <= t; };
     const auto rankOf = [&](const QByteArray &site) { return keepRank(target, root, site); };
     const auto mayEvict = [&](const Entry &v) {
@@ -257,9 +257,17 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     // an older record of that key, or the same one again (byte for byte, so not newer): OLDER, nothing checked (11).
     // Except (10.7, spec 334c62b): the record held from a Store with signer, now in a direct Store, is STORED and
     // takes this Store's site, so one racing ahead with signer cannot keep a publisher's site out
-    if (at >= 0 && held[at].rec.expires >= e.rec.expires
-        && (signer || !held[at].viaSigner || held[at].s.body != e.s.body))
-        return Older;
+    // fourth fix round, 3: matching is the same publisher and an equal `expires` or equal bytes; the held record
+    // stays as it is and takes this Store's host and site
+    if (at >= 0 && held[at].rec.expires >= e.rec.expires) {
+        if (signer || !held[at].viaSigner || (held[at].rec.expires != e.rec.expires && held[at].s.body != e.s.body))
+            return Older;
+        Entry c = held[at];
+        c.host = e.host;
+        c.site = e.site;
+        c.stored = t;
+        e = c;
+    }
     bool keep = true;
     if (at < 0 && !free) {                                     // 2: a site holding a place gives its worst-ranked one
         for (int i = 0; i < held.size(); ++i)
@@ -308,8 +316,8 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
         }
         return Stored;
     }
-    e.viaSigner = signer;
-    const bool full = held.isEmpty() && kt != m_files.constEnd() && kt->byRoot.size() >= levelSize;
+    e.viaSigner = signer;                                      // false for a corroborating direct Store
+    const bool full = held.isEmpty() && kt != m_files.constEnd() && kt->byRoot.size() - kt->heldOnly >= levelSize;
     const int goes = at >= 0 ? held[at].bytes : 0;
     if (!full && ((at < 0 && m_records >= maxRecords) || m_bytes - goes + e.bytes + (kt == m_files.constEnd() ? kTargetBytes : 0) > maxBytes))
         return BusyResult;
@@ -328,6 +336,9 @@ StoreResult RecordStore::putKeyword(const QByteArray &target, int level, const S
     if (kt == m_files.constEnd()) m_bytes += kTargetBytes;
     Keyword &k = m_files[target];
     QList<Entry> now = held;
+    bool heldOnly = !held.isEmpty();
+    for (const Entry &x : held) heldOnly = heldOnly && expired(x);
+    if (heldOnly && k.heldOnly > 0) --k.heldOnly;              // a file of records kept for the quota lives again
     if (at >= 0) now[at] = e;
     else now << e;
     account(k, held, -1);
@@ -340,7 +351,7 @@ quint32 RecordStore::load(const QByteArray &target) const
 {
     const auto kt = m_files.constFind(target);
     if (kt == m_files.constEnd() || levelSize <= 0) return 0;
-    return quint32(qMin<qint64>(100, qint64(kt->byRoot.size()) * 100 / levelSize));
+    return quint32(qMin<qint64>(100, qint64(kt->byRoot.size() - kt->heldOnly) * 100 / levelSize));
 }
 
 bool RecordStore::spill(const QByteArray &target, int kind, qint64 t) const
@@ -414,16 +425,20 @@ void RecordStore::expire(qint64 t)
     }
     for (auto it = m_files.begin(); it != m_files.end();) {
         Keyword &k = *it;
+        k.heldOnly = 0;
         for (auto f = k.byRoot.begin(); f != k.byRoot.end();) {
             QList<Entry> now = *f;
             // a file counts for its key and site at least half the kind's lifetime from its store, also when it
             // expired earlier (10.8, spec 334c62b): short-lived records cannot use the quota again and again
-            now.removeIf([&](const Entry &e) { return qint64(e.rec.expires) <= t && e.stored + signedLifeAt(e.stored) / 2 <= t; });
+            now.removeIf([&](const Entry &e) { return qint64(e.rec.expires) <= t && e.stored + kKeywordMaxLife / 2 <= t; });
             if (now.size() != f->size()) {
                 account(k, *f, -1);
                 account(k, now, 1);
                 *f = now;
             }
+            bool only = !f->isEmpty();
+            for (const Entry &e : std::as_const(*f)) only = only && qint64(e.rec.expires) <= t;
+            k.heldOnly += only;
             f = f->isEmpty() ? k.byRoot.erase(f) : std::next(f);
         }
         if (k.byRoot.isEmpty()) m_bytes -= kTargetBytes;
@@ -936,9 +951,21 @@ void Kad::maintain()
     if (m_store && t / 60000 != (t - 2000) / 60000) m_store->expire(nowSec());
     if (t > m_nextSave) { save(); m_nextSave = t + 60 * kMin; }
     const bool linked = !m_table.isEmpty() || !indexNodes().isEmpty();
-    if (!linked) m_nextSeeds = qMin(m_nextSeeds, t + kMin);
+    // bootstrap.md 4.1 (spec 334c62b): a table that held a contact and is empty again gets a rejoin 5 min after it
+    // was first seen empty, then again after 15 min doubling up to 6 h while it stays empty; the wait starts over
+    // once it holds 10 again. Before it ever held one, the seeds are tried every minute (OctoMX fetches no list:
+    // the nodes the user gave are all it has)
+    if (linked) m_everLinked = true;
+    if (m_table.size() >= 10) m_rejoinWait = 0;
+    if (linked) m_rejoining = false;
+    else if (!m_everLinked) m_nextSeeds = qMin(m_nextSeeds, t + kMin);
+    else if (!m_rejoining) {
+        m_rejoining = true;
+        m_nextSeeds = t + (m_rejoinWait ? m_rejoinWait : 5 * kMin);
+    }
     if (t >= m_nextSeeds && (m_table.size() < kBucket && !m_seeds.isEmpty())) {
-        m_nextSeeds = t + (linked ? 30 * kMin : kMin);
+        if (m_rejoining) m_rejoinWait = qMin<qint64>(m_rejoinWait ? 2 * m_rejoinWait : 15 * kMin, 360 * kMin);
+        m_nextSeeds = t + (m_rejoining ? m_rejoinWait : linked ? 30 * kMin : kMin);
         firstContact();
     }
     for (const Contact &c : std::as_const(m_kept)) {           // the user's own nodes stay connected when they keep an index
@@ -1010,6 +1037,14 @@ qint64 Kad::answerBytesPerHost() const
     return qMax<qint64>(64 * 1024, answerBytesPerMinute() / 8);
 }
 
+// 4 hosts' worth; an index node, whose other bounds are 10 times a router's, 10 times that (fourth fix round, 6): about
+// 200 leaves behind one carrier NAT stay under it
+int Kad::requestsPerSite() const
+{
+    if (maxRequestsPerSite >= 0) return maxRequestsPerSite;
+    return 4 * maxPerHost * (m_node->options().indexNode ? 10 : 1);
+}
+
 qint64 Kad::answeredBytesTo(const Endpoint &e) const
 {
     const QByteArray host = groupKey(e, Group::Host);
@@ -1055,7 +1090,11 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     };
     // the host first, then its site with what its hosts may still send: a host past its own limit takes nothing
     // more of its site's, so one flooding host cannot shut out the other hosts of its /24
-    if (m_rate.add("h" + host, now) > maxPerHost || m_rate.add("H" + site, now) > requestsPerSite()) {
+    // fourth fix round, 7: the site counts only the requests it lets in, so its refused ones do not keep it shut
+    const bool hostOver = m_rate.add("h" + host, now) > maxPerHost;
+    const bool siteOver = !hostOver && m_rate.count("H" + site, now) >= requestsPerSite();
+    if (!hostOver && !siteOver) m_rate.add("H" + site, now);
+    if (hostOver || siteOver) {
         // second audit, 10: a Store is answered BUSY for each record (10.3), a search and a request for contacts
         // Error{BUSY}; nothing more is done for a host past its requests (no contacts looked up)
         if (!m.store || !m.store->records) return x->error(Err::Busy, 60);

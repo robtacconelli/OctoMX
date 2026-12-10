@@ -670,7 +670,7 @@ private slots:
         QCOMPARE(put(3, S[0], true), Rejected);         // with signer: no place of another publisher of another site
         QCOMPARE(put(3, S[7], true), Stored);           // ranked above all kept: no place to take, STORED
         QVERIFY(kept({0, 1, 2}));
-        const qint64 half = signedLifeAt(t) / 2;
+        const qint64 half = kKeywordMaxLife / 2;        // the kind's lifetime, 7 days (fourth fix round, 4)
         QCOMPARE(put(3, S[0], false, 1800), Stored);    // less time left than the victim's: not kept
         QVERIFY(kept({0, 1, 2}));
         QCOMPARE(put(3, S[0]), Stored);                 // ranked below the worst kept (S[5]): takes 2's place
@@ -680,6 +680,13 @@ private slots:
         // 10.7: the record held from a Store with signer, now in a direct Store: STORED (the site is credited), once
         QCOMPARE(put(4, S[0]), Stored);
         QCOMPARE(put(4, S[0]), Older);
+        // fourth fix round, 3: matching is an equal `expires` or equal bytes, here another name of an equal `expires`
+        const auto named = [&](const QString &name, const Endpoint &from, bool signer) {
+            return s.putKeyword(target, 0, keywordRecord(*ids[4], "commonword", root, name, t + 5000), ids[4]->publicKey(), from, t, signer);
+        };
+        QCOMPARE(named("commonword x.dat", S[0], true), Stored);
+        QCOMPARE(named("commonword z.dat", S[0], false), Stored);
+        QCOMPARE(named("commonword z.dat", S[0], false), Older);
         // a file counts for a site while a kept record of it has that site: rule 1 from a new site at its limit
         s.filesPerSite = 1;
         const QByteArray other = randomBytes(32);
@@ -703,6 +710,19 @@ private slots:
         QCOMPARE(quota(r2, t + half - 1, 3600), Rejected);
         q.expire(t + half);
         QCOMPARE(quota(r2, t + half, 3600), Stored);
+        // the guard against short expires uses half the kind's lifetime too (fourth fix round, 4): against kept records
+        // of 2 days left, one of 1 day is not kept (half of 24 h, 12 h, would have let it in)
+        RecordStore g(false);
+        g.setPageSaltForTests(salt);
+        const auto guard = [&](int who, const Endpoint &from, qint64 expires) {
+            return g.putKeyword(target, 0, keywordRecord(*ids[who], "commonword", root, "commonword x.dat", t + expires),
+                                ids[who]->publicKey(), from, t);
+        };
+        QCOMPARE(guard(0, S[1], 2 * 86400), Stored);
+        QCOMPARE(guard(1, S[3], 2 * 86400), Stored);
+        QCOMPARE(guard(2, S[5], 2 * 86400), Stored);
+        QCOMPARE(guard(3, S[0], 86400), Stored);
+        QCOMPARE(g.keptKeysForTests(target, root), QSet<QByteArray>({ids[0]->publicKey(), ids[1]->publicKey(), ids[2]->publicKey()}));
         // 7.1 (spec 334c62b): a file of size 0 only with the root of no bytes
         const QByteArray none = QByteArray::fromHex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
         QCOMPARE(q.putKeyword(target, 0, keywordRecord(*ids[1], "commonword", randomBytes(32), "commonword e.dat", t + 3600, 0, 0),
@@ -727,6 +747,28 @@ private slots:
         KadAnswerMsg b;
         s.findSources(file, 0, &b, t + 1);
         QVERIFY(b.fileNames.contains("again"));
+    }
+
+    // fourth fix round, 5 (10.8): a file whose records expired, kept for the quota, counts for its key and site only:
+    // not toward the level's files (FULL) nor toward `load`
+    void heldForQuotaOnly()
+    {
+        RecordStore s(false);
+        s.levelSize = 1;
+        const qint64 t = QDateTime::currentSecsSinceEpoch();
+        const QByteArray target = keywordTarget("commonword");
+        const auto a = Identity::generate(), b = Identity::generate();
+        QCOMPARE(s.putKeyword(target, 0, keywordRecord(*a, "commonword", randomBytes(32), "commonword a.dat", t + 600),
+                              a->publicKey(), site(1), t),
+                 Stored);
+        QCOMPARE(s.load(target), 100u);
+        s.expire(t + 601);
+        QCOMPARE(s.files(), 1);                         // still held, for the quota
+        QCOMPARE(s.load(target), 0u);
+        QCOMPARE(s.putKeyword(target, 0, keywordRecord(*b, "commonword", randomBytes(32), "commonword b.dat", t + 3600),
+                              b->publicKey(), site(2), t + 601),
+                 Stored);                               // not FULL
+        QCOMPARE(s.load(target), 100u);
     }
 
     // 10.8: the level size: FULL for a new file, a held one renewed; spill set for the record lifetime; load;
@@ -1621,6 +1663,14 @@ private slots:
         const QMap<int, int> fifth = flood(leaves[4].get(), conns[4], none.encode(), 10);
         QCOMPARE(fifth.value(int(Msg::Error)), 10);    // the site has had its 80
         QCOMPARE(flood(leaves[5].get(), conns[5], none.encode(), 10).value(int(Msg::KadAnswer)), 10);
+        // fourth fix round, 7: the 10 refused did not count for the site; 5 more let in are answered
+        QCOMPARE(k->requestsPerSite(), 80);
+        k->maxRequestsPerSite = 85;
+        QCOMPARE(flood(leaves[4].get(), conns[4], none.encode(), 5).value(int(Msg::KadAnswer)), 5);
+        // fourth fix round, 6: an index node, whose other bounds are 10 times a router's, lets a site 10 times more
+        IndexNode in;
+        QCOMPARE(in.n->kad()->requestsPerSite(), 10 * 4 * in.n->kad()->maxPerHost);
+        QCOMPARE(Router().n->kad()->requestsPerSite(), 4 * 600);
     }
 
     // spec 334c62b, 5: more than 8 Error{MALFORMED} a minute on one connection close it with PROTOCOL

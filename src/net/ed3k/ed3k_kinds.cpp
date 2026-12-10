@@ -614,6 +614,23 @@ bool KindStore::newer(int kind, const Item &n, const Item &h)
     return n.expires > h.expires;
 }
 
+bool KindStore::corroborates(const Item &held, const Item &n, bool signer)
+{
+    return !signer && held.viaSigner && !held.key.isEmpty() && held.key == n.key
+           && (held.expires == n.expires || held.s.body == n.s.body);
+}
+
+KindStore::Item KindStore::corroborated(const Item &held, const Item &n)
+{
+    Item c = held;                                             // the held record stays as it is, with this Store's site
+    c.host = n.host;
+    c.site = n.site;
+    c.exempt = n.exempt;
+    c.stored = n.stored;
+    c.viaSigner = false;
+    return c;
+}
+
 int KindStore::overall(int kind) const
 {
     switch (Kind(kind)) {
@@ -759,7 +776,7 @@ KindStore::Item KindStore::fromStore(const Endpoint &from, qint64 t) const
 // HEAD, HIDDEN, GATE, NAME: one record per target whichever key signed it (10.7); counted over all targets at the
 // host and site of the Store that last stored it, one replacing the target's record from its host adds none
 // (ip-diversity 2.4)
-StoreResult KindStore::placeOne(int kind, const QByteArray &target, Item e, const QList<std::function<bool()>> &sigs)
+StoreResult KindStore::placeOne(int kind, const QByteArray &target, Item e, bool signer, const QList<std::function<bool()>> &sigs)
 {
     e.bytes = itemBytes(e);
     const QByteArray bk = bucketKey(kind, target);
@@ -769,7 +786,12 @@ StoreResult KindStore::placeOne(int kind, const QByteArray &target, Item e, cons
     bool old = false;
     if (have)
         if (const auto it = bt->items.constFind(QByteArray()); it != bt->items.constEnd()) { held = *it; old = true; }
-    if (old && !newer(kind, e, held)) return Older;            // 10.7, before the address limits (ip-diversity 2.4)
+    if (old && !newer(kind, e, held)) {                        // 10.7, before the address limits (ip-diversity 2.4)
+        if (!corroborates(held, e, signer)) return Older;
+        e = corroborated(held, e);
+    } else {
+        e.viaSigner = signer;
+    }
     if (overAll(kind, e, old && held.host == e.host, old && held.site == e.site)) return Rejected;
     if (busy(!old, old ? held.bytes : 0, e.bytes, !have)) return BusyResult;
     for (const auto &valid : sigs)                             // the signatures last
@@ -784,7 +806,7 @@ StoreResult KindStore::placeOne(int kind, const QByteArray &target, Item e, cons
 // one record per publisher under a target (NOTE, ANON, PART, and the kinds bound to the connection): address
 // limits per target first, then the target's room (10.8, ip-diversity 2.4)
 StoreResult KindStore::placeOwn(int kind, const QByteArray &target, const QByteArray &id, Item e, bool ordered,
-                                const QList<std::function<bool()>> &sigs)
+                                const QList<std::function<bool()>> &sigs, bool signer)
 {
     struct Lim { int host, site, count; };
     Lim lim{4, 8, adsPerTarget};                               // PROXY, SVC (proxy.md 9, service.md 5.1)
@@ -803,7 +825,12 @@ StoreResult KindStore::placeOwn(int kind, const QByteArray &target, const QByteA
     const Item *old = nullptr;
     if (have)
         if (const auto it = bt->items.constFind(id); it != bt->items.constEnd()) old = &*it;
-    if (ordered && old && !newer(kind, e, *old)) return Older;  // 10.7: not newer, nothing changes
+    if (ordered && old && !newer(kind, e, *old)) {             // 10.7: not newer, nothing changes
+        if (!corroborates(*old, e, signer)) return Older;
+        e = corroborated(*old, e);
+    } else {
+        e.viaSigner = signer;
+    }
     // a renewal counts as new at a host or site holding no record of that publisher there (ip-diversity 2.4)
     const bool newHost = !old || old->host != e.host, newSite = !old || old->site != e.site;
     if (!e.exempt && have
@@ -870,7 +897,9 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
     QSet<QByteArray> groups, keyGroups, siteGroups;
     if (have) {
         for (auto it = bt->items.constBegin(); it != bt->items.constEnd(); ++it) {
-            groups.insert(it->group);
+            // a group whose records all expired is kept for the quota only: it counts for a key and a site, not
+            // toward the target's groups (fourth fix round, 5)
+            if (it->end > t) groups.insert(it->group);
             if (it->group == e.group) {
                 ids << it.key();
                 held << &*it;
@@ -880,7 +909,9 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
     // 10.8 (spec 334c62b), as for KEYWORD: the 3 kept by the rank of their sites, H("ed3k v1 keep", salt || target ||
     // group || site), lowest kept; a shorter time left than min(the victim's, half the lifetime) never takes the place
     // of one that has not expired; one kept past its expiry for the quota gives its place first
-    const qint64 life = qMin(lifetime(kind), signedLifeAt(t));   // 24 h until 2026-12-20, then 7 days
+    // fourth fix round, 4: "kind lifetime" is the kind's own from the list of 16 (7 days), not the 24 h publishers
+    // sign until 2026-12-20
+    const qint64 life = lifetime(kind);
     const auto expired = [t](const Item *x) { return x->end <= t; };
     const auto rankOf = [&](const QByteArray &site) { return m_rs.keepRank(target, e.group, site); };
     const auto mayEvict = [&](const Item *v) { return expired(v) || e.end - t >= qMin(v->end - t, life / 2); };
@@ -894,8 +925,10 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
         if (held[i]->key == e.key) at = i;
     // 10.7, before every limit; a direct Store of the record held from a Store with signer is STORED with this
     // Store's site, which then counts (spec 334c62b)
-    if (at >= 0 && !newer(kind, e, *held[at]) && (signer || !held[at]->viaSigner || held[at]->s.body != e.s.body))
-        return Older;
+    if (at >= 0 && !newer(kind, e, *held[at])) {
+        if (!corroborates(*held[at], e, signer)) return Older;
+        e = corroborated(*held[at], e);
+    }
     bool keep = true;
     if (at < 0 && !e.exempt) {                                 // 10.8 rule 2: a site holding a place gives its worst
         for (int i = 0; i < held.size(); ++i)
@@ -952,7 +985,7 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
         }
         return Stored;
     }
-    e.viaSigner = signer;
+    e.viaSigner = e.viaSigner || signer;
     QList<QByteArray> goes;
     if (at >= 0) goes << ids[at];
     bool isFull = have && held.isEmpty() && groups.size() >= groupsPerTarget;
@@ -1251,9 +1284,9 @@ StoreResult KindStore::putSigned(Kind kind, const QByteArray &target, const Sign
     e.page = pageOf(k, e);
     sigs << [s, kind, signFor, key] { return signatureValid(s, kind, signFor, key); };   // the record's own, last
     switch (kind) {
-    case Kind::Head: case Kind::Hidden: case Kind::Gate: case Kind::Name: return placeOne(k, target, e, sigs);
+    case Kind::Head: case Kind::Hidden: case Kind::Gate: case Kind::Name: return placeOne(k, target, e, signer, sigs);
     case Kind::Member: case Kind::Alias: case Kind::Claim: return placeShared(k, target, e, signer, sigs);
-    default: return placeOwn(k, target, key, e, true, sigs);   // NOTE, PART, ANON: one per publisher key
+    default: return placeOwn(k, target, key, e, true, sigs, signer);   // NOTE, PART, ANON: one per publisher key
     }
 }
 
@@ -1484,7 +1517,7 @@ void KindStore::expire(qint64 t)
         // when the record expired earlier (10.8, spec 334c62b); kept so, but no longer answered
         const bool quota = kind == int(Kind::Member) || kind == int(Kind::Alias) || kind == int(Kind::Claim);
         for (auto x = b.items.constBegin(); x != b.items.constEnd(); ++x)
-            if (x->end <= t && (!quota || x->stored + qMin(lifetime(kind), signedLifeAt(x->stored)) / 2 <= t)) gone << x.key();
+            if (x->end <= t && (!quota || x->stored + lifetime(kind) / 2 <= t)) gone << x.key();
         for (const QByteArray &id : std::as_const(gone)) drop(b, kind, id);
         if (kind == int(Kind::Mail) && !gone.isEmpty()) {
             // a record left the order: a new random mail_epoch, so readers fetch again from 0 (mail.md 4, spec
@@ -1536,6 +1569,12 @@ QSet<QByteArray> KindStore::heldKeysForTests(Kind kind, const QByteArray &target
     if (bt != m_buckets.constEnd())
         for (const Item &x : bt->items) keys.insert(x.key);
     return keys;
+}
+
+QByteArray KindStore::siteForTests(Kind kind, const QByteArray &target, const QByteArray &id) const
+{
+    const auto bt = m_buckets.constFind(bucketKey(int(kind), target));
+    return bt == m_buckets.constEnd() ? QByteArray() : bt->items.value(id).site;
 }
 
 int KindStore::sites(Kind kind, const QByteArray &target, const QByteArray &group, qint64 t) const

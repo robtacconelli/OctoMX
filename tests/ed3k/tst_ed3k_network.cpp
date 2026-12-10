@@ -257,6 +257,83 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(called, 20000);
         QVERIFY(!got);
     }
+    // fourth fix round, 10 (9.5 step 4): a dial to the relay's answer address that had no packet from T yet starts
+    // again when the answer arrives (here T's address is silent: no packet ever comes)
+    void dialRestartsOnTheAnswer()
+    {
+        QUdpSocket silent;
+        QVERIFY(silent.bind(QHostAddress::LocalHost, 0));
+        const Endpoint t = Endpoint::parse(QString("127.0.0.1:%1").arg(silent.localPort()));
+        IndexNode relay;
+        relay.n->answerPunchesForTests(t);
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        n.start(s);
+        PeerAddr p;
+        p.id = randomBytes(16);
+        p.ep = t;                                      // dialled at once; the relay is asked 2 s later
+        p.relays = {relay.contact};
+        bool called = false;
+        n.reach(p, [&](QuicConn *) { called = true; }, 6000);
+        QTRY_COMPARE_WITH_TIMEOUT(n.redialsForTests(), 1, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(called, 10000);
+    }
+    // 9.3 (SHOULD, fourth fix round, 10): a node starting as `unknown` takes no relay before its first reach test,
+    // at most 60 s
+    void relaysAfterTheFirstTest()
+    {
+        Node::Options o;                                // the public network: reach tests run
+        o.testAnyAddress = true;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        n.start(s);
+        QCOMPARE(n.nat(), Node::NatUnknown);
+        QVERIFY(n.relaysHeldForTests());
+        Node::s_nowShift += 61000;
+        QVERIFY(!n.relaysHeldForTests());
+        Node::s_nowShift -= 61000;
+        Node::Options c;
+        c.assumeClosed = true;                          // closed already: nothing to wait for
+        Node m(Identity::generate(), c);
+        auto *ms = new QUdpSocket;
+        QVERIFY(ms->bind(QHostAddress::LocalHost, 0));
+        m.start(ms);
+        QVERIFY(!m.relaysHeldForTests());
+    }
+    // bootstrap.md 4.1 (spec 334c62b): a table that held a contact and is empty again: a rejoin after 5 min, then
+    // 15 min doubling up to 6 h; started over once it holds 10
+    void rejoinBackoff()
+    {
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        n.start(s);
+        Kad *k = n.kad();
+        const Contact seed{randomBytes(16), Endpoint::parse("10.9.9.9:4680")};
+        k->addSeed(seed, true);                         // the user's: never dropped
+        const Contact c{randomBytes(16), Endpoint::parse("10.8.8.8:4680")};
+        k->insertForTests(c);
+        k->maintainForTests();
+        k->removeForTests(c.id);                        // empty again
+        k->maintainForTests();
+        const auto dueIn = [&](qint64 want) { const qint64 in = k->nextFirstContactInForTests(); return in > want - 5000 && in <= want; };
+        QVERIFY(dueIn(5 * 60000));
+        qint64 wait = 15 * 60000;
+        for (int i = 0; i < 7; ++i) {
+            Node::s_nowShift += k->nextFirstContactInForTests() + 1;
+            k->maintainForTests();
+            QVERIFY2(dueIn(wait), qPrintable(QString::number(k->nextFirstContactInForTests())));
+            wait = qMin<qint64>(2 * wait, 360 * 60000);
+        }
+        QCOMPARE(wait, 360 * 60000);
+        Node::s_nowShift = 0;
+    }
     void hostileRequests()
     {
         // whatever a peer sends after its Hello, the node answers or drops it and lives on
@@ -653,6 +730,22 @@ private slots:
         n.addReport(Endpoint::parse("198.18.1.1:1"), e2);
         n.addReport(Endpoint::parse("198.19.0.1:1"), e2);
         QCOMPARE(n.adopted(), e2);
+        // fourth fix round, 10: a symmetric node (its ports vary) moves by the address
+        Node s(Identity::generate(), Node::Options());
+        int port = 5000;
+        for (const char *p : {"192.0.2.1:1", "198.51.100.1:1", "203.0.113.1:1"})
+            s.addReport(Endpoint::parse(p), Endpoint::parse(QString("203.0.113.5:%1").arg(++port)));
+        QCOMPARE(s.nat(), Node::NatSymmetric);
+        QVERIFY(!s.adopted().isValid());
+        QTest::qWait(5);
+        for (const char *p : {"198.18.0.1:1", "198.18.1.1:1", "198.19.0.1:1"})
+            s.addReport(Endpoint::parse(p), Endpoint::parse(QString("203.0.113.6:%1").arg(++port)));
+        QCOMPARE(s.nat(), Node::NatUnknown);           // 3 against 3 addresses: no lead
+        QTest::qWait(5);
+        s.localSignal();
+        for (const char *p : {"198.18.0.1:1", "198.18.1.1:1", "198.19.0.1:1"})
+            s.addReport(Endpoint::parse(p), Endpoint::parse(QString("203.0.113.6:%1").arg(++port)));
+        QCOMPARE(s.nat(), Node::NatSymmetric);         // the old address's reports no longer count
     }
     // spec 334c62b, 10.4 "Storing many source records": store times are not kept over a restart, so the files of a
     // start take first deadlines spread over its first 4 h, no burst; a file shared later is due at once
@@ -694,6 +787,22 @@ private slots:
         n.addReport(Endpoint::parse("198.18.1.1:1"), e2);
         n.addReport(Endpoint::parse("198.19.0.1:1"), e2);
         QCOMPARE(n.adopted(), e2);
+        // fourth fix round, 10: a symmetric node (its ports vary) moves by the address
+        Node s(Identity::generate(), Node::Options());
+        int port = 5000;
+        for (const char *p : {"192.0.2.1:1", "198.51.100.1:1", "203.0.113.1:1"})
+            s.addReport(Endpoint::parse(p), Endpoint::parse(QString("203.0.113.5:%1").arg(++port)));
+        QCOMPARE(s.nat(), Node::NatSymmetric);
+        QVERIFY(!s.adopted().isValid());
+        QTest::qWait(5);
+        for (const char *p : {"198.18.0.1:1", "198.18.1.1:1", "198.19.0.1:1"})
+            s.addReport(Endpoint::parse(p), Endpoint::parse(QString("203.0.113.6:%1").arg(++port)));
+        QCOMPARE(s.nat(), Node::NatUnknown);           // 3 against 3 addresses: no lead
+        QTest::qWait(5);
+        s.localSignal();
+        for (const char *p : {"198.18.0.1:1", "198.18.1.1:1", "198.19.0.1:1"})
+            s.addReport(Endpoint::parse(p), Endpoint::parse(QString("203.0.113.6:%1").arg(++port)));
+        QCOMPARE(s.nat(), Node::NatSymmetric);         // the old address's reports no longer count
     }
     // spec 334c62b, 9.2: once `open`, a node stays so after its evidence is older than 60 min, until testing
     // again ends it (lostReachabilityDespiteOldUnasked)

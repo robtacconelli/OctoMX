@@ -537,6 +537,35 @@ private slots:
         QVERIFY(none.sets.isEmpty());
     }
 
+    // fourth fix round, 3 (10.7): for every kind, a direct Store of a record matching one held from a Store with
+    // signer (same publisher, equal `expires` or equal bytes) is STORED: the held record stays and takes this Store's
+    // site, so the third party's site no longer holds it. Here HEAD (one a target) and NOTE (one a publisher)
+    void corroborationEveryKind()
+    {
+        RecordStore rs(false);
+        KindStore &k = *rs.kinds();
+        const auto author = sampleKey();
+        const QByteArray id = "sid1", target = setHead(author->publicKey(), id), r1(32, '\x10');
+        const SignedMsg head = sign(*author, Kind::Head, target, headBody(id, 3, r1, T + 5 * kH));
+        QCOMPARE(k.putSigned(Kind::Head, target, head, author->publicKey(), at(7), T, true), Stored);
+        QCOMPARE(k.siteForTests(Kind::Head, target), groupKey(at(7), Group::Site));
+        QCOMPARE(k.putSigned(Kind::Head, target, head, author->publicKey(), at(9), T), Stored);   // the same bytes
+        QCOMPARE(k.siteForTests(Kind::Head, target), groupKey(at(9), Group::Site));
+        QCOMPARE(k.putSigned(Kind::Head, target, head, author->publicKey(), at(9), T), Older);    // once
+        const QByteArray note = randomBytes(16);
+        const auto noteOf = [&](quint64 rating) { return sign(*author, Kind::Note, note, noteBody(T + kH, rating)); };
+        QCOMPARE(k.putSigned(Kind::Note, note, noteOf(3), author->publicKey(), at(7), T, true), Stored);
+        // another body of an equal `expires`: STORED, the held one stays, with this Store's site
+        QCOMPARE(k.putSigned(Kind::Note, note, noteOf(5), author->publicKey(), at(9), T), Stored);
+        QCOMPARE(k.siteForTests(Kind::Note, note, author->publicKey()), groupKey(at(9), Group::Site));
+        KadAnswerMsg a;
+        k.find(Kind::Note, note, 0, &a, T);
+        QCOMPARE(a.notes.size(), 1);
+        QCOMPARE(a.notes[0].body, noteOf(3).body);
+        // a Store with signer corroborates nothing
+        QCOMPARE(k.putSigned(Kind::Note, note, noteOf(3), author->publicKey(), at(11), T, true), Older);
+    }
+
     // multi-author-set.md 1.3 with the vectors: grant, its signature and the two cosignatures of the joint head
     void jointHeadVectors()
     {
@@ -855,7 +884,7 @@ private slots:
         k.expire(T + 300 + 271);                        // expired, kept half their lifetime for the quota (10.8)
         QCOMPARE(rs.bytes(), k.heldBytesForTests());
         QVERIFY(k.heldBytesForTests() > 0);
-        k.expire(T + 300 + kD);
+        k.expire(T + 300 + 4 * kD);                     // half of 7 days after the last store
         QCOMPARE(k.heldBytesForTests(), 0);
         QCOMPARE(rs.bytes(), 0);
     }
@@ -975,7 +1004,7 @@ private slots:
         QCOMPARE(b.sets.size(), 22 - 16);
     }
 
-    // 10.8 (spec 334c62b): a set counts for its key at least half the lifetime from its store, also when its
+    // 10.8 (spec 334c62b): a set counts for its key at least half the kind's lifetime from its store, also when its
     // record expired earlier: short-lived records cannot use the 4 sets of a key again and again
     void memberQuotaHeld()
     {
@@ -993,10 +1022,44 @@ private slots:
         k.find(Kind::Member, target, 0, &a, T + 601);
         QCOMPARE(a.sets.size(), 0);                                    // expired: no longer answered
         QCOMPARE(put('e', T + 601, kH), Rejected);
-        rs.expire(T + 12 * kH - 1);
-        QCOMPARE(put('e', T + 12 * kH - 1, kH), Rejected);
-        rs.expire(T + 12 * kH);
-        QCOMPARE(put('e', T + 12 * kH, kH), Stored);
+        // half the kind's lifetime (7 days, the list of 16), not of the 24 h signed until 2026-12-20 (fourth fix
+        // round, 4)
+        const qint64 half = 7 * kD / 2;
+        rs.expire(T + half - 1);
+        QCOMPARE(put('e', T + half - 1, kH), Rejected);
+        rs.expire(T + half);
+        QCOMPARE(put('e', T + half, kH), Stored);
+        // so is the guard against short expires: against kept records of 2 days left, one of 1 day is not kept
+        RecordStore g(false);
+        const QByteArray salt = randomBytes(32), set(32, 'g');
+        g.setPageSaltForTests(salt);
+        QList<Endpoint> S;
+        for (int i = 0; i < 20; ++i) S << at(100 + i);
+        const auto rank = [&](const Endpoint &e) { return H("ed3k v1 keep", salt + target + set + groupKey(e, Group::Site), 32); };
+        std::sort(S.begin(), S.end(), [&](const Endpoint &x, const Endpoint &y) { return rank(x) < rank(y); });
+        QList<std::shared_ptr<Identity>> ids;
+        for (int i = 0; i < 4; ++i) ids << Identity::generate();
+        const auto guard = [&](int who, const Endpoint &from, qint64 life) {
+            return g.kinds()->putSigned(Kind::Member, target, sign(*ids[who], Kind::Member, target, memberBody(set, T + life)),
+                                        ids[who]->publicKey(), from, T);
+        };
+        QCOMPARE(guard(0, S[1], 2 * kD), Stored);
+        QCOMPARE(guard(1, S[3], 2 * kD), Stored);
+        QCOMPARE(guard(2, S[5], 2 * kD), Stored);
+        QCOMPARE(guard(3, S[0], kD), Stored);                          // not kept: 1 day < min(2 days, 3.5 days)
+        // fourth fix round, 5: a set kept for the quota only does not count toward the sets of a target
+        RecordStore f(false);
+        f.kinds()->groupsPerTarget = 1;
+        const auto set1 = [&](int who, char c, qint64 life, qint64 now, const Endpoint &from) {
+            return f.kinds()->putSigned(Kind::Member, target, sign(*ids[who], Kind::Member, target, memberBody(QByteArray(32, c), now + life)),
+                                        ids[who]->publicKey(), from, now);
+        };
+        QCOMPARE(set1(0, 'x', 600, T, at(1)), Stored);
+        QCOMPARE(set1(1, 'y', kH, T, at(2)), Full);
+        f.expire(T + 601);
+        QCOMPARE(set1(1, 'y', kH, T + 601, at(2)), Stored);
+        QCOMPARE(g.kinds()->heldKeysForTests(Kind::Member, target),
+                 QSet<QByteArray>({ids[0]->publicKey(), ids[1]->publicKey(), ids[2]->publicKey()}));
     }
 
     // alias.md 1 and 3: sizes and grammar, the target from scheme and id (vectors-v1.md), checked an hour ahead at

@@ -39,6 +39,8 @@ struct FakeUp {
     bool compress = false;                             // blocks of one repeated byte go out as zstd (12.3)
     int wrongPlain = -1, dictionary = -1;              // this block's frame decodes to another length / names a dictionary
     QList<bool> raws;                                  // BlockRequest.raw of every request
+    QList<qint64> asked;                               // the blocks asked, in order
+    QList<quint64> badBlocks;                          // offsets of the BadBlock frames received
     bool hold = false;                                 // blocks wait for release()
     QList<std::function<void()>> held;
     // the answer to the first FileRequest of a stream; unset: a slot
@@ -157,6 +159,7 @@ struct FakeUp {
                     raws << m.raw;
                     for (quint64 off : std::as_const(m.offset)) {
                         const qint64 b = qint64(off) / kBlock;
+                        asked << b;
                         if (hold) held << [this, px, b] { sendBlock(px, b); };
                         else sendBlock(px, b);
                     }
@@ -180,6 +183,9 @@ struct FakeUp {
                         continue;
                     }
                     px->send(Msg::HashAnswer, a.encode());
+                } else if (type == int(Msg::BadBlock)) {
+                    BlockMsg m;
+                    if (m.parse(body)) badBlocks << m.offset;
                 } else if (type == int(Msg::Error)) {
                     ErrorMsg e;
                     e.parse(body);

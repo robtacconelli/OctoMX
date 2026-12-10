@@ -84,7 +84,9 @@ private:
     // and most targets hold a few records (measured: 16 KiB per source target with QHash)
     struct Sources { QMap<QByteArray, Source> byNode; QMap<QByteArray, int> hosts, sites; };
     // per file at most 3 records; a file counts for a key and a site while a kept record of it has them
-    struct Keyword { QMap<QByteArray, QList<Entry>> byRoot; QMap<QByteArray, int> keyFiles, siteFiles; };
+    // heldOnly: files whose records all expired, kept for the quota only; they count for a key and a site, not for
+    // the level's files (FULL) nor for `load` (fourth fix round, 5); counted again by expire()
+    struct Keyword { QMap<QByteArray, QList<Entry>> byRoot; QMap<QByteArray, int> keyFiles, siteFiles; int heldOnly = 0; };
     bool exempt(const Endpoint &from) const { return m_named && isPrivate(from); }
     static int sourceBytes(const Source &s);
     static int entryBytes(const Entry &e);
@@ -176,6 +178,7 @@ public:
     bool dialledInForTests(const QByteArray &id) const;       // when its last KadAnswer came, -1 not in the table
     void ageForTests(qint64 ms);                               // every contact verified this much earlier
     void maintainForTests() { maintain(); }
+    qint64 nextFirstContactInForTests() const { return m_nextSeeds - Node::now(); }
     void setPassiveForTests() { m_passive = true; }          // no lookups or dials of its own
     int requestsAnswered() const { return m_answered; }
     // a clock that runs on while the computer sleeps, unlike Node::now() (10.2 "resume from sleep")
@@ -201,7 +204,7 @@ public:
     // (a campus, a carrier NAT) stays under 2,400; a site has to run 4 hosts at their full limit to reach it,
     // and its hosts then cost the node no more than 4 hosts do (review of ce6f946)
     int maxRequestsPerSite = -1;
-    int requestsPerSite() const { return maxRequestsPerSite >= 0 ? maxRequestsPerSite : 4 * maxPerHost; }
+    int requestsPerSite() const;
     int maxVerifiesPerHost = -1;                                // -1: an eighth of maxVerifies, at least 50
     int verifiesPerHost() const { return maxVerifiesPerHost >= 0 ? maxVerifiesPerHost : qMax(50, maxVerifies / 8); }
     // of each bound over all hosts a host has an eighth of the answers, a site (an IPv4 /24, an IPv6 /48) a
@@ -259,6 +262,9 @@ private:
     QTimer m_timer;
     QString m_file;
     qint64 m_nextSelf = 0, m_nextSeeds = 0, m_nextSave = 0;
+    // bootstrap.md 4.1: a table that held contacts and is empty again; the wait of the next rejoin (0: the first)
+    bool m_everLinked = false, m_rejoining = false;
+    qint64 m_rejoinWait = 0;
     qint64 m_heard = 0, m_quietFrom = 0, m_lastTick = 0;      // m_lastTick on awakeNow()        // 10.2: last sign of a working network, silence counted from
     QSet<QByteArray> m_failedSites;                            // sites of failed attempts since then
     int m_selfLookups = 0, m_answered = 0, m_refreshes = 0;
