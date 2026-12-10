@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- website/index.html: the octomx.com page. A template: tools/site/build.sh fills in the tokens in double braces
+     (release data, fingerprinted assets, pixel art) and writes the site. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OctoMX: the classic file-sharing window, on today's networks</title>
+<meta name="description" content="OctoMX is a free file-sharing client with the classic WinMX-style interface of the 90s: one search over every network, one download fed by several networks at once. Windows, Linux and macOS.">
+<link rel="canonical" href="{{BASE_URL}}">
+<meta name="theme-color" content="#0b0d10">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="{{ASSET:img/favicon-32.png}}">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="OctoMX">
+<meta property="og:url" content="{{BASE_URL}}">
+<meta property="og:title" content="OctoMX: looks like 2001, runs on 2026">
+<meta property="og:description" content="A file-sharing client with the classic gray window, black lists and green text, on the networks that are alive today. Free software for Windows, Linux and macOS.">
+<meta property="og:image" content="{{OG_IMAGE}}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The OctoMX octopus logo next to a search window with green results">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="OctoMX: looks like 2001, runs on 2026">
+<meta name="twitter:description" content="One search over every network, one download fed by several networks at once. Free software.">
+<meta name="twitter:image" content="{{OG_IMAGE}}">
+<link rel="preload" href="{{ASSET:fonts/tahoma.ttf}}" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="{{ASSET:css/site.css}}">
+<script src="{{ASSET:js/site.js}}" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+
+<header class="top">
+  <div class="wrap top-in">
+    <a class="brand" href="/" aria-label="OctoMX, home">
+      <img src="{{ASSET:img/logo-256.png}}" srcset="{{ASSET:img/logo-512.png}} 2x" width="32" height="32" alt="">
+      <span>OctoMX</span>
+    </a>
+    <nav class="nav" aria-label="Sections">
+      <ul>
+        <li><a href="#features">Features</a></li>
+        <li><a href="#networks">Networks</a></li>
+        <li><a href="#tour">Screenshots</a></li>
+        <li><a href="#manual">Manual</a></li>
+        <li><a href="https://github.com/robtacconelli/OctoMX">GitHub</a></li>
+      </ul>
+    </nav>
+    <a class="top-dl" href="#download">Download</a>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="hero" aria-labelledby="hero-title">
+  <div class="hero-glow" aria-hidden="true"></div>
+  <div class="wrap hero-in">
+    <div class="hero-copy">
+      <div class="brandmark">
+        <img class="hero-logo" src="{{ASSET:img/logo-256.png}}" srcset="{{ASSET:img/logo-512.png}} 2x" width="136" height="136" alt="The OctoMX logo: a pink pixel-art octopus hugging the green MX badge">
+        <h1 id="hero-title"><span class="sr">OctoMX</span>{{WORDMARK}}</h1>
+      </div>
+      <p class="tagline">Looks like <span class="y2001">2001</span>.<br>Runs on <span class="y2026">2026</span>.</p>
+      <p class="lede">A file-sharing client with the classic WinMX-style interface of the 90s, on the networks that are alive today: one search over every network, one download fed by several networks at once.</p>
+      <div class="cta-row">
+        {{HERO_DL}}
+        <a class="ghost" href="https://github.com/robtacconelli/OctoMX">Source on GitHub</a>
+      </div>
+      <p class="hero-meta">Version {{VERSION}}, {{DATE_HUMAN}}. Free software, GPL-3.0-or-later. No installer, no ads.</p>
+    </div>
+
+    <div class="hero-demo">
+      <div class="mx" id="mx" role="img" aria-label="A moving picture of the OctoMX window: a search for big buck bunny is answered by several networks, the same file found on BitTorrent, eD2k and Kad becomes one row, and its download is fed by all of them at once while every block is verified.">
+        <div class="mx-title" aria-hidden="true">
+          <img src="{{ASSET:img/icon-48.png}}" width="16" height="16" alt="">
+          <span class="mx-title-text">OctoMX v{{VERSION}}</span>
+          <span class="mx-title-info" id="mx-tinfo">&lt;Networks: 7 nets online&gt;</span>
+          <span class="mx-caps"><span class="mx-cap">{{PX:cap-min:8}}</span><span class="mx-cap">{{PX:cap-max:9}}</span><span class="mx-cap mx-cap-x">{{PX:cap-close:8}}</span></span>
+        </div>
+        <div class="mx-body" aria-hidden="true">
+          <div class="mx-news"><span id="mx-news">Ready - 7 networks online</span></div>
+          <div class="mx-tabs">
+            <span class="mx-tab">{{PX:networks:16}}<span>Networks</span></span>
+            <span class="mx-tab is-on" id="mx-tab-search">{{PX:search:16}}<span>Search</span></span>
+            <span class="mx-tab" id="mx-tab-transfers">{{PX:transfers:16}}<span>Transfers</span></span>
+            <span class="mx-tab mx-tab-chat">{{PX:chat:16}}<span>Chat</span></span>
+          </div>
+
+          <div class="mx-page mx-search is-on" id="mx-search">
+            <div class="mx-query">
+              <span class="mx-label">File name or words</span>
+              <span class="mx-input"><span id="mx-q">big buck bunny</span><span class="mx-caret"></span></span>
+              <span class="b95 mx-go" id="mx-go">Search</span>
+            </div>
+            <div class="mx-list">
+              <div class="mx-head mx-grid"><span>File</span><span class="r">Size</span><span>Network</span><span>Status</span></div>
+              <div class="mx-rows" id="mx-rows">
+                <div class="mx-row mx-grid"><span class="f"><i class="tree minus"></i>Big_Buck_Bunny_720p_h264.mov</span><span class="r">397 MB</span><span class="net">BT+eD2k+Kad</span><span class="g">3 sources</span></div>
+                <div class="mx-row mx-grid kid"><span class="f"><i class="tree line"></i>big_buck_bunny_720p_h264.mov</span><span class="r">397 MB</span><span>BT</span><span class="g">14 peers</span></div>
+                <div class="mx-row mx-grid kid"><span class="f"><i class="tree line"></i>Big_Buck_Bunny_720p_h264.mov</span><span class="r">397 MB</span><span>eD2k</span><span class="o">1 source</span></div>
+                <div class="mx-row mx-grid kid"><span class="f"><i class="tree end"></i>Big_Buck_Bunny_720p_h264.mov</span><span class="r">397 MB</span><span>Kad</span><span class="o">1 source</span></div>
+                <div class="mx-row mx-grid"><span class="f"><i class="tree plus"></i>Big Buck Bunny.mp4</span><span class="r">263 MB</span><span class="net">eD2k+Kad</span><span class="g">2 sources</span></div>
+                <div class="mx-row mx-grid"><span class="f"><i class="tree plus"></i>big_buck_bunny_480p_stereo.avi</span><span class="r">149 MB</span><span class="net">BT+eD2k+Kad</span><span class="g">3 sources</span></div>
+                <div class="mx-row mx-grid"><span class="f"><i class="tree plus"></i>Big_Buck_Bunny_320x180_IPod5G.mp4</span><span class="r">61.7 MB</span><span class="net">eD2k+Kad+Gnutella</span><span class="g">8 sources</span></div>
+                <div class="mx-row mx-grid"><span class="f"><i class="tree"></i>BigBuckBunny_328</span><span class="r">470 MB</span><span>Web</span><span class="g">1 source</span></div>
+                <div class="mx-row mx-grid"><span class="f"><i class="tree plus"></i>Big Buck Bunny.en.srt</span><span class="r">140 B</span><span class="net">eD2k+Kad</span><span class="g">2 sources</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mx-page mx-transfers" id="mx-transfers">
+            <div class="mx-list">
+              <div class="mx-head mx-grid-t"><span>File</span><span>Network</span><span class="r">Size</span><span>Status</span><span class="r">Rate</span></div>
+              <div class="mx-rows" id="mx-trows"></div>
+            </div>
+          </div>
+
+          <div class="mx-status"><span id="mx-st1">9 results shown</span><span id="mx-st2">Downloaded 0 B</span></div>
+        </div>
+        <div class="mx-cursor" id="mx-cursor" aria-hidden="true">{{PX:cursor:17}}</div>
+      </div>
+      <ol class="steps" id="steps" aria-label="What the window shows">
+        <li data-step="1"><b>1</b>One search, every network</li>
+        <li data-step="2"><b>2</b>Same file, one row</li>
+        <li data-step="3"><b>3</b>One download, many networks</li>
+        <li data-step="4"><b>4</b>Every block verified</li>
+      </ol>
+    </div>
+  </div>
+</section>
+
+<section class="sec features" id="features" aria-labelledby="features-title">
+  <div class="wrap">
+    <p class="kicker">What it does</p>
+    <h2 id="features-title">Remember the gray window, the black lists and the green text?<br><span class="dim">They are back, on the networks of today.</span></h2>
+    <ul class="grid-feat">
+      <li class="feat">
+        <span class="ico">{{PX:search:32}}</span>
+        <h3>One search, every network</h3>
+        <p>BitTorrent, eD2k and Kad, Gnutella, Soulseek, HTTP(S) mirrors, torrent indexes, the rats-search network and OctoMX's own peer network answer the same query, merged into one result list. The same file found on several networks is one row.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:transfers:32}}</span>
+        <h3>One download, many networks</h3>
+        <p>A single file can be fetched from several networks at the same time (one block from BitTorrent, the next from Kad or a web mirror), and every block is verified before it is kept.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:click:32}}</span>
+        <h3>One click</h3>
+        <p>The first-run wizard switches everything on: every network, port mapping on your router, and magnet:, ed2k:// links and .torrent files open in OctoMX. After that, double-click a result and it downloads.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:verify:32}}</span>
+        <h3>Verify File, Restart Download</h3>
+        <p>A finished or paused download can be checked again on the disk: only the blocks that are damaged are downloaded again, and the file stays where it is. Restart Download starts from zero.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:careful:32}}</span>
+        <h3>Careful with your files</h3>
+        <p>Closing waits until every download is written to the disk, an update never interrupts a write, and after a crash or a power cut the unfinished downloads are checked before they continue.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:chat:32}}</span>
+        <h3>Its own network for the social part</h3>
+        <p>Chat rooms, private messages, browsing a friend's shared files and direct transfers run over a new, serverless OctoMX peer network.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:update:32}}</span>
+        <h3>Updates itself</h3>
+        <p>On Windows and Linux a newer release is downloaded, checked against a signature and installed when you close the program. On a Mac, OctoMX tells you and opens the download page.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:api:32}}</span>
+        <h3>A local API for players</h3>
+        <p>Another program can search every network through OctoMX and get a link any video player opens; OctoMX fetches only what the player reads. The same API downloads files of any type. Off by default.</p>
+      </li>
+      <li class="feat">
+        <span class="ico">{{PX:free:32}}</span>
+        <h3>No installer, no ads, free software</h3>
+        <p>A native Qt 6 application: unzip and start. Free software under the GNU General Public License v3.0 or later, with the source on GitHub.</p>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<section class="sec networks" id="networks" aria-labelledby="networks-title">
+  <div class="wrap net-in">
+    <div class="net-copy">
+      <p class="kicker">Networks</p>
+      <h2 id="networks-title">Nine networks.<br><span class="dim">One window.</span></h2>
+      <p>Each network can be switched on and off on the Networks page and in the settings. Downloading and searching work without any open port; with UPnP / NAT-PMP on (the default, if your router supports it) others can reach you too.</p>
+      <p class="small">Also there, optional and off by default: I2P. Torrents work fully over it; the OctoMX network over I2P is chat only. A proxy or a network adapter (for example a VPN) set in the settings applies to the whole program, and it fails closed.</p>
+      <p class="small"><a href="https://github.com/robtacconelli/OctoMX#networks">The networks in the manual</a></p>
+    </div>
+    <div class="lv" role="region" aria-label="The networks OctoMX uses">
+      <table class="lv-table">
+        <thead><tr><th scope="col">Network</th><th scope="col">What it does</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">OctoMX</th><td>OctoMX's own serverless peer network: chat rooms, private messages, browsing a user's files, hotlist presence, keyword search and direct transfers between OctoMX users. Built on librats.</td></tr>
+          <tr><th scope="row">BitTorrent</th><td>Torrents and magnet links through libtorrent, with DHT, trackers, local peer discovery and web seeds. A torrent download can also get pieces from the other networks when the same file is known there.</td></tr>
+          <tr><th scope="row">eD2k</th><td>Search and sources from an eD2k server; downloads from and uploads to eMule/aMule-compatible clients.</td></tr>
+          <tr><th scope="row">Kad</th><td>The eMule Kademlia DHT: serverless keyword search and source finding for eD2k files.</td></tr>
+          <tr><th scope="row">Gnutella</th><td>A Gnutella 0.6 leaf: connects to ultrapeers, searches, downloads and serves files.</td></tr>
+          <tr><th scope="row">Soulseek</th><td>Searches, downloads, uploads, browsing a user's files and private messages. It needs a user name and a password of your choice and does nothing before.</td></tr>
+          <tr><th scope="row">HTTP</th><td>Downloads from http(s):// links and from web mirrors found by the other networks, in parallel ranges.</td></tr>
+          <tr><th scope="row">Web</th><td>Searches public torrent index sites and the Internet Archive over HTTPS (search only).</td></tr>
+          <tr><th scope="row">Rats</th><td>The rats-search P2P torrent search network (search only).</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="sec tour" id="tour" aria-labelledby="tour-title">
+  <div class="wrap">
+    <p class="kicker">Screenshots</p>
+    <h2 id="tour-title">The real window, pixel for pixel.</h2>
+    <p class="intro">The Windows build, run under Wine with the Windows 2000 colours. The first five pictures are real network data; peer addresses are covered with grey bars. The only content searched for and downloaded is the open film Big Buck Bunny (Blender Foundation, CC BY).</p>
+  </div>
+  <div class="shots" id="shots">
+    <div class="wrap">
+      <div class="shot-tabs" role="tablist" aria-label="Screenshots" hidden>
+        <button type="button" role="tab" id="t-networks" aria-controls="s-networks">{{PX:networks:16}}Networks</button>
+        <button type="button" role="tab" id="t-search" aria-controls="s-search">{{PX:search:16}}Search</button>
+        <button type="button" role="tab" id="t-transfers" aria-controls="s-transfers">{{PX:transfers:16}}Transfers</button>
+        <button type="button" role="tab" id="t-light" aria-controls="s-light">{{PX:sun:16}}Light theme</button>
+        <button type="button" role="tab" id="t-bandwidth" aria-controls="s-bandwidth">{{PX:bandwidth:16}}Bandwidth</button>
+        <button type="button" role="tab" id="t-chat" aria-controls="s-chat">{{PX:chat:16}}Chat</button>
+        <button type="button" role="tab" id="t-ctest" aria-controls="s-ctest">{{PX:plug:16}}Connection Test</button>
+        <button type="button" role="tab" id="t-wizard" aria-controls="s-wizard">{{PX:wizard:16}}Setup Wizard</button>
+      </div>
+    </div>
+    <div class="shot-stage">
+      <figure class="shot" id="s-networks" role="tabpanel" aria-labelledby="t-networks">
+        <div class="shot-img"><a href="{{ASSET:img/shot-networks.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-networks.png}}" width="1108" height="724" loading="lazy" alt="The Networks page: Ready, the OctoMX Peer Network connected, with the connection status, the screen name and the connection type"></a></div>
+        <figcaption>The Networks page, the first page you see, with the networks connected.</figcaption>
+      </figure>
+      <figure class="shot" id="s-search" role="tabpanel" aria-labelledby="t-search">
+        <div class="shot-img"><a href="{{ASSET:img/shot-search.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-search.png}}" width="1108" height="724" loading="lazy" alt="Search results for Big Buck Bunny from several networks, one merged row opened, filtered"></a></div>
+        <figcaption>A search for Big Buck Bunny, answered by BitTorrent, eD2k, Kad and the Internet Archive. The same file found on several networks is one row (here <code>BT+eD2k+Kad</code>, opened to show where it was found); the "Filter results" field narrows the list.</figcaption>
+      </figure>
+      <figure class="shot" id="s-transfers" role="tabpanel" aria-labelledby="t-transfers">
+        <div class="shot-img"><a href="{{ASSET:img/shot-transfers.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-transfers.png}}" width="1108" height="724" loading="lazy" alt="Transfers page: one download with a line per network and the map of its parts, dark theme"></a></div>
+        <figcaption>A merged row downloading: one download fed by an eD2k source, a BitTorrent swarm and the Internet Archive's HTTP mirror at the same time, with one line per source and per network. The bar in the Status column is a map of the file: blue parts are on disk and verified, green ones are arriving right now.</figcaption>
+      </figure>
+      <figure class="shot" id="s-light" role="tabpanel" aria-labelledby="t-light">
+        <div class="shot-img"><a href="{{ASSET:img/shot-transfers-light.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-transfers-light.png}}" width="1108" height="724" loading="lazy" alt="The same Transfers page in the light theme"></a></div>
+        <figcaption>The same Transfers page in the light theme.</figcaption>
+      </figure>
+      <figure class="shot" id="s-bandwidth" role="tabpanel" aria-labelledby="t-bandwidth">
+        <div class="shot-img"><a href="{{ASSET:img/shot-bandwidth.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-bandwidth.png}}" width="1108" height="724" loading="lazy" alt="Bandwidth page: incoming and outgoing graphs with the limit lines"></a></div>
+        <figcaption>The Bandwidth page during that download. After the first seconds a download limit and then an upload limit were set (the dashed lines): the rate runs along them.</figcaption>
+      </figure>
+      <figure class="shot" id="s-chat" role="tabpanel" aria-labelledby="t-chat">
+        <div class="shot-img"><a href="{{ASSET:img/shot-chat.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-chat.png}}" width="1108" height="724" loading="lazy" alt="Chat room with user list (demo data)"></a></div>
+        <figcaption>A chat room on the OctoMX peer network, shown with the built-in demo data.</figcaption>
+      </figure>
+      <figure class="shot shot-small" id="s-ctest" role="tabpanel" aria-labelledby="t-ctest">
+        <div class="shot-img"><a href="{{ASSET:img/shot-connection-test.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-connection-test.png}}" width="768" height="574" loading="lazy" alt="Connection Test: ports, port mapping and reachability per network (demo data)"></a></div>
+        <figcaption>The Connection Test window: ports, port mapping and reachability per network (demo data).</figcaption>
+      </figure>
+      <figure class="shot shot-small" id="s-wizard" role="tabpanel" aria-labelledby="t-wizard">
+        <div class="shot-img"><a href="{{ASSET:img/shot-wizard.png}}" title="Open the picture at its own size"><img src="{{ASSET:img/shot-wizard.png}}" width="528" height="406" loading="lazy" alt="Setup Wizard, first page: recommended settings in one click"></a></div>
+        <figcaption>The first page of the Setup Wizard: leave "Recommended settings (everything on)" selected and click Finish.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="sec download" id="download" aria-labelledby="download-title">
+  <div class="wrap">
+    <p class="kicker">Download</p>
+    <h2 id="download-title">OctoMX {{VERSION}}</h2>
+    <p class="intro">Released {{DATE_HUMAN}}. For Windows, Linux and macOS. Nothing to install: unpack it and start it.</p>
+
+    <div class="win95 dl-win">
+      <div class="w-title"><img src="{{ASSET:img/icon-48.png}}" width="16" height="16" alt=""><span>Download OctoMX {{VERSION}}</span></div>
+      <div class="w-body">
+        <div class="pkgs">
+{{DOWNLOADS}}
+        </div>
+
+        <section class="verify" aria-labelledby="verify-title">
+          <h3 id="verify-title">Check a download</h3>
+          <p>The SHA-256 of a file is the same whatever the source ({{SOURCES_NOTE}}): when it matches the value above, the file is the one that was released. In a terminal, in the folder of the download:</p>
+          <dl class="console">
+            <dt>Windows</dt><dd><code>{{CHECK_WIN}}</code></dd>
+            <dt>macOS</dt><dd><code>{{CHECK_MAC}}</code></dd>
+            <dt>Linux</dt><dd><code>{{CHECK_LINUX}}</code><span class="c-note"> (with <code>SHA256SUMS</code> next to the archive)</span></dd>
+          </dl>
+          <p><a href="{{SUMS_URL}}">SHA256SUMS</a> lists the checksums of all three archives and <a href="{{SIG_URL}}">SHA256SUMS.sig</a> is its Ed25519 signature. The program's own updater checks that signature against the OctoMX release key built into it before it downloads a package, and installs nothing whose SHA-256 does not match the signed list.</p>
+          <pre class="sums" aria-label="Contents of SHA256SUMS">{{SUMS_TEXT}}</pre>
+        </section>
+      </div>
+    </div>
+
+    <div class="dl-links">
+      <a href="{{RELEASE_URL}}">Release {{VERSION}} on GitHub</a>
+      <a href="https://github.com/robtacconelli/OctoMX/releases">All releases</a>
+      <a href="https://github.com/robtacconelli/OctoMX">Source code</a>
+      <a href="https://github.com/robtacconelli/OctoMX/issues">Report a problem</a>
+    </div>
+
+    <details class="whatsnew{{NOTES_CLASS}}">
+      <summary>What is new in {{VERSION}}</summary>
+      <div class="whatsnew-in">
+{{NOTES}}
+      </div>
+    </details>
+  </div>
+</section>
+
+<section class="sec api" id="api" aria-labelledby="api-title">
+  <div class="wrap api-in">
+    <div class="api-copy">
+      <p class="kicker">Local API</p>
+      <h2 id="api-title">A local API,<br><span class="dim">for players and other programs.</span></h2>
+      <p>OctoMX can serve another program: it searches every network, picks a result and gets a link that a video player opens. OctoMX then fetches only what the player reads, when it reads it, from every network that has the file, and deletes the cache afterwards. The same API downloads files of any type into the incoming folder and lists, pauses, resumes and removes downloads.</p>
+      <p><b>It is off by default:</b> switch it on in Settings, Other Networks, Local API, where the access token is shown. It listens on this computer only unless you allow your home network.</p>
+      <p class="small"><a href="https://github.com/robtacconelli/OctoMX#local-api-streaming-and-downloads-for-players-and-other-programs">The local API in the manual</a> and <a href="https://github.com/robtacconelli/OctoMX/blob/main/docs/API.md">every call in docs/API.md</a></p>
+    </div>
+    <div class="term" role="region" aria-label="The three calls of a stream">
+      <div class="term-bar" aria-hidden="true"><span></span><span></span><span></span></div>
+<pre><code><span class="cm"># search every network</span>
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"text": "big buck bunny", "type": "video"}' \
+     http://127.0.0.1:17580/api/v1/searches
+<span class="cm"># the results, with seeds and peers</span>
+curl -H "Authorization: Bearer $TOKEN" \
+     http://127.0.0.1:17580/api/v1/searches/1
+<span class="cm"># a stream: the answer has the url for the player</span>
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"search": 1, "result": "&lt;key&gt;", "file": 1}' \
+     http://127.0.0.1:17580/api/v1/streams</code></pre>
+    </div>
+  </div>
+</section>
+
+<section class="sec manual" id="manual" aria-labelledby="manual-title">
+  <div class="wrap">
+    <p class="kicker">Manual</p>
+    <h2 id="manual-title">Everything else is in the README.</h2>
+    <ul class="links-grid">
+      <li><a href="https://github.com/robtacconelli/OctoMX#first-start-the-setup-wizard"><b>First start</b><span>The Setup Wizard, privacy of problem reports and updates</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#ports-firewall-and-upnp"><b>Ports and firewall</b><span>Default ports, UPnP / NAT-PMP, forwarding by hand</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#i2p-optional-off-by-default"><b>I2P</b><span>What works over it and what it does not hide</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#proxy-and-vpn-adapter"><b>Proxy and VPN adapter</b><span>For the whole program, failing closed</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#local-api-streaming-and-downloads-for-players-and-other-programs"><b>Local API</b><span>Streaming and downloads for other programs</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#where-your-data-lives-profile"><b>Where your data lives</b><span>The profile folder, portable use</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#command-line"><b>Command line</b><span>Options, links and .torrent files</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#known-limitations"><b>Known limitations</b><span>Plainly, what is missing or untested</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX#building-from-source"><b>Building from source</b><span>Linux host, Windows cross build</span></a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX/issues"><b>Report a problem</b><span>Issues on GitHub; Help &gt; Problem Report in the program helps</span></a></li>
+    </ul>
+  </div>
+</section>
+
+<section class="sec legal" id="legal" aria-labelledby="legal-title">
+  <div class="wrap legal-in">
+    <h2 id="legal-title" class="sr">Legal</h2>
+    <div>
+      <h3>Independent project</h3>
+      <p>OctoMX is an independent open-source program: it is not affiliated with, endorsed by or derived from the original WinMX or its makers (Frontcode Technologies), and contains none of its code; WinMX is named only to describe the style of the interface. Its artwork is original pixel art, and it cannot connect to the network of the original WinMX (WPN).</p>
+    </div>
+    <div>
+      <h3>Use it legally</h3>
+      <p>OctoMX was not made to promote piracy or the exchange of illegal or copyright-protected material. It is a general tool that lets anyone exchange legal content (free software, public-domain and openly licensed works, your own files) across several networks. What you search for, download and share is your choice and your responsibility.</p>
+    </div>
+    <div>
+      <h3>Licence</h3>
+      <p>Free software under the GNU General Public License v3.0 or later, provided as it is, without any warranty. Third-party components keep their own licences. <a href="https://github.com/robtacconelli/OctoMX#legal">Legal, in full</a>.</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div class="foot-brand">
+      <img src="{{ASSET:img/logo-256.png}}" srcset="{{ASSET:img/logo-512.png}} 2x" width="40" height="40" alt="">
+      <div><b>OctoMX {{VERSION}}</b><br><span>Looks like 2001, runs on 2026.</span></div>
+    </div>
+    <ul class="foot-links">
+      <li><a href="https://github.com/robtacconelli/OctoMX">GitHub</a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX/releases">Releases</a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX/issues">Issues</a></li>
+      <li><a href="https://github.com/robtacconelli/OctoMX/blob/main/LICENSE">GPL-3.0-or-later</a></li>
+    </ul>
+    <p class="foot-note">This site sets no cookies and stores nothing about you, so there is no banner to click. Every file comes from octomx.com; downloads come from the sources named next to them. The window font is Wine's Tahoma (<a href="/fonts/README.txt">LGPL-2.1-or-later</a>).</p>
+  </div>
+</footer>
+</body>
+</html>

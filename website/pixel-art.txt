@@ -1,0 +1,649 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# website/pixel-art.txt: the site's own pixel art, drawn for octomx.com in the manner of the program's
+# icons (docs/UI_SPEC.md "Icons"). tools/site/build.py turns each block into an inline SVG.
+#   == <name>          starts a block
+#   = <char> <#rrggbb> a colour of the block
+#   rows of characters, "." is transparent; an empty line ends the block
+# glyph-* are the letters of the pixel name in the hero (drawn in black, coloured by the build).
+
+== glyph-O
+= # #000000
+.######.
+########
+##....##
+##....##
+##....##
+##....##
+##....##
+########
+.######.
+
+== glyph-c
+= # #000000
+.######
+#######
+##.....
+##.....
+##.....
+#######
+.######
+
+== glyph-t
+= # #000000
+.##...
+.##...
+######
+######
+.##...
+.##...
+.##...
+.#####
+..####
+
+== glyph-o
+= # #000000
+.######.
+########
+##....##
+##....##
+##....##
+########
+.######.
+
+== glyph-M
+= # #000000
+###....###
+####..####
+##.####.##
+##..##..##
+##......##
+##......##
+##......##
+##......##
+##......##
+
+== glyph-X
+= # #000000
+##.....##
+###...###
+.###.###.
+..#####..
+...###...
+..#####..
+.###.###.
+###...###
+##.....##
+
+== search
+= k #000000
+= c #00ffff
+= w #ffffff
+= t #008080
+= b #0000ff
+= l #8080ff
+....kkkkk.......
+..kkcccwwkk.....
+.kcccccwwwck....
+.kcccccccwck....
+kccccccccccck...
+kccccccccccck...
+kccccccccccck...
+kccccccccccck...
+kcccccccccctk...
+.kcccccccttk....
+.kttcccctttk....
+..kkttttttkkk...
+....kkkkkkkblk..
+...........kblk.
+............kblk
+.............kk.
+
+== transfers
+= d #008000
+= G #00ff00
+= k #000000
+...k............
+..kdk...........
+.kdGdk..........
+kdGGGdk.........
+kkkGkkk....kGk..
+...Gk......kGk..
+...Gk......kGk..
+...Gk......kGk..
+...Gk......kGk..
+...Gk......kGk..
+...Gk......kGk..
+...Gk....kkkGkkk
+...Gk....kdGGGdk
+...Gk.....kdGdk.
+...kk......kdk..
+............k...
+
+== click
+= k #000000
+= w #ffffff
+k...............
+kk..............
+kwk.............
+kwwk............
+kwwwk...........
+kwwwwk..........
+kwwwwwk.........
+kwwwwwwk........
+kwwwwwwwk.......
+kwwwwwkkkk......
+kwwkwwk.........
+kwk.kwwk........
+kk..kwwk........
+k....kwwk.......
+.....kwwk.......
+......kk........
+
+== verify
+= k #000000
+= w #ffffff
+= s #c0c0c0
+= G #00ff00
+= d #008000
+kkkkkkkkk.......
+kwwwwwwwkk......
+kwsssssswk......
+kwwwwwwwwkk.....
+kwsssssssswk....
+kwwwwwwwwwwk....
+kwsssssssswk....
+kwwwwwwwwwwk..kk
+kwssssssswwk.kGk
+kwwwwwwwwwk.kGdk
+kwsssssskkkkGdk.
+kwwwwwwwkGdkdk..
+kwssssswkdGGdk..
+kwwwwwwwwkdGk...
+kkkkkkkkkkkdk...
+...........k....
+
+== careful
+= k #000000
+= n #000080
+= b #0000ff
+= s #c0c0c0
+= w #ffffff
+= g #808080
+kkkkkkkkkkkkkkk.
+knnkwwwwwwwknnkk
+knnkwwwwwwwknnnk
+knnkwwwwwwwknnnk
+knnkwwwwwwwknnnk
+knnkkkkkkkkknnnk
+knnnnnnnnnnnnnnk
+knnnnnnnnnnnnnnk
+knnkkkkkkkkkknnk
+knkssssssssssknk
+knkssggsssssskn.
+knksssssssssskn.
+knksssssssssskn.
+knkssssssssssknk
+kkkkkkkkkkkkkkkk
+................
+
+== chat
+= k #000000
+= w #ffffff
+= n #000080
+= g #808080
+..kkkkkkkkkkk...
+.kwwwwwwwwwwwk..
+kwwwwwwwwwwwwwk.
+kwwnnnnnnnnwwwkg
+kwwwwwwwwwwwwwkg
+kwwnnnnnnnwwwwkg
+kwwwwwwwwwwwwwkg
+kwwnnnnnwwwwwwkg
+kwwwwwwwwwwwwwkg
+.kwwwwwwwwwwwkgg
+..kkwwkkkkkkkgg.
+...kwwkgggggg...
+..kwwkg.........
+..kwkg..........
+.kkkg...........
+................
+
+== update
+= k #000000
+= G #00ff00
+= d #008000
+.....kkkkk......
+...kkGGGGGkk.k..
+..kGGddddGGkkGk.
+.kGdk....kdGGGk.
+.kGk......kGGGk.
+kGdk.....kGGGGk.
+kGk.....kkkkkkk.
+kGk.............
+kGk.............
+kGk.......kkk...
+kGdk......kGk...
+.kGk.....kdGk...
+.kGdk....kGdk...
+..kGGddddGGk....
+...kkGGGGGkk....
+.....kkkkk......
+
+== api
+= k #000000
+= s #c0c0c0
+= g #808080
+= t #008080
+= w #ffffff
+= G #00ff00
+.kkkkkkkkkkkkkk.
+kssssssssssssssk
+kskkkkkkkkkkksgk
+ksktttttttttksgk
+ksktttwttttttksk
+ksktttwwtttttksk
+ksktttwwwttttksk
+ksktttwwwwtttksk
+ksktttwwwttttksk
+ksktttwwtttttksk
+ksktttwttttttksk
+kskkkkkkkkkkksgk
+ksssssssssssGsgk
+kggggggggggggggk
+.kkkkkkkkkkkkkk.
+................
+
+== free
+= k #000000
+= y #ffff00
+= o #808000
+= w #ffffff
+.......k........
+......kyk.......
+......kyk.......
+.....kyyyk......
+.....kyyyk......
+kkkkkkyyyykkkkkk
+kyyyyyyyyyyyyyok
+.kyyyyyyyyyyyok.
+..kyyyyyyyyyok..
+...kyyyyyyyok...
+...kyyyyyyyyk...
+..kyyyykyyyyyk..
+..kyyykokyyyyk..
+.kyyok...koyyok.
+.kook.....kkook.
+.kk.........kk..
+
+== networks
+= k #000000
+= s #c0c0c0
+= g #808080
+= t #008080
+= w #ffffff
+= G #00ff00
+= r #ff0000
+..kkkkkkkkkkkk..
+..kssssssssssgk.
+..kskkkkkkkkskgk
+..ksktttttwtkskg
+..ksktttttttkskg
+..ksktttttttkskg
+..ksktttttttkskg
+..kskkkkkkkkksgk
+..kssssssssssgk.
+...kkkkkkkkkkk..
+.kkkkkkkkkkkkkk.
+kssssssssssssssk
+ksGrsssssssggssk
+kggggggggggggggk
+.kkkkkkkkkkkkkk.
+................
+
+== bandwidth
+= k #000000
+= b #0000ff
+= R #800000
+= g #808080
+................
+..........b.....
+...b.....bkb....
+..bkb...bRRb....
+.bRRRb..bRRRb...
+.bRRRRbbRRRRb..b
+bRRRRRRRRRRRRbbR
+RRRRRRRRRRRRRRRR
+RRRRRRRRRRRRRRRR
+gggggggggggggggg
+gggggggggggggggg
+gggggggggggggggg
+gggggggggggggggg
+kkkkkkkkkkkkkkkk
+................
+................
+
+== sun
+= k #000000
+= y #ffff00
+= o #808000
+= w #ffffff
+.......k........
+.......y........
+..k....y....k...
+...y...y...y....
+....y.....y.....
+......kkkk......
+.....kyywyk.....
+kyy.kyyyyyyk.yyk
+....kyyyyyyk....
+.....kyyyok.....
+......kkkk......
+....y.....y.....
+...y...y...y....
+..k....y....k...
+.......y........
+.......k........
+
+== plug
+= k #000000
+= G #00ff00
+= d #008000
+= s #c0c0c0
+= g #808080
+......kkkk......
+....kkGGGGkk....
+...kGGddddGGk...
+..kGdk....kdGk..
+.kGdk......kdGk.
+.kGk..k..k..kGk.
+kGdk..k..k..kdGk
+kGk..kkkkkk..kGk
+kGk..kssssk..kGk
+kGdk.kssssk.kdGk
+.kGk.kggggk.kGk.
+.kGdk.kggk.kdGk.
+..kGdk.kk.kdGk..
+...kGGdkkdGGk...
+....kkGGGGkk....
+......kkkk......
+
+== wizard
+= k #000000
+= y #ffff00
+= w #ffffff
+= p #f2559f
+= g #808080
+...........y....
+.......y..yyy..y
+..........kyk...
+.........kwyk...
+....y...kwwk....
+.......kwwk..y..
+......kwwk......
+.....kwwk.......
+....kppk........
+...kppk.........
+..kppk..........
+.kppk...........
+kppk............
+kpk.............
+.k..............
+................
+
+== arrow-down
+= c #000000
+.....cccccc.....
+.....cccccc.....
+.....cccccc.....
+.....cccccc.....
+.....cccccc.....
+.....cccccc.....
+.....cccccc.....
+.cccccccccccccc.
+..cccccccccccc..
+...cccccccccc...
+....cccccccc....
+.....cccccc.....
+......cccc......
+.......cc.......
+................
+cccccccccccccccc
+
+== os-windows
+= k #000000
+= s #c0c0c0
+= g #808080
+= n #0a246a
+= l #a6caf0
+= w #ffffff
+= f #d4d0c8
+kkkkkkkkkkkkkkkk
+knnnnnnnnnllllwk
+knwwnnnnnnlwkwkk
+knnnnnnnnnllllwk
+kffffffffffffffk
+kfwwwwwwwwwwwwfk
+kfwkkkkkkkkkkwfk
+kfwkGGGGGGGGkwfk
+kfwkkkkkkkkkkwfk
+kfwkGGGGGGkkkwfk
+kfwkkkkkkkkkkwfk
+kfwkGGGGkkkkkwfk
+kfwkkkkkkkkkkwfk
+kfwwwwwwwwwwwwfk
+kffffffffffffffk
+kkkkkkkkkkkkkkkk
+= G #00ff00
+
+== os-linux
+= k #000000
+= G #00ff00
+= g #808080
+= s #c0c0c0
+kkkkkkkkkkkkkkkk
+kssssssssssssssk
+kkkkkkkkkkkkkkkk
+kkkkkkkkkkkkkkkk
+kkGkkkkkkkkkkkkk
+kkkGkkkkkkkkkkkk
+kkkkGkkkkkkkkkkk
+kkkGkkkkkkkkkkkk
+kkGkkGGGGkkkkkkk
+kkkkkkkkkkkkkkkk
+kkkkkkkkkkkkkkkk
+kkkkkkkkkkkkkkkk
+kkkkkkkkkkkkkkkk
+kkkkkkkkkkkkkkkk
+kssssssssssssssk
+kkkkkkkkkkkkkkkk
+
+== os-macos
+= k #000000
+= s #c0c0c0
+= w #ffffff
+= g #808080
+= t #008080
+= f #d4d0c8
+................
+..kkkkkkkkkkkk..
+..kffffffffffk..
+..kfkkkkkkkkfk..
+..kfkttttttkfk..
+..kfkttwwttkfk..
+..kfkttttttkfk..
+..kfkttttttkfk..
+..kfkkkkkkkkfk..
+..kffffffffffk..
+.kkkkkkkkkkkkkk.
+kssssssssssssssk
+ksssssggggsssssk
+kggggggggggggggk
+.kkkkkkkkkkkkkk.
+................
+
+== error
+= k #000000
+= r #ff0000
+= R #800000
+= w #ffffff
+......kkkkkkkkk.......
+....kkrrrrrrrrrkk.....
+...krrrrrrrrrrrrRk....
+..krrrrrrrrrrrrrrRk...
+.krrrwwrrrrrrwwrrrRk..
+.krrrwwwrrrrwwwrrrRk..
+krrrrrwwwrrwwwrrrrrRk.
+krrrrrrwwwwwwrrrrrrRk.
+krrrrrrrwwwwrrrrrrrRk.
+krrrrrrrwwwwrrrrrrrRk.
+krrrrrrwwwwwwrrrrrrRk.
+krrrrrwwwrrwwwrrrrrRk.
+.krrrwwwrrrrwwwrrrRk..
+.krrrwwrrrrrrwwrrrRk..
+..kRrrrrrrrrrrrrRRk...
+...kRRrrrrrrrrRRk.....
+....kkRRRRRRRRRkk.....
+......kkkkkkkkk.......
+
+== cursor
+= k #000000
+= w #ffffff
+k...........
+kk..........
+kwk.........
+kwwk........
+kwwwk.......
+kwwwwk......
+kwwwwwk.....
+kwwwwwwk....
+kwwwwwwwk...
+kwwwwwwwwk..
+kwwwwwkkkkk.
+kwwkwwk.....
+kwk.kwwk....
+kk..kwwk....
+k....kwwk...
+.....kwwk...
+......kk....
+
+== cap-min
+= k #000000
+........
+........
+........
+........
+........
+........
+.kkkkkk.
+.kkkkkk.
+
+== cap-max
+= k #000000
+kkkkkkkkk
+kkkkkkkkk
+k.......k
+k.......k
+k.......k
+k.......k
+k.......k
+kkkkkkkkk
+
+== cap-close
+= k #000000
+kk....kk
+.kk..kk.
+..kkkk..
+...kk...
+..kkkk..
+.kk..kk.
+kk....kk
+
+== torrent
+= k #000000
+= w #ffffff
+= s #c0c0c0
+= G #00ff00
+= d #008000
+kkkkkkkkkk......
+kwwwwwwwwkk.....
+kwsssswwwkwk....
+kwwwwwwwwkkkk...
+kwssssssswwwk...
+kwwwwwwwwwwwk...
+kwsssssskkkkkkkk
+kwwwwwwkdGGGGGdk
+kwssssskddGGGddk
+kwwwwwwkdddGdddk
+kwsssssk.kdddk..
+kwwwwwwwk.kdk...
+kkkkkkkkkk.k....
+................
+................
+................
+
+== magnet
+= k #000000
+= r #ff0000
+= R #800000
+= s #c0c0c0
+= w #ffffff
+....kkkkkkkk....
+..kkrrrrrrrrkk..
+.krrrRRRRRRrrrk.
+krrRkk....kkRrrk
+krRk........kRrk
+krRk........kRrk
+krRk........kRrk
+krRk........kRrk
+krRk........kRrk
+kkkk........kkkk
+kwsk........kwsk
+kwsk........kwsk
+kssk........kssk
+kkkk........kkkk
+................
+................
+
+== ed2k
+= k #000000
+= b #0000ff
+= n #000080
+= w #ffffff
+= c #00ffff
+....kkkkkkkk....
+..kkbbbbbbbbkk..
+.kbbbccbbbbbbnk.
+.kbcbbwwwwbbbnk.
+kbbbbwwkkwwbbbnk
+kbcbwwkbbkwwbbnk
+kbbbwwkbbkwwbbnk
+kbbbwwwwwwwwbbnk
+kbbbwwkkkkkkbbnk
+kbbbwwkbbbbbbbnk
+kbbbbwwwwwwkbbnk
+.kbbbbwwwwkbbnk.
+.knbbbbbbbbbnnk.
+..kknnnnnnnnkk..
+....kkkkkkkk....
+................
+
+== info
+= k #000000
+= b #0000ff
+= w #ffffff
+....kkkkkkk.....
+..kkbbbbbbbkk...
+.kbbbbwwbbbbbk..
+.kbbbbwwbbbbbk..
+kbbbbbbbbbbbbbk.
+kbbbbwwwbbbbbbk.
+kbbbbbwwbbbbbbk.
+kbbbbbwwbbbbbbk.
+kbbbbbwwbbbbbbk.
+.kbbbwwwwbbbbk..
+.kbbbbbbbbbbbk..
+..kkbbbbbbbkk...
+....kkkkkkk.....
+................
+................
+................

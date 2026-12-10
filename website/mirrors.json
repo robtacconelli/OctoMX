@@ -1,0 +1,10 @@
+{
+  "mirrors": [
+    {
+      "id": "github",
+      "name": "GitHub",
+      "webseed": true,
+      "url": "https://github.com/robtacconelli/OctoMX/releases/download/{tag}/{file}"
+    }
+  ]
+}

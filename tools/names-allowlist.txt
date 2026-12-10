@@ -58,6 +58,7 @@ L :: tools/release/files/install-desktop-entry.sh :: ^OLD=\$DATA/applications/wi
 3 :: CONTRIBUTING.md :: original WinMX :: no artwork of the original WinMX may be contributed
 3 :: CMakeLists.txt :: classic WinMX-style :: the look of mxui
 3 :: .gitignore :: original WinMX :: its screenshots are not published
+3 :: website/* :: original WinMX|classic WinMX-style|WinMX is named only :: octomx.com: the model of the interface and the statement of independence (the words of README.md)
 3 :: docs/UI_SPEC.md :: WinMX 3\.53 :: section 8.11 names the original's texts that were reworded
 3 :: docs/UI_SPEC.md :: original WinMX|WinMX 3\.5[0-9]|WinMX v3\.5[0-9]|WinMX-style|classic WinMX|winmxworld|WinM[Xx] ?World|winmx\.com|winmx-chat-getting_started|settings_winmx_peer_network :: descriptions of the original WinMX 3.53 screens and their reference sources (sites, help pages, screenshot files)
 3 :: docs/UI_SPEC.md :: WinMX Peer Network|WinMX Decentralized Chat|WinMX Color Scheme Files|WinMX Community Patch|WinMX Network Window|WinMX Main Thread Priority|Start WinMX hidden|restart WinMX|RESTART WINMX|main WinMX window|or keep WinMX|the WinMX software|<user> on WinMX|Title `WinMX`|_[0-9]{5} WinMX :: verbatim labels and texts quoted from the original WinMX 3.53 screens (sections 1-7, and the old labels named in section 8)
