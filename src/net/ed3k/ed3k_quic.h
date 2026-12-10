@@ -145,7 +145,8 @@ public:
     std::function<void(const Endpoint &)> unmasked;       // a datagram of ours arrived (step 1 or 2 of 4.5)
     int flows() const { return int(m_flows.size()); }
     // tests: every datagram for a ready connection reaches OpenSSL only in the last SSL_handle_events of a pump
-    // (after the streams were read and written), the order that lost wakeups need
+    // (after the streams were read and written), the order that lost wakeups need. Only once the connections are
+    // ready: before, the datagrams held are never handed on and no handshake completes
     void setLateForTests(bool on) { m_lateForTests = on; }
     void send(QuicPath *p, QByteArrayView quic);          // called by OpenSSL through the BIO
 signals:

@@ -43,6 +43,8 @@ struct FakeUp {
     QList<quint64> badBlocks;                          // offsets of the BadBlock frames received
     bool hold = false;                                 // blocks wait for release()
     QByteArray have;                                   // a partial source: its `have` (4 MiB a bit); empty: all
+    bool takeIdle = false;                             // 12.5: a slot with no range asked for 30 s is taken back
+    int slotsTaken = 0;
     QList<std::function<void()>> held;
     // the answer to the first FileRequest of a stream; unset: a slot
     std::function<void(Exchange *x, const FileRequestMsg &m)> first;
@@ -112,7 +114,17 @@ struct FakeUp {
         s.recheck = recheck;
         x->send(Msg::FileStatus, s.encode());
     }
-    void grant(Exchange *x, bool full) { status(x, full, 0, 0); }
+    void grant(Exchange *x, bool full)
+    {
+        status(x, full, 0, 0);
+        if (!takeIdle) return;
+        const QPointer<Exchange> px(x);
+        QTimer::singleShot(int(30 * Node::second()), px, [this, px, before = asked.size()] {
+            if (!px || !px->stream() || asked.size() != before) return;
+            ++slotsTaken;
+            status(px, false, 1, 0);
+        });
+    }
     void sendBlock(const QPointer<Exchange> &x, qint64 b)
     {
         if (!x || !x->stream()) return;

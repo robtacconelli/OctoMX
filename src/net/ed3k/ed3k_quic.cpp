@@ -399,9 +399,11 @@ void QuicConn::pump()
             m_pumping = true;
         }
     }
-    SSL_handle_events(m_ssl);
+    // not ready: SSL_do_handshake above handled the events last, and saw what they completed (fifth fix round, second pass: a
+    // call after it could take in the end of the handshake with no pump to follow)
     bool progress = false;
     if (m_ready) {
+        SSL_handle_events(m_ssl);
         while (SSL *s = SSL_accept_stream(m_ssl, SSL_ACCEPT_STREAM_NO_BLOCK)) {
             progress = true;
             auto *q = new QuicStream(this, s, false);

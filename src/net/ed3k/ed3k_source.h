@@ -25,13 +25,15 @@ struct FileValues {
     QSet<QByteArray> valuesFrom;                     // node IDs whose values are in cv
     bool sizeProven = false;                         // the final block passed under this size (12.3)
     QByteArray lastBlock;                            // that final block, fetched first, until the engine takes it
-    // fifth fix round (12.3): one source fetches block n-1 and its values at a time (another after 30 s or when it
-    // goes); the sources known to hold block n-1, and since when none does
-    const void *finalBy = nullptr;
-    qint64 finalSince = 0, noHolderSince = 0;
-    QSet<const void *> finalHolders;
-    // verified bytes of this download already on disk (a resumed download), empty when not there
+    // fifth fix round (12.3): one source fetches block n-1 at a time (another after 30 s or when it goes); the
+    // first time a source with a slot was held back for the proof (never restarted: the wait ends 20 s after it)
+    Ed3kSource *finalBy = nullptr;
+    qint64 finalSince = 0, heldSince = 0;
+    QSet<Ed3kSource *> sources;                      // every source of this file
+    // verified bytes of this download already on disk (a resumed download), empty when not there; whether block
+    // n-1 is there (-1: not looked yet)
     std::function<QByteArray(qint64 offset, qint64 length)> fromDisk;
+    int finalOnDisk = -1;
 };
 
 // What the sources of all downloads share (Protocol.md 12, 12.3 to 12.5):
@@ -177,9 +179,12 @@ private:
     bool m_known = false, m_slot = false, m_named = false, m_waitTurn = false, m_noHashes = false;
     bool m_yielded = false;                          // gave the uploader away with nothing to ask
     bool m_waitsForProof = false;                    // asks nothing until the size is proven (12.3), the watch asks again
+    bool m_finalFailed = false;                      // was the fetcher of block n-1 and did not bring it in 30 s
     bool hasFinal() const;                           // its `have` holds block n-1
-    void noteFinal();                                // FileValues: a holder of block n-1 or not
-    void leaveFinal();                               // gone: neither the fetcher nor a holder of block n-1
+    bool servesFinal() const;                        // can serve block n-1 now: a slot, a stream, asked, not failed at it
+    bool finalOnDisk();                              // block n-1 is on disk already (a resumed download)
+    void diskProof();                                // with its values, block n-1 on disk proves the size
+    void leaveFinal();                               // gone: not the fetcher of block n-1 any more
     QTimer m_watch;
     QTimer m_again;
     QTimer m_comeBack;                               // asks the uploader again at the time it said
