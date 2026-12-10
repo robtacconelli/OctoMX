@@ -2,6 +2,7 @@
 #include "ed3k_quic.h"
 
 #include <QtCore/QDateTime>
+#include <QtCore/QVarLengthArray>
 #include <QtCore/QVariant>
 #include <QtCore/QtEndian>
 #include <QtNetwork/QUdpSocket>
@@ -205,7 +206,7 @@ void QuicStream::pauseReading(bool on)
     if (!on && m_conn) m_conn->pumpSoon();
 }
 
-void QuicStream::pump()
+bool QuicStream::pump()
 {
     const QPointer<QuicStream> self(this);
     bool wrote = false;
@@ -226,16 +227,16 @@ void QuicStream::pump()
             if (e != SSL_ERROR_WANT_WRITE && e != SSL_ERROR_WANT_READ && !m_finished) {
                 // the peer stopped reading: what it still sends is of no use either
                 fail();
-                return;
+                return true;
             }
             break;
         }
     }
     if (m_leaving && !m_dead) {
-        if (!m_finished) return;
+        if (!m_finished) return wrote;
         m_dead = true;
         deleteLater();
-        return;
+        return true;
     }
     bool news = false;
     while (!m_dead && !m_end && !m_paused && m_in.size() < kStreamBuffer) {
@@ -254,7 +255,7 @@ void QuicStream::pump()
         } else if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) {
             if (news) emit readyRead();              // what arrived before the reset still counts
             if (self) fail();
-            return;
+            return true;
         }
         break;
     }
@@ -264,6 +265,7 @@ void QuicStream::pump()
         m_dead = true;
         deleteLater();
     }
+    return wrote || news;
 }
 
 // ---------------------------------------------------------------- a connection
@@ -398,8 +400,10 @@ void QuicConn::pump()
         }
     }
     SSL_handle_events(m_ssl);
+    bool progress = false;
     if (m_ready) {
         while (SSL *s = SSL_accept_stream(m_ssl, SSL_ACCEPT_STREAM_NO_BLOCK)) {
+            progress = true;
             auto *q = new QuicStream(this, s, false);
             m_streams << q;
             emit newStream(q);
@@ -407,10 +411,11 @@ void QuicConn::pump()
         }
         ERR_clear_error();
         for (int i = 0; i < m_streams.size(); ++i) {
-            if (const QPointer<QuicStream> s = m_streams[i]; s && !s->m_dead) s->pump();
+            if (const QPointer<QuicStream> s = m_streams[i]; s && !s->m_dead) progress = s->pump() || progress;
             if (!self || m_closed) return;
         }
         m_streams.removeIf([](const QPointer<QuicStream> &s) { return s.isNull(); });
+        if (m_path && !m_path->late.isEmpty()) m_path->inbox += std::exchange(m_path->late, {});   // tests
         SSL_handle_events(m_ssl);                     // what the streams wrote goes out now
     }
     m_pumping = false;
@@ -420,12 +425,48 @@ void QuicConn::pump()
         done(app ? int(qMin<quint64>(info.error_code, 1000)) : -1, !(info.flags & SSL_CONN_CLOSE_FLAG_LOCAL));
         return;
     }
+    // fifth fix round, T: every SSL_handle_events can take in datagrams, the last one of a pump too, after the
+    // streams were read and written. What it took in (data, an end, a new stream, room to write) waits for no
+    // deadline of OpenSSL's, which may be half the idle timeout away: the next pump comes at once. A pump that found
+    // work left and did none three times in a row falls back to a short timer, so nothing spins
+    if (workLeft()) {
+        m_idleRounds = progress ? 0 : m_idleRounds + 1;
+        if (m_idleRounds <= 3) return pumpSoon();
+        if (!m_timer.isActive()) m_timer.start(20);
+        return;
+    }
+    m_idleRounds = 0;
     timeval tv{};
     int never = 0;
     if (SSL_get_event_timeout(m_ssl, &tv, &never) && !never) {
         const qint64 ms = qint64(tv.tv_sec) * 1000 + qint64(tv.tv_usec + 999) / 1000;
         if (!m_timer.isActive()) m_timer.start(int(qBound(qint64(1), ms, qint64(60000))));
     }
+}
+
+bool QuicConn::workLeft()
+{
+    if (!m_ready || m_closed) return false;
+    if (SSL_get_accept_stream_queue_len(m_ssl) > 0) return true;
+    QVarLengthArray<SSL_POLL_ITEM, 16> items;
+    for (const auto &s : std::as_const(m_streams)) {
+        if (!s || s->m_dead) continue;
+        uint64_t ev = 0;
+        if (!s->m_end && !s->m_paused && !s->m_leaving && s->m_in.size() < kStreamBuffer) ev |= SSL_POLL_EVENT_R | SSL_POLL_EVENT_ER;
+        if (!s->m_finished && (!s->m_out.isEmpty() || s->m_finish)) ev |= SSL_POLL_EVENT_W | SSL_POLL_EVENT_EW;
+        if (!ev) continue;
+        SSL_POLL_ITEM it{};
+        it.desc = SSL_as_poll_descriptor(s->m_ssl);
+        it.events = ev;
+        items.append(it);
+    }
+    if (items.isEmpty()) return false;
+    timeval zero{};
+    size_t n = 0;
+    ERR_clear_error();
+    const int ok = SSL_poll(items.data(), size_t(items.size()), sizeof(SSL_POLL_ITEM), &zero, SSL_POLL_FLAG_NO_HANDLE_EVENTS, &n);
+    ERR_clear_error();
+    return ok && n > 0;
 }
 
 // ---------------------------------------------------------------- the endpoint
@@ -581,7 +622,7 @@ void QuicEndpoint::deliver(QuicPath *p, const QByteArray &quic)
 {
     p->lastIn = m_clock.elapsed();
     if (p->inboxBytes + quic.size() > kMaxInbox) return;       // QUIC resends what is dropped here
-    p->inbox << quic;
+    (m_lateForTests ? p->late : p->inbox) << quic;
     p->inboxBytes += quic.size();
 }
 

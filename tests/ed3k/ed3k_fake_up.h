@@ -42,6 +42,7 @@ struct FakeUp {
     QList<qint64> asked;                               // the blocks asked, in order
     QList<quint64> badBlocks;                          // offsets of the BadBlock frames received
     bool hold = false;                                 // blocks wait for release()
+    QByteArray have;                                   // a partial source: its `have` (4 MiB a bit); empty: all
     QList<std::function<void()>> held;
     // the answer to the first FileRequest of a stream; unset: a slot
     std::function<void(Exchange *x, const FileRequestMsg &m)> first;
@@ -104,7 +105,7 @@ struct FakeUp {
         FileStatusMsg s;
         if (full) {
             s.size = quint64(content.size());
-            s.have = QByteArray();
+            s.have = have;
             s.name = "debian-test.iso";
         }
         s.rank = rank;

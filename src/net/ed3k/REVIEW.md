@@ -1,12 +1,34 @@
 # ed3k in OctoMX: answers to the review of the ed3k authors
 
 This branch answers the review in ed3k-protocol/ed3k-spec issue 3. Every item has a test that failed with the fix
-taken out again (the line it failed at is in brackets). After the fixes for your review, five more rounds of our own
+taken out again (the line it failed at is in brackets). After the fixes for your review, six more rounds of our own
 review went over the queue, slot and router code; their fixes are in the same commits (see the commit messages).
 The answers to the second audit and to your answers on our questions are in the next section.
 Router mode is on by default and takes effect only while the node is reachable from outside.
 
 ed3k is still experimental in OctoMX: it is not in OctoMX's main branch and not in any release.
+
+## Fifth fix round (our reviewer, after 6c6a95b)
+The authors' head was checked first: still 334c62b. Both medium findings were posted to you as known faults. Each
+fix below has a test and a mutation proof (the fix taken out alone, the test rebuilt, the one function run: it
+failed at the line in brackets). The three questions we posted to you (the kind lifetime before 2026-12-20,
+corroboration against rule 2, "another size") wait for your answer; nothing here depends on them.
+
+| finding | done | test (failing line without the fix) |
+|---|---|---|
+| T (medium) lost wakeup in the QUIC read path | the explanation of the fourth round was wrong: it was not the unpaced fake uploader. A pump calls `SSL_handle_events`, reads and writes the streams, then calls `SSL_handle_events` again to send what they wrote; that second call also takes in datagrams. Data it takes in is acknowledged but no stream reads it, the inbox is empty so nothing schedules a pump, and OpenSSL's next deadline can be half the idle timeout away (about 15 s). The receiver's credit grows only when it reads, so the sender waits too. Any sender can meet it. Fixed as a rule: after the last call of a pump that can take in data, `SSL_poll` (without handling events) asks whether anything is left that no stream acted on: an incoming stream, readable data or an end on a stream that reads, room or an error on a stream with bytes waiting to be written. If so, the next pump runs at once. A pump that found work left and did none 3 times in a row falls back to a 20 ms timer, so nothing spins. The other places that take in data already schedule a pump (a datagram for a dialled connection, the listener of a flow for all its connections); new streams are covered by the incoming-stream check | transport lateDatagrams: a seam (`QuicEndpoint::setLateForTests`) hands every datagram of a ready connection to OpenSSL only in the last `SSL_handle_events` of a pump, so the order is forced every time. 7 transfers of 1 KB to 3 MiB, written in 128 KiB pieces with pauses, each must finish within 3 s. Rows: receiver late, sender late, both late (187 the rule, 187 new streams, 187 readable); queue lateHashAnswer is back to 3 blocks, and also runs 4 and 8 (1443) |
+| T, failure rate | before: lateHashAnswer failed 4 of 4 (each transfer waited out OpenSSL's deadline); lateDatagrams "receiver late" failed 3 of 3 and "both late" 3 of 3 (2 of the 7 transfers took about 15 s each). After: lateHashAnswer passed 4 of 4, lateDatagrams passed every run | |
+| T, write side | the same pattern exists in principle: acknowledgements or credit that arrive in the last `SSL_handle_events` free room while bytes wait outside OpenSSL. The rule covers it (room on a stream with bytes waiting counts as work left). It could not be made to stall: every datagram that arrives schedules a pump, and OpenSSL keeps a loss timer while sent data is unacknowledged, so a pump always follows. With the seam on the sender (sender late, including single writes of 9 to 20 MiB) the old code never stalled, so the write check has no mutation proof (the mutation passed) | |
+| R2 (medium) 12.3, sources without the final block | before the size is proven, a source that lacks block n−1 asks for nothing while any source is known to hold it (from its `have`, queued or not). So a hostile partial source can no longer send the bad block that would cost the honest source of the values 4 h. When no source has held block n−1 for 2 min (a swarm of partial sources only), blocks come under the tentative size, as 12.3 allows. A bad block then drops the values and avoids its sender and the sources of the values for 4 h, as the text says. This is bounded in time (2 min) and holds nothing in memory. A waiting source is asked again by its 2 s watch. The cost: while the only holder of block n−1 waits in a long queue, partial sources wait as well. We chose that over the 4 h the values' source would lose | queue partialSourceWaitsForTheProof: a partial source with its slot at once and a corrupt block 0, and an honest full source whose final block is held back. The partial source asks for nothing until the proof, then sends its bad block, is told and avoided; the honest source is not avoided (829); queue noFullSource: two partial sources, blocks after the 2 min wait (871) |
+| one source fetches block n−1 | until the proof, one source at a time fetches block n−1 and its values. Another takes over after 30 s, when that source goes, or when it can get no values. Sources that hold block n−1 wait like the others; one that holds it alone and gets no values gives up after a minute, as before | queue oneSourceFetchesTheFinalBlock (896); badFirstBlockSparesHonestSources now has the honest source take over after the liar's bad final block |
+| `FileValues.lastBlock` never freed | freed when the engine takes it; while kept it counts in the cache's size (its bytes as values of 32 B) | queue partialSourceWaitsForTheProof (846) |
+| sizeProven lost over a restart | a resumed download uses what is verified on disk: the library's partial ranges of the download (`partialRanges`, `read`). When block n−1 is there, it is checked against the values; if it passes, the size is proven and the block is not fetched again. Only its values are asked | queue finalBlockOnDisk (923) |
+| block n−1 fetched by every source at once | one at a time (above) | (above) |
+| files over 1 GiB | the values of the last part (4096 blocks, 1 GiB) are asked before those of the first part, so the first data block of a streaming download waits for one more round trip and one HashAnswer: up to 4096 × 32 B = 128 KiB with its proof, about 0.15 s at 1 MB/s plus the round trip. Both cannot be asked in the same turn: 12.4 says a `HashRequest` is sent "one at a time". Not changed | |
+| `(maxQueue − 1) / 2` = 0 for a queue of 1 or 2 | at least 1 | queue entriesPerHostAndSite (1681) |
+| low upload limit: one host takes the whole overall cap | a host takes at most a quarter and a site at most half of the overall hash value cap, never below 4,096 (one `HashRequest` of 1 GiB of file, which our downloader asks) | queue hashValuesPerMinute (1727) |
+| `Exchange::m_markEnds` never pruned | ends are dropped once acknowledged (when frames are held or written, and at each barrier check); a dropped mark reads as acknowledged | queue barrierBehindABlock (1816) |
+| 12.1 DENIED for any bytes behind the FileRequest | the text: "While a `HashRequest` is unanswered on the stream, an uploader closing the stream with a file-level error MUST answer the pending `HashRequest` first or close with `DENIED`/`MALFORMED` (never bare `NOT_FOUND`/`BUSY`)". It does not allow DENIED in other cases, so now DENIED is sent only when a `HashRequest` has arrived behind the FileRequest. Other frames behind it leave NOT_FOUND or BUSY | queue closingErrorWithAHashRequest: a HashRequest behind it gives DENIED, a BlockRequest behind it gives NOT_FOUND (1603) |
 
 ## Fourth fix round (our reviewer, after 6c90917)
 The authors' head was checked first: still 334c62b, nothing to follow. Each finding below was posted to you as a
@@ -46,11 +68,9 @@ function run: it failed at the line in brackets).
 | keyword-load.md 4 | popularity: lower median over the closest set, 2 nodes above 1, the shallowest level with a quorum | OctoMX shows no popularity from `sites` | does not apply |
 | 12.1 | a stream closed with a file-level error while a `HashRequest` is unanswered: answer it first or `DENIED`/`MALFORMED`, never a bare `NOT_FOUND`/`BUSY` | `NOT_FOUND` when the file was no longer shared; `NOT_FOUND`/`BUSY` to a `FileRequest` with a `HashRequest` behind it | `DENIED` in both (queue closingErrorWithAHashRequest 1458, 1480) |
 
-**Found on the way (not fixed, transport).** With 3 blocks the test lateHashAnswer stalled: the fake uploader writes
-512 KiB at once after the final block, its write buffer drains to nothing (all acknowledged at QUIC level), and the
-downloader's `SSL_read` waits for about 197 KB that never come (OpenSSL 3.5). The uploader of OctoMX never has more
-than 128 KiB pending, so only the unpaced fake reaches it; the test now uses 2 blocks. To be looked at in the QUIC
-layer.
+**Found on the way (transport).** With 3 blocks the test lateHashAnswer stalled. The explanation given here in this
+round (only the unpaced fake uploader) was wrong: it was a lost wakeup in the QUIC read path that any sender can meet,
+fixed in the fifth fix round (T), where the test is back to 3 blocks.
 
 ## Spec 334c62b
 The branch now follows Protocol.md at 334c62b (2026-12-10; `ed3k_version.h`), the extension documents and the

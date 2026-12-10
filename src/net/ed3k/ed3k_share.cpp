@@ -512,11 +512,19 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
 {
     FileRequestMsg m;
     if (!m.parse(body) || m.root.size() != 32) return x->error(Err::Malformed);
-    // 12.1 (spec 334c62b): with more frames already behind the FileRequest (a pipelined HashRequest may be among
-    // them, unanswered), the stream closes with DENIED, never a bare NOT_FOUND or BUSY a downloader would read as
-    // the answer to that HashRequest
-    const bool pipelined = x->reader.buffered() > 0 || (x->stream() && x->stream()->available() > 0);
-    const auto closing = [&](Err e, quint32 retryAfter = 0) { return pipelined ? x->error(Err::Denied) : x->error(e, retryAfter); };
+    // 12.1 (spec 334c62b): "While a HashRequest is unanswered on the stream, an uploader closing the stream with a
+    // file-level error MUST answer the pending HashRequest first or close with DENIED/MALFORMED (never bare
+    // NOT_FOUND/BUSY)". A HashRequest that came behind the FileRequest is unanswered: then DENIED (fifth fix round:
+    // only then, other frames behind it change nothing)
+    const auto hashPending = [x] {
+        if (x->stream()) x->reader.feed(x->stream()->readAll());
+        int type = 0;
+        QByteArray b;
+        while (x->reader.next(&type, &b) == FrameReader::Frame)
+            if (type == int(Msg::HashRequest)) return true;
+        return false;
+    };
+    const auto closing = [&](Err e, quint32 retryAfter = 0) { return hashPending() ? x->error(Err::Denied) : x->error(e, retryAfter); };
     if (!m_share->find(m.root)) return closing(Err::NotFound);
     const QByteArray peer = c->peerId();
     Up *u = of(peer);
@@ -537,7 +545,7 @@ void Uploads::accept(Exchange *x, QuicConn *c, const QByteArray &body)
             }
             // the queue's size is the uploader's (12.5 sets only the 16 and 64): one site stays under half of it,
             // so two sites never fill it (fourth fix round, 9)
-            if (host >= entriesPerHost || site >= qMin(entriesPerSite, (maxQueue - 1) / 2)) return closing(Err::Busy, 60);
+            if (host >= entriesPerHost || site >= qMin(entriesPerSite, qMax(1, (maxQueue - 1) / 2))) return closing(Err::Busy, 60);
         }
         n.id = QStringLiteral("ed3k-%1").arg(m_next++);
         n.peer = peer;
@@ -872,6 +880,7 @@ bool Uploads::barrierAcked(Up &u)
 {
     if (unackedForTests > 0) return !(unackedForTests-- > 0);
     if (!u.x || !u.x->stream()) return true;
+    u.x->pruneMarks();
     if (u.barrierMark) {
         const qint64 end = u.x->markEnd(u.barrierMark);
         if (end < 0) return false;                             // not even written: still behind the Block
@@ -888,12 +897,21 @@ qint64 Uploads::valuesOverall() const
     return qBound<qint64>(qMin<qint64>(8000, valuesAll), qint64(up) * 60 / 4 / 32, valuesAll);
 }
 
+int Uploads::markEndsForTests(const QByteArray &peer) const
+{
+    const auto it = m_ups.constFind(peer);
+    return it == m_ups.constEnd() || !it->x ? -1 : it->x->markEndsForTests();
+}
+
 bool Uploads::valuesAllowed(const Up &u, qint64 n)
 {
     if (u.exempt) return true;
     const qint64 minute = Node::now() / (60 * Node::second());
     const QByteArray keys[3] = {"h" + u.host, "s" + u.site, "*"};
-    const qint64 caps[3] = {valuesPerHost, valuesPerSite, valuesOverall()};
+    // fifth fix round: below the overall cap a host takes at most a quarter and a site half of it, so with a low
+    // upload limit one downloader cannot take the whole minute; never below 4,096, one HashRequest of 1 GiB of file
+    const qint64 all = valuesOverall();
+    const qint64 caps[3] = {qMin(valuesPerHost, qMax(valuesShareFloor, all / 4)), qMin(valuesPerSite, qMax(valuesShareFloor, all / 2)), all};
     for (int i = 0; i < 3; ++i) {
         auto &e = m_valuesMinute[keys[i]];
         if (e.first != minute) e = {minute, 0};

@@ -24,7 +24,14 @@ struct FileValues {
     QHash<qint64, QByteArray> cv;                    // block -> value
     QSet<QByteArray> valuesFrom;                     // node IDs whose values are in cv
     bool sizeProven = false;                         // the final block passed under this size (12.3)
-    QByteArray lastBlock;                            // that final block, fetched first, until the engine asks for it
+    QByteArray lastBlock;                            // that final block, fetched first, until the engine takes it
+    // fifth fix round (12.3): one source fetches block n-1 and its values at a time (another after 30 s or when it
+    // goes); the sources known to hold block n-1, and since when none does
+    const void *finalBy = nullptr;
+    qint64 finalSince = 0, noHolderSince = 0;
+    QSet<const void *> finalHolders;
+    // verified bytes of this download already on disk (a resumed download), empty when not there
+    std::function<QByteArray(qint64 offset, qint64 length)> fromDisk;
 };
 
 // What the sources of all downloads share (Protocol.md 12, 12.3 to 12.5):
@@ -169,6 +176,10 @@ private:
     quint32 m_rank = 0, m_recheck = 0;
     bool m_known = false, m_slot = false, m_named = false, m_waitTurn = false, m_noHashes = false;
     bool m_yielded = false;                          // gave the uploader away with nothing to ask
+    bool m_waitsForProof = false;                    // asks nothing until the size is proven (12.3), the watch asks again
+    bool hasFinal() const;                           // its `have` holds block n-1
+    void noteFinal();                                // FileValues: a holder of block n-1 or not
+    void leaveFinal();                               // gone: neither the fetcher nor a holder of block n-1
     QTimer m_watch;
     QTimer m_again;
     QTimer m_comeBack;                               // asks the uploader again at the time it said

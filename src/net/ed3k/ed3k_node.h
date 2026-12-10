@@ -8,6 +8,7 @@
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
+#include <QtCore/QMap>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
 #include <QtCore/QSet>
@@ -48,15 +49,18 @@ public:
     bool holding() const { return m_hold; }
     // the stream offset at the end of the frame sent last (fourth fix round, 1): 0 when it is written already (its end
     // is stream()->written()), else a mark whose end markEnd() gives once holdFrames(false) wrote it, -1 before
+    // Ends are dropped once acknowledged (fifth fix round): such a mark then gives 0
     int markLast();
-    qint64 markEnd(int mark) const { return m_markEnds.value(mark, -1); }
+    qint64 markEnd(int mark) const { return m_markEnds.value(mark, mark <= m_ackedMark ? 0 : -1); }
+    int markEndsForTests() const { return int(m_markEnds.size()); }
+    void pruneMarks();                                         // drops the ends the peer acknowledged
 private:
     struct Held { QByteArray frame; bool finish = false; int mark = 0; };
     QPointer<QuicStream> m_s;
     bool m_hold = false;
     QList<Held> m_held;
-    int m_marks = 0;
-    QHash<int, qint64> m_markEnds;
+    int m_marks = 0, m_ackedMark = 0;                // marks up to m_ackedMark are acknowledged, their ends dropped
+    QMap<int, qint64> m_markEnds;
 };
 
 class Node : public QObject {

@@ -78,10 +78,22 @@ void Exchange::holdFrames(bool hold)
         m_s->write(f.frame, f.finish);
         if (f.mark) m_markEnds.insert(f.mark, m_s->written());
     }
+    pruneMarks();
+}
+
+void Exchange::pruneMarks()
+{
+    // marks and their ends ascend: drop those the peer acknowledged
+    const qint64 acked = m_s ? m_s->acked() : 0;
+    while (!m_markEnds.isEmpty() && m_markEnds.first() <= acked) {
+        m_ackedMark = m_markEnds.firstKey();
+        m_markEnds.erase(m_markEnds.begin());
+    }
 }
 
 int Exchange::markLast()
 {
+    pruneMarks();
     if (!m_hold || m_held.isEmpty()) return 0;
     if (!m_held.last().mark) m_held.last().mark = ++m_marks;
     return m_held.last().mark;

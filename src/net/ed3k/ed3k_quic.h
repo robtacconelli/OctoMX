@@ -38,6 +38,7 @@ struct QuicPath {
     Direction out = ToAcceptor;        // direction of what we send
     QList<QByteArray> inbox;           // QUIC datagrams not read yet
     qint64 inboxBytes = 0;
+    QList<QByteArray> late;            // tests: datagrams held for the last SSL_handle_events of a pump
     int longSent[4] = {};              // long-header packets sent, by type (the third goes unsplit)
     qint64 lastIn = 0;
 };
@@ -70,7 +71,7 @@ signals:
 private:
     friend class QuicConn;
     QuicStream(QuicConn *c, SSL *s, bool ours);
-    void pump();
+    bool pump();                                   // true: it read, wrote, ended or failed
     void fail();
     QPointer<QuicConn> m_conn;
     SSL *m_ssl = nullptr;
@@ -107,6 +108,7 @@ private:
     QuicConn(QuicEndpoint *e, SSL *s, bool client);
     void pump();
     void pumpSoon();
+    bool workLeft();                                      // something taken in that no stream acted on yet
     void done(int code, bool byPeer);
     void takePeerKey();
     QPointer<QuicEndpoint> m_ep;
@@ -119,6 +121,7 @@ private:
     qint64 m_bytesIn = 0;
     QList<qint64> m_malformed;                             // when the last ones were answered (ms)
     bool m_client = false, m_ready = false, m_closed = false, m_pumping = false;
+    int m_idleRounds = 0;                                 // pumps in a row that work was left for and none was done
 };
 
 class QuicEndpoint : public QObject {
@@ -141,6 +144,9 @@ public:
     std::function<void(const QByteArray &)> stray;        // a datagram that is not ed3k
     std::function<void(const Endpoint &)> unmasked;       // a datagram of ours arrived (step 1 or 2 of 4.5)
     int flows() const { return int(m_flows.size()); }
+    // tests: every datagram for a ready connection reaches OpenSSL only in the last SSL_handle_events of a pump
+    // (after the streams were read and written), the order that lost wakeups need
+    void setLateForTests(bool on) { m_lateForTests = on; }
     void send(QuicPath *p, QByteArrayView quic);          // called by OpenSSL through the BIO
 signals:
     void incoming(mx::ed3k::QuicConn *c);                 // handshake complete
@@ -172,6 +178,7 @@ private:
     QHash<QByteArray, qint64> m_blocked;
     QElapsedTimer m_clock;
     QTimer m_house;
+    bool m_lateForTests = false;
 };
 
 } // namespace mx::ed3k

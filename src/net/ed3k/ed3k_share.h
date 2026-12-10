@@ -135,6 +135,8 @@ public:
     int entriesPerHost = 16, entriesPerSite = 64;
     int maxQueue = 100;                                         // peers that wait here at the same time
     qint64 valuesPerHost = 64000, valuesPerSite = 256000, valuesAll = 2000000;
+    qint64 valuesShareFloor = 4096;                             // a host's share of the overall cap never below
+    int markEndsForTests(const QByteArray &peer) const;         // barrier marks its exchange still holds
     // 12.4 leaves the cap over all hosts to the uploader (fourth fix round, 8): with an upload limit, HashAnswers
     // (32 B a value, sent outside the limiter) take at most a quarter of it, at least 8,000 values a minute (the
     // values of a 2 GiB file); never more than valuesAll

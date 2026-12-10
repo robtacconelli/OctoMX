@@ -133,6 +133,59 @@ private slots:
         QCOMPARE(closed[0][0].toInt(), int(CloseDenied));
         QCOMPARE(closed[0][1].toBool(), true);
     }
+    // fifth fix round, T: datagrams that reach OpenSSL in the last SSL_handle_events of a pump, after the streams
+    // were read and written, are acted on at once: the data they bring is read (receiver late) and the credit and
+    // acknowledgements they bring let the waiting data out (sender late). Transfers of many sizes, each in 3 s;
+    // without the rule one waited for OpenSSL's next deadline, about 15 s
+    void lateDatagrams_data()
+    {
+        QTest::addColumn<bool>("receiverLate");
+        QTest::addColumn<bool>("senderLate");
+        QTest::newRow("receiver late") << true << false;
+        QTest::newRow("sender late") << false << true;
+        QTest::newRow("both late") << true << true;
+    }
+    void lateDatagrams()
+    {
+        QFETCH(bool, receiverLate);
+        QFETCH(bool, senderLate);
+        auto a = endpoint(), b = endpoint();
+        QPointer<QuicConn> in;
+        connect(b.get(), &QuicEndpoint::incoming, this, [&](QuicConn *c) { in = c; });
+        QPointer<QuicConn> out = a->dial(b->identity().nodeId(), at(*b));
+        QTRY_VERIFY_WITH_TIMEOUT(out && out->isReady() && in && in->isReady(), 10000);
+        b->setLateForTests(receiverLate);
+        a->setLateForTests(senderLate);
+        QByteArray got;
+        bool end = false;
+        connect(in, &QuicConn::newStream, this, [&](QuicStream *s) {
+            connect(s, &QuicStream::readyRead, s, [&, s] {
+                got += s->readAll();
+                end = end || s->atEnd();
+            });
+        });
+        const QList<int> sizes{1000, 70000, 300000, 1 << 20, 3 << 20, 5000, 700000};
+        int slow = 0;
+        for (int size : sizes) {
+            got.clear();
+            end = false;
+            QPointer<QuicStream> s = out->openStream();
+            QVERIFY(s);
+            const QByteArray data = randomBytes(size);
+            QElapsedTimer t;
+            t.start();
+            // in pieces, as an uploader writes, some at once and some after a pause
+            for (int at = 0; at < size; at += 128 * 1024) {
+                s->write(data.mid(at, 128 * 1024), at + 128 * 1024 >= size);
+                if ((at / (128 * 1024)) % 3 == 1) QTest::qWait(5);
+            }
+            if (!QTest::qWaitFor([&] { return end; }, 3000)) ++slow;
+            QTRY_VERIFY_WITH_TIMEOUT(end, 40000);
+            QCOMPARE(got, data);
+            qInfo("%d bytes in %lld ms", size, t.elapsed());
+        }
+        QCOMPARE(slow, 0);
+    }
     void wrongPeers()
     {
         auto a = endpoint(), b = endpoint(), other = endpoint("another network");

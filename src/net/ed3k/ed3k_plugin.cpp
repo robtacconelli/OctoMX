@@ -482,7 +482,8 @@ void Ed3kPlugin::lookForSources(const QString &downloadId)
     });
 }
 
-// the last 32 files, at most 262,144 values together (some 25 MiB); the newest is always kept
+// the last 32 files, at most 262,144 values together (some 25 MiB), a final block kept for the engine counted as
+// values of its bytes; the newest is always kept
 void Ed3kPlugin::keepValues(const std::shared_ptr<FileValues> &f)
 {
     if (f) {
@@ -491,7 +492,7 @@ void Ed3kPlugin::keepValues(const std::shared_ptr<FileValues> &f)
     }
     qint64 values = 0;
     for (qsizetype i = 0; i < m_keptValues.size(); ++i) {
-        values += m_keptValues[i]->cv.size();
+        values += m_keptValues[i]->cv.size() + m_keptValues[i]->lastBlock.size() / 32;
         if (i > 0 && (i >= 32 || values > 262144)) {
             m_keptValues.resize(i);
             break;
@@ -523,6 +524,18 @@ RangeSource *Ed3kPlugin::openSource(const QString &downloadId, const FileHashes 
         f = std::make_shared<FileValues>();
         f->root = h.blake3;
         f->size = size;
+        // a resumed download: what of it is verified on disk (the library serves it from there)
+        if (LibraryAccess *lib = m_ctx.library)
+            f->fromDisk = [lib, h](qint64 offset, qint64 length) {
+                QList<QPair<qint64, qint64>> have;
+                if (!lib->partialRanges(h, &have)) return QByteArray();
+                for (const auto &r : std::as_const(have))
+                    if (offset >= r.first && offset + length <= r.second) {
+                        const QByteArray d = lib->read(h, offset, length);
+                        return d.size() == length ? d : QByteArray();
+                    }
+                return QByteArray();
+            };
         m_values.insert(key, f);
     }
     keepValues(f);
