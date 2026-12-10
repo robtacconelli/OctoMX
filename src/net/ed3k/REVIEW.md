@@ -1,12 +1,49 @@
 # ed3k in OctoMX: answers to the review of the ed3k authors
 
 This branch answers the review in ed3k-protocol/ed3k-spec issue 3. Every item has a test that failed with the fix
-taken out again (the line it failed at is in brackets). After the fixes for your review, six more rounds of our own
+taken out again (the line it failed at is in brackets). After the fixes for your review, seven more rounds of our own
 review went over the queue, slot and router code; their fixes are in the same commits (see the commit messages).
 The answers to the second audit and to your answers on our questions are in the next section.
 Router mode is on by default and takes effect only while the node is reachable from outside.
 
 ed3k is still experimental in OctoMX: it is not in OctoMX's main branch and not in any release.
+
+## Spec 6609a35
+The branch now follows Protocol.md at 6609a35 (2026-12-10; `ed3k_version.h`), the three commits after 334c62b
+(bba1edf, 7611934, 6609a35). We read the whole diff: Protocol.md, six extension documents, tests/vectors-v1.md, the
+vector generator and docs/tribler-comparison.md (informative). None of the normative changes is in a part OctoMX
+builds, so no code changed for them; only the commit in `ed3k_version.h` moved. None of them answers one of our
+three open questions (the kind lifetime before 2026-12-20; corroboration against 10.8 rule 2; 12.3 "retries with
+another size"), and none contradicts an earlier audit item.
+
+| § (document) | Change at 6609a35 | Before | OctoMX |
+|---|---|---|---|
+| 10.8 Publisher | A dual-stack publisher judges each family's closest set apart: the record counts as stored only when it is stored in every family it ran the lookup in, else it is judged by the families that did not store it, and the other family is stored again too | one judgement over the closest set | not built: OctoMX's client uses IPv4 only (`ed3k_plugin.cpp`, "the only family this client uses"), so it runs one lookup per store and the one judgement is the per-family one |
+| 16 (table) | New row: the values of the per-family `key-puzzle` anomaly trigger (ip-diversity.md 7.1) | none | not built: no key puzzle (below) |
+| ip-diversity.md 7.1 (draft 0.3) | MAY: per-family routing-table density and churn thresholds (dense site ≥ 5, dense block ≥ 10, shares 40 % / 50 %, 64 churn hosts, store pressure 85 %, hysteresis) that switch on local key-puzzle enforcement for that family | none | not built: it applies only while `key-puzzle` is active in announce mode, which OctoMX does not build; the 2.1 table limits we build (1 / 10 / 20, the 1 h memory of removed host groups) are unchanged |
+| key-puzzle.md 4, 6 (draft 0.2) | Enforcement per address family; local anomaly activation; the enforcement date MAY differ per family | one date, both families | not built: the key puzzle is reserved for a network upgrade, not in wire version 1 |
+| name.md 6.x | The CSP for a visitor's part drops `'self'` from the fetch directives (`img-src data:; style-src 'unsafe-inline'`), since an opaque origin cannot match it | `img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'` | not built: OctoMX serves no name site (it stores `NAME` and `CLAIM` records as a router, unchanged) |
+| proxy.md 3 | Non-resumable files a proxy may refuse: from 8 GiB (was 1 GiB) | 1 GiB | not built: OctoMX runs no hoster proxy (it stores `PROXY` records and checks their ads, unchanged) |
+| proxy.md 4, 10 | `ProxyAsk.link`: `http` or `https` with that scheme's default port (was: the resolver's expected scheme) | expected scheme only | not built, as above |
+| proxy.md 6.x | Seeding a whole blob as an ordinary source: initial on (was off) | off | not built, as above |
+| usenet.md 3 | Article check: the CRC is optional (absent is no failure), `crc32` else `pcrc32` on a single-part article, multi-part only with `part=` or `total=` > 1, `=ybegin` field order, malformed `part=`/`total=` as absent | CRC required | not built: no Usenet client (OctoMX checks `ALIAS` records of usenet posts as a router only, unchanged) |
+| hops.md 2.3, 2.4 (draft 0.3) | Path streams carry 1,024 B cells, chained wide-block encryption per hop (keyed BLAKE3, `k_h ‖ k_f ‖ k_s` per direction); replaces the ChaCha20 stream layers and the `k_ctrl` control records; a bad cell closes the path | stream XOR plus AEAD control records | not built: OctoMX builds no hop paths (it stores `ANON` and `GATE` records as a router, unchanged) |
+| tests/vectors-v1.md, hop keys | `k_ctrl_out`/`k_ctrl_in`, the key streams and the control record are gone; cell keys and three chained cells are new | | not tested: hop cryptography is not built. Every vector our tests check is unchanged: none of the removed values occurs in tst_ed3k_vectors (checked mechanically), and the suite passes against 6609a35 unchanged except for the commit named in its comments |
+
+Counts: 0 changes built with a test that fails without them, 0 built but not testable, 11 not built (9 normative
+changes, the table row and the hop vectors).
+
+## Sixth fix round (our reviewer, after b77c809)
+Our reviewer approved b77c809 and found one Medium and three Low points; all are closed here. Each test fails at the
+line in brackets with the fix taken out alone. This round replaces the last step of the fifth round's R2 rule ("after
+the 20 s, blocks are checked under the tentative size").
+
+| finding | done | test (failing line without the fix) |
+|---|---|---|
+| Medium: after the 20 s a slow honest fetcher no longer protects the source of the values (12.3 allows it) | After the 20 s wait, while some source can still serve block n−1 (a slot, a stream, ranges asked, not failed at it), blocks are fetched, so every slot has a range outstanding, but they are held unchecked until the size is proven. Then they are checked, so a bad block counts against its sender alone: it gets BadBlock and is not used for 4 h, and the values and their source stay. The fetcher's own block n−1 is never held. Bound in time: 45 s from the first wait of the download. Bound in memory: 16 blocks (4 MiB) per download, asked ones included, shared equally by the sources with a slot, at least one each, so in all at most max(16, sources with a slot). Why 16: it is one window of one source (16 blocks outstanding). That is enough to keep the slots busy for the 25 s between the end of the wait and the 45 s, and small next to the 4 MiB pieces held for every download anyway. A source whose share is full asks nothing until then: its last block came after the 20 s, so it is idle less than 25 s + 2 s, under the uploader's 30 s, and its slot is kept. The tentative-size rule of 12.3 applies only when no source can serve block n−1 any more (at once) or after the 45 s: then the held blocks are checked under the tentative size. Worst case against hostile holders with slots that never send block n−1, whether they rotate every 30 s or keep coming: 45 s from the first wait and max(16, sources with a slot) × 256 KiB of memory for that download; after that it proceeds by the text's rule | queue slowHonestFetcherProtectsTheValues, the reviewer's E2: the honest full source sends its final block late, and the hostile partial source is asked block 0 after the 20 s and sends it corrupt. It is held, then the hostile source alone is told and avoided, and the honest one is not (1068). hostileHoldersNeverSend: two hostile holders with slots never send block n−1. The honest partial source's blocks come at the 45 s (1123), or at once when the hostile holders leave (1122), and its slot is kept. heldBlocksBounded: two hostile holders and two partial sources asked 16 blocks each; at most 16 are asked or held together before the 45 s, each source gets its share, and no slot is lost (1167) |
+| L1: the fetcher stays the fetcher when its stream ends normally | a fetcher that no longer serves block n−1 counts as gone: it lost its slot, was sent away (comeBackAfter, its stream ended), or has nothing asked. Another source fetches block n−1 at its next turn (2 s), not after 30 s. That one check covers every way out, so `leaveFinal()` stays in `fail()` and the destructor only | queue fetcherLosesItsSlot: the fetcher's slot is taken back, once staying queued and once sent away for 1,800 s; the other source fetches block n−1, then its block (1200 both) |
+| L2: the two `diskProof()` calls not pinned one by one | the call in `askMore` was redundant and is gone. Every block is checked in `takeBlock`, and the disk proof at its top runs before that check. Nothing else needs the proof earlier: with block n−1 on disk nobody waits for it and nothing is fetched for it, and the last part's values come first (L3) | queue resumedWithPartialSources (1031) and finalBlockOnDisk (1251) with the remaining call taken out |
+| L3: resumed download over 1 GiB with block n−1 on disk | while the size is not proven and block n−1 is on disk, no block outside the final part is asked, nor its values, before the final part's values are in. Those values are asked first by any source with a slot (one at a time, another after 10 s). The disk proof then runs before the first block is checked | not tested: a file of more than 4,096 blocks needs the fake uploader's copy of the file and the downloader's buffer in memory (2 GiB). Under 1 GiB the final part is the only part, so the rule changes nothing there, and the resumed tests above show it does not get in the way |
 
 ## Fifth fix round (our reviewer, after 6c6a95b)
 The authors' head was checked first: still 334c62b. Both medium findings were posted to you as known faults. Each

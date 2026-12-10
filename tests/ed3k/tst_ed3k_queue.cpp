@@ -1036,6 +1036,172 @@ private slots:
         Node::setSecondForTests(1000);
     }
 
+    // sixth fix round (12.3), the reviewer's E2: an honest full source slower than the 20 s wait still protects the
+    // values it gave. The hostile partial source asked after the wait sends a corrupt block 0; it is held unchecked
+    // until the honest final block proves the size, then counts against its sender alone
+    void slowHonestFetcherProtectsTheValues()
+    {
+        Node::setSecondForTests(100);                  // 20 s are 2 s, 45 s 4.5 s
+        const qint64 n = 20;
+        const QByteArray content = randomBytes(int(n * kBlock));
+        FakeUp honest(content), liar(content);
+        honest.hold = true;                            // its final block comes when the test says: a slow line
+        liar.have = QByteArray(1, char(0x01));
+        liar.corrupt = 0;
+        User b;
+        b.p->start();
+        const FileHashes h = hashesOf(honest.root);
+        Client ch(b.p->openSource("d", h, content.size(), honest.source()), content.size());
+        ch.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(ch.ready(), 10000);
+        ch.s->request(kBlock, kBlock);
+        QTRY_COMPARE_WITH_TIMEOUT(honest.asked, QList<qint64>({n - 1}), 5000);
+        Client cl(b.p->openSource("d", h, content.size(), liar.source()), content.size());
+        cl.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(cl.ready(), 10000);
+        QElapsedTimer t;
+        t.start();
+        cl.s->request(0, kBlock);
+        QTRY_COMPARE_WITH_TIMEOUT(liar.asked, QList<qint64>({0}), 4000);
+        QVERIFY2(t.elapsed() >= 1800, qPrintable(QString::number(t.elapsed())));   // after the 20 s
+        QTest::qWait(500);                             // its block is in, held
+        QVERIFY(cl.s->state() != RangeSource::Failed);
+        QVERIFY(liar.badBlocks.isEmpty());
+        QVERIFY(!b.p->hub()->avoided(honest.root, honest.n->id()));
+        QCOMPARE(cl.done, qint64(0));
+        honest.hold = false;
+        honest.release();
+        QTRY_COMPARE_WITH_TIMEOUT(cl.s->state(), RangeSource::Failed, 3000);
+        QCOMPARE(cl.s->stateText(), QString("Sent wrong data"));
+        QTRY_COMPARE_WITH_TIMEOUT(liar.badBlocks, QList<quint64>({0}), 3000);   // told: the size was proven
+        QVERIFY(b.p->hub()->avoided(honest.root, liar.n->id()));
+        QVERIFY(!b.p->hub()->avoided(honest.root, honest.n->id()));
+        QTRY_COMPARE_WITH_TIMEOUT(ch.done, kBlock, 5000);
+        Node::setSecondForTests(1000);
+    }
+
+    // sixth fix round (12.3): hostile full sources with slots that never send block n-1 hold the blocks of an honest
+    // partial source unchecked 45 s from the first wait at most, then they are checked under the tentative size;
+    // when no source can serve block n-1 any more, at once
+    void hostileHoldersNeverSend()
+    {
+        Node::setSecondForTests(100);
+        const qint64 n = 20;
+        const QByteArray content = randomBytes(int(n * kBlock));
+        for (const bool leave : {false, true}) {
+            FakeUp h1(content), h2(content), part(content);
+            h1.hold = h2.hold = true;
+            h1.hashMode = h2.hashMode = 1;
+            part.have = QByteArray(1, char(0x01));
+            part.takeIdle = true;
+            User b;
+            b.p->start();
+            const FileHashes h = hashesOf(part.root);
+            auto c1 = std::make_unique<Client>(b.p->openSource("d", h, content.size(), h1.source()), content.size());
+            auto c2 = std::make_unique<Client>(b.p->openSource("d", h, content.size(), h2.source()), content.size());
+            for (Client *c : {c1.get(), c2.get()}) c->s->open();
+            QTRY_VERIFY_WITH_TIMEOUT(c1->ready() && c2->ready(), 10000);
+            c1->s->request(kBlock, kBlock);
+            c2->s->request(2 * kBlock, kBlock);
+            QTRY_COMPARE_WITH_TIMEOUT(h1.asked.size() + h2.asked.size(), 1, 5000);   // one fetches block n-1
+            Client cp(b.p->openSource("d", h, content.size(), part.source()), content.size());
+            cp.s->open();
+            QTRY_VERIFY_WITH_TIMEOUT(cp.ready(), 10000);
+            QElapsedTimer t;
+            t.start();
+            cp.s->request(0, 4 * kBlock);
+            QTRY_VERIFY_WITH_TIMEOUT(!part.asked.isEmpty(), 4000);
+            QTest::qWait(500);
+            QCOMPARE(cp.done, qint64(0));              // held unchecked
+            if (leave) {
+                c1.reset();                            // nobody can serve block n-1 any more: checked at once
+                c2.reset();
+            }
+            QTRY_COMPARE_WITH_TIMEOUT(cp.done, 4 * kBlock, 8000);
+            const qint64 at = t.elapsed();
+            if (leave) QVERIFY2(at < 3600, qPrintable(QString::number(at)));
+            else QVERIFY2(at >= 4000 && at < 5600, qPrintable(QString::number(at)));   // the 45 s
+            QVERIFY(cp.got.left(4 * kBlock) == content.left(4 * kBlock));
+            QCOMPARE(part.slotsTaken, 0);
+            QVERIFY(!b.p->hub()->avoided(part.root, part.n->id()));
+        }
+        Node::setSecondForTests(1000);
+    }
+
+    // sixth fix round (12.3): blocks held unchecked for the proof are 16 per download at most (asked ones counted),
+    // shared by the sources with a slot, each keeping at least one so that its slot is not taken away
+    void heldBlocksBounded()
+    {
+        Node::setSecondForTests(100);
+        const qint64 n = 40;                           // 10 MiB: three pieces, block n-1 in the third
+        const QByteArray content = randomBytes(int(n * kBlock));
+        FakeUp h1(content), h2(content), p1(content), p2(content);
+        h1.hold = h2.hold = true;
+        h1.hashMode = h2.hashMode = 1;
+        p1.have = QByteArray(1, char(0x01));
+        p2.have = QByteArray(1, char(0x02));
+        p1.takeIdle = p2.takeIdle = true;
+        User b;
+        b.p->start();
+        const FileHashes h = hashesOf(p1.root);
+        Client c1(b.p->openSource("d", h, content.size(), h1.source()), content.size());
+        Client c2(b.p->openSource("d", h, content.size(), h2.source()), content.size());
+        for (Client *c : {&c1, &c2}) c->s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready() && c2.ready(), 10000);
+        c1.s->request(32 * kBlock, kBlock);
+        c2.s->request(33 * kBlock, kBlock);
+        QTRY_COMPARE_WITH_TIMEOUT(h1.asked.size() + h2.asked.size(), 1, 5000);
+        Client d1(b.p->openSource("d", h, content.size(), p1.source()), content.size());
+        Client d2(b.p->openSource("d", h, content.size(), p2.source()), content.size());
+        for (Client *c : {&d1, &d2}) c->s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(d1.ready() && d2.ready(), 10000);
+        QElapsedTimer t;
+        t.start();
+        d1.s->request(0, 16 * kBlock);
+        d2.s->request(16 * kBlock, 16 * kBlock);
+        qsizetype most = 0;
+        while (t.elapsed() < 4000) {
+            QTest::qWait(50);
+            most = qMax(most, p1.asked.size() + p2.asked.size());
+        }
+        QVERIFY2(most >= 2 && most <= 16, qPrintable(QString::number(most)));
+        QVERIFY(!p1.asked.isEmpty() && !p2.asked.isEmpty());   // each its share
+        QCOMPARE(d1.done + d2.done, qint64(0));
+        QTRY_VERIFY_WITH_TIMEOUT(d1.done == 16 * kBlock && d2.done == 16 * kBlock, 15000);
+        QCOMPARE(p1.slotsTaken + p2.slotsTaken, 0);
+        Node::setSecondForTests(1000);
+    }
+
+    // sixth fix round, L1 (12.3): the fetcher of block n-1 that loses its slot, or is sent away to come back later,
+    // is no longer waited for: another source fetches block n-1 at once, not after 30 s
+    void fetcherLosesItsSlot()
+    {
+        const qint64 n = 8;
+        const QByteArray content = randomBytes(int(n * kBlock));
+        for (const quint32 recheck : {0u, 1800u}) {
+            FakeUp a(content), c(content);
+            a.hold = true;
+            User b;
+            b.p->start();
+            const FileHashes h = hashesOf(a.root);
+            Client ca(b.p->openSource("d", h, content.size(), a.source()), content.size());
+            ca.s->open();
+            QTRY_VERIFY_WITH_TIMEOUT(ca.ready(), 10000);
+            ca.s->request(0, kBlock);
+            QTRY_COMPARE_WITH_TIMEOUT(a.asked, QList<qint64>({n - 1}), 10000);
+            Client cc(b.p->openSource("d", h, content.size(), c.source()), content.size());
+            cc.s->open();
+            QTRY_VERIFY_WITH_TIMEOUT(cc.ready(), 10000);
+            cc.s->request(kBlock, kBlock);
+            QTest::qWait(500);
+            QCOMPARE(c.asked, QList<qint64>());        // waits for the fetcher
+            a.status(a.streams.last(), false, 2, recheck);   // its slot taken back (and sent away until later)
+            QTRY_COMPARE_WITH_TIMEOUT(ca.s->state(), RangeSource::Queued, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(cc.done, kBlock, 6000);
+            QCOMPARE(c.asked, QList<qint64>({n - 1, 1}));
+        }
+    }
+
     // fifth fix round (12.3): one source fetches block n-1 and its values; another waits for the proof
     void oneSourceFetchesTheFinalBlock()
     {

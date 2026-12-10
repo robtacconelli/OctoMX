@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The test vectors of the ed3k specification (tests/vectors-v1.md at the commit of ed3k_version.h; file
-// names and the signed record are our own, made the same way) and hostile input for every parser.
+// names and the signed record are our own, made the same way) and hostile input for every parser. At 6609a35 only
+// the hop vectors changed (hops.md 2.3, cells instead of key streams and control records), which OctoMX does not
+// build; every vector checked here is the same as at 334c62b.
 #include <QtTest/QtTest>
 
 #include "ed3k_base.h"
@@ -268,7 +270,7 @@ private slots:
             QVERIFY(!zstdDecode(in + 'x', 1024 * 1024, &out));        // exactly one frame
         }
     }
-    // tests/vectors-v1.md at 334c62b, "zstd (5.3 and 12.3)": the libzstd frame, the hand-built frames read with a
+    // tests/vectors-v1.md at 6609a35 (unchanged since 334c62b), "zstd (5.3 and 12.3)": the libzstd frame, the hand-built frames read with a
     // limit of 1 MiB (the checksum is verified, not only its length), and a Block's `plain` 16, 15, 17
     void zstdVectors()
     {
@@ -339,7 +341,7 @@ private slots:
         QCOMPARE(packedFrame(Msg::KadAnswer, QByteArray("short")), frame(Msg::KadAnswer, QByteArray("short")));
     }
 
-    // vectors-v1.md at 334c62b, "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
+    // vectors-v1.md at 6609a35 (unchanged since 334c62b), "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
     void sealedEpochZero()
     {
         SealedRec x;

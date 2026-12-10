@@ -14,6 +14,9 @@ namespace mx::ed3k {
 namespace {
 constexpr qint64 kAvoid = 4 * 3600;                  // seconds a source is not used after wrong data (12.3, 12.4)
 constexpr qint64 kProofWait = 20;                    // seconds sources wait for the size proof, at most (12.3; askMore)
+constexpr qint64 kHoldEnd = 45;                      // seconds from the first wait blocks are then held unchecked, at most
+constexpr int kHeldMax = 16;                         // blocks held unchecked per download (4 MiB), asked ones included; at
+                                                     // least one per source with a slot, so its slot is kept
 constexpr int kMaxAvoid = 20000;
 }
 
@@ -348,6 +351,17 @@ bool Ed3kSource::hasFinal() const
 }
 
 bool Ed3kSource::servesFinal() const { return m_slot && m_x && !m_reqs.isEmpty() && !m_finalFailed && hasFinal(); }
+
+// Sixth fix round (12.3): after the 20 s wait, while a source can still serve block n-1 and for 45 s from the first
+// wait at most, blocks are fetched but checked only once the size is proven: a bad one then counts against its sender
+// alone. With nobody left to serve block n-1, or after the 45 s, they are checked under the tentative size (12.3)
+bool Ed3kSource::holdsForProof(qint64 t) const
+{
+    if (m_f->sizeProven || !m_f->heldSince || t - m_f->heldSince >= kHoldEnd * Node::second()) return false;
+    for (const Ed3kSource *o : std::as_const(m_f->sources))
+        if (o->servesFinal()) return true;
+    return false;
+}
 
 bool Ed3kSource::finalOnDisk()
 {
@@ -795,12 +809,13 @@ void Ed3kSource::askMore()
             }
         }
         // already on disk and verified (a resumed download): with its values it proves the size, before any block
-        // is checked (takeBlock); nothing is fetched for it and nobody waits
-        diskProof();
-        if (m_f->sizeProven) return askMore();
+        // is checked (takeBlock); nothing is fetched for it and nobody waits for another source
     }
+    int room = INT_MAX;
     if (n > 1 && !m_f->sizeProven && m_f->lastBlock.isEmpty() && !finalOnDisk()) {
         const qint64 t = Node::now();
+        if (m_f->finalBy && m_f->finalBy != this && !m_f->finalBy->servesFinal())
+            m_f->finalBy = nullptr;                             // lost its slot or its stream: another one fetches it
         if (m_f->finalBy && m_f->finalBy != this && t - m_f->finalSince > 30 * Node::second()) {
             m_f->finalBy->m_finalFailed = true;                 // 30 s and no final block: not counted on any more
             m_f->finalBy = nullptr;
@@ -831,8 +846,26 @@ void Ed3kSource::askMore()
                 m_waitsForProof = true;
                 return;
             }
+            // sixth fix round: then blocks come, but are held unchecked until the proof (blockComplete): kHeldMax
+            // over all sources of the download, asked ones included, an equal share for each source with a slot and
+            // at least one (so max(kHeldMax, sources with a slot) in all)
+            if (holdsForProof(t)) {
+                int slotted = 0;
+                for (const Ed3kSource *o : std::as_const(m_f->sources)) slotted += o->m_slot && o->m_x;
+                int held = int(m_unverified.size());
+                for (const qint64 b : std::as_const(m_asked)) held += b != last;
+                room = qMax(1, kHeldMax / qMax(1, slotted)) - held;
+                if (room <= 0) {
+                    m_waitsForProof = true;
+                    return;
+                }
+            }
         }
     }
+    // sixth fix round: with block n-1 on disk and the size not proven yet, no block of another part than the final one
+    // is asked, nor its values, before the final part's values are in (asked above): over 1 GiB, another part's
+    // values could come first and a block be checked before the disk proof
+    const bool finalPartFirst = n > 1 && !m_f->sizeProven && !m_f->cv.contains(last) && finalOnDisk();
     BlockRequestMsg m;                               // compressed blocks are welcome (12.3)
     bool lacking = false;
     for (int k = 0; k < m_reqs.size(); ++k) {
@@ -845,6 +878,10 @@ void Ed3kSource::askMore()
                 m_reqs.removeAt(k);
                 emit requestFinished(r.off, r.len, false, rangeNotAvailableError());
                 return;                              // the engine asks again as it sees fit
+            }
+            if (finalPartFirst && b / 4096 != last / 4096) {
+                lacking = true;
+                continue;
             }
             if (n > 1 && !m_f->cv.contains(b)) {
                 lacking = true;
@@ -859,7 +896,7 @@ void Ed3kSource::askMore()
                 }
                 continue;
             }
-            if (m_unverified.contains(b) || m_asked.size() >= window) continue;
+            if (m_unverified.contains(b) || m_asked.size() >= window || m.offset.size() >= room) continue;
             m_asked << b;
             m.offset << quint64(b * kBlock);
             m.length << quint64(blockLength(m_f->size, b));
@@ -888,8 +925,10 @@ void Ed3kSource::blockComplete()
         d = out;
     }
     if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(QStringLiteral("Not used: its hash values were of a false size"));
-    if (blockCount(m_f->size) > 1 && !m_f->cv.contains(b)) {
-        // its values were dropped while it came (a false size, 12.3): checked once there are values again
+    const qint64 n = blockCount(m_f->size);
+    if (n > 1 && (!m_f->cv.contains(b) || (b != n - 1 && holdsForProof(Node::now())))) {
+        // its values were dropped while it came (a false size, 12.3): checked once there are values again; or held
+        // for the size proof (sixth fix round)
         m_unverified.insert(b, d);
         return askMore();
     }
@@ -939,8 +978,10 @@ void Ed3kSource::verifyHeld()
     const QPointer<Ed3kSource> self(this);
     bool any = false;
     const auto held = m_unverified;
+    const qint64 last = blockCount(m_f->size) - 1;
+    const bool hold = holdsForProof(Node::now());
     for (auto it = held.cbegin(); it != held.cend(); ++it) {
-        if (!m_f->cv.contains(it.key())) continue;
+        if (!m_f->cv.contains(it.key()) || (hold && it.key() != last)) continue;
         m_unverified.remove(it.key());
         if (!takeBlock(it.key(), it.value()) || !self) return;
         any = true;

@@ -183,6 +183,7 @@ private:
     bool hasFinal() const;                           // its `have` holds block n-1
     bool servesFinal() const;                        // can serve block n-1 now: a slot, a stream, asked, not failed at it
     bool finalOnDisk();                              // block n-1 is on disk already (a resumed download)
+    bool holdsForProof(qint64 t) const;              // blocks wait unchecked for the size proof (sixth fix round)
     void diskProof();                                // with its values, block n-1 on disk proves the size
     void leaveFinal();                               // gone: not the fetcher of block n-1 any more
     QTimer m_watch;
