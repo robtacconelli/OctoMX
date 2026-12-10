@@ -44,7 +44,8 @@ responsibility; the authors are not responsible for the content exchanged with i
 start the program asks you to accept these terms before it connects to any network. See
 [Legal](#legal).
 
-Version 5.14 for Windows 10/11 (64-bit), Linux (x86_64) and macOS 14.4 or newer. Project page:
+Version 5.14 for Windows 10/11 (64-bit), Linux (x86_64) and macOS 14.4 or newer. Website:
+https://octomx.com (downloads, also as torrent, magnet and eD2k links). Project page:
 https://github.com/robtacconelli/OctoMX
 
 > **Licence:** OctoMX is free software under the **GNU General Public License v3.0 or later**
