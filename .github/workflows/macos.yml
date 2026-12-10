@@ -116,8 +116,11 @@ jobs:
           MX_WERROR: "1"
         run: tools/mac/build.sh build/mac
 
-      - name: Save compiler cache
-        if: always()
+      # One save per job: here only when the build did not succeed (failed, cancelled or timed out), so that the next
+      # run does not start from nothing; after a good build the save below also holds the release build. Two saves a
+      # job filled the cache space of the repository (10 GB), where the oldest entries are then dropped.
+      - name: Save compiler cache (the build did not succeed)
+        if: ${{ always() && steps.build.outcome != 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: toolchain/cache/ccache
@@ -131,7 +134,7 @@ jobs:
         run: tools/mac/build.sh build/mac-release --release
 
       - name: Save compiler cache (with the release build)
-        if: ${{ !cancelled() && steps.release.outcome != 'skipped' }}
+        if: ${{ always() && steps.build.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: toolchain/cache/ccache
