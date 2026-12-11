@@ -614,10 +614,13 @@ bool KindStore::newer(int kind, const Item &n, const Item &h)
     return n.expires > h.expires;
 }
 
-bool KindStore::corroborates(const Item &held, const Item &n, bool signer)
+// 10.7 (spec d674522): equal `expires` or bytes; equal bytes for the kinds with their own order (third audit, N7)
+bool KindStore::corroborates(int kind, const Item &held, const Item &n, bool signer)
 {
+    const bool ownOrder = kind == int(Kind::Head) || kind == int(Kind::Hidden) || kind == int(Kind::Part)
+                          || kind == int(Kind::Gate) || kind == int(Kind::Name);
     return !signer && held.viaSigner && !held.key.isEmpty() && held.key == n.key
-           && (held.expires == n.expires || held.s.body == n.s.body);
+           && (held.s.body == n.s.body || (!ownOrder && held.expires == n.expires));
 }
 
 KindStore::Item KindStore::corroborated(const Item &held, const Item &n)
@@ -718,7 +721,7 @@ void KindStore::drop(Bucket &b, int kind, const QByteArray &id)
 {
     const auto it = b.items.find(id);
     if (it == b.items.end()) return;
-    m_rs.count(it->host, it->site, it->bytes, -1);
+    if (!it->quotaOnly) m_rs.count(it->host, it->site, it->bytes, -1);
     dec(b.hosts, it->host);
     dec(b.sites, it->site);
     if (const int c = overall(kind); c >= 0) {
@@ -787,7 +790,7 @@ StoreResult KindStore::placeOne(int kind, const QByteArray &target, Item e, bool
     if (have)
         if (const auto it = bt->items.constFind(QByteArray()); it != bt->items.constEnd()) { held = *it; old = true; }
     if (old && !newer(kind, e, held)) {                        // 10.7, before the address limits (ip-diversity 2.4)
-        if (!corroborates(held, e, signer)) return Older;
+        if (!corroborates(kind, held, e, signer)) return Older;
         e = corroborated(held, e);
     } else {
         e.viaSigner = signer;
@@ -826,7 +829,7 @@ StoreResult KindStore::placeOwn(int kind, const QByteArray &target, const QByteA
     if (have)
         if (const auto it = bt->items.constFind(id); it != bt->items.constEnd()) old = &*it;
     if (ordered && old && !newer(kind, e, *old)) {             // 10.7: not newer, nothing changes
-        if (!corroborates(*old, e, signer)) return Older;
+        if (!corroborates(kind, *old, e, signer)) return Older;
         e = corroborated(*old, e);
     } else {
         e.viaSigner = signer;
@@ -926,7 +929,7 @@ StoreResult KindStore::placeShared(int kind, const QByteArray &target, Item e, b
     // 10.7, before every limit; a direct Store of the record held from a Store with signer is STORED with this
     // Store's site, which then counts (spec 334c62b)
     if (at >= 0 && !newer(kind, e, *held[at])) {
-        if (!corroborates(*held[at], e, signer)) return Older;
+        if (!corroborates(kind, *held[at], e, signer)) return Older;
         e = corroborated(*held[at], e);
     }
     bool keep = true;
@@ -1519,6 +1522,17 @@ void KindStore::expire(qint64 t)
         for (auto x = b.items.constBegin(); x != b.items.constEnd(); ++x)
             if (x->end <= t && (!quota || x->stored + lifetime(kind) / 2 <= t)) gone << x.key();
         for (const QByteArray &id : std::as_const(gone)) drop(b, kind, id);
+        // third audit, N2: one kept for the quota only keeps its key, group, site and times, not its body; it counts
+        // in no total of the node (it stays in the target's own counts, which the quota is)
+        for (Item &x : b.items)
+            if (x.end <= t && !x.quotaOnly) {
+                m_rs.count(x.host, x.site, x.bytes, -1);
+                x.s = SignedMsg();
+                x.p = PeerRec();
+                x.data.clear();
+                x.bytes = 0;
+                x.quotaOnly = true;
+            }
         if (kind == int(Kind::Mail) && !gone.isEmpty()) {
             // a record left the order: a new random mail_epoch, so readers fetch again from 0 (mail.md 4, spec
             // 334c62b); expire() runs every few minutes, which batches it

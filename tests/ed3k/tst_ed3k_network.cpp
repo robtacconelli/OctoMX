@@ -281,6 +281,130 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(n.redialsForTests(), 1, 8000);
         QTRY_VERIFY_WITH_TIMEOUT(called, 10000);
     }
+    // third audit, transport 1 (4.6): T's direct address is silent, the relay's answer names its real one; when that
+    // handshake completes, the one still running to the silent address is closed at once
+    void dialClosesTheLosingHandshakes()
+    {
+        QUdpSocket silent;
+        QVERIFY(silent.bind(QHostAddress::LocalHost, 0));
+        const auto node = [] {
+            Node::Options o;
+            o.network = kNet;
+            auto n = std::make_unique<Node>(Identity::generate(), o);
+            auto *s = new QUdpSocket;
+            if (!s->bind(QHostAddress::LocalHost, 0)) qFatal("no port");
+            n->start(s);
+            return std::make_pair(std::move(n), s->localPort());
+        };
+        auto [t, port] = node();
+        auto n = node().first;
+        IndexNode relay;
+        relay.n->answerPunchesForTests(Endpoint::parse(QString("127.0.0.1:%1").arg(port)));
+        PeerAddr p;
+        p.id = t->id();
+        p.ep = Endpoint::parse(QString("127.0.0.1:%1").arg(silent.localPort()));
+        p.relays = {relay.contact};
+        QuicConn *got = nullptr;
+        bool called = false;
+        n->reach(p, [&](QuicConn *c) { got = c; called = true; }, 9000);
+        QTRY_VERIFY_WITH_TIMEOUT(n->handshakesForTests() >= 1, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(called, 8000);
+        QVERIFY(got);
+        QTRY_COMPARE_WITH_TIMEOUT(n->handshakesForTests(), 0, 500);   // not left to its 10 s
+    }
+    // third audit, transport 2: a relay's BUSY (retry_after 600 s) holds for later dials to T too, not only for the
+    // tries of one dial; a local address change ends the 30 min mark (9.5), not the BUSY
+    void relayBusyHoldsAcrossDials()
+    {
+        IndexNode relay;
+        relay.n->busyPunchesForTests(600);
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        n.start(s);
+        PeerAddr p;
+        p.id = randomBytes(16);
+        p.relays = {relay.contact};
+        bool called = false;
+        n.reach(p, [&](QuicConn *) { called = true; }, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(called, 15000);
+        QCOMPARE(relay.n->punchesForTests(), 1);        // tries 2 and 3 do not ask it
+        QVERIFY(n.unreachableForTests(p.id));
+        n.localSignal();
+        QVERIFY(!n.unreachableForTests(p.id));
+        called = false;
+        n.reach(p, [&](QuicConn *) { called = true; }, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(called, 15000);
+        QCOMPARE(relay.n->punchesForTests(), 1);        // nor does the next dial
+    }
+    // third audit, transport 2 (9.5 step 4): a PROBE counts only with the nonce of the punch running, and only before
+    // its answer or <= 5 s after; one PROBE source per family and punch. Seconds scaled: 8 s = 2 s, 5 s = 1.25 s
+    void probeWindowPerPunch()
+    {
+        Node::setSecondForTests(250);
+        QUdpSocket silent;
+        QVERIFY(silent.bind(QHostAddress::LocalHost, 0));
+        IndexNode relay;
+        relay.n->answerPunchesForTests(Endpoint::parse(QString("127.0.0.1:%1").arg(silent.localPort())));
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        n.start(s);
+        PeerAddr p;
+        p.id = randomBytes(16);
+        p.relays = {relay.contact};
+        bool called = false;
+        n.reach(p, [&](QuicConn *) { called = true; }, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(n.redialsForTests() + n.handshakesForTests() >= 1 && n.punchNoncesForTests(p.id).size() == 1, 5000);
+        const quint64 first = n.punchNoncesForTests(p.id).first();
+        const auto from = [](int i) { return Endpoint::parse(QString("127.0.0.%1:4999").arg(i)); };
+        emit n.probeSeen(first ^ 2, from(20));          // a nonce it did not choose
+        QCOMPARE(n.probeDialsForTests(), 0);
+        QTest::qWait(1600);                             // past 5 s after the answer
+        emit n.probeSeen(first, from(21));
+        QCOMPARE(n.probeDialsForTests(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(n.punchNoncesForTests(p.id).size(), 2, 5000);   // the second try, a new punch
+        emit n.probeSeen(first, from(22));              // the old punch's nonce
+        QCOMPARE(n.probeDialsForTests(), 0);
+        const quint64 second = n.punchNoncesForTests(p.id).last();
+        emit n.probeSeen(second, from(23));
+        emit n.probeSeen(second, from(24));             // the same family again in this punch
+        QCOMPARE(n.probeDialsForTests(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(called, 20000);
+        Node::setSecondForTests(1000);
+    }
+    // third audit, transport 3 (9.5 step 5): a caller's timeout (here 3 s) ends no punch: the three tries run on and
+    // then T is marked unreachable for 30 min. Seconds scaled: a try's 8 s are 2 s
+    void punchTriesOutliveTheCaller()
+    {
+        Node::setSecondForTests(250);
+        QUdpSocket silent;
+        QVERIFY(silent.bind(QHostAddress::LocalHost, 0));
+        IndexNode relay;
+        relay.n->answerPunchesForTests(Endpoint::parse(QString("127.0.0.1:%1").arg(silent.localPort())));
+        Node::Options o;
+        o.network = kNet;
+        Node n(Identity::generate(), o);
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, 0));
+        n.start(s);
+        PeerAddr p;
+        p.id = randomBytes(16);
+        p.relays = {relay.contact};
+        bool called = false;
+        QuicConn *got = reinterpret_cast<QuicConn *>(1);
+        n.reach(p, [&](QuicConn *c) { got = c; called = true; }, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(called, 5000);
+        QVERIFY(!got);
+        QVERIFY(!n.unreachableForTests(p.id));
+        QTRY_VERIFY_WITH_TIMEOUT(n.unreachableForTests(p.id), 15000);
+        QCOMPARE(relay.n->punchesForTests(), 3);
+        Node::setSecondForTests(1000);
+    }
     // 9.3 (SHOULD, fourth fix round, 10): a node starting as `unknown` takes no relay before its first reach test,
     // at most 60 s
     void relaysAfterTheFirstTest()
@@ -941,6 +1065,31 @@ private slots:
         l = parseLink("magnet:?b3=" + b3 + "&sz=8");  // what the review names; read, not written
         QCOMPARE(l.hashes.blake3, empty);
         QCOMPARE(l.size, 8);
+        // third audit, M2 (torrent.md 7): in a torrent's magnet xs is the link of the manifest, another file: kept as
+        // given, never the file's root or size, whether xs comes before or after xt
+        const QString btih = "0123456789abcdef0123456789abcdef01234567";
+        const QString manifest = "ed3k%3Afile%3Fb3%3D" + b3 + "%26sz%3D0%26dn%3Dm";
+        for (const QString &u : {"magnet:?xt=urn:btih:" + btih + "&xl=5000&xs=" + manifest, "magnet:?xs=" + manifest + "&xt=urn:btih:" + btih}) {
+            l = parseLink(u);
+            QVERIFY2(l.isValid(), qPrintable(u));
+            QCOMPARE(l.hashes.btih.toHex(), btih.toLatin1());
+            QVERIFY2(l.hashes.blake3.isEmpty(), qPrintable(u));
+            QVERIFY(l.size != 0);
+            QVERIFY(l.name != QString("m"));
+            QCOMPARE(l.exactSources, QStringList({"ed3k:file?b3=" + b3 + "&sz=0&dn=m"}));
+        }
+        // third audit: sz up to 2^64 - 1 is valid (13.2); 2^63 and more is no file this client can hold, and says so
+        for (const QString &sz : {QString("9223372036854775808"), QString("18446744073709551615")}) {
+            l = parseLink("ed3k:file?b3=" + b3 + "&sz=" + sz);
+            QVERIFY(!l.isValid());
+            QVERIFY2(l.error.contains("too large"), qPrintable(l.error));
+        }
+        QVERIFY(parseLink("ed3k:file?b3=" + b3 + "&sz=9223372036854775807").isValid());
+        QVERIFY(parseLink("ed3k:file?b3=" + b3 + "&sz=18446744073709551616").error.contains("invalid sz"));
+        l = parseLink("magnet:?b3=" + b3 + "&sz=9223372036854775808");
+        QCOMPARE(l.size, -1);                           // not read as 0 or as a negative size
+        // minor: a percent escape with a byte above 0x7F is invalid, without undefined behaviour
+        QVERIFY(!parseLink(ok + "&dn=a%" + QChar(0xe9) + "1").isValid());
     }
 };
 

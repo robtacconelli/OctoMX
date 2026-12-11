@@ -197,6 +197,7 @@ private:
         qint64 expires = 0, end = 0, stored = 0, first = 0;    // record's expires, deletion, last and first store
         bool exempt = false;
         bool viaSigner = false;                         // stored from a Store with signer (10.7)
+        bool quotaOnly = false;                         // expired, kept for 10.8 only: counted in no total (N2)
         int bytes = 0;
     };
     struct Refused { QMap<QByteArray, qint64> sites; QSet<QByteArray> keys; qint64 since = 0; };
@@ -214,7 +215,7 @@ private:
     static bool newer(int kind, const Item &n, const Item &h);
     // 10.7: a direct Store of a record matching one held from a Store with signer (same publisher, equal expires or
     // bytes) is STORED: the held record takes this Store's host and site (fourth fix round, 3: every kind)
-    static bool corroborates(const Item &held, const Item &n, bool signer);
+    static bool corroborates(int kind, const Item &held, const Item &n, bool signer);
     static Item corroborated(const Item &held, const Item &n);
     int overall(int kind) const;                        // the class of a limit over all targets, -1 none
     bool overAll(int kind, const Item &e, bool hostHeld, bool siteHeld) const;

@@ -34,6 +34,7 @@ struct FileValues {
     // n-1 is there (-1: not looked yet)
     std::function<QByteArray(qint64 offset, qint64 length)> fromDisk;
     int finalOnDisk = -1;
+    qint64 finalPartSince = 0;                       // third audit, L1: when the final part's values were first awaited
 };
 
 // What the sources of all downloads share (Protocol.md 12, 12.3 to 12.5):
@@ -171,6 +172,11 @@ private:
     qint64 m_hashFirst = -1, m_hashAt = 0;
     int m_hashCount = 0;
     qint64 m_lateFirst = -1;                         // a HashRequest given up after 30 s: its answer may still come
+    // third audit, H1 (12.4, spec d674522): after a BUSY to a HashRequest this source is asked again no sooner than
+    // its retry_after (60 s without one) and for half as many values
+    qint64 m_hashMax = 32000, m_hashRetryAt = 0;
+    QSet<qint64> m_partsRefused;                     // parts this stream said NOT_FOUND to (a partial source, 12.4)
+    void askValues(qint64 block, qint64 t);          // the values of the part of `block` not in yet, at most m_hashMax
     int m_lateCount = 0;
     qint64 m_idleSince = 0;                          // nothing asked of the uploader since then
     qint64 m_askedSince = 0;                         // waiting for its turn, asked for ranges since then
@@ -187,7 +193,8 @@ private:
     bool servesFinal() const;                        // can serve block n-1 now: a slot, a stream, asked, not failed at it
     bool finalOnDisk();                              // block n-1 is on disk already (a resumed download)
     bool holdsForProof(qint64 t) const;              // blocks wait unchecked for the size proof (sixth fix round)
-    bool finalInFlight() const;                      // block n-1 asked here and not in yet (seventh fix round)
+    bool finalInFlight() const;
+    void judgeOthers();                              // the size just proven: every other source's held blocks checked                      // block n-1 asked here and not in yet (seventh fix round)
     bool finalOnCourse(qint64 t) const;              // its block n-1 comes fast enough to keep fetching it
     qint64 m_finalAskedAt = 0;                       // when this source asked block n-1
     inline static qint64 s_partBlocks = 4096;

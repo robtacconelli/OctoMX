@@ -177,8 +177,7 @@ void SourceHub::slotOffer(Exchange *x, QuicConn *c, const QByteArray &body)
     if (!download.isEmpty()) {
         if (const auto old = m_parked.take(node); old.x && old.x->stream()) old.x->stream()->leave();
         FileRequestMsg m;
-        m.root = root;
-        m.have = QByteArray();
+        m.root = root;                               // no `have`: not told (third audit, L4: empty is "holds nothing")
         if (const PeerAddr own = ownAddr ? ownAddr() : PeerAddr(); !own.relays.isEmpty()) m.relays4 = packContacts(own.relays, false);
         x->send(Msg::FileRequest, m.encode());
         m_parked.insert(node, Parked{x, c, root});
@@ -273,6 +272,11 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
             m_lateCount = m_hashCount;
             m_hashFirst = -1;
             m_noHashes = true;
+            m_hashRetryAt = 0;
+        }
+        if (m_noHashes && m_hashRetryAt && t >= m_hashRetryAt) {   // BUSY's retry_after is over (H1)
+            m_noHashes = false;
+            m_hashRetryAt = 0;
         }
         // one file stream per uploader (12.5), so the downloads at one uploader take turns on its slot (the
         // uploader holds it 30 s for a new stream), while queued nothing is given away (the place is this one's):
@@ -365,6 +369,21 @@ bool Ed3kSource::holdsForProof(qint64 t) const
     return false;
 }
 
+void Ed3kSource::askValues(qint64 block, qint64 t)
+{
+    const qint64 n = blockCount(m_f->size), part = block / s_partBlocks * s_partBlocks, end = qMin(n, part + s_partBlocks);
+    if (m_partsRefused.contains(part)) return;       // not held there (L1)
+    qint64 first = part;
+    while (first < end - 1 && m_f->cv.contains(first)) ++first;   // after a lower count: the rest of the part
+    m_hashFirst = first;
+    m_hashCount = int(qMin(m_hashMax, end - first));
+    m_hashAt = t;
+    HashRequestMsg h;
+    h.first = quint64(m_hashFirst);
+    h.count = quint32(m_hashCount);
+    m_x->send(Msg::HashRequest, h.encode());
+}
+
 bool Ed3kSource::finalInFlight() const
 {
     const qint64 last = blockCount(m_f->size) - 1;
@@ -399,9 +418,22 @@ void Ed3kSource::diskProof()
     if (!d.isEmpty() && verifyBlock(m_f->root, m_f->size, last, d, m_f->cv.value(last))) {
         m_f->sizeProven = true;
         m_f->finalBy = nullptr;
+        judgeOthers();
     } else {
         m_f->finalOnDisk = 0;                        // not what these values say: fetched as if not there
     }
+}
+
+// Our reviewer, after e2aded2: the size just proven, the blocks every other source holds are checked at once, so a
+// source cannot escape its BadBlock by ending its stream before the next watch (endStream drops held blocks). This
+// source's own are checked by blockComplete
+void Ed3kSource::judgeOthers()
+{
+    QList<QPointer<Ed3kSource>> others;
+    for (Ed3kSource *o : std::as_const(m_f->sources))
+        if (o != this && !o->m_unverified.isEmpty()) others << o;
+    for (const QPointer<Ed3kSource> &o : std::as_const(others))
+        if (o) o->verifyHeld();
 }
 
 void Ed3kSource::leaveFinal()
@@ -506,12 +538,13 @@ void Ed3kSource::startStream(QuicConn *c, Exchange *offer)
     if (const Node::Session *s = m_node->session(c)) m_agent = s->hello.agent;
     m_x = x;
     m_known = m_slot = m_noHashes = false;
+    m_hashRetryAt = 0;
+    m_partsRefused.clear();
     QuicStream *q = x->stream();
     connect(q, &QuicStream::readyRead, this, &Ed3kSource::readMore);
     connect(q, &QuicStream::failed, this, &Ed3kSource::streamGone);
     FileRequestMsg m;
-    m.root = m_f->root;
-    m.have = QByteArray();
+    m.root = m_f->root;                              // no `have`: not told (third audit, L4: empty is "holds nothing")
     m.brief = m_named;                               // size and name are known from an earlier stream
     const PeerAddr own = m_node->ownAddr();
     if (!own.relays.isEmpty()) m.relays4 = packContacts(own.relays, false);
@@ -647,10 +680,22 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
         ErrorMsg e;
         e.parse(body);
         if (m_hashFirst >= 0 && (e.code == Err::NotFound || e.code == Err::Busy)) {
-            m_hashFirst = -1;                        // 12.4: another source is asked for the values
-            m_noHashes = true;
+            // 12.4: another source is asked for the values. Third audit, H1 (spec d674522): not the same request
+            // again; after BUSY this one is asked again after its retry_after, for half as many
+            if (e.code == Err::Busy) {
+                m_hashMax = qMax(1, m_hashCount / 2);
+                m_hashRetryAt = Node::now() + qint64(e.retryAfter ? qMin<quint32>(e.retryAfter, 3600) : 60) * Node::second();
+                m_noHashes = true;
+            } else {                                 // L1: not held there; other parts may be (a partial source)
+                m_partsRefused.insert(m_hashFirst / s_partBlocks * s_partBlocks);
+            }
+            m_hashFirst = -1;
             askMore();
             return bool(m_x);
+        }
+        if (m_lateFirst >= 0 && m_slot && (e.code == Err::NotFound || e.code == Err::Busy)) {
+            m_lateFirst = -1;                        // third audit, L2: the late answer to a request given up after
+            return true;                             // 30 s; the stream and the slot stay
         }
         if (e.code == Err::Busy && !m_slot) {
             // a full queue, or back too early (12.5): not sooner than it says, 60 s when it says nothing (5.6)
@@ -816,16 +861,9 @@ void Ed3kSource::askMore()
         if (!m_f->cv.contains(last) && m_hashFirst < 0 && !m_noHashes) {
             bool asking = false;
             for (const Ed3kSource *o : std::as_const(m_f->sources))
-                asking = asking || (o != this && o->m_hashFirst == part && t - o->m_hashAt < 10 * Node::second());
-            if (!asking) {
-                m_hashFirst = part;
-                m_hashCount = int(qMin<qint64>(s_partBlocks, n - part));
-                m_hashAt = t;
-                HashRequestMsg hr;
-                hr.first = quint64(m_hashFirst);
-                hr.count = quint32(m_hashCount);
-                m_x->send(Msg::HashRequest, hr.encode());
-            }
+                asking = asking || (o != this && o->m_hashFirst >= 0 && o->m_hashFirst / s_partBlocks == part / s_partBlocks
+                                    && t - o->m_hashAt < 10 * Node::second());
+            if (!asking) askValues(last, t);
         }
         // already on disk and verified (a resumed download): with its values it proves the size, before any block
         // is checked (takeBlock); nothing is fetched for it and nobody waits for another source
@@ -869,15 +907,21 @@ void Ed3kSource::askMore()
         }
         // sixth fix round: then blocks come, but are held unchecked until the proof (blockComplete). Seventh: one
         // budget of kHeldMax for the download, asked ones included, over all sources; a source with a slot that
-        // holds and asks none may take one beyond it, so its slot is kept: at most kHeldMax - 1 + the sources
+        // holds and asks none may take one beyond it, so its slot is kept. Third audit, M1: blocks in flight when
+        // the wait began are held too and may fill the budget, so a source with a slot and nothing outstanding for
+        // 10 s may always ask one block (12.5: the uploader takes a slot with nothing outstanding for 30 s). Bound:
+        // the budget, or the blocks outstanding when the wait began if more (at most 16 a source, 12.2), plus one
+        // block a source each 10 s from the end of the 20 s wait to the 45 s: 3 a source
         if (holdsForProof(t)) {
-            int all = 0, mine = int(m_unverified.size());
-            for (const qint64 b : std::as_const(m_asked)) mine += b != last;
+            int all = 0, mine = int(m_unverified.size()), asking = 0;
+            for (const qint64 b : std::as_const(m_asked)) asking += b != last;
+            mine += asking;
             for (const Ed3kSource *o : std::as_const(m_f->sources)) {
                 all += int(o->m_unverified.size());
                 for (const qint64 b : o->m_asked) all += b != last;
             }
-            room = qMax(kHeldMax - all, mine == 0 ? 1 : 0);
+            const bool idle = asking == 0 && t - m_lastBytes >= 10 * Node::second();
+            room = qMax(kHeldMax - all, mine == 0 || idle ? 1 : 0);
             if (room <= 0) {
                 m_waitsForProof = true;
                 return;
@@ -887,7 +931,17 @@ void Ed3kSource::askMore()
     // sixth fix round: with block n-1 on disk and the size not proven yet, no block of another part than the final one
     // is asked, nor its values, before the final part's values are in (asked above): over 1 GiB, another part's
     // values could come first and a block be checked before the disk proof
-    const bool finalPartFirst = n > 1 && !m_f->sizeProven && !m_f->cv.contains(last) && finalOnDisk();
+    // Third audit, L1: only while a source with a slot has not said NOT_FOUND to that part, and for 30 s at most
+    // (under the 60 s after which a source with no values is given up); then on under the tentative size (12.3)
+    bool finalPartFirst = n > 1 && !m_f->sizeProven && !m_f->cv.contains(last) && finalOnDisk();
+    if (finalPartFirst) {
+        const qint64 t = Node::now(), lastPart = last / s_partBlocks * s_partBlocks;
+        bool someone = false;
+        for (const Ed3kSource *o : std::as_const(m_f->sources))
+            someone = someone || (o->m_x && o->m_slot && !o->m_partsRefused.contains(lastPart));
+        if (!m_f->finalPartSince) m_f->finalPartSince = t;
+        finalPartFirst = someone && t - m_f->finalPartSince < 30 * Node::second();
+    }
     BlockRequestMsg m;                               // compressed blocks are welcome (12.3)
     bool lacking = false;
     for (int k = 0; k < m_reqs.size(); ++k) {
@@ -907,15 +961,7 @@ void Ed3kSource::askMore()
             }
             if (n > 1 && !m_f->cv.contains(b)) {
                 lacking = true;
-                if (m_hashFirst < 0 && !m_noHashes) {    // values of the part around this block, 1 GiB of file at once
-                    m_hashFirst = b / s_partBlocks * s_partBlocks;
-                    m_hashCount = int(qMin<qint64>(s_partBlocks, n - m_hashFirst));
-                    m_hashAt = Node::now();
-                    HashRequestMsg h;
-                    h.first = quint64(m_hashFirst);
-                    h.count = quint32(m_hashCount);
-                    m_x->send(Msg::HashRequest, h.encode());
-                }
+                if (m_hashFirst < 0 && !m_noHashes) askValues(b, Node::now());   // the part around it, 1 GiB of file
                 continue;
             }
             if (m_unverified.contains(b) || m_asked.size() >= window || m.offset.size() >= room) continue;
@@ -957,6 +1003,7 @@ void Ed3kSource::blockComplete()
     if (!takeBlock(b, d)) return;
     const QPointer<Ed3kSource> self(this);
     deliver();
+    if (self && m_f->sizeProven) verifyHeld();       // its own held blocks, the size proven by this one
     if (self) askMore();
 }
 
@@ -966,12 +1013,14 @@ bool Ed3kSource::takeBlock(qint64 b, const QByteArray &d)
     if (verifyBlock(m_f->root, m_f->size, b, d, m_f->cv.value(b))) {
         // 12.3 (spec 334c62b): only the final block, at its exact counter and trailing length, proves the size;
         // an interior block can verify under a false size
+        const bool proof = b == blockCount(m_f->size) - 1 && !m_f->sizeProven;
         if (b == blockCount(m_f->size) - 1) {
             m_f->sizeProven = true;
             m_f->finalBy = nullptr;
             m_f->lastBlock = d;                      // fetched first (askMore): kept for the engine's request of it
         }
         m_blocks.insert(b, d);
+        if (proof) judgeOthers();
         return true;
     }
     if (m_f->sizeProven) {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The test vectors of the ed3k specification (tests/vectors-v1.md at the commit of ed3k_version.h; file
-// names and the signed record are our own, made the same way) and hostile input for every parser. At 6609a35 only
+// names and the signed record are our own, made the same way) and hostile input for every parser. At d674522 only
 // the hop vectors changed (hops.md 2.3, cells instead of key streams and control records), which OctoMX does not
 // build; every vector checked here is the same as at 334c62b.
 #include <QtTest/QtTest>
@@ -270,7 +270,7 @@ private slots:
             QVERIFY(!zstdDecode(in + 'x', 1024 * 1024, &out));        // exactly one frame
         }
     }
-    // tests/vectors-v1.md at 6609a35 (unchanged since 334c62b), "zstd (5.3 and 12.3)": the libzstd frame, the hand-built frames read with a
+    // tests/vectors-v1.md at d674522 (unchanged since 334c62b), "zstd (5.3 and 12.3)": the libzstd frame, the hand-built frames read with a
     // limit of 1 MiB (the checksum is verified, not only its length), and a Block's `plain` 16, 15, 17
     void zstdVectors()
     {
@@ -278,6 +278,20 @@ private slots:
         QByteArray out;
         QVERIFY(zstdDecode(hx("0000bd0000806564336b207465737420766563746f720100daa47309"), 1024 * 1024, &out));
         QCOMPARE(out, sample.repeated(8));
+        // third audit (minor): a block is at most min(window, 128 KiB) (RFC 8878): an RLE block of 2,048 bytes under
+        // a window of 1 KiB is refused, one of 1,024 taken
+        const auto rleUnder1k = [](int n) {
+            QByteArray f("\x00\x00", 2);              // no content size, not single segment; window 1 KiB
+            const quint32 h = 1 | 1 << 1 | quint32(n) << 3;
+            f += char(h);
+            f += char(h >> 8);
+            f += char(h >> 16);
+            f += 'z';
+            return f;
+        };
+        QVERIFY(!zstdDecode(rleUnder1k(2048), 1024 * 1024, &out));
+        QVERIFY(zstdDecode(rleUnder1k(1024), 1024 * 1024, &out));
+        QCOMPARE(out, QByteArray(1024, 'z'));
         struct Case { const char *name, *frame; QByteArray want; };
         const QList<Case> ok = {
             {"raw block", "00008100006564336b207465737420766563746f72", sample},
@@ -341,7 +355,7 @@ private slots:
         QCOMPARE(packedFrame(Msg::KadAnswer, QByteArray("short")), frame(Msg::KadAnswer, QByteArray("short")));
     }
 
-    // vectors-v1.md at 6609a35 (unchanged since 334c62b), "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
+    // vectors-v1.md at d674522 (unchanged since 334c62b), "optional at its default": a Sealed with epoch 0 keeps the field, without epoch not
     void sealedEpochZero()
     {
         SealedRec x;

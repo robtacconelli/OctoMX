@@ -73,11 +73,26 @@ bool unmaskDatagram(const QByteArray &netId, const QByteArray &obfId, Direction 
     return true;
 }
 
-QList<QByteArray> maskHandshake(const QByteArray &netId, const QByteArray &obfId, Direction dir, QByteArrayView q, bool split)
+int MsgIds::pick(const QByteArray &to, qint64 now)
+{
+    if (m_used.size() > 4096)
+        m_used.removeIf([now](const auto &it) { return it.value().isEmpty() || now - it.value().last().first >= 3000; });
+    auto &l = m_used[to];
+    l.removeIf([now](const QPair<qint64, int> &x) { return now - x.first >= 3000; });
+    QList<int> free;
+    for (int i = 0; i < 256; ++i) free << i;
+    for (const auto &x : std::as_const(l)) free.removeOne(x.second);
+    const int id = free.isEmpty() ? rnd(256) : free.at(rnd(int(free.size())));   // 256 messages in 3 s: none is free
+    l << qMakePair(now, id);
+    return id;
+}
+
+QList<QByteArray> maskHandshake(const QByteArray &netId, const QByteArray &obfId, Direction dir, QByteArrayView q, bool split,
+                                int msgId)
 {
     if (!split || q.size() < 64)                  // whole: the padding keeps it within 1,232 bytes
         return {maskDatagram(netId, obfId, dir, DgramKind::Handshake, q, rnd(qBound<int>(1, int(1232 - kHeader - q.size()) + 1, 64)))};
-    const int total = 2 + rnd(3), id = rnd(256);
+    const int total = 2 + rnd(3), id = msgId >= 0 ? msgId & 255 : rnd(256);
     QList<int> cuts{0, int(q.size())};
     while (cuts.size() < total + 1) {
         const int c = 1 + rnd(int(q.size()) - 1);

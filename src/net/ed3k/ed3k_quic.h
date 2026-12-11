@@ -176,6 +176,7 @@ private:
     QMultiHash<Endpoint, QPointer<QuicConn>> m_dialled;
     QHash<Endpoint, Flow> m_flows;
     Reassembler m_fragments;
+    MsgIds m_msgIds;                                      // 4.4: no msg_id again towards one address within 3 s
     QHash<QByteArray, qint64> m_blocked;
     QElapsedTimer m_clock;
     QTimer m_house;

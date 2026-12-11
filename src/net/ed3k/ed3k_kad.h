@@ -46,7 +46,8 @@ public:
     StoreResult putKeyword(const QByteArray &target, int level, const SignedMsg &s, const QByteArray &key,
                            const Endpoint &from, qint64 nowSec, bool signer = false);
     void findSources(const QByteArray &target, quint32 offset, KadAnswerMsg *a, qint64 nowSec) const;
-    void findFiles(const QByteArray &target, const QueryMsg &q, KadAnswerMsg *a, qint64 nowSec) const;
+    // *examined: the records looked at (third audit, N3: a search's cost, matching or not)
+    void findFiles(const QByteArray &target, const QueryMsg &q, KadAnswerMsg *a, qint64 nowSec, qint64 *examined = nullptr) const;
     // 10.8: files under a keyword target in percent of the level size; FULL answered within the record lifetime
     quint32 load(const QByteArray &target) const;
     bool spill(const QByteArray &target, int kind, qint64 nowSec) const;
@@ -79,7 +80,8 @@ private:
     struct Source { PeerRec p; QString name; QByteArray host, site, page; qint64 expires = 0; int bytes = 0; };
     // words: the name's words, extension and the codec normalised, worked out once when stored (a search compares, never normalises)
     // viaSigner: stored from a Store with signer (10.7: a direct Store of it later credits its site)
-    struct Entry { SignedMsg s; RecordMsg rec; QByteArray key, host, site, page; QStringList words; QString ext, codec; qint64 stored = 0; int bytes = 0; bool viaSigner = false; };
+    // quotaOnly: expired, kept only for 10.8 (third audit, N2): no body, words or signature, counted in no total
+    struct Entry { SignedMsg s; RecordMsg rec; QByteArray key, host, site, page; QStringList words; QString ext, codec; qint64 stored = 0; int bytes = 0; bool viaSigner = false, quotaOnly = false; };
     // per target maps are QMap: a node per entry; a QHash takes room for dozens of entries with the first one,
     // and most targets hold a few records (measured: 16 KiB per source target with QHash)
     struct Sources { QMap<QByteArray, Source> byNode; QMap<QByteArray, int> hosts, sites; };
@@ -96,6 +98,7 @@ private:
     // in records and bytes; so n sites take at most n/(16+n) of the node, and a few never lock others out
     bool overShare(const QByteArray &site, int bytes) const;
     void account(Keyword &k, const QList<Entry> &held, int d);
+    void toQuota(Entry &e);                                    // expired, kept for the quota only (third audit, N2)
     QByteArray page(QByteArrayView a, QByteArrayView b = {}) const;
     // 10.8 (spec 334c62b): the rank of a site among the 3 kept records of a file, set, root or zone; lowest kept
     QByteArray keepRank(QByteArrayView target, QByteArrayView group, QByteArrayView site) const;
@@ -178,6 +181,8 @@ public:
     bool dialledInForTests(const QByteArray &id) const;       // when its last KadAnswer came, -1 not in the table
     void ageForTests(qint64 ms);                               // every contact verified this much earlier
     void maintainForTests() { maintain(); }
+    // 9.2, 10.2: the host's interface addresses, looked at every 30 s (tests set their own)
+    std::function<QList<QHostAddress>()> localAddresses;
     qint64 nextFirstContactInForTests() const { return m_nextSeeds - Node::now(); }
     void setPassiveForTests() { m_passive = true; }          // no lookups or dials of its own
     int requestsAnswered() const { return m_answered; }
@@ -185,6 +190,7 @@ public:
     static qint64 awakeNow();
     static inline qint64 s_sleepForTests = 0;                 // ms added to awakeNow(): a sleep that never happened
     int refreshes() const { return m_refreshes; }             // contacts asked again (10.2 maintenance)
+    int bucketRefreshes() const { return m_bucketRefreshes; } // lookups for a bucket no lookup touched (10.2)
     void ownAddressChanged();
     // routers for somebody's reach test (9.3 step 2): in random order, not the asker, none connected to it
     // as far as we know
@@ -211,11 +217,20 @@ public:
     // quarter of everything, and never less than two hosts: no host and no site fills a bound for the others
     // (second fix round, N1 and N4; third, L4). Local policy, as all these bounds (10.3)
     static constexpr int kSiteShare = 4, kHostShare = 8, kSiteHosts = 2;
+    // third audit, N1: of the answers, their bytes and the signature checks over all hosts the last quarter is
+    // kept for light hosts, those under a 64th of the bound up to now this minute; one site takes at most a quarter
+    // of that reserve. So hosts at their eighth fill three quarters (6 hosts, not 8), and to shut out a light user
+    // as well takes 6 heavy hosts in 3 sites and then the reserve in 4 more sites
+    static constexpr int kReserve = 4, kLight = 64;
+    // third audit, N3: records a keyword search of a host may look at a minute (all hosts: 8 times that); -1: the
+    // default, 1,000,000 (10,000,000 for an index node)
+    qint64 maxScanPerHost = -1;
+    qint64 scanPerHost() const { return maxScanPerHost >= 0 ? maxScanPerHost : (m_node->options().indexNode ? 10000000 : 1000000); }
     int answersPerHost() const { return qMax(1, maxAnswers / kHostShare); }
     int answersPerSite() const { return qMax(kSiteHosts * answersPerHost(), maxAnswers / kSiteShare); }
     int recordsPerSite() const { return qMax(kSiteHosts * maxRecordsPerHost, maxRecordsInAll / kSiteShare); }
     int verifiesPerSite() const { return qMax(kSiteHosts * verifiesPerHost(), maxVerifies / kSiteShare); }
-    qint64 storesBlockedFor(const QByteArray &host) const;     // ms its stores are refused yet (bad signatures)
+    qint64 storesBlockedFor(const QByteArray &host, const QByteArray &node) const;   // ms refused yet (bad signatures)
     // bytes of record answers (searches and stores) a minute, in all and per host: by default a part of the
     // user's upload limit (`upLimit`, bytes/s, 0 = none) and a modest amount without one; answers with
     // contacts only (routing) are never refused for it. -1: the default
@@ -244,6 +259,12 @@ private:
     void routingMaybeChanged();                                // 10.2: re-bucketed under a new own routing ID
     void remove(int i, bool reseed = true);
     void refreshSoon();                                        // every bucket and contact within 5 min
+    void checkLocalAddresses(qint64 t);                        // a new local address: a local network signal
+    // 10.2 per bucket (third audit, round 2 item): when a lookup last touched each bucket, and its spread
+    QHash<int, QPair<qint64, qint64>> m_bucketTouched;
+    int m_bucketRefreshes = 0;
+    qint64 m_addrCheckedAt = 0;
+    QSet<QHostAddress> m_local4, m_local6;
     QList<Contact> closest(const QByteArray &target, int n) const;
     void maintain();
     void firstContact();
@@ -258,7 +279,8 @@ private:
     RateCounter m_rate;                                        // requests per source host, and per host and kind
     QList<QPair<qint64, qint64>> m_load;                       // answers of the last minute: time, bytes
     qint64 m_loadBytes = 0;                                    // their sum
-    QHash<QByteArray, qint64> m_blocked;                       // host -> until: its stores are refused (bad signatures)
+    QHash<QByteArray, qint64> m_blocked;                       // host + node ID -> until: stores refused (bad signatures)
+    QByteArray m_asker;                                        // node ID of the request being answered
     QTimer m_timer;
     QString m_file;
     qint64 m_nextSelf = 0, m_nextSeeds = 0, m_nextSave = 0;

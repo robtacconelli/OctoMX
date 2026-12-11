@@ -167,6 +167,11 @@ std::vector<std::unique_ptr<Node>> forwarders(const QStringList &at, QList<QPoin
 class TstEd3kRouter : public QObject {
     Q_OBJECT
 private slots:
+    void cleanup()                                      // a failed test leaves no scaled clock behind
+    {
+        Node::setSecondForTests(1000);
+        Node::s_nowShift = 0;
+    }
     // 2, 9.3, 9.4: a router reachable from outside says ROUTER and RELAY, relays for leaves behind a router and
     // probes for reach tests; no longer reachable, it drops all of it on new connections
     void routerRole()
@@ -437,6 +442,11 @@ private slots:
                               other->publicKey(), site(3), t),
                  Full);
         QVERIFY(m.spill(target, int(Kind::Keyword), t + 3 * day));   // not 24 h: the kind's lifetime, 7 days
+        // third audit: FileInfo.size is any uint64 (10.7 bounds no size): a record of 2^63 + 5 bytes is stored
+        m.levelSize = 100000;
+        QCOMPARE(m.putKeyword(target, 0, keywordRecord(*id, "weekword", randomBytes(32), "weekword d.dat", t + 3600, 0, (quint64(1) << 63) + 5),
+                              id->publicKey(), site(4), t),
+                 Stored);
         QVERIFY(!m.spill(target, int(Kind::Keyword), t + 7 * day + 1));
         // the publisher
         QCOMPARE(signedLifeAt(kSevenDaySwitch - 1), day);
@@ -771,6 +781,28 @@ private slots:
         QCOMPARE(s.load(target), 100u);
     }
 
+    // third audit, N2: a record kept only for the quota keeps no body and counts in no total of the node (records,
+    // bytes, host, site), while its file still counts for its key under the target (10.8)
+    void quotaHoldsNoBody()
+    {
+        RecordStore s(false);
+        s.filesPerKey = 1;
+        const qint64 t = QDateTime::currentSecsSinceEpoch();
+        const QByteArray target = keywordTarget("commonword");
+        const auto a = Identity::generate();
+        QCOMPARE(s.putKeyword(target, 0, keywordRecord(*a, "commonword", randomBytes(32), "commonword a.dat", t + 600),
+                              a->publicKey(), site(1), t),
+                 Stored);
+        QCOMPARE(s.records(), 1);
+        const qint64 before = s.bytes();
+        s.expire(t + 601);
+        QCOMPARE(s.records(), 0);
+        QVERIFY2(s.bytes() < before - 300, qPrintable(QString("%1 %2").arg(s.bytes()).arg(before)));
+        QCOMPARE(s.putKeyword(target, 0, keywordRecord(*a, "commonword", randomBytes(32), "commonword c.dat", t + 3600),
+                              a->publicKey(), site(1), t + 601),
+                 Rejected);                             // the quota: its key holds a file
+    }
+
     // 10.8: the level size: FULL for a new file, a held one renewed; spill set for the record lifetime; load;
     // review item "ext empty, exts set": a name without extension does not match; a whole store out of bytes: BUSY
     void loadSpillAndBounds()
@@ -1013,12 +1045,17 @@ private slots:
         QCOMPARE(store(l2.get(), c2, 2, true), QList<quint64>(2, quint64(Rejected)));
         QCOMPARE(store(l2.get(), c2, 1, false), QList<quint64>({Stored}));             // two bad: not yet
         QCOMPARE(store(l2.get(), c2, 1, true), QList<quint64>({Rejected}));
-        QVERIFY(k->storesBlockedFor(groupKey(Endpoint{QByteArray::fromHex("7f000101"), 1}, Group::Host)) > 9 * 60000);
-        QCOMPARE(k->storesBlockedFor(groupKey(Endpoint{QByteArray::fromHex("7f000001"), 1}, Group::Host)), qint64(0));
+        QVERIFY(k->storesBlockedFor(groupKey(Endpoint{QByteArray::fromHex("7f000101"), 1}, Group::Host), l2->id()) > 9 * 60000);
+        QCOMPARE(k->storesBlockedFor(groupKey(Endpoint{QByteArray::fromHex("7f000001"), 1}, Group::Host), l1->id()), qint64(0));
         int error = 0;
         QVERIFY(store(l2.get(), c2, 1, false, &error).isEmpty());                      // the third: blocked
         QCOMPARE(error, int(Err::Busy));
         QCOMPARE(store(l1.get(), c1, 1, false), QList<quint64>({Stored}));             // the other host is not
+        // third audit, N6: nor another node at the same address (a carrier NAT)
+        auto l3 = leafNode(false, QHostAddress("127.0.1.1"));
+        QPointer<QuicConn> c3 = connectTo(l3.get(), r.contact);
+        QVERIFY(c3);
+        QCOMPARE(store(l3.get(), c3, 1, false), QList<quint64>({Stored}));
     }
 
     // review of fdcbe51, 3: the bytes of record answers follow the upload limit, in all and per host; contacts
@@ -1411,10 +1448,10 @@ private slots:
         QCOMPARE(answer(src, &a), 0);
         QCOMPARE(a.results, QList<quint64>({quint64(BusyResult)}));
         k->maxRecordsInAll = 30000;
-        // 600 requests a minute per host: a Store BUSY for each record, others Error{BUSY}
+        // 600 requests a minute per host: Error{BUSY} for every request (third audit, N4: not BUSY results in an
+        // answer whose `responsible` is false)
         k->maxPerHost = 0;
-        QCOMPARE(answer(src, &a), 0);
-        QCOMPARE(a.results, QList<quint64>({quint64(BusyResult)}));
+        QCOMPARE(answer(src, &a), int(Msg::Error));
         QCOMPARE(answer(route, &a), int(Msg::Error));
     }
 
@@ -1481,20 +1518,13 @@ private slots:
         mem.store.emplace();
         for (int i = 0; i < 5000; ++i) mem.store->members << SignedMsg();
         QCOMPARE(results(other.get(), co, mem.encode()).size(), 5000);
-        // a host over its requests a minute: BUSY for each record, counted in the host's own bytes (not in what
-        // this node answers all hosts: overLimitHostSparesOthers); a Store too big for them gets Error{BUSY}
+        // a host over its requests a minute: Error{BUSY} (third audit, N4), nothing counted in what this node
+        // answers all hosts (overLimitHostSparesOthers)
         k->maxPerHost = 0;
-        const Endpoint oe = Endpoint::from(QHostAddress("127.0.2.1"), 1);
-        const qint64 counted = k->answeredBytesTo(oe), all = k->answeredBytes();
-        QCOMPARE(results(other.get(), co, storeOf(3)), QList<quint64>(3, quint64(BusyResult)));
-        QVERIFY(k->answeredBytesTo(oe) > counted);
-        QCOMPARE(k->answeredBytes(), all);
-        const qint64 small = k->answeredBytesTo(oe);
-        QCOMPARE(results(other.get(), co, storeOf(1, 200000)), QList<quint64>(200001, quint64(BusyResult)));
-        QVERIFY(k->answeredBytesTo(oe) - small < 1000);
-        // an answer that does not fit what is left of the host's budget: Error{BUSY}
-        k->maxAnswerBytesPerHost = 1;
+        const qint64 all = k->answeredBytes();
         QVERIFY(results(other.get(), co, storeOf(3)).isEmpty());
+        QVERIFY(results(other.get(), co, storeOf(1, 200000)).isEmpty());
+        QCOMPARE(k->answeredBytes(), all);
     }
 
     // second fix round, N1: a host well past its requests a minute has each further Store answered BUSY per record
@@ -1514,7 +1544,7 @@ private slots:
         QString seen;
         for (auto it = types.constBegin(); it != types.constEnd(); ++it) seen += QString(" %1:%2").arg(it.key()).arg(it.value());
         QVERIFY2(types.value(int(Msg::KadAnswer)) + types.value(int(Msg::Error)) == 15000, qPrintable(seen));
-        QVERIFY(types.value(int(Msg::KadAnswer)) > 14000);           // BUSY results: the host's bytes hold them
+        QVERIFY(types.value(int(Msg::Error)) > 14000);               // third audit, N4: Error{BUSY} past its requests
         KadRequestMsg find;
         find.kind = int(Kind::Keyword);
         find.target = keywordTarget("overword");
@@ -1549,6 +1579,132 @@ private slots:
         QCOMPARE(type(c.get(), cc), int(Msg::Error));                // the site's quarter: a host that asked nothing
         QCOMPARE(type(d.get(), cd), int(Msg::KadAnswer));            // another site
         QCOMPARE(k->answersCounted(), 21);
+    }
+
+    // third audit, N1, their arithmetic: of 640 answers a minute a host has 80 and a site 160, so 8 hosts in 4 sites
+    // filled them all and a light user's search was refused; the last quarter is now kept for light hosts (under
+    // 10 up to now). Likewise the signature checks (640, a host 80). Each of the 8 stores 100 records and asks until
+    // refused; a host of a fifth site is still answered, and its record checked
+    void reserveForLightHosts()
+    {
+        Router r;
+        std::vector<std::unique_ptr<Node>> heavy;
+        for (int s = 0; s < 4; ++s)
+            for (int h = 1; h <= 2; ++h) {
+                heavy.push_back(leafNode(false, QHostAddress(QString("127.0.%1.%2").arg(s + 10).arg(h))));
+                if (!heavy.back()) QSKIP("needs the loopback addresses 127.0.10.1 to 127.0.14.1");
+            }
+        auto light = leafNode(false, QHostAddress("127.0.14.1"));
+        if (!light) QSKIP("needs the loopback address 127.0.14.1");
+        QList<QPointer<QuicConn>> cs;
+        for (auto &n : heavy) cs << connectTo(n.get(), r.contact);
+        QPointer<QuicConn> cl = connectTo(light.get(), r.contact);
+        for (const auto &c : std::as_const(cs)) QVERIFY(c);
+        QVERIFY(cl);
+        Kad *k = r.n->kad();
+        k->maxAnswers = 640;
+        k->maxVerifies = 640;
+        k->maxVerifiesPerHost = 80;
+        KadRequestMsg find;
+        find.kind = int(Kind::Source);
+        find.target = randomBytes(16);
+        find.search.emplace();
+        const qint64 t = QDateTime::currentSecsSinceEpoch();
+        const auto id = Identity::generate();
+        int answered = 0, stored = 0;
+        for (int i = 0; i < 8; ++i)
+            stored += int(resultsOf(ask(heavy[i].get(), cs[i], Msg::KadRequest, keywordStore(*id, "lightword", 100, t + 3600))).count(quint64(Stored)));
+        for (int i = 0; i < 8; ++i)
+            while (ask(heavy[i].get(), cs[i], Msg::KadRequest, find.encode()).type == int(Msg::KadAnswer)) ++answered;
+        QVERIFY2(stored <= 500, qPrintable(QString::number(stored)));       // 6 hosts' worth and two light ones
+        QVERIFY2(answered + 8 <= 500, qPrintable(QString::number(answered)));
+        QCOMPARE(ask(light.get(), cl, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+        QCOMPARE(resultsOf(ask(light.get(), cl, Msg::KadRequest, keywordStore(*id, "lightword", 1, t + 3600))), QList<quint64>({Stored}));
+    }
+
+    // third audit, N3: a keyword search pays for every record it looks at, matching or not; past the host's bound a
+    // minute (here 50 records) its searches are Error{BUSY}, another host's are not
+    void keywordScanBudget()
+    {
+        Router r;
+        auto a = leafNode(), b = leafNode(false, QHostAddress("127.0.1.1"));
+        if (!b) QSKIP("needs the loopback address 127.0.1.1");
+        QPointer<QuicConn> ca = connectTo(a.get(), r.contact), cb = connectTo(b.get(), r.contact);
+        QVERIFY(ca && cb);
+        Kad *k = r.n->kad();
+        const qint64 t = QDateTime::currentSecsSinceEpoch();
+        const auto id = Identity::generate();
+        QCOMPARE(resultsOf(ask(a.get(), ca, Msg::KadRequest, keywordStore(*id, "scanword", 30, t + 3600))).count(quint64(Stored)), 30);
+        k->maxScanPerHost = 50;
+        KadRequestMsg find;
+        find.kind = int(Kind::Keyword);
+        find.target = keywordTarget("scanword");
+        find.search.emplace();
+        find.search->all = QStringList{"nomatch"};
+        QCOMPARE(ask(a.get(), ca, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));   // 30 looked at
+        QCOMPARE(ask(a.get(), ca, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));   // 60
+        QCOMPARE(ask(a.get(), ca, Msg::KadRequest, find.encode()).type, int(Msg::Error));
+        QCOMPARE(ask(b.get(), cb, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+    }
+
+    // third audit, N3, measured (MX_ED3K_SCAN_BENCH=1): 100,000 files of 3 records each under one word; the time of a
+    // search that matches nothing, and what 300 such searches of one host a minute cost before and after the bound
+    void keywordScanMeasured()
+    {
+        if (qEnvironmentVariableIsEmpty("MX_ED3K_SCAN_BENCH")) QSKIP("a measurement: MX_ED3K_SCAN_BENCH=1");
+        RecordStore s(false);
+        s.filesPerKey = s.filesPerSite = 1000000;
+        s.maxPerHost = s.maxPerSite = s.maxRecords = 10000000;
+        s.maxBytes = qint64(8) << 30;
+        const qint64 t = QDateTime::currentSecsSinceEpoch();
+        const QByteArray target = keywordTarget("benchword");
+        const auto k1 = Identity::generate(), k2 = Identity::generate(), k3 = Identity::generate();
+        for (int i = 0; i < 100000; ++i) {
+            const QByteArray root = randomBytes(32);
+            const QString name = QString("benchword %1.dat").arg(i);
+            int j = 0;
+            for (const auto *k : {k1.get(), k2.get(), k3.get()})
+                QCOMPARE(s.putKeyword(target, 0, keywordRecord(*k, "benchword", root, name, t + 3600), k->publicKey(), site(++j, 1 + i % 200), t), Stored);
+        }
+        QueryMsg q;
+        q.all = QStringList{"nomatch"};
+        QElapsedTimer e;
+        e.start();
+        qint64 examined = 0;
+        for (int i = 0; i < 10; ++i) {
+            KadAnswerMsg a;
+            s.findFiles(target, q, &a, t, &examined);
+        }
+        const double ms = e.nsecsElapsed() / 1e7;
+        qInfo("one search: %.1f ms over %lld records; 300 a minute: %.1f s; bounded at 10,000,000 records (index node): %lld searches, %.1f s",
+              ms, examined / 10, 300 * ms / 1000, 10000000 / (examined / 10) + 1, (10000000 / (examined / 10) + 1) * ms / 1000);
+    }
+
+    // third audit, N5: a request refused without work (a search over the requests per kind, a store of a blocked
+    // node, records MALFORMED at step 3) takes no place in the answers of the minute
+    void refusedTakesNoAnswer()
+    {
+        Router r;
+        auto leaf = leafNode();
+        QPointer<QuicConn> c = connectTo(leaf.get(), r.contact);
+        QVERIFY(c);
+        Kad *k = r.n->kad();
+        KadRequestMsg find;
+        find.kind = int(Kind::Source);
+        find.target = randomBytes(16);
+        find.search.emplace();
+        QCOMPARE(ask(leaf.get(), c, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+        const int counted = k->answersCounted();
+        k->maxPerKind = 0;
+        QCOMPARE(ask(leaf.get(), c, Msg::KadRequest, find.encode()).type, int(Msg::Error));
+        QCOMPARE(k->answersCounted(), counted);
+        k->maxPerKind = 300;
+        KadRequestMsg mem;                              // a MEMBER store with an empty record: MALFORMED at step 3
+        mem.kind = int(Kind::Member);
+        mem.target = randomBytes(16);
+        mem.store.emplace();
+        QCOMPARE(ask(leaf.get(), c, Msg::KadRequest, mem.encode()).type, int(Msg::Error));
+        QCOMPARE(k->answersCounted(), counted);
     }
 
     // second fix round, N1 and N4: likewise a site's quarter of the answer bytes and of the signature checks a
@@ -1687,6 +1843,100 @@ private slots:
         QVERIFY(c && !c->isClosed());
         ask(leaf.get(), c, Msg::KadRequest, QByteArray("\xff\xff"));
         QTRY_COMPARE_WITH_TIMEOUT(code, int(CloseProtocol), 5000);
+    }
+
+    // third audit, round 2 item (5.5): an opener whose peer sends no Hello closes the connection with PROTOCOL 30 s
+    // after the handshake ended (here 3 s), not 40 s after the dial; the handshake here takes 1.5 s
+    void helloWithin30sOfTheHandshake()
+    {
+        Node::setSecondForTests(100);
+        auto leaf = leafNode();
+        const auto muteId = Identity::generate();
+        quint16 port = 0;
+        {
+            QUdpSocket probe;                           // a free port, listened on only 1.5 s after the dial
+            QVERIFY(probe.bind(QHostAddress::LocalHost, 0));
+            port = probe.localPort();
+        }
+        QElapsedTimer t;
+        t.start();
+        qint64 ready = -1, closed = -1;
+        int code = -2;
+        QPointer<QuicConn> c = leaf->dialForTests(muteId->nodeId(), Endpoint::from(QHostAddress(QHostAddress::LocalHost), port));
+        QVERIFY(c);
+        connect(c, &QuicConn::ready, this, [&] { ready = t.elapsed(); });
+        connect(c, &QuicConn::closed, this, [&](int x, bool) { code = x; closed = t.elapsed(); });
+        QTest::qWait(1500);
+        QuicEndpoint mute(muteId, kNet);                // completes the handshake, never sends a Hello
+        auto *s = new QUdpSocket;
+        QVERIFY(s->bind(QHostAddress::LocalHost, port));
+        mute.setSocket(s);
+        QTRY_VERIFY_WITH_TIMEOUT(ready >= 0, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(closed >= 0, 8000);
+        QCOMPARE(code, int(CloseProtocol));
+        // 3 s; a coarse Qt timer may fire up to 5 % early
+        QVERIFY2(closed - ready >= 2800 && closed - ready < 3800, qPrintable(QString("%1 %2").arg(ready).arg(closed)));
+        Node::setSecondForTests(1000);
+    }
+
+    // third audit, round 2 item (9.2, 10.2): a new local interface address is a local network signal (maintenance
+    // of every bucket, Address moved armed); the first address after none is not, nor an address that went away;
+    // the interfaces are listed at most every 30 s
+    void localAddressChangeIsASignal()
+    {
+        auto n = leafNode();
+        Kad *k = n->kad();
+        QList<QHostAddress> addrs;
+        int listed = 0;
+        k->localAddresses = [&] { ++listed; return addrs; };
+        k->maintainForTests();
+        addrs = {QHostAddress("192.0.2.10")};            // the first one: no change
+        Node::s_nowShift += 31000;
+        k->maintainForTests();
+        QCOMPARE(n->signalAtForTests(), qint64(0));
+        addrs = {QHostAddress("192.0.2.10"), QHostAddress("2001:db8::5")};   // the first of IPv6: no change
+        Node::s_nowShift += 31000;
+        k->maintainForTests();
+        QCOMPARE(n->signalAtForTests(), qint64(0));
+        addrs = {QHostAddress("192.0.2.11"), QHostAddress("2001:db8::5")};   // a new IPv4 address
+        k->maintainForTests();
+        QCOMPARE(n->signalAtForTests(), qint64(0));      // not listed again within 30 s
+        const int before = listed;
+        Node::s_nowShift += 31000;
+        k->maintainForTests();
+        QCOMPARE(listed, before + 1);
+        QVERIFY(n->signalAtForTests() > 0);
+        Node::s_nowShift = 0;
+    }
+
+    // third audit, round 2 item (10.2 "Maintenance"): each bucket no lookup touched for 60 min (and its random 0 to
+    // 60 min) gets a lookup for a random ID in its range, one a tick; one a lookup touched is not due
+    void bucketRefresh()
+    {
+        auto n = leafNode();
+        Kad *k = n->kad();
+        for (int i = 2; i < 12; ++i) k->insertForTests({randomBytes(16), Endpoint::parse(QString("127.0.0.%1:4999").arg(i))});
+        QVERIFY(k->contacts() >= 2);
+        const QByteArray own = k->ownRoutingForTests();
+        const auto common = [](const QByteArray &a, const QByteArray &b) {
+            for (int i = 0; i < 16; ++i)
+                if (const quint8 x = quint8(a[i] ^ b[i])) return i * 8 + int(qCountLeadingZeroBits(x));
+            return 128;
+        };
+        QSet<int> buckets;
+        for (const Contact &c : k->tableForTests()) buckets.insert(common(own, routingId(c.id, c.ep, n->named())));
+        for (int i = 0; i < 5; ++i) {                   // the 4 first lookups (9.2), 5 s apart; buckets seen first
+            k->maintainForTests();
+            Node::s_nowShift += 5000;
+        }
+        const int before = k->bucketRefreshes();
+        Node::s_nowShift += 59 * 60000;
+        k->maintainForTests();
+        QCOMPARE(k->bucketRefreshes(), before);         // under 60 min
+        Node::s_nowShift += 200 * 60000;                // past 60 min and the most spread since any lookup
+        for (int i = 0; i < int(buckets.size()) + 3; ++i) k->maintainForTests();
+        QCOMPARE(k->bucketRefreshes(), before + int(buckets.size()));   // each once, one a tick
+        Node::s_nowShift = 0;
     }
 
     // 4.6 (spec 334c62b): an opener holding two connections to one peer (a dial race) closes the later one with

@@ -226,6 +226,7 @@ bool hufStream(const HufTable &h, QByteArrayView b, qint64 n, QByteArray *out)
 
 struct Decoder {
     qint64 maxOut = 0, window = 0;
+    qint64 blockMax = 128 * 1024;                            // min(window, 128 KiB), RFC 8878 3.1.1.2.4 (third audit)
     QByteArray out;
     HufTable huf;
     FseTable tables[3];                                      // literal length, offset, match length
@@ -254,7 +255,7 @@ int Decoder::literals(QByteArrayView b, QByteArray *lit)
         const int head = sf == 1 ? 2 : sf == 3 ? 3 : 1;
         if (b.size() < head) return 0;
         const qint64 size = qint64(le(head) >> (head == 1 ? 3 : 4));
-        if (size > 128 * 1024) return 0;
+        if (size > blockMax) return 0;
         const qint64 in = type == 0 ? size : 1;
         if (b.size() - head < in) return 0;
         *lit = type == 0 ? b.sliced(head, in).toByteArray() : QByteArray(size, b[head]);
@@ -264,7 +265,7 @@ int Decoder::literals(QByteArrayView b, QByteArray *lit)
     if (b.size() < head) return 0;
     const quint64 v = le(head) >> 4;
     const qint64 size = qint64(v & ((1u << width) - 1)), in = qint64(v >> width & ((1u << width) - 1));
-    if (size > 128 * 1024 || in > b.size() - head) return 0;
+    if (size > blockMax || in > b.size() - head) return 0;
     QByteArrayView d = b.sliced(head, in);
     if (type == 2) {
         const int n = hufRead(d, &huf);
@@ -311,7 +312,7 @@ bool Decoder::sequences(QByteArrayView b, const QByteArray &lit)
 {
     const qint64 start = out.size();
     const auto put = [&](const char *p, qint64 n) {
-        if (out.size() + n > maxOut || out.size() - start + n > 128 * 1024) return false;
+        if (out.size() + n > maxOut || out.size() - start + n > blockMax) return false;
         out.append(p, n);
         return true;
     };
@@ -381,7 +382,7 @@ bool Decoder::sequences(QByteArrayView b, const QByteArray &lit)
         if (litPos + ll > lit.size() || !put(lit.constData() + litPos, ll)) return false;
         litPos += ll;
         if (offset == 0 || offset > quint64(out.size()) || qint64(offset) > window || out.size() + ml > maxOut
-            || out.size() - start + ml > 128 * 1024)
+            || out.size() - start + ml > blockMax)
             return false;
         const qint64 to = out.size();
         out.resize(to + ml);
@@ -475,6 +476,7 @@ bool zstdDecode(QByteArrayView in, qint64 maxOut, QByteArray *result)
         if (size > 1024 * 1024) return false;
         z.window = qint64(size);
     }
+    z.blockMax = qMin<qint64>(128 * 1024, z.window);
     for (bool last = false; !last;) {
         if (in.size() - at < 3) return false;
         const quint32 h = quint8(in[at]) | quint32(quint8(in[at + 1])) << 8 | quint32(quint8(in[at + 2])) << 16;
@@ -483,7 +485,7 @@ bool zstdDecode(QByteArrayView in, qint64 maxOut, QByteArray *result)
         const int type = h >> 1 & 3;
         const qint64 n = h >> 3;
         const qint64 take = type == 1 ? 1 : n;
-        if (n > 128 * 1024 || type == 3 || in.size() - at < take) return false;
+        if (n > z.blockMax || type == 3 || in.size() - at < take) return false;
         if (type < 2 && z.out.size() + n > maxOut) return false;
         if (type == 0) z.out.append(in.sliced(at, n));
         else if (type == 1) z.out.append(QByteArray(n, in[at]));

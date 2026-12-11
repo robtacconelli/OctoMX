@@ -133,6 +133,7 @@ public:
     // 9.2 "Address moved": a local address change, the end of offline or a resume from sleep (10.2) opens a
     // 10 min window in which 3 new sites agreeing move the adopted endpoint at once
     void localSignal();
+    qint64 signalAtForTests() const { return m_signalAt; }
     void addReport(const Endpoint &site, const Endpoint &seen);   // what a peer of that site sees as our address
     // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
     void askReachTestForTests() { askReachTest(); }
@@ -145,6 +146,12 @@ public:
     void declinePunchesForTests(bool d) { m_declinePunches = d; } // as a relay, a declining answer for every target
     void answerPunchesForTests(const Endpoint &e) { m_punchAnswer = e; }   // as a relay, this endpoint for every target
     int redialsForTests() const { return m_redials; }
+    void busyPunchesForTests(quint32 retry) { m_busyPunches = retry; }   // as a relay, BUSY with this retry_after
+    int punchesForTests() const { return m_punchesAsked; }      // Punches asked of it as a relay
+    int probeDialsForTests() const { return m_probeDials; }     // PROBE sources dialled (9.5 step 4)
+    bool unreachableForTests(const QByteArray &id) const { return m_unreachable.value(id, 0) > now(); }
+    int handshakesForTests() const;                             // connections whose handshake still runs
+    QList<quint64> punchNoncesForTests(const QByteArray &id) const;   // of the dial to that peer, oldest first
     void unaskedForTests(const QByteArray &site) { m_unasked.insert(site, now()); }   // a connection we did not ask for
     void ageForTests(qint64 ms);                                // evidence and reports as if that much older
     bool openEvidence() const;                                  // unasked connections or PROBEs of 2 sites, < 60 min
@@ -204,6 +211,10 @@ private:
     QHash<QuicConn *, QList<QPointer<Exchange>>> m_early;      // exchanges that wait for the Hello
     QHash<QByteArray, QPointer<QObject>> m_dials;              // node ID -> PeerDial
     QHash<QByteArray, qint64> m_unreachable;                   // node ID -> until
+    // third audit, transport 2: a relay's BUSY to a Punch holds for (R, T) on the node, not on one dial
+    QHash<QByteArray, qint64> m_relayBusy;                     // relay ID + target ID -> until
+    quint32 m_busyPunches = 0;
+    int m_punchesAsked = 0, m_probeDials = 0;
     QHash<QByteArray, qint64> m_bans;                          // node ID -> until
     // new connections per node ID and host, reach tests and PROBEs, punches: per key and minute, O(1) a request
     RateCounter m_rate;
@@ -241,8 +252,12 @@ signals:
 class PeerDial : public QObject {
     Q_OBJECT
 public:
-    PeerDial(Node *n, const PeerAddr &p, int timeoutMs, bool outbound = false);
-    QList<Node::Connected> waiting;
+    PeerDial(Node *n, const PeerAddr &p, bool outbound = false);
+    // third audit, transport 3: a caller is answered at its own timeout, but a dial that is punching goes on until
+    // its tries are over (and T is marked unreachable), at most kLife; a later reach() for T joins it
+    void wait(const Node::Connected &cb, int timeoutMs);
+    QList<quint64> nonces() const { return m_nonceList; }
+    static constexpr int kLife = 120000;
 private:
     void dial(const Endpoint &to, int timeoutMs);
     void dialAnswer(const Endpoint &to, int timeoutMs);   // the relay's answer: a silent dial to it starts again
@@ -257,11 +272,16 @@ private:
     // 9.5 (spec 334c62b): a try asks T's listed relays in turn until one answers with an endpoint, a fresh nonce
     // each; a try ends when every one was asked
     int m_relay = 0, m_tries = 0, m_inTry = 0;
+    // third audit, transport 2: a PROBE counts only with the nonce of the punch running, before its answer or
+    // within 5 s after it; at most one PROBE source per family and punch
     quint64 m_nonce = 0;
-    QSet<quint64> m_nonces;            // of this dial: PROBEs with another are ignored
-    QHash<QByteArray, qint64> m_relayBusy;   // relay node ID -> retry_after of a BUSY, scoped to (R, T)
-    bool m_allDeclined = true, m_probeDialled = false;
-    bool m_asking = false, m_done = false;
+    QList<quint64> m_nonceList;        // every nonce of this dial (tests)
+    qint64 m_answerAt = 0;             // when the relay's answer of this punch came; 0: not yet
+    QSet<bool> m_probeFamilies;        // families (v4?) a PROBE source was dialled in, this punch
+    bool m_allDeclined = true;
+    bool m_asking = false, m_done = false, m_punching = false;
+    QHash<quint64, Node::Connected> m_waiting;
+    quint64 m_lastWaiter = 0;
     QHash<QByteArray, QPointer<QuicConn>> m_dialled;   // endpoint -> its handshake
     QTimer m_punchTimer;
 };

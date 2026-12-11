@@ -23,6 +23,23 @@ static Endpoint at(const QuicEndpoint &e) { return Endpoint::from(QHostAddress(Q
 class TstEd3kTransport : public QObject {
     Q_OBJECT
 private slots:
+    // third audit, round 2 item (4.4): a msg_id is not used again towards one address within 3 s; another address
+    // has its own; after 3 s it may come again
+    void msgIdNotReusedWithin3s()
+    {
+        MsgIds g;
+        QSet<int> seen;
+        for (int i = 0; i < 256; ++i) seen.insert(g.pick("a", 1000 + i));
+        QCOMPARE(seen.size(), 256);                     // 256 messages within 3 s: all different
+        QSet<int> late;
+        for (int i = 0; i < 256; ++i) late.insert(g.pick("a", 4000 + i));
+        QCOMPARE(late.size(), 256);                     // those of 1,000 ms on are free again at 4,000 ms
+        const int b = g.pick("b", 1000);
+        QVERIFY(b >= 0 && b < 256);
+        const auto parts = maskHandshake({}, QByteArray(12, 'a'), ToAcceptor, QByteArray(200, 'q'), true, 77);
+        QVERIFY(parts.size() >= 2);
+    }
+
     void datagramVectors()
     {
         const QByteArray obf = hx("cf617f4479e97358c9d31741");

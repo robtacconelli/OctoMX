@@ -124,6 +124,7 @@ public:
     using Hourly = QHash<QByteArray, QMap<qint64, qint64>>;
     static qint64 lastDay(Hourly &h, const QByteArray &key);    // what counts now; older hours dropped
     static void addNow(Hourly &h, const QByteArray &key, qint64 n);
+    static qint64 dayWait(const Hourly &h, const QByteArray &key, qint64 over);   // seconds until `over` leaves
     int sentAtSize(const QByteArray &peer) { const Up *u = of(peer); return u ? int(u->sentAt.size()) : -1; }   // tests
     qint64 lastWantOf(const QByteArray &peer) { const Up *u = of(peer); return u ? u->lastWant : -1; }   // tests
     bool queuedForTests(const QByteArray &peer) { return of(peer); }
@@ -135,12 +136,15 @@ public:
     int entriesPerHost = 16, entriesPerSite = 64;
     int maxQueue = 100;                                         // peers that wait here at the same time
     qint64 valuesPerHost = 64000, valuesPerSite = 256000, valuesAll = 2000000;
-    qint64 valuesShareFloor = 4096;                             // a host's share of the overall cap never below
+    // a host's and a site's share of the overall cap never below one full request (third audit, H1; spec d674522)
+    qint64 valuesShareFloor = 32000;
     int markEndsForTests(const QByteArray &peer) const;         // barrier marks its exchange still holds
     // 12.4 leaves the cap over all hosts to the uploader (fourth fix round, 8): with an upload limit, HashAnswers
-    // (32 B a value, sent outside the limiter) take at most a quarter of it, at least 8,000 values a minute (the
-    // values of a 2 GiB file); never more than valuesAll
+    // (32 B a value, sent outside the limiter) take at most a quarter of it, at least 32,000 values a minute (one
+    // full request, spec d674522); never more than valuesAll
     qint64 valuesOverall() const;
+    // tests: 0 when n values from this host and site are admitted now (and counted), else the seconds until they fit
+    qint64 valuesWaitForTests(const QByteArray &host, const QByteArray &site, qint64 n);
     bool privateExempt = true;
     int unackedForTests = 0;                                    // so many next looks read the barrier as not acked
 signals:
@@ -155,6 +159,11 @@ private:
         QByteArray peer, root;
         QList<QPair<quint64, quint32>> want;
         QByteArray block;                                       // being sent
+        quint64 blockOffset = 0;                                // its offset (third audit, L5)
+        // third audit, L3 (12.5 "While connected"): a changed `have` goes to a slot holder at most once per 5 min,
+        // to a queued peer with the next 30 min ping
+        qint64 haveSentAt = 0;
+        bool havePending = false;
         qint64 at = 0;                                          // bytes of it handed to QUIC
         qint64 queued = 0, slotSince = 0, slotBytes = 0, total = 0, lastWant = 0, lastPing = 0, mark = 0, markAt = 0;
         qint64 holdUntil = 0;                                   // the slot waits this long for a new file stream (12.5)
@@ -184,9 +193,10 @@ private:
     void tick();
     void report(const Up &u, const QString &endText = {});
     // 12.2: a piece that could not be read (or not within 45 s) is cleared from `have` until it reads again
-    void unreadable(const QByteArray &root, quint64 offset);
+    void unreadable(const QByteArray &root, quint64 offset, const QByteArray &reader = {});   // reader: whose read it was
     void readStarted(int token);
     void tellHave(Up *u, qint64 offset);
+    void haveChanged(Up *u);                                    // L3: told as 12.5 allows
     struct Read { QByteArray root; qint64 offset = 0; QByteArray peer; };
     QHash<int, Read> m_reads;                                   // reads on their way: token -> what
     int m_nextRead = 0;
@@ -201,7 +211,7 @@ private:
     QHash<QByteArray, Place> m_places;                          // a lost connection keeps its place for 30 min (12.5)
     // 12.4 (spec 334c62b): hash values per minute per host, per site and over all; key -> (minute, count)
     QHash<QByteArray, QPair<qint64, qint64>> m_valuesMinute;
-    bool valuesAllowed(const Up &u, qint64 n);
+    qint64 valuesWait(const QByteArray &host, const QByteArray &site, qint64 n);   // 0: admitted; else seconds
     bool barrierAcked(Up &u);                             // 12.2: the FileStatus taking the slot acknowledged
     Hourly m_valuesSent;                                         // peer + root -> hash values sent
     Hourly m_badReports;                                         // peer -> BadBlock reports checked

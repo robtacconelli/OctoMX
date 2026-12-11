@@ -552,6 +552,12 @@ private slots:
         QCOMPARE(k.putSigned(Kind::Head, target, head, author->publicKey(), at(9), T), Stored);   // the same bytes
         QCOMPARE(k.siteForTests(Kind::Head, target), groupKey(at(9), Group::Site));
         QCOMPARE(k.putSigned(Kind::Head, target, head, author->publicKey(), at(9), T), Older);    // once
+        // third audit, N7 (10.7, spec d674522): for a kind with its own order equal bytes only; an equal `expires`
+        // with other bytes (a lower seq) corroborates nothing
+        const SignedMsg head2 = sign(*author, Kind::Head, target, headBody(id, 4, r1, T + 6 * kH));
+        QCOMPARE(k.putSigned(Kind::Head, target, head2, author->publicKey(), at(7), T, true), Stored);
+        QCOMPARE(k.putSigned(Kind::Head, target, sign(*author, Kind::Head, target, headBody(id, 2, r1, T + 6 * kH)), author->publicKey(), at(11), T), Older);
+        QCOMPARE(k.siteForTests(Kind::Head, target), groupKey(at(7), Group::Site));
         const QByteArray note = randomBytes(16);
         const auto noteOf = [&](quint64 rating) { return sign(*author, Kind::Note, note, noteBody(T + kH, rating)); };
         QCOMPARE(k.putSigned(Kind::Note, note, noteOf(3), author->publicKey(), at(7), T, true), Stored);
@@ -1017,7 +1023,13 @@ private slots:
                                who->publicKey(), at(1), now);
         };
         for (int i = 0; i < 4; ++i) QCOMPARE(put(char('a' + i), T, 600), Stored);
+        QCOMPARE(rs.records(), 4);
+        const qint64 before = rs.bytes();
         rs.expire(T + 601);
+        // third audit, N2: kept for the quota only, they count in no total of the node and keep no body (64 B of
+        // signature each at least); what stays is the target's own entry
+        QCOMPARE(rs.records(), 0);
+        QVERIFY2(rs.bytes() <= before - 4 * 64, qPrintable(QString("%1 %2").arg(rs.bytes()).arg(before)));
         KadAnswerMsg a;
         k.find(Kind::Member, target, 0, &a, T + 601);
         QCOMPARE(a.sets.size(), 0);                                    // expired: no longer answered

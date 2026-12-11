@@ -264,10 +264,16 @@ void Node::addConn(QuicConn *c)
             hello();
         });
     }
-    QTimer::singleShot(40000, c, [this, c] {
-        const Session *x = session(c);
-        if (x && !x->helloDone) c->close(CloseProtocol);
-    });
+    // 5.5: closed with PROTOCOL without the peer's Hello within 30 s of the handshake (third audit: counted from
+    // the handshake's end, not from the dial)
+    const auto deadline = [this, c] {
+        QTimer::singleShot(int(30 * second()), c, [this, c] {
+            const Session *x = session(c);
+            if (x && !x->helloDone) c->close(CloseProtocol);
+        });
+    };
+    if (c->isReady()) deadline();
+    else connect(c, &QuicConn::ready, this, deadline, Qt::SingleShotConnection);
 }
 
 HelloMsg Node::ownHello(QuicConn *c) const
@@ -480,6 +486,7 @@ void Node::localSignal()
 {
     m_signalAt = now();
     m_nextTest = 0;
+    m_unreachable.clear();                                     // 9.5 "Address change": its local address changed
 }
 
 void Node::reclassify()
@@ -833,6 +840,8 @@ void Node::onPunch(Exchange *x, QuicConn *c, const PunchMsg &p)
 {
     const auto limited = [this](const QByteArray &key, int max) { return m_rate.add("p" + key, now()) > max; };
     if (p.seen == 0) {                                         // we are asked as a relay
+        ++m_punchesAsked;
+        if (m_busyPunches) return x->error(Err::Busy, m_busyPunches);
         if (m_declinePunches || m_punchAnswer.isValid()) {
             PunchMsg a;
             a.peerId = p.peerId;
@@ -945,6 +954,7 @@ void Node::sweep()
     old(&m_unasked, t - kHour);
     old(&m_probed, t - kHour);
     old(&m_unreachable, t);
+    old(&m_relayBusy, t);
     old(&m_bans, t);
     const auto conns = m_sessions.keys();
     for (QuicConn *c : conns) {
@@ -981,30 +991,60 @@ void Node::reach(const PeerAddr &p, const Connected &cb, int timeoutMs, bool out
     const QByteArray key = outbound ? p.id + 'o' : p.id;
     auto *d = qobject_cast<PeerDial *>(m_dials.value(key).data());
     if (!d) {
-        d = new PeerDial(this, p, timeoutMs, outbound);
+        d = new PeerDial(this, p, outbound);
         m_dials.insert(key, d);
     }
-    d->waiting << cb;
+    d->wait(cb, timeoutMs);
 }
 
-PeerDial::PeerDial(Node *n, const PeerAddr &p, int timeoutMs, bool outbound)
+int Node::handshakesForTests() const
+{
+    int n = 0;
+    for (const Session &s : m_sessions) n += s.conn && !s.conn->isReady();
+    return n;
+}
+
+QList<quint64> Node::punchNoncesForTests(const QByteArray &id) const
+{
+    const auto *d = qobject_cast<const PeerDial *>(m_dials.value(id).data());
+    return d ? d->nonces() : QList<quint64>();
+}
+
+void PeerDial::wait(const Node::Connected &cb, int timeoutMs)
+{
+    const quint64 token = ++m_lastWaiter;
+    m_waiting.insert(token, cb);
+    QTimer::singleShot(timeoutMs, this, [this, token] {
+        const Node::Connected f = m_waiting.take(token);
+        if (m_done || !f) return;
+        const QPointer<PeerDial> self(this);
+        f(nullptr);                                            // a dial punching goes on for its tries
+        if (self && !m_done && m_waiting.isEmpty() && !m_punching) finish(nullptr);
+    });
+}
+
+PeerDial::PeerDial(Node *n, const PeerAddr &p, bool outbound)
     : QObject(n), m_node(n), m_peer(p), m_outbound(outbound)
 {
-    m_nonce = QRandomGenerator::global()->generate64() | 1;
     connect(n, &Node::sessionReady, this, [this](QuicConn *c) {
         if (c->peerId() == m_peer.id && (!m_outbound || c->weDialled())) finish(c);
     });
     connect(n, &Node::probeSeen, this, [this](quint64 nonce, const Endpoint &from) {
-        // at most 1 distinct PROBE source dialled per punch (9.5 step 4, spec 334c62b)
-        if (!m_nonces.contains(nonce) || !acceptable(from, m_node->named()) || m_probeDialled) return;
-        m_probeDialled = true;
+        // 9.5 step 4: the nonce of the punch running, before its answer or <= 5 s after; at most 1 distinct PROBE
+        // source dialled per family and punch
+        if (!m_nonce || nonce != m_nonce || !acceptable(from, m_node->named()) || m_probeFamilies.contains(from.v4())
+            || (m_answerAt && Node::now() - m_answerAt > 5 * Node::second()))
+            return;
+        m_probeFamilies.insert(from.v4());
+        ++m_node->m_probeDials;
         dial(from, 8000);
     });
     connect(&m_punchTimer, &QTimer::timeout, this, &PeerDial::punch);
     m_punchTimer.setSingleShot(true);
-    QTimer::singleShot(timeoutMs, this, [this] { finish(nullptr); });
+    QTimer::singleShot(kLife, this, [this] { finish(nullptr); });
     const bool canPunch = !p.relays.isEmpty() && n->m_unreachable.value(p.id, 0) <= Node::now();
     if (p.ep.isValid()) dial(p.ep, 10000);
+    m_punching = canPunch;
     if (canPunch) m_punchTimer.start(p.ep.isValid() && m_open ? 2000 : 0);
     else if (!m_open) QTimer::singleShot(0, this, &PeerDial::checkOver);
 }
@@ -1051,15 +1091,16 @@ void PeerDial::punch()
     if (m_inTry == 0) {                                        // a new try
         ++m_tries;
         m_allDeclined = true;
-        m_probeDialled = false;
     }
     if (m_inTry >= n) return nextRelay(false);
     const Contact r = m_peer.relays[m_relay++ % n];
     ++m_inTry;
-    if (m_relayBusy.value(r.id, 0) > Node::now()) return nextRelay(false);   // its BUSY still holds for (R, T)
+    if (m_node->m_relayBusy.value(r.id + m_peer.id, 0) > Node::now()) return nextRelay(false);   // BUSY for (R, T)
     m_asking = true;
-    m_nonce = QRandomGenerator::global()->generate64() | 1;    // a new nonce for each relay asked
-    m_nonces.insert(m_nonce);
+    m_nonce = QRandomGenerator::global()->generate64() | 1;    // a new nonce for each relay asked: a new punch
+    m_nonceList << m_nonce;
+    m_answerAt = 0;
+    m_probeFamilies.clear();
     PeerAddr relay;
     relay.id = r.id;
     relay.ep = r.ep;
@@ -1079,17 +1120,19 @@ void PeerDial::punch()
             if (type == int(Msg::Error)) {
                 ErrorMsg e;
                 if (e.parse(body) && e.code == Err::Busy)
-                    self->m_relayBusy.insert(rid, Node::now() + qint64(qMax<quint32>(e.retryAfter, 1)) * Node::second());
+                    self->m_node->m_relayBusy.insert(rid + self->m_peer.id,
+                                                     Node::now() + qint64(qMax<quint32>(e.retryAfter, 1)) * Node::second());
                 return self->nextRelay(false);
             }
             if (type != int(Msg::Punch) || !a.parse(body) || a.peerId != self->m_peer.id) return self->nextRelay(false);
             const Endpoint to = Endpoint::fromWire(a.ep4);
             if (!acceptable(to, self->m_node->named())) return self->nextRelay(true);   // declined through this relay
+            self->m_answerAt = Node::now();
             self->dialAnswer(to, 8000);                            // its probes open the way for these packets
             // a way through this relay: the try ends with it; failed when no handshake came 8 s after the answer
             self->m_allDeclined = false;
             self->m_inTry = int(self->m_peer.relays.size());
-            QTimer::singleShot(8000, self, [self] {
+            QTimer::singleShot(int(8 * Node::second()), self, [self] {
                 if (!self || self->m_done) return;
                 self->m_asking = false;
                 self->nextRelay(false);
@@ -1108,10 +1151,12 @@ void PeerDial::nextRelay(bool declined)
     // relay the last did not ask (m_relay goes on from there)
     m_inTry = 0;
     if (!m_allDeclined && m_tries < 3) {
-        m_punchTimer.start(1000);
+        m_punchTimer.start(int(Node::second()));
         return;
     }
     m_node->m_unreachable.insert(m_peer.id, Node::now() + 30 * kMin);
+    m_punching = false;
+    if (m_waiting.isEmpty()) return finish(nullptr);           // its callers gave up already
     checkOver();
 }
 
@@ -1126,8 +1171,16 @@ void PeerDial::finish(QuicConn *c)
     m_done = true;
     m_node->m_dials.remove(m_outbound ? m_peer.id + 'o' : m_peer.id);
     deleteLater();
+    // third audit, transport 1 (4.6): one handshake completed, the others of this dial still running are closed, so
+    // they do not finish, send Hello and count in T's budget
+    if (c)
+        for (const QPointer<QuicConn> &d : std::as_const(m_dialled))
+            if (d && d != c && !d->isReady()) {
+                QObject::disconnect(d, &QuicConn::closed, this, nullptr);
+                d->close(CloseNormal);
+            }
     const QPointer<QuicConn> conn(c);
-    for (const auto &cb : std::as_const(waiting)) cb(conn);
+    for (const auto &cb : std::exchange(m_waiting, {})) cb(conn);
 }
 
 } // namespace mx::ed3k

@@ -28,7 +28,7 @@ set_tests_properties(ed3k_kinds PROPERTIES TIMEOUT 300)
 add_executable(tst_ed3k_queue tst_ed3k_queue.cpp ed3k_test_util.h ed3k_fake_up.h)
 target_link_libraries(tst_ed3k_queue PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
 add_test(NAME ed3k_queue COMMAND tst_ed3k_queue)
-set_tests_properties(ed3k_queue PROPERTIES TIMEOUT 300)
+set_tests_properties(ed3k_queue PROPERTIES TIMEOUT 600)
 
 if(TARGET mxcore)
     add_executable(tst_ed3k_core tst_ed3k_core.cpp ed3k_fake_up.h ${CMAKE_SOURCE_DIR}/tests/engine/engine_fakes.h

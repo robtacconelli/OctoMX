@@ -22,7 +22,15 @@ QByteArray maskDatagram(const QByteArray &netId, const QByteArray &obfId, Direct
 bool unmaskDatagram(const QByteArray &netId, const QByteArray &obfId, Direction dir, QByteArrayView datagram, Dgram *out);
 
 // A long-header QUIC datagram as it goes on the wire: in pieces, or whole with padding.
-QList<QByteArray> maskHandshake(const QByteArray &netId, const QByteArray &obfId, Direction dir, QByteArrayView quic, bool split);
+// msg_id: a random one not used towards that address in the last 3 s (4.4; third audit, round 2 item)
+class MsgIds {
+public:
+    int pick(const QByteArray &to, qint64 nowMs);
+private:
+    QHash<QByteArray, QList<QPair<qint64, int>>> m_used;   // address -> (when, msg_id), the last 3 s
+};
+QList<QByteArray> maskHandshake(const QByteArray &netId, const QByteArray &obfId, Direction dir, QByteArrayView quic, bool split,
+                                int msgId = -1);
 
 class Reassembler {
 public:

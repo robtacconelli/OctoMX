@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ed3k_plugin_impl.h"
 
+#include <limits>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -402,7 +403,8 @@ void Ed3kPlugin::addHits(quint32 id, const KadRequestMsg &op, const KadAnswerMsg
         if (r.key >= quint32(a.keys.size()) || !keywordRecordValid(r, op.target, int(op.level), a.keys[r.key], now, false, &rec))
             continue;
         const FileInfo &f = *rec.file;
-        if (f.size == 0 || s->seen.contains(f.root)) continue;
+        // a size of 2^63 or more is valid in a record (third audit) but no file this client can hold: not shown
+        if (f.size == 0 || f.size > quint64(std::numeric_limits<qint64>::max()) || s->seen.contains(f.root)) continue;
         SearchHit h;
         h.queryId = id;
         h.fileName = f.name.section(QLatin1Char('/'), -1).section(QLatin1Char('\\'), -1);

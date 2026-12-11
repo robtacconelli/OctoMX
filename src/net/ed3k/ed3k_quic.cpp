@@ -430,11 +430,13 @@ void QuicConn::pump()
     // fifth fix round, T: every SSL_handle_events can take in datagrams, the last one of a pump too, after the
     // streams were read and written. What it took in (data, an end, a new stream, room to write) waits for no
     // deadline of OpenSSL's, which may be half the idle timeout away: the next pump comes at once. A pump that found
-    // work left and did none three times in a row falls back to a short timer, so nothing spins
+    // work left and did none three times in a row falls back to a short timer, so nothing spins. Third audit (minor):
+    // that timer doubles each further round without progress, 20 ms up to 1 s, so work that is never acted on costs
+    // one pump a second, not fifty
     if (workLeft()) {
         m_idleRounds = progress ? 0 : m_idleRounds + 1;
         if (m_idleRounds <= 3) return pumpSoon();
-        if (!m_timer.isActive()) m_timer.start(20);
+        if (!m_timer.isActive()) m_timer.start(int(qMin<qint64>(1000, qint64(20) << qMin(m_idleRounds - 4, 6))));
         return;
     }
     m_idleRounds = 0;
@@ -597,7 +599,8 @@ void QuicEndpoint::send(QuicPath *p, QByteArrayView q)
     }
     const int type = quint8(q[0]) >> 4 & 3;
     const bool split = p->longSent[type]++ < 2;       // an unanswered handshake goes unsplit from the third on
-    for (const QByteArray &d : maskHandshake(m_netId, p->obfId, p->out, q, split)) writeWire(d, p->remote);
+    const int id = split ? m_msgIds.pick(p->remote.wire(), m_clock.elapsed()) : -1;
+    for (const QByteArray &d : maskHandshake(m_netId, p->obfId, p->out, q, split, id)) writeWire(d, p->remote);
 }
 
 void QuicEndpoint::readSocket()

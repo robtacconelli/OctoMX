@@ -47,6 +47,10 @@ struct FakeUp {
     qint64 trickleBlock = -1;                          // this block goes out slowly: its bytes over trickleSecs
     int trickleSecs = 0;                               // (Node::second() each, in tenths)
     QList<quint64> hashFirsts;                         // HashRequest.first of every request
+    QList<quint32> hashCounts;                         // and its count
+    qint64 hashMissingFrom = -1;                       // values from this block on not held: NOT_FOUND
+    int hashBusy = 0;                                  // so many HashRequests get BUSY (after hashDelay ms with
+    quint32 hashRetry = 0;                             // hashMode 3), with this retry_after
     bool trickling = false;                            // blocks asked meanwhile wait for its end
     QList<std::function<void()>> afterTrickle;
     int slotsTaken = 0;
@@ -211,8 +215,17 @@ struct FakeUp {
                     m.parse(body);
                     ++hashRequests;
                     hashFirsts << m.first;
+                    hashCounts << m.count;
+                    if (hashBusy > 0) {
+                        --hashBusy;
+                        ErrorMsg e;
+                        e.code = Err::Busy;
+                        e.retryAfter = hashRetry;
+                        QTimer::singleShot(hashMode == 3 ? hashDelay : 0, px, [px, b = e.encode()] { if (px) px->send(Msg::Error, b); });
+                        continue;
+                    }
                     if (hashMode == 1) continue;
-                    if (hashMode == 2) {
+                    if (hashMode == 2 || (hashMissingFrom >= 0 && qint64(m.first + m.count) > hashMissingFrom)) {
                         ErrorMsg e;
                         e.code = Err::NotFound;
                         px->send(Msg::Error, e.encode());       // does not close the stream

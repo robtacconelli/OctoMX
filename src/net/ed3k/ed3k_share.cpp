@@ -612,6 +612,7 @@ void Uploads::status(Up *u, bool full, bool brief)
     s.rank = quint32(rank(*u));
     s.recheck = 0;                                             // who waits here stays connected
     u->x->send(Msg::FileStatus, s.encode());
+    if (s.have && !s.have->isEmpty()) u->havePending = false;  // told now (L3)
     report(*u);
 }
 
@@ -662,12 +663,19 @@ void Uploads::message(const QByteArray &peer)
             const int busy = u->reading || !u->block.isEmpty() ? 1 : 0;
             if (!u->slot || u->want.size() + busy + m.offset.size() > kMaxOutstanding) return refuse(Err::Denied);
             bool notHeld = false;
+            // third audit, L5 (12.2): a block named twice in the request, or the block being read or sent (outstanding
+            // too), is MALFORMED as well
+            qint64 current = -1;
+            if (u->reading && m_reads.contains(u->readToken)) current = m_reads.value(u->readToken).offset;
+            else if (!u->block.isEmpty()) current = qint64(u->blockOffset);
+            QSet<quint64> named;
             for (int i = 0; i < m.offset.size(); ++i) {
                 const quint64 off = m.offset[i];
                 const QPair<quint64, quint32> w(off, quint32(m.length[i]));
                 if (off % quint64(kBlock) || off >= quint64(size) || m.length[i] != quint64(blockLength(size, qint64(off) / kBlock))
-                    || u->want.contains(w))
+                    || u->want.contains(w) || named.contains(off) || qint64(off) == current)
                     return refuse(Err::Malformed);
+                named.insert(off);
                 if (held(u->root, off)) u->want << w;
                 else notHeld = true;                           // not sent, not outstanding; told by `have` at once
             }
@@ -687,9 +695,14 @@ void Uploads::message(const QByteArray &peer)
                 return refuse(Err::Malformed);
             const qint64 sent = lastDay(m_valuesSent, peer + u->root);
             const auto t = m_share->tree(u->root);
-            if (!t || sent + m.count > 2 * n || !valuesAllowed(*u, qint64(m.count))) {
+            // third audit, H1 (spec d674522): a BUSY says when the request would fit (retry_after)
+            qint64 wait = 0;
+            if (t && sent + m.count > 2 * n) wait = dayWait(m_valuesSent, peer + u->root, sent + qint64(m.count) - 2 * n);
+            else if (t && !u->exempt) wait = valuesWait(u->host, u->site, qint64(m.count));
+            if (!t || wait) {
                 ErrorMsg e;
                 e.code = t ? Err::Busy : Err::NotFound;
+                e.retryAfter = quint32(qMin<qint64>(wait, 24 * 3600));
                 u->x->send(Msg::Error, e.encode());            // does not close the stream
                 break;
             }
@@ -746,7 +759,7 @@ void Uploads::pump(const QByteArray &peer)
                     if (!self || !self->m_reads.remove(token)) return;   // gone, or counted unreadable already
                     Up *u = self->of(peer);
                     if (u && u->readToken == token) u->reading = false;
-                    if (d.size() != qsizetype(w.second)) return self->unreadable(root, w.first);
+                    if (d.size() != qsizetype(w.second)) return self->unreadable(root, w.first, peer);
                     if (!u || !x || u->x != x || u->readToken != token) return;
                     BlockMsg b;
                     b.offset = w.first;
@@ -755,6 +768,7 @@ void Uploads::pump(const QByteArray &peer)
                     x->holdFrames(true);                       // its payload follows; other frames wait (5.1, 12.3)
                     u->sentAt.insert(w.first, Node::now());
                     u->block = d;
+                    u->blockOffset = w.first;
                     u->at = 0;
                     self->pump(peer);
                 });
@@ -894,7 +908,7 @@ qint64 Uploads::valuesOverall() const
 {
     const int up = m_ctx.limiter ? m_ctx.limiter->limitBps(RateLimiter::Up) : 0;
     if (up <= 0) return valuesAll;
-    return qBound<qint64>(qMin<qint64>(8000, valuesAll), qint64(up) * 60 / 4 / 32, valuesAll);
+    return qBound<qint64>(qMin<qint64>(32000, valuesAll), qint64(up) * 60 / 4 / 32, valuesAll);
 }
 
 int Uploads::markEndsForTests(const QByteArray &peer) const
@@ -903,22 +917,25 @@ int Uploads::markEndsForTests(const QByteArray &peer) const
     return it == m_ups.constEnd() || !it->x ? -1 : it->x->markEndsForTests();
 }
 
-bool Uploads::valuesAllowed(const Up &u, qint64 n)
+qint64 Uploads::valuesWaitForTests(const QByteArray &host, const QByteArray &site, qint64 n) { return valuesWait(host, site, n); }
+
+qint64 Uploads::valuesWait(const QByteArray &host, const QByteArray &site, qint64 n)
 {
-    if (u.exempt) return true;
-    const qint64 minute = Node::now() / (60 * Node::second());
-    const QByteArray keys[3] = {"h" + u.host, "s" + u.site, "*"};
+    const qint64 minuteLen = 60 * Node::second(), t = Node::now(), minute = t / minuteLen;
+    const QByteArray keys[3] = {"h" + host, "s" + site, "*"};
     // fifth fix round: below the overall cap a host takes at most a quarter and a site half of it, so with a low
-    // upload limit one downloader cannot take the whole minute; never below 4,096, one HashRequest of 1 GiB of file
+    // upload limit one downloader cannot take the whole minute. Third audit, H1: never below 32,000, one full
+    // HashRequest, at any upload limit (the overall cap too, spec d674522), so a downloader that asks 32,000 at
+    // once is answered within the minute whenever the others left room
     const qint64 all = valuesOverall();
     const qint64 caps[3] = {qMin(valuesPerHost, qMax(valuesShareFloor, all / 4)), qMin(valuesPerSite, qMax(valuesShareFloor, all / 2)), all};
     for (int i = 0; i < 3; ++i) {
         auto &e = m_valuesMinute[keys[i]];
         if (e.first != minute) e = {minute, 0};
-        if (e.second + n > caps[i]) return false;
+        if (e.second + n > caps[i]) return qMax<qint64>(1, ((minute + 1) * minuteLen - t + Node::second() - 1) / Node::second());
     }
     for (const QByteArray &k : keys) m_valuesMinute[k].second += n;
-    return true;
+    return 0;
 }
 
 bool Uploads::held(const QByteArray &root, quint64 offset) const
@@ -944,7 +961,7 @@ std::optional<QByteArray> Uploads::haveOf(const QByteArray &root, qint64 size) c
 
 // The piece is cleared from `have` for 10 min; every peer of that file is told at once and its ranges there are
 // dropped, not only the one whose read failed (second audit, 7)
-void Uploads::unreadable(const QByteArray &root, quint64 offset)
+void Uploads::unreadable(const QByteArray &root, quint64 offset, const QByteArray &reader)
 {
     const qint64 piece = qint64(offset / quint64(kPiece));
     m_unreadable[root].insert(piece, Node::now() + 10 * 60 * Node::second());   // read again after 10 min
@@ -952,9 +969,24 @@ void Uploads::unreadable(const QByteArray &root, quint64 offset)
     for (const QByteArray &p : peers) {
         Up *u = of(p);
         if (!u || u->root != root || !u->x) continue;
-        tellHave(u, offset);
+        // a peer with ranges of that piece outstanding is told at once (12.2: outside the limit), they are dropped;
+        // the others as 12.5 allows (third audit, L3)
+        bool asked = p == reader;                              // its block was being read
+        for (const auto &w : std::as_const(u->want)) asked = asked || qint64(w.first / quint64(kPiece)) == piece;
+        if (asked) tellHave(u, offset);
+        else haveChanged(u);
         if (of(p)) pump(p);
     }
+}
+
+void Uploads::haveChanged(Up *u)
+{
+    const qint64 t = Node::now();
+    if (!u->slot || (u->haveSentAt && t - u->haveSentAt < 5 * 60 * Node::second())) {
+        u->havePending = true;
+        return;
+    }
+    tellHave(u, -1);
 }
 
 void Uploads::readStarted(int token)
@@ -966,7 +998,7 @@ void Uploads::readStarted(int token)
         const Read r = *it;
         m_reads.erase(it);
         if (Up *u = of(r.peer); u && u->readToken == token) u->reading = false;
-        unreadable(r.root, quint64(r.offset));
+        unreadable(r.root, quint64(r.offset), r.peer);
     });
 }
 
@@ -982,6 +1014,8 @@ void Uploads::tellHave(Up *u, qint64 offset)
     FileStatusMsg s;
     s.have = haveOf(u->root, f ? f->file.size : 0).value_or(QByteArray());
     u->x->send(Msg::FileStatus, s.encode());
+    u->haveSentAt = Node::now();
+    u->havePending = false;
 }
 
 // 12.3: a downloader says a block we sent failed. Checked only for a block sent to it on this stream in the last
@@ -1065,6 +1099,18 @@ qint64 Uploads::lastDay(Hourly &h, const QByteArray &key)
 
 void Uploads::addNow(Hourly &h, const QByteArray &key, qint64 n) { h[key][Node::now() / kHour] += n; }
 
+qint64 Uploads::dayWait(const Hourly &h, const QByteArray &key, qint64 over)
+{
+    // the seconds until `over` of what counts now has left the 24 h (an hour leaves 24 h after it began)
+    const qint64 t = Node::now();
+    const auto hours = h.value(key);
+    for (auto it = hours.constBegin(), end = hours.constEnd(); it != end; ++it) {
+        over -= it.value();
+        if (over <= 0) return qMax<qint64>(1, ((it.key() + 24) * kHour - t + kSec - 1) / kSec);
+    }
+    return 24 * 3600;
+}
+
 void Uploads::tick()
 {
     const qint64 t = Node::now();
@@ -1086,7 +1132,8 @@ void Uploads::tick()
         it = it->isEmpty() ? m_unreadable.erase(it) : std::next(it);
     }
     for (Up &u : m_ups) {
-        if (readable.contains(u.root)) tellHave(&u, -1);
+        if (readable.contains(u.root)) haveChanged(&u);
+        else if (u.havePending && u.slot && t - u.haveSentAt >= 5 * 60 * Node::second()) tellHave(&u, -1);
         // only blocks of the last 10 min are checked when reported bad (12.3)
         u.sentAt.removeIf([t](const auto &e) { return t - e.value() > 600 * Node::second(); });
     }
@@ -1124,6 +1171,11 @@ void Uploads::tick()
             FileStatusMsg s;
             s.ping = true;
             s.rank = quint32(rank(*u));
+            if (u->havePending) {                              // and its `have` if changed (L3)
+                const SharedRoot *f = m_share->find(u->root);
+                s.have = haveOf(u->root, f ? f->file.size : 0).value_or(QByteArray());
+                u->havePending = false;
+            }
             u->x->send(Msg::FileStatus, s.encode());
             u->pinged = true;
             u->lastPing = t;

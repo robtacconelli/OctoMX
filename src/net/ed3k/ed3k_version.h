@@ -5,7 +5,7 @@
 
 namespace mx::ed3k::version {
 // https://github.com/ed3k-protocol/ed3k-spec
-inline constexpr char specCommit[] = "6609a35e2637ce11ed8d4b198c8901e4479510a8";   // 2026-12-10
+inline constexpr char specCommit[] = "d674522bd6d033f8840d722e6fa4efffdc9f96e0";   // 2026-12-10
 inline constexpr char draft[] = "0.2";
 inline constexpr int  wire = 1;
 inline constexpr char alpn[] = "ed3k/1";                                // Protocol.md 4.1

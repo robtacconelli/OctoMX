@@ -792,8 +792,8 @@ bool keywordRecordValid(const SignedMsg &s, QByteArrayView target, int level, QB
     const FileInfo &f = *rec.file;
     const auto len = [](const QString &x) { return x.toUtf8().size(); };
     if (len(f.name) < 1 || len(f.name) > 255 || f.root.size() != 32 || (!f.ed2k.isEmpty() && f.ed2k.size() != 16)
-        || len(f.artist) > 128 || len(f.album) > 128 || len(f.title) > 128 || len(f.codec) > 32 || f.size > quint64(1) << 62)
-        return false;
+        || len(f.artist) > 128 || len(f.album) > 128 || len(f.title) > 128 || len(f.codec) > 32)
+        return false;                                         // any uint64 size (third audit: no bound in 10.7)
     // 7.1 (spec 334c62b): a file of size 0 is valid only with the root of no bytes
     if (f.size == 0 && f.root != QByteArray::fromHex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")) return false;
     const quint64 t = quint64(qMax<qint64>(0, now));
