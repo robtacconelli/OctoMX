@@ -434,6 +434,29 @@ svg.px { image-rendering: pixelated; }
 .privacy p:last-child { margin-bottom: 0; }
 .privacy a { color: var(--muted); }
 
+/* ---------------------------------------------------------------- the cookie panel (js/consent.js) */
+/* a small classic dialog in a corner, over the page but not in its flow: nothing moves when it comes */
+.consent { position: fixed; z-index: 60; right: 20px; bottom: 20px; width: 384px; max-width: calc(100% - 40px);
+  box-shadow: inset -1px -1px var(--dk), inset 1px 1px var(--face), inset -2px -2px var(--sh), inset 2px 2px var(--hi), 0 26px 60px -14px rgba(0, 0, 0, .9), 0 0 0 1px rgba(0, 0, 0, .5);
+  animation: consent-in .3s cubic-bezier(.2, .7, .2, 1) both; }
+@keyframes consent-in { from { opacity: 0; transform: translateY(14px); } }
+.consent:focus { outline: none; }
+.consent:focus-visible { outline: 2px solid var(--pink-lt); outline-offset: 3px; }
+.consent .w-title span { flex: 1; min-width: 0; }
+.consent-x { flex: none; display: grid; place-items: center; width: 16px; height: 14px; padding: 0; border: 0; cursor: pointer; background: var(--face);
+  box-shadow: inset -1px -1px var(--dk), inset 1px 1px var(--hi), inset -2px -2px var(--sh); }
+.consent-x:active { box-shadow: inset 1px 1px var(--dk), inset -1px -1px var(--hi); }
+.consent-x:focus-visible { outline: 1px dotted #fff; outline-offset: 1px; border-radius: 0; }
+.consent-x svg { width: 8px; height: 7px; }
+.consent .w-body { padding: 12px 14px 14px; }
+.consent p { margin: 0 0 12px; }
+.consent-now { font-weight: 700; }
+.consent-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.consent-btns .btn95 .btn-in { justify-content: center; width: 100%; }
+.consent-btns .consent-ok { grid-column: 1 / -1; justify-self: center; min-width: 50%; }
+/* room under the footer while the panel is open, so the end of the page can be scrolled above it */
+.consent-open body { padding-bottom: calc(var(--consent-h, 0px) + 20px); }
+
 /* ---------------------------------------------------------------- 404 */
 .e404 { min-height: 100vh; display: grid; place-items: center; padding: 40px var(--pad); background: radial-gradient(ellipse 60% 50% at 50% 45%, rgba(10, 36, 106, .7), transparent 70%), var(--ink); }
 .e404 .win95 { width: min(100%, 460px); }
@@ -507,6 +530,10 @@ svg.px { image-rendering: pixelated; }
   .console dd { margin-bottom: 6px; }
   .shot-tabs { justify-content: flex-start; }
   .shot-tabs button { padding: 0 8px; font-size: 12px; }
+  .consent { left: 8px; right: 8px; bottom: max(8px, env(safe-area-inset-bottom)); width: auto; max-width: none; }
+  .consent .w-body { padding: 10px 10px 12px; }
+  .consent p { margin-bottom: 10px; }
+  .consent-open body { padding-bottom: calc(var(--consent-h, 0px) + 8px); }
 }
 @media (max-width: 400px) {
   .top-in { gap: 12px; }

@@ -21,10 +21,14 @@ mirrors file (website/mirrors.json is the one that ships):
   SHA256SUMS.sig) and the first web seed; the other entries are listed as "Also from".
 
 Google tag: website/site.json {"gtm": "GTM-XXXXXXX"} (or --gtm <id>, which wins; "" for none). With
-an id, both pages load /js/gtag.<hash>.js and then https://www.googletagmanager.com/gtm.js?id=<id>
-(async), .htaccess gets the Content-Security-Policy of the block "csp-google-tag" instead of
-"csp-strict", and the footer says that the site counts visits with Google Analytics. Without an id
-the site has no tag, the strict policy and the line that it sets no cookies.
+an id, both pages load /js/consent.<hash>.js (website/js/consent.js with the id in the address
+https://www.googletagmanager.com/gtm.js?id=<id>) as a plain script in <head>: it asks a visitor in
+Europe first, in the panel of <template id="consent-tpl"> at the end of the page, and adds the gtm.js
+script element only when the tag may load (no page has a script element for a Google host). .htaccess
+gets the Content-Security-Policy of the block "csp-google-tag" instead of "csp-strict", the footer says
+that the site counts visits with Google Analytics (in Europe only after "Accept") and has "Cookie
+settings", and the page has the Privacy section. Without an id the site has no tag, no panel, the strict
+policy and the line that it sets no cookies.
 
 torrents: one single-file BitTorrent v1 torrent per archive (tools/site/make-torrent.py), served as
 /torrents/<archive>.torrent, with the web seeds above in url-list and a magnet link next to it.
@@ -596,30 +600,70 @@ def make_images(assets, out):
 # ------------------------------------------------------------------------------------------------
 
 GTM_RE = re.compile(r"GTM-[A-Z0-9]{4,12}")
-GTM_SCRIPT = "https://www.googletagmanager.com/gtm.js?id={id}"
 
 FOOT_NOTE_PLAIN = ("This site sets no cookies and stores nothing about you, so there is no banner to click. "
                    "Every file comes from octomx.com; downloads come from the sources named next to them.")
-FOOT_NOTE_TAG = ("This site counts visits with Google Analytics (through Google Tag Manager), which sets cookies "
-                 "(<a href=\"#privacy\">Privacy</a>). Everything else comes from octomx.com; downloads come from "
-                 "the sources named next to them.")
+FOOT_NOTE_TAG = ("This site counts visits with Google Analytics (through Google Tag Manager), which sets cookies; "
+                 "in Europe only after you accept (<a href=\"#privacy\">Privacy</a>). Everything else comes from "
+                 "octomx.com; downloads come from the sources named next to them.")
 PRIVACY_TAG = """    <section class="privacy" id="privacy" aria-labelledby="privacy-h">
       <h2 id="privacy-h">Privacy</h2>
-      <p>The pages of octomx.com load Google Tag Manager, which starts Google Analytics. Your browser then
-      sends Google the address of the page, the time, the page it came from, the language and the size of
-      the screen, and Google Analytics sets cookies to tell one visit from another. It also counts
-      scrolling to the end of the page and clicks on links that lead away from the site, the download
-      buttons included. The site gets only the statistics: how many visits, from which countries, which
-      pages and links. The data is collected and kept by Google:
+      <p>The pages of octomx.com can count visits with Google Analytics, started by Google Tag Manager. In
+      Europe (the European Union and the EEA, the United Kingdom and Switzerland) the site asks first, in a
+      small "OctoMX - Cookies" panel, and loads nothing of Google until you choose Accept. Your browser
+      decides from its time zone whether you are asked: the site makes no request to find out where you
+      are, and a browser that gives no time zone is asked too. Elsewhere the counting starts when a page
+      opens, without a question.</p>
+      <p>When visits are counted, your browser sends Google the address of the page, the time, the page it
+      came from, the language and the size of the screen, and Google Analytics sets cookies (_ga and
+      _ga_ followed by an id) to tell one visit from another. It also counts scrolling to the end of the
+      page and clicks on links that lead away from the site, the download buttons included. The site gets
+      only the statistics: how many visits, from which countries, which pages and links. The data is
+      collected and kept by Google:
       <a href="https://policies.google.com/technologies/partner-sites">how Google uses it</a>.</p>
+      <p>Your choice is the one value the site itself stores: "octomx-consent" in the local storage of
+      your browser, with the choice and its date. It never leaves your browser and is kept for 6 months;
+      then the panel asks again. A No thanks is remembered the same way.
+      <a href="#privacy" data-consent="open">Cookie settings</a>, at the bottom of every page, opens the
+      panel again, in Europe and elsewhere. No thanks there removes the Google Analytics cookies of
+      octomx.com, tells the tag that consent is withdrawn and switches Google Analytics off for the rest of
+      the visit; from the next page on nothing of Google is loaded. If your browser sends Global Privacy
+      Control or Do Not Track, the site takes that as No thanks everywhere, without asking. Without
+      JavaScript nothing of Google is loaded and nothing is asked.</p>
       <p>Nothing else is collected: the site has no accounts and no forms. The downloads come from GitHub
       (or the sources named next to them), and the torrent, magnet and eD2k links go to the networks
       themselves; none of them pass through octomx.com. A content blocker or the browser's tracking
       protection stops the counting; the site and the downloads work the same.</p>
     </section>
 """
-E404_NOTE_TAG = ('  <p class="e404-note">This site counts visits with Google Analytics, which sets cookies: '
-                 '<a href="/#privacy">Privacy</a>.</p>\n')
+E404_NOTE_TAG = ('  <p class="e404-note">This site counts visits with Google Analytics, which sets cookies; in Europe '
+                 'only after you accept: <a href="/#privacy">Privacy</a>, '
+                 '<a href="/#privacy" data-consent="open">Cookie settings</a>.</p>\n')
+
+
+def consent_template(assets, arts, privacy):
+    """The panel that js/consent.js shows (cloned from the template: inert without JavaScript). A
+    classic dialog with two buttons of equal weight; the close box and the OK button are for the panel
+    opened again from "Cookie settings"."""
+    return (
+        '<template id="consent-tpl">\n'
+        '<div class="win95 consent" role="dialog" aria-modal="false" aria-labelledby="consent-h" '
+        'aria-describedby="consent-text consent-now" tabindex="-1">\n'
+        f'  <div class="w-title"><img src="{assets.url("img/icon-48.png")}" width="16" height="16" alt="">'
+        '<span id="consent-h">OctoMX - Cookies</span>'
+        f'<button type="button" class="consent-x" data-consent="close" aria-label="Close" hidden>{art_svg(arts["cap-close"], 8)}</button></div>\n'
+        '  <div class="w-body">\n'
+        '    <p id="consent-text">This site would like to count visits with Google Analytics, which sets cookies; '
+        f'nothing of Google is loaded unless you accept. <a href="{privacy}">Privacy</a></p>\n'
+        '    <p class="consent-now" id="consent-now" hidden></p>\n'
+        '    <div class="consent-btns">'
+        '<button type="button" class="btn95" data-consent="accept"><span class="btn-in">Accept</span></button>'
+        '<button type="button" class="btn95" data-consent="decline"><span class="btn-in">No thanks</span></button>'
+        '<button type="button" class="btn95 consent-ok" data-consent="close" hidden><span class="btn-in">OK</span></button>'
+        '</div>\n'
+        '  </div>\n'
+        '</div>\n'
+        '</template>\n')
 
 
 def read_gtm(opt):
@@ -727,9 +771,11 @@ def main():
     assets.add_bytes("css/site.css", css.encode("utf-8"))
     assets.add_file("js/site.js", WEB / "js/site.js")
     if gtm:
-        assets.add_file("js/gtag.js", WEB / "js/gtag.js")
-        gtag_html = (f'<script src="{assets.url("js/gtag.js")}"></script>\n'
-                     f'<script async src="{esc(GTM_SCRIPT.format(id=gtm))}"></script>\n')
+        js = (WEB / "js/consent.js").read_text(encoding="utf-8")
+        if js.count("{{GTM}}") != 1:
+            die("website/js/consent.js must hold {{GTM}} once (the place of the tag id)")
+        assets.add_bytes("js/consent.js", js.replace("{{GTM}}", gtm).encode("utf-8"))
+        gtag_html = f'<script src="{assets.url("js/consent.js")}"></script>\n'
     else:
         gtag_html = ""
     manifest = (WEB / "site.webmanifest").read_text(encoding="utf-8")
@@ -762,11 +808,13 @@ def main():
         "GTAG": gtag_html,
         "FOOT_NOTE": FOOT_NOTE_TAG if gtm else FOOT_NOTE_PLAIN,
         "PRIVACY": PRIVACY_TAG if gtm else "",
-        "PRIVACY_LINK": '\n      <li><a href="#privacy">Privacy</a></li>' if gtm else "",
+        "PRIVACY_LINK": ('\n      <li><a href="#privacy">Privacy</a></li>'
+                         '\n      <li><a href="#privacy" data-consent="open">Cookie settings</a></li>') if gtm else "",
         "E404_NOTE": E404_NOTE_TAG if gtm else "",
     }
     tokens.update(check_cmds(rel))
-    for name in ("index.html", "404.html"):
+    for name, privacy in (("index.html", "#privacy"), ("404.html", "/#privacy")):
+        tokens["CONSENT"] = consent_template(assets, arts, privacy) if gtm else ""
         t = (WEB / name).read_text(encoding="utf-8")
         (out / name).write_text(render(t, tokens, assets, arts), encoding="utf-8")
     (out / "robots.txt").write_text((WEB / "robots.txt").read_text(encoding="utf-8"), encoding="utf-8")

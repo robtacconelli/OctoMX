@@ -18,8 +18,9 @@
 #   --force-https  turn on the http to https redirect in .htaccess (once the certificate is live)
 #   --ed2k-web-source  the eD2k links carry |s=<GitHub address>| (default: the plain link)
 #   --gtm          the Google Tag Manager id of the Google tag on both pages (default: "gtm" in
-#                  website/site.json). --gtm "" builds the site without any tag: then the strict
-#                  Content-Security-Policy and the footer line that the site sets no cookies
+#                  website/site.json), loaded by js/consent.js: in Europe only after "Accept" in the
+#                  cookie panel. --gtm "" builds the site without any tag and without the panel: then
+#                  the strict Content-Security-Policy and the footer line that the site sets no cookies
 #   --no-check     do not run tools/site/check.sh on the result
 #
 # Besides the site: <out>/../release-links.md, the links of every package for the GitHub release
@@ -32,7 +33,7 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1   # no __pycache__ next to the scripts
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-[ $# -ge 1 ] || { sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 CHECK=1
 ARGS=()
 RELEASE=""
@@ -45,7 +46,7 @@ while [ $# -gt 0 ]; do
     --force-https|--ed2k-web-source) ARGS+=("$1") ;;
     --gtm) [ $# -ge 2 ] || { echo "build.sh: --gtm needs a value (\"\" for no tag)" >&2; exit 2; }
            ARGS+=("--gtm=$2"); shift ;;
-    -h|--help) sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "build.sh: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$RELEASE" ] || { echo "build.sh: one release folder only" >&2; exit 2; }; RELEASE=$1 ;;
   esac

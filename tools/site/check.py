@@ -23,11 +23,22 @@ TEXT_EXT = {".html", ".css", ".js", ".txt", ".xml", ".json", ".webmanifest", ".h
 
 problems = []
 
-# The Google tag (a build with a tag id, release.json "gtm"): the one address from another host a page
-# may load, and the hosts the Content-Security-Policy may name for it (Google's guide for the Google
-# tag with Google Analytics 4). A build without a tag id allows no other host at all.
+# The Google tag (a build with a tag id, release.json "gtm"): js/consent.<hash>.js is the one file that
+# may hold the address of gtm.js (with the built id) and add that script, the one file that may use
+# the browser's storage (localStorage, for the key CONSENT_KEY only) and cookies (to remove the Google
+# Analytics ones); no page has a script element for another host. The Content-Security-Policy names
+# the hosts of Google's guide for the Google tag with Google Analytics 4. A build without a tag id has
+# no consent script, no panel and allows no other host at all.
 GTM_RE = re.compile(r"GTM-[A-Z0-9]{4,12}")
 GTM_SCRIPT = "https://www.googletagmanager.com/gtm.js?id={id}"
+CONSENT_JS = re.compile(r"/js/consent\.[0-9a-f]{10}\.js")
+CONSENT_KEY = "octomx-consent"
+NO_REQUEST = ("fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "import(", "sessionStorage",
+              "indexedDB", "openDatabase", "caches.", "serviceWorker", "window.open", "location.href =",
+              "location.assign", "new Image", ".cookie")
+# texts the Privacy section of a tagged build must have (who is asked, what is stored, how to change it)
+PRIVACY_NEEDS = ("Europe", "time zone", "octomx-consent", "6 months", "Cookie settings", "No thanks",
+                 "Global Privacy Control", "Do Not Track", "Without JavaScript")
 CSP_BASE = {"default-src": ["'self'"], "script-src": ["'self'"], "style-src": ["'self'"], "img-src": ["'self'"],
             "font-src": ["'self'"], "connect-src": ["'self'"], "manifest-src": ["'self'"], "object-src": ["'none'"],
             "base-uri": ["'self'"], "form-action": ["'none'"], "frame-ancestors": ["'none'"]}
@@ -65,6 +76,9 @@ class Page(html.parser.HTMLParser):
         self.in_script = False
         self.texts = []
         self.scripts = []   # (attributes, inside <head>)
+        self.consent_openers = []   # href of every element with data-consent="open"
+        self.consent_buttons = []   # data-consent of every <button>
+        self.cookie_settings = False
 
     def handle_starttag(self, tag, attrs):
         self._start(tag, attrs, closed=False)
@@ -89,6 +103,10 @@ class Page(html.parser.HTMLParser):
                 bad(f"{self.name}: <{tag} {k}=...>: the Content-Security-Policy forbids inline handlers")
         if tag == "style":
             bad(f"{self.name}: <style> element: the Content-Security-Policy forbids inline styles")
+        if a.get("data-consent") == "open":
+            self.consent_openers.append(a.get("href", ""))
+        if tag == "button" and "data-consent" in a:
+            self.consent_buttons.append(a["data-consent"])
         if tag == "script":
             if "src" not in a:
                 bad(f"{self.name}: inline <script>: the Content-Security-Policy forbids it")
@@ -138,6 +156,8 @@ class Page(html.parser.HTMLParser):
     def handle_data(self, data):
         if self.in_script and data.strip():
             bad(f"{self.name}: script content in the page")
+        if "Cookie settings" in data:
+            self.cookie_settings = True
         self.texts.append(data)
 
 
@@ -188,6 +208,44 @@ def check_text_rules(site):
                 for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", line):
                     if ip != "127.0.0.1":
                         bad(f"{rel}:{n}: an IP address ({ip})")
+
+
+def check_consent_js(rel, text, gtm):
+    """js/consent.<hash>.js: the one address is gtm.js with the built id; storage only for the key
+    CONSENT_KEY; nothing else that makes a request; consent mode before the 'js' command."""
+    if not gtm:
+        bad(f"{rel}: the consent script in a build without a tag id")
+        return
+    url = GTM_SCRIPT.format(id=gtm)
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("//"))
+    if code.count(f'"{url}"') != 1:
+        bad(f"{rel}: does not hold the address {url} exactly once")
+    rest = code.replace(f'"{url}"', '""')
+    if "://" in rest or "googletagmanager" in rest or "google-analytics" in rest:
+        bad(f"{rel}: holds another address than {url}")
+    if re.findall(r"GTM-[A-Z0-9]+", code) != [gtm]:
+        bad(f"{rel}: names another tag id than {gtm}")
+    if len(re.findall(r"\bvar TAG = ", code)) != 1 or len(re.findall(r"\bTAG\b", code)) != 2 \
+            or ".src = TAG;" not in code or code.count('createElement("script")') != 1:
+        bad(f"{rel}: the tag address must be used in one place only (the src of the one script it adds)")
+    if re.findall(r'\bvar KEY = "([^"]*)";', code) != [CONSENT_KEY] or len(re.findall(r"\bKEY\s*=", code)) != 1:
+        bad(f"{rel}: the storage key must be KEY = \"{CONSENT_KEY}\", set once")
+    uses = re.findall(r"localStorage[^;]*", code)
+    if not uses or any(not re.match(r"localStorage\.(getItem|removeItem)\(KEY\)|localStorage\.setItem\(KEY, ", u)
+                       for u in uses):
+        bad(f"{rel}: localStorage is used for something else than getItem, setItem or removeItem of KEY")
+    for pat in NO_REQUEST[:-1]:
+        if pat in code:
+            bad(f"{rel}: contains {pat!r}")
+    for m in re.finditer(r"document\.cookie\s*=(?!=)([^\n]*)", code):
+        if "max-age=0" not in m.group(1):
+            bad(f"{rel}: writes a cookie (it may only remove them, with max-age=0)")
+    if re.search(r"(?<!document)\.cookie\b", code):
+        bad(f"{rel}: uses .cookie other than as document.cookie")
+    order = [code.find(s) for s in ("dataLayer = ", 'gtag("consent", "default"', 'gtag("js", new Date());',
+                                    'createElement("script")')]
+    if min(order) < 0 or order != sorted(order):
+        bad(f"{rel}: dataLayer, the consent default and the 'js' command must come first, in that order")
 
 
 def png_size(p):
@@ -251,22 +309,32 @@ def main():
             css_refs.append((f, u))
         if "@import" in t:
             bad(f"{f.relative_to(site)}: @import")
+    consent_js = sorted(site.glob("js/consent.*.js"))
     for f in site.rglob("*.js"):
         t = f.read_text(encoding="utf-8")
-        for pat in ("://", "fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "import(",
-                    "localStorage", "sessionStorage", "document.cookie", "indexedDB"):
+        rel = f.relative_to(site).as_posix()
+        if f in consent_js:
+            check_consent_js(rel, t, gtm)
+            continue
+        for pat in ("://", "localStorage", "document.cookie", "googletagmanager", "gtm.js", "dataLayer") + NO_REQUEST:
             if pat in t:
-                bad(f"{f.relative_to(site)}: contains {pat!r}")
-    tag_js = sorted(site.glob("js/gtag.*.js"))
-    if gtm and len(tag_js) != 1:
-        bad(f"js/: {len(tag_js)} gtag.<hash>.js files, expected 1")
-    if not gtm and tag_js:
-        bad("js/gtag.<hash>.js in a build without a tag id")
-    for f in tag_js:
-        code = re.sub(r"//[^\n]*", "", f.read_text(encoding="utf-8")).split()
-        if " ".join(code) != ('window.dataLayer = window.dataLayer || []; function gtag() { dataLayer.push(arguments); } '
-                              'gtag("js", new Date());'):
-            bad(f"{f.relative_to(site)}: not the first half of the Google tag (dataLayer, gtag, 'js') alone")
+                bad(f"{rel}: contains {pat!r}")
+    if gtm and len(consent_js) != 1:
+        bad(f"js/: {len(consent_js)} consent.<hash>.js files, expected 1")
+    if not gtm and consent_js:
+        bad("js/consent.<hash>.js in a build without a tag id")
+    if gtm_url:
+        # the address of the tag (or its id) only in the consent script and in release.json
+        for f in sorted(site.rglob("*")):
+            if not f.is_file() or f.suffix not in TEXT_EXT or f in consent_js or f.name == "release.json":
+                continue
+            try:
+                t = f.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            if "gtm.js" in t or gtm in t or "googletagmanager.com/" in t:
+                bad(f"{f.relative_to(site).as_posix()}: names the tag (gtm.js, {gtm} or a googletagmanager.com "
+                    "address); only js/consent.<hash>.js may")
     manifest = site / "site.webmanifest"
     if manifest.is_file():
         try:
@@ -318,36 +386,34 @@ def main():
                     bad(f"{name}: {u} in <{tag}> is not an address of https://{OWN_HOST}/")
                 continue
             if is_external(u):
-                if not (tag == "script" and gtm_url and u == gtm_url):
-                    bad(f"{name}: <{tag}> loads from another host: {u}")
+                bad(f"{name}: <{tag}> loads from another host: {u}")
                 continue
             t = local_target(base, u)
             if t is None or not t.is_file():
                 bad(f"{name}: <{tag}> needs {u}, which is missing")
-        # the tag: with an id, each page has /js/gtag.<hash>.js (a plain script: it runs before the
-        # parser goes on) right before the one async gtm.js of that id, both in <head>; without, none
-        ext = [(i, sa, head) for i, (sa, head) in enumerate(p.scripts) if is_external(sa.get("src", ""))]
-        own_tag = [(i, sa) for i, (sa, head) in enumerate(p.scripts)
-                   if re.fullmatch(r"/js/gtag\.[0-9a-f]{10}\.js", sa.get("src", ""))]
+        # the tag: with an id, each page has /js/consent.<hash>.js once, as a plain script in <head> (it
+        # runs before the parser goes on), the panel's <template id="consent-tpl"> and a "Cookie
+        # settings" opener; no page has a script element for a Google host (the consent script adds
+        # gtm.js when the tag may load). Without an id: none of it.
+        own_tag = [(sa, head) for sa, head in p.scripts if CONSENT_JS.fullmatch(sa.get("src", ""))]
+        has_tpl = "consent-tpl" in p.ids
+        openers = p.consent_openers
         if not gtm:
-            if own_tag:
-                bad(f"{name}: loads the Google tag, but the build has no tag id")
+            if own_tag or has_tpl or openers or p.cookie_settings:
+                bad(f"{name}: has the consent script, its panel or Cookie settings, but the build has no tag id")
             continue
-        if len(ext) != 1:
-            bad(f"{name}: {len(ext)} scripts from another host, expected only {gtm_url}")
-        for i, sa, head in ext:
-            if sa.get("src") != gtm_url:
-                continue
-            if not head:
-                bad(f"{name}: the Google tag script is not in <head>")
-            if "async" not in sa or "defer" in sa:
-                bad(f"{name}: the Google tag script must be async (and not defer)")
-            if len(own_tag) != 1 or own_tag[0][0] != i - 1:
-                bad(f"{name}: /js/gtag.<hash>.js must come right before {gtm_url}")
-            elif "async" in own_tag[0][1] or "defer" in own_tag[0][1] or not p.scripts[i - 1][1]:
-                bad(f"{name}: /js/gtag.<hash>.js must be a plain script in <head> (no async, no defer)")
-        if not any(sa.get("src") == gtm_url for _, sa, _ in ext):
-            bad(f"{name}: the build has the tag id {gtm} but the page does not load {gtm_url}")
+        if len(own_tag) != 1:
+            bad(f"{name}: {len(own_tag)} /js/consent.<hash>.js scripts, expected 1")
+        for sa, head in own_tag:
+            if not head or "async" in sa or "defer" in sa or set(sa) != {"src"}:
+                bad(f"{name}: /js/consent.<hash>.js must be a plain script in <head> (no async, no defer)")
+        if not has_tpl:
+            bad(f"{name}: no <template id=\"consent-tpl\"> (the cookie panel)")
+        if not openers:
+            bad(f"{name}: no Cookie settings link (data-consent=\"open\")")
+        for want in ("accept", "decline"):
+            if p.consent_buttons.count(want) != 1:
+                bad(f"{name}: the cookie panel needs one <button data-consent=\"{want}\">")
     for f, u in css_refs:
         if is_external(u) or u.startswith("//"):
             bad(f"{f.relative_to(site)}: loads from another host: {u}")
@@ -406,6 +472,15 @@ def main():
             bad(f"{name}: names Google Analytics, but the build has no tag")
     if gtm and 'id="privacy"' not in index:
         bad("index.html: no Privacy section (id=privacy) in a build with the Google tag")
+    if gtm:
+        m = re.search(r'<section class="privacy" id="privacy".*?</section>', index, re.S)
+        priv = " ".join(m.group(0).split()) if m else ""
+        for need in PRIVACY_NEEDS:
+            if need not in priv:
+                bad(f"index.html: the Privacy section does not say {need!r}")
+    if not gtm and re.search(r"Cookie settings|consent", index + (site / "404.html").read_text(encoding="utf-8")
+                             if (site / "404.html").is_file() else index):
+        bad("a page has the cookie panel or Cookie settings, but the build has no tag id")
     mt = load_make_torrent()
     ek = load_ed2k()
     rel_pkgs = {}

@@ -7,7 +7,12 @@
 # Fails (exit 1, one line per problem) when
 #   * a page loads anything from another host (only <a href> links the visitor clicks may leave
 #     octomx.com; canonical and Open Graph addresses must be https://octomx.com/...), or a script
-#     could make a request or store something;
+#     could make a request or store something. The one exception, in a build with a tag id:
+#     js/consent.<hash>.js, loaded as a plain script in <head> of every page, may add the gtm.js
+#     script with the built id (no page has a script element for another host), keep the one value
+#     "octomx-consent" in localStorage and remove the Google Analytics cookies; every page then has
+#     the cookie panel (<template id="consent-tpl">) and Cookie settings, and the Privacy section says
+#     who is asked, what is stored and how to change it. Without a tag id none of it may be there;
 #   * a referenced file or #anchor is missing, a required file (404, .htaccess, robots.txt, sitemap,
 #     icons, Open Graph picture 1200 x 630, font licence) is missing;
 #   * a page does not parse cleanly (unclosed or crossed elements, duplicate ids or attributes), or
@@ -25,7 +30,7 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1   # no __pycache__ next to the scripts
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-[ $# -ge 1 ] || { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 rc=0
 python3 "$HERE/check.py" "$@" || rc=1
 for s in check-no-dashes.sh check-names.sh check-content.sh; do

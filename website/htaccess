@@ -44,7 +44,8 @@ DirectoryIndex index.html
   # With a tag id: the hosts Google's guide on the Content-Security-Policy of the Google tag lists
   # for Google Analytics 4 (script from googletagmanager.com, the measurement requests to
   # google-analytics.com and analytics.google.com), and nothing else: no 'unsafe-inline', because
-  # the inline part of the tag is the file js/gtag.<hash>.js. The build removes the "# " in front.
+  # the inline part of the tag is the file js/consent.<hash>.js, which also adds the script of the tag
+  # (in Europe only after the visitor accepts). The build removes the "# " in front.
   # BEGIN csp-google-tag
   # Header always set Content-Security-Policy "default-src 'self'; script-src 'self' https://*.googletagmanager.com; style-src 'self'; img-src 'self' https://*.google-analytics.com https://*.googletagmanager.com; font-src 'self'; connect-src 'self' https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
   # END csp-google-tag
