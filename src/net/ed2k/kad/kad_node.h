@@ -15,6 +15,7 @@
 
 #include "mx/types.h"
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
 #include <QtCore/QObject>
 #include <QtCore/QSet>
@@ -255,6 +256,10 @@ private:
     KadId m_id;
     quint32 m_udpKey = 0;
     std::unique_ptr<RoutingTable> m_routing;
+    // [iss-7] estimatedUsers(): computed at most every kUsersCacheMs (every status call asked for it:
+    // a walk over all zones with a pow() each, many times a second while transfers update the status)
+    mutable quint32 m_usersCache = 0;
+    mutable QElapsedTimer m_usersCacheAge;   // invalid = nothing computed yet
     KadIndex m_index;
     KadCounters m_ctr;
 

@@ -28,6 +28,7 @@
 #include "ui/kit/theme.h"
 #include "ui/kit/widgets.h"
 #include "ui/main_window.h"
+#include "ui/os_integration.h"
 
 using namespace mx;
 using namespace mx::ui;
@@ -648,6 +649,62 @@ private slots:
         w->reject();
         closeDialog(d);
         m_messages.clear();
+    }
+
+    // [iss-7] Links and Files: the boxes show what the system does (not the setting), name the
+    // program that has a type, do not pretend where only the user can change it, and offer the
+    // system's page; checking a box whose setting is already on asks the backend again
+    void linksPageShowsTheSystemState()
+    {
+        Settings *s = m_core->settings();
+        auto *os = static_cast<FakeOsIntegration *>(OsIntegration::createFake());
+        os->attach(s);   // the active backend; all three wanted and claimed at start
+        QCOMPARE(OsIntegration::active(), static_cast<OsIntegration *>(os));
+        os->holders[0] = QStringLiteral("qBittorrent");
+        os->blocked[0] = true;
+        os->systemPage = true;
+        static QString opened;
+        OsIntegration::setOpenUrlHook([](const QString &url) { opened = url; return true; });
+        SettingsDialog *d = open(QStringLiteral("misc/links"));
+        QVERIFY(d);
+        QCOMPARE(d->currentPageId(), QStringLiteral("misc/links"));
+        auto *magnet = d->findChild<QCheckBox *>(QStringLiteral("set_misc_associateMagnet"));
+        auto *torrent = d->findChild<QCheckBox *>(QStringLiteral("set_misc_associateTorrent"));
+        auto *state = d->findChild<WrapLabel *>(QStringLiteral("assocState_magnet"));
+        auto *sys = d->findChild<QAbstractButton *>(QStringLiteral("assocSystemPage"));
+        QVERIFY(magnet && torrent && state && sys);
+        for (QWidget *w : std::initializer_list<QWidget *>{magnet, torrent, state, sys, d->findChild<QWidget *>(QStringLiteral("assocBrowserNote"))})
+            QVERIFY2(!w->toolTip().isEmpty(), qPrintable(w->objectName()));
+        QVERIFY(s->b(keys::misc::AssociateMagnet));   // the setting says yes...
+        QVERIFY(!magnet->isChecked());                // ...the box shows the system: no
+        QVERIFY2(state->text().contains(QStringLiteral("Now opened by qBittorrent.")), qPrintable(state->text()));
+        QVERIFY(state->text().contains(QStringLiteral("Only you can change this")));
+        QVERIFY(torrent->isChecked());
+        QVERIFY(d->findChild<WrapLabel *>(QStringLiteral("assocState_torrent"))->text().contains(QStringLiteral("OctoMX")));
+        QVERIFY(sys->isVisibleTo(d));
+        // checking: the backend is asked (the setting was on already) and the box still tells the truth
+        os->log.clear();
+        magnet->click();
+        QCOMPARE(os->log, QStringList{QStringLiteral("magnet=1")});
+        QVERIFY(!magnet->isChecked());
+        sys->click();
+        QCOMPARE(opened, QStringLiteral("fake-settings:magnet"));
+        // the user gave it to OctoMX in the system's page: shown when the page is shown again
+        os->blocked[0] = false;
+        os->setHandler(OsIntegration::Assoc::Magnet, true);
+        QVERIFY(magnet->isChecked());
+        QVERIFY(state->text().contains(QStringLiteral("opens them with OctoMX")));
+        // unchecking gives the type back and clears the setting
+        torrent->click();
+        QVERIFY(!torrent->isChecked());
+        QVERIFY(!s->b(keys::misc::AssociateTorrent));
+        QVERIFY(!os->isHandler(OsIntegration::Assoc::Torrent));
+        torrent->click();
+        QVERIFY(torrent->isChecked() && s->b(keys::misc::AssociateTorrent));
+        OsIntegration::setOpenUrlHook(nullptr);
+        closeDialog(d);
+        delete os;
+        QVERIFY(!OsIntegration::active());
     }
 
     void cleanupTestCase()

@@ -9,6 +9,7 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtWidgets/QCheckBox>
+#include <QtWidgets/QLabel>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QMessageBox>
 
@@ -98,6 +99,34 @@ private slots:
         TransfersPage::s_askHook = SearchTab::s_askHook;
         m_app.start(profile());
     }
+    // [iss-7] the Networks page is not refreshed while another page is shown, once when it is shown
+    void networksPageRefreshesOnlyWhenShown()
+    {
+        m_app.mw->showPage(QStringLiteral("search"));
+        QTRY_VERIFY(!networks()->isVisible());
+        const int before = networks()->statusRefreshes();
+        NetworkService *net = m_app.core->network();
+        int reports = 0;   // what refreshed the page before (5.14): each of these signals
+        const QMetaObject::Connection c1 = connect(net, &NetworkService::overallChanged, this, [&] { ++reports; });
+        const QMetaObject::Connection c2 = connect(net, &NetworkService::networkChanged, this, [&] { ++reports; });
+        net->disconnectAll();
+        net->connectAll();
+        QTest::qWait(1600);   // the mock networks report Connecting, then Connected
+        disconnect(c1);
+        disconnect(c2);
+        qInfo("hidden: %d status reports, %d refreshes of the Networks page", reports, networks()->statusRefreshes() - before);
+        QVERIFY(reports > 0);
+        QCOMPARE(networks()->statusRefreshes(), before);
+        m_app.mw->showPage(QStringLiteral("networks"));
+        QTRY_COMPARE(networks()->statusRefreshes(), before + 1);
+        QCOMPARE(networks()->findChild<QLabel *>(QStringLiteral("statusHeadline"))->text(), net->overallHeadline());
+        // shown: each report refreshes it
+        net->disconnectAll();
+        QTRY_VERIFY(networks()->statusRefreshes() > before + 1);
+        net->connectAll();
+        m_app.mw->showPage(QStringLiteral("search"));
+    }
+
     void cleanupTestCase()
     {
         m_app.stop();

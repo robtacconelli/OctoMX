@@ -53,16 +53,18 @@ PluginDiagnostics OverlayPlugin::diagnostics() const
         return d;
     }
     const int port = m_node->listenPort();
+    const int dht = m_node->dhtPort();
     for (const char *proto : {"TCP", "UDP"}) {
         PortBinding b;
         b.proto = QLatin1String(proto);
         b.port = port ? port : m_wantPort;
         b.ok = port != 0;
         if (port && m_wantPort && port != m_wantPort) b.error = QStringLiteral("port %1 busy, using %2").arg(m_wantPort).arg(port);
-        b.purpose = QStringLiteral("OctoMX peers");
+        // [iss-7] the DHT on the same UDP port: said there (it had no line of its own)
+        b.purpose = dht > 0 && dht == port && b.proto == QLatin1String("UDP") ? QStringLiteral("OctoMX peers and overlay DHT")
+                                                                             : QStringLiteral("OctoMX peers");
         d.bindings << b;
     }
-    const int dht = m_node->dhtPort();
     if (dht > 0 && dht != port) {
         PortBinding b;
         b.proto = QStringLiteral("UDP");
@@ -82,7 +84,7 @@ PluginDiagnostics OverlayPlugin::diagnostics() const
     }
     d.externalAddress = m_status.externalAddress.section(QLatin1Char(':'), 0, 0);
     if (!d.externalAddress.isEmpty()) d.externalSeenBy = QStringLiteral("OctoMX peers");
-    d.dhtNodes = m_node->dhtNodes();
+    d.dhtNodes = dht > 0 ? m_node->dhtNodes() : -1;   // [iss-7] no DHT (discovery off): no DHT item
     int direct = 0, relayed = 0;
     for (auto it = m_peers.cbegin(); it != m_peers.cend(); ++it) {
         if (!it->hello) continue;

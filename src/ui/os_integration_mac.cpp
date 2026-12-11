@@ -99,6 +99,26 @@ QString lsTypeHandler(const QString &uti)
 }
 #pragma clang diagnostic pop
 
+// [iss-7] the name of the application with this bundle id ("qBittorrent"), empty if none is known
+QString lsAppName(const QString &bundleId)
+{
+    CfStr b(bundleId);
+    CFArrayRef urls = LSCopyApplicationURLsForBundleIdentifier(b.ref, nullptr);
+    if (!urls)
+        return QString();
+    QString name;
+    if (CFArrayGetCount(urls) > 0) {
+        if (CFStringRef last = CFURLCopyLastPathComponent(static_cast<CFURLRef>(CFArrayGetValueAtIndex(urls, 0)))) {
+            name = QString::fromCFString(last);
+            CFRelease(last);
+        }
+    }
+    CFRelease(urls);
+    if (name.endsWith(QLatin1String(".app"), Qt::CaseInsensitive))
+        name.chop(4);
+    return name;
+}
+
 // make sure Launch Services knows this copy of OctoMX.app (it learns a bundle when Finder sees it,
 // but a copy started from a fresh folder may not be registered yet)
 void lsRegister(const QString &bundle)
@@ -207,8 +227,11 @@ public:
 #endif
     }
 
-    bool isHandler(Assoc a) const override
+    // [iss-7] the effective handler (the bundle id Launch Services answers) and, when it is another
+    // program, its name (the application Launch Services finds for that bundle id)
+    HandlerState handlerState(Assoc a) const override
     {
+        HandlerState st;
         QString h;
         if (!options.launchServicesIni.isEmpty()) {
             QSettings s(options.launchServicesIni, QSettings::IniFormat);
@@ -218,7 +241,21 @@ public:
             h = a == Assoc::Torrent ? lsTypeHandler(QLatin1String(kTorrentUti)) : lsUrlHandler(scheme(a));
 #endif
         }
-        return h.compare(bundleId(), Qt::CaseInsensitive) == 0;
+        st.ours = h.compare(bundleId(), Qt::CaseInsensitive) == 0;
+        if (!st.ours && !h.isEmpty()) {
+            st.holder = h;
+#ifdef Q_OS_MACOS
+            if (options.launchServicesIni.isEmpty()) {
+                const QString app = lsAppName(h);
+                if (!app.isEmpty())
+                    st.holder = app;
+            }
+#endif
+        }
+        // a .torrent file can also be given to OctoMX in Finder (the only way when the call is refused)
+        if (!st.ours && a == Assoc::Torrent)
+            st.note = QStringLiteral("If it does not change: in Finder, Get Info on a .torrent file, Open with: OctoMX, Change All.");
+        return st;
     }
 
     void shutdownComputer() override

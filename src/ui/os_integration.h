@@ -17,6 +17,16 @@
 //
 // attach(settings) makes the misc/startWithOs and misc/associate* settings drive the backend;
 // with misc/checkAssociations the associations are (re)registered at start.
+//
+// [iss-7] isHandler() is the EFFECTIVE state, read from the system each time: would the system
+// start this copy of OctoMX for the type? handlerState() also names the program that has it
+// otherwise and says when only the user can change it (Windows: a choice made in Default apps,
+// the UserChoice key, wins over every registration and no program can write it).
+//   Windows  UserChoiceLatest / UserChoice ProgId, then (real Windows)
+//            IApplicationAssociationRegistration::QueryCurrentDefault, then HKCR (HKCU over HKLM)
+//   Linux    the lookup of xdg-mime (mimeapps.list and <desktop>-mimeapps.list in the config and
+//            data folders, defaults.list, mimeinfo.cache, the desktop files)
+//   macOS    LSCopyDefaultHandlerForURLScheme / LSCopyDefaultRoleHandlerForContentType
 #pragma once
 
 #include <QtCore/QObject>
@@ -40,8 +50,17 @@ public:
         QString configHome;
         QString dataHome;
         bool runXdgTools = true;    // xdg-mime / update-desktop-database (env redirected to the roots)
+        // [iss-7] the system folders searched for mimeapps.list, defaults.list and desktop files
+        // (default: $XDG_CONFIG_DIRS or /etc/xdg, $XDG_DATA_DIRS or /usr/local/share:/usr/share) and
+        // the desktop names of <desktop>-mimeapps.list (default: $XDG_CURRENT_DESKTOP, ':' separated)
+        QStringList configDirs;
+        QStringList dataDirs;
+        QStringList desktops;
+        bool desktopsSet = false;   // true: `desktops` is used even when empty
         // registry backend: an INI file instead of HKCU\Software (tests / sandboxes)
         QString registryIni;
+        // [iss-7] and one instead of HKLM\Software (read only; empty with registryIni = none)
+        QString registryMachineIni;
         // [mac-1] macOS backend: the LaunchAgents folder (default ~/Library/LaunchAgents) and an INI
         // file in place of Launch Services (tests / sandboxes; empty = the real Launch Services)
         QString launchAgentsDir;
@@ -60,12 +79,35 @@ public:
     // `sandboxed` (demo / script / screenshot runs) selects the fake backend unless redirected.
     static OsIntegration *createForApp(bool sandboxed, const QStringList &exeArgs, QObject *parent = nullptr);
 
+    // [iss-7] the effective handler of a type, as the system would choose it now
+    struct HandlerState {
+        bool ours = false;       // the system starts this copy of OctoMX for it
+        QString holder;          // otherwise: the program that has it ("qBittorrent"); empty = none or unknown
+        bool userOnly = false;   // only the user can give it to OctoMX (in the system's settings page)
+        QString note;            // one line: what to do (shown under the box), may be empty
+    };
+
     explicit OsIntegration(QObject *parent = nullptr) : QObject(parent) {}
+    ~OsIntegration() override;
     virtual QString backendName() const = 0;
     virtual bool setAutostart(bool on) = 0;
     virtual bool isAutostart() const = 0;
+    // on: register OctoMX for the type and take it where the system lets a program do that;
+    // off: give it back, only where OctoMX has it
     virtual bool setHandler(Assoc a, bool on) = 0;
-    virtual bool isHandler(Assoc a) const = 0;
+    // the effective state (handlerState(a).ours)
+    bool isHandler(Assoc a) const { return handlerState(a).ours; }
+    virtual HandlerState handlerState(Assoc a) const = 0;
+    // [iss-7] the system's own page where the user chooses the default programs (Windows: Default apps)
+    virtual bool hasSystemPage() const { return false; }
+    virtual bool openSystemPage(Assoc a);
+    // the URL openSystemPage() opens (tests)
+    virtual QString systemPageUrl(Assoc a) const { Q_UNUSED(a); return QString(); }
+    // the backend that follows the settings of the running program (the last attach()), or null
+    static OsIntegration *active();
+    // tests: replaces QDesktopServices::openUrl for openSystemPage()
+    using OpenUrlHook = bool (*)(const QString &url);
+    static void setOpenUrlHook(OpenUrlHook h);
     // [ren-1] legacy registrations that a copy installed before 5.0 made for this copy of the
     // program (the legacy Run value, .torrent class, program file in the handler commands, autostart
     // and application entries; names in os_integration.cpp) are moved to the current names;
@@ -106,14 +148,31 @@ public:
     bool setHandler(Assoc a, bool on) override
     {
         log << QStringLiteral("%1=%2").arg(assocName(a)).arg(on);
-        m_handlers[int(a)] = on;
+        if (!blocked[int(a)])   // [iss-7] blocked: another program keeps it whatever we write
+            m_handlers[int(a)] = on;
         emit changed();
         return true;
     }
-    bool isHandler(Assoc a) const override { return m_handlers[int(a)]; }
+    HandlerState handlerState(Assoc a) const override
+    {
+        HandlerState st;
+        st.ours = m_handlers[int(a)] && !blocked[int(a)];
+        if (!st.ours)
+            st.holder = holders[int(a)];
+        st.userOnly = blocked[int(a)];
+        if (st.userOnly)
+            st.note = QStringLiteral("Only you can change this in the system settings.");
+        return st;
+    }
+    bool hasSystemPage() const override { return systemPage; }
+    QString systemPageUrl(Assoc a) const override { return systemPage ? QStringLiteral("fake-settings:%1").arg(assocName(a)) : QString(); }
     void shutdownComputer() override { log << QStringLiteral("shutdown"); ++shutdowns; }
     QStringList log;
     int shutdowns = 0;
+    // [iss-7] the program that has a type when we do not, and the types only the user can change
+    QString holders[3];
+    bool blocked[3] = {false, false, false};
+    bool systemPage = false;
 
 private:
     bool m_autostart = false;

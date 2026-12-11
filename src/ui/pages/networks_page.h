@@ -57,9 +57,12 @@ public:
     // tests: replaces the file dialog of Import .MET (the result text is kept instead of a message box)
     static std::function<QString(QWidget *)> s_importHook;
     QString lastImportMessage() const { return m_lastImportMessage; }
+    // [iss-7] how often the status box was refreshed (tests: not while the page is hidden)
+    int statusRefreshes() const { return m_statusRefreshes; }
 
 protected:
     void resizeEvent(QResizeEvent *) override;
+    void showEvent(QShowEvent *) override;
     bool eventFilter(QObject *o, QEvent *e) override;
 
 private:
@@ -77,6 +80,8 @@ private:
     void findList();
     QModelIndex currentServerIndex() const;   // source index of the selection
 
+    bool m_statusStale = true;   // [iss-7] a refresh was skipped while hidden
+    int m_statusRefreshes = 0;
     TabStrip *m_tabs;
     QStackedWidget *m_stack;
     QWidget *m_wpn;

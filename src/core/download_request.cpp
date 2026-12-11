@@ -48,6 +48,17 @@ bool resolveDownloadRequest(DownloadRequest &req, QString *error)
                     src.uri = uri;
                     req.sources << src;
                 }
+                // [iss-7] the link's web sources (|s=<url>|) are HTTP sources, as a magnet's ws=: the
+                // size of the link must match the server's, the eD2k hash checks the bytes (per part
+                // when the part hashes are known, the whole file at the end)
+                for (const QString &ws : l.webSeeds) {
+                    if (!ws.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) && !ws.startsWith(QLatin1String("https://"), Qt::CaseInsensitive))
+                        continue;
+                    SearchSource src;
+                    src.net = Net::Http;
+                    src.uri = ws;
+                    req.sources << src;
+                }
             } else {
                 if (!l.hashes.btih.isEmpty()) {
                     SearchSource src;

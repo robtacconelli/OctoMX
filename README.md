@@ -115,7 +115,9 @@ On the first start a Setup Wizard opens before any network is contacted.
 
 * **One click:** leave "Recommended settings (everything on)" selected on the first page and
   click **Finish**. All networks are switched on, ports are mapped on your router with UPnP /
-  NAT-PMP, and magnet:, ed2k:// links and .torrent files open in OctoMX.
+  NAT-PMP, and magnet:, ed2k:// links and .torrent files open in OctoMX. Settings, Miscellaneous,
+  Links and Files shows which program opens each of them now; on Windows 10 and 11 and on macOS
+  only you can take a type from another program, and that page says where and has a button for it.
 * **Step by step:** click **Next** to set your screen name, connection type, the incoming TCP
   and UDP ports (each with a "test" button that checks whether this computer can listen on it),
   the incoming folder and shared folders, and which networks to use.

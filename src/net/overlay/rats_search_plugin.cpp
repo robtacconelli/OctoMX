@@ -5,6 +5,7 @@
 #include "ovl_util.h"
 
 #include <QtCore/QDir>
+#include <QtCore/QFile>
 #include <QtCore/QJsonArray>
 
 #include "mx/net_policy.h"
@@ -175,6 +176,17 @@ void RatsSearchPlugin::start()
         return;
     }
     m_running = true;
+    m_dht = cfg.dht;
+    // tests: MX_RATS_UDP_BLOCKED_AFTER_MS shortens the minute after which 0 DHT nodes means "UDP blocked?"
+    m_udpBlockedAfterMs = qEnvironmentVariableIsSet("MX_RATS_UDP_BLOCKED_AFTER_MS") ? qEnvironmentVariableIntValue("MX_RATS_UDP_BLOCKED_AFTER_MS") : 60000;
+    // tests: MX_RATS_RENEW_AFTER_MS / MX_RATS_RENEW_MIN_NODES for the new peer id (renewIdentity)
+    m_renewAfterMs = qEnvironmentVariableIsSet("MX_RATS_RENEW_AFTER_MS") ? qEnvironmentVariableIntValue("MX_RATS_RENEW_AFTER_MS") : 90000;
+    m_renewMinNodes = qEnvironmentVariableIsSet("MX_RATS_RENEW_MIN_NODES") ? qEnvironmentVariableIntValue("MX_RATS_RENEW_MIN_NODES") : 8;
+    m_renewed = false;
+    m_cfg = cfg;
+    m_shortLinks = 0;
+    m_lastDropReason.clear();
+    m_stuckLogged = 0;
     m_startedAt.start();
     m_tickTimer.start();
     // [ui-h] Settings > Rats Search "Bootstrap peers": dialled at start, besides what the DHT finds
@@ -209,22 +221,25 @@ PluginDiagnostics RatsSearchPlugin::diagnostics() const
     d.valid = true;
     if (!m_running || !m_node) return d;
     const int port = m_node->listenPort();
+    const int dht = m_dht ? m_node->dhtPort() : 0;
     for (const char *proto : {"TCP", "UDP"}) {
         PortBinding b;
         b.proto = QLatin1String(proto);
         b.port = port ? port : m_wantPort;
         b.ok = port != 0;
         if (port && m_wantPort && port != m_wantPort) b.error = QStringLiteral("port %1 busy, using %2").arg(m_wantPort).arg(port);
-        b.purpose = QStringLiteral("rats-search peers");
+        // [iss-7] the DHT on the same UDP port: said there (it had no line of its own)
+        b.purpose = dht > 0 && dht == port && b.proto == QLatin1String("UDP") ? QStringLiteral("rats-search peers and rats DHT")
+                                                                             : QStringLiteral("rats-search peers");
         d.bindings << b;
     }
-    const int dht = m_node->dhtPort();
     if (dht > 0 && dht != port) {
         PortBinding b;
         b.proto = QStringLiteral("UDP");
         b.port = dht;
         b.ok = true;
-        b.purpose = QStringLiteral("rats DHT, random port");
+        const bool random = setting(ratskeys::DhtPort, 0).toInt() == 0;
+        b.purpose = random ? QStringLiteral("rats DHT, random port") : QStringLiteral("rats DHT");
         b.mapByCore = false;   // a new random port every start: nothing to forward
         d.bindings << b;
     }
@@ -244,7 +259,8 @@ PluginDiagnostics RatsSearchPlugin::diagnostics() const
     }
     d.externalAddress = m_node->externalAddress();
     if (!d.externalAddress.isEmpty()) d.externalSeenBy = QStringLiteral("rats DHT / STUN");
-    d.dhtNodes = m_node->dhtNodes();
+    // [iss-7] no DHT (discovery off): no DHT item, not "0 nodes" that would blame UDP
+    d.dhtNodes = m_dht && dht > 0 ? m_node->dhtNodes() : -1;
     // [enc-1]
     d.items << DiagItem{QStringLiteral("rats.encryption"), QStringLiteral("Encryption"), DiagLevel::Ok, QStringLiteral("Always on"),
                         QStringLiteral("peer links use the Noise protocol; the rats DHT is plain UDP"), QString()};
@@ -254,6 +270,23 @@ PluginDiagnostics RatsSearchPlugin::diagnostics() const
 NetworkStatus RatsSearchPlugin::status() const
 {
     return m_lastStatus;
+}
+
+// [iss-7] "Connecting..." says what it waits for: the DHT (no node after a minute: UDP blocked?),
+// the rats-search peers the DHT has not given yet, or peers that close the link at once
+QString RatsSearchPlugin::stuckText() const
+{
+    const qint64 sec = m_startedAt.elapsed() / 1000;
+    if (!m_dht || !m_node || m_node->dhtPort() == 0)
+        return tr("Connecting... (no DHT: only the bootstrap peers and the peers known from before)");
+    const int nodes = m_node->dhtNodes();
+    if (nodes == 0)
+        return m_startedAt.elapsed() >= m_udpBlockedAfterMs ? tr("Connecting... (DHT: 0 nodes after %1 s: is UDP blocked?)").arg(sec)
+                                                             : tr("Connecting... (DHT: asking the routers)");
+    if (m_shortLinks > 0)
+        return tr("Connecting... (DHT: %1 nodes; %2 rats-search link(s) closed at once: %3)")
+            .arg(nodes).arg(m_shortLinks).arg(m_lastDropReason.isEmpty() ? tr("no reason given") : m_lastDropReason);
+    return tr("Connecting... (DHT: %1 nodes, no rats-search peers found yet)").arg(nodes);
 }
 
 void RatsSearchPlugin::updateStatus(bool force)
@@ -280,8 +313,10 @@ void RatsSearchPlugin::updateStatus(bool force)
         st.firewalled = !anyInbound && m_startedAt.elapsed() > 120000;
         if (n == 0) {
             st.state = ConnState::Connecting;
-            st.statusText = tr("Connecting... (looking for rats-search peers)");
+            st.statusText = stuckText();
         } else {
+            m_shortLinks = 0;
+            m_stuckLogged = 0;
             st.state = ConnState::Connected;
             st.statusText = torrents > 0 ? tr("%n peer(s), ~%1 torrents indexed", nullptr, n).arg(shortCount(torrents))
                                          : tr("%n peer(s)", nullptr, n);
@@ -361,8 +396,15 @@ void RatsSearchPlugin::onPeerConnected(const RatsPeer &p)
     m_serversDirty = true;   // status + servers are re-emitted by tick() (≤ 1 Hz)
 }
 
-void RatsSearchPlugin::onPeerDisconnected(const QString &id, const QString &)
+void RatsSearchPlugin::onPeerDisconnected(const QString &id, const QString &reason)
 {
+    // [iss-7] a link that closes within 10 s while we have no peer (a refusal, a duplicate of a
+    // session the peer still holds): counted for the status text and the log
+    const auto it = m_peers.constFind(id);
+    if (it != m_peers.constEnd() && it->connectedMs && nowMs() - it->connectedMs < 10000) {
+        ++m_shortLinks;
+        m_lastDropReason = reason;
+    }
     m_peers.remove(id);
     m_serversDirty = true;
 }
@@ -644,10 +686,66 @@ void RatsSearchPlugin::tick()
     }
     for (quint32 id : done) finish(id);
     updateStatus();
+    // [iss-7] stuck: one line a minute in the log with what the Connection Test shows
+    if (m_running && m_node && peers == 0) {
+        const int minutes = int(m_startedAt.elapsed() / 60000);
+        if (minutes > m_stuckLogged) {
+            m_stuckLogged = minutes;
+            qCInfo(lcRats).noquote() << QStringLiteral("no rats-search peer after %1 min: listen port %2, DHT port %3, %4 DHT nodes, "
+                                                       "%5 peer address(es) known from before, %6 link(s) closed at once%7")
+                                            .arg(minutes).arg(m_node->listenPort()).arg(m_node->dhtPort()).arg(m_node->dhtNodes())
+                                            .arg(m_node->knownPeerAddresses(1000).size()).arg(m_shortLinks)
+                                            .arg(m_lastDropReason.isEmpty() ? QString() : QStringLiteral(" (last: %1)").arg(m_lastDropReason));
+        }
+    }
+    if (m_running && m_node && peers == 0 && !m_renewed && m_dht && m_node->dhtPort() > 0 &&
+        m_startedAt.elapsed() >= m_renewAfterMs && m_node->dhtNodes() >= m_renewMinNodes)
+        renewIdentity();
     if (m_serversDirty) {
         m_serversDirty = false;
         Q_EMIT serversChanged();
     }
+}
+
+// [iss-7] the owner, after the update restart: Rats stayed on "Connecting" and a quick restart did
+// not help, half an hour later it was fine. A rats-search peer that still holds a link of ours
+// (the previous run, gone without its peers noticing) refuses a new link under the same peer id
+// until that link dies; measured (a run frozen with 30 links, the same data started at once): the
+// same id was refused by the peers that held a link, a new id was taken by them at once. So, once
+// per start, with the DHT working and no peer at all: the node starts again with a new peer id
+// (the old identity.key is kept as identity.key.old). Searches go on; nothing else is lost (the
+// rats-search wire has no account or reputation bound to the id).
+void RatsSearchPlugin::renewIdentity()
+{
+    m_renewed = true;
+    const qint64 sec = m_startedAt.elapsed() / 1000;
+    const int nodes = m_node->dhtNodes();
+    const QString oldId = m_node->nodeId().left(8);
+    m_node->stop();   // async: the new node may find the port still taken and use another (portFallback)
+    if (!m_cfg.dataDir.isEmpty()) {
+        const QString key = m_cfg.dataDir + QStringLiteral("/identity.key");
+        QFile::remove(key + QStringLiteral(".old"));
+        QFile::rename(key, key + QStringLiteral(".old"));
+    }
+    QString err;
+    if (!m_node->start(m_cfg, &err)) {
+        m_running = false;
+        m_tickTimer.stop();
+        m_lastError = tr("Cannot start: %1").arg(err);
+        updateStatus(true);
+        return;
+    }
+    m_peers.clear();
+    m_shortLinks = 0;
+    m_lastDropReason.clear();
+    for (const QString &b : setting("rats/bootstrapPeers", QStringList()).toStringList())
+        if (b.contains(QLatin1Char(':')))
+            m_node->connectTo(b.trimmed());
+    qCInfo(lcRats).noquote() << QStringLiteral("no rats-search peer after %1 s with %2 DHT nodes: started again with a new peer id "
+                                               "(%3 instead of %4; peers may still hold a link of an earlier run under the old one), port %5")
+                                    .arg(sec).arg(nodes).arg(m_node->nodeId().left(8), oldId).arg(m_node->listenPort());
+    Q_EMIT logMessage(QStringLiteral("Rats: no peer after %1 s, started again with a new peer id").arg(sec));
+    updateStatus(true);
 }
 
 void RatsSearchPlugin::requestBundleFiles(const FileHashes &h)

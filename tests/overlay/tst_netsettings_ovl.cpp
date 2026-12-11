@@ -204,6 +204,8 @@ private slots:
     void ratsSafeSearchAndMaxResults();
     void ratsMaxPeersCapsInboundLinks();
     void ratsDhtPortIsTheDhtSource();
+    void ratsStuckSaysWhy();   // [iss-7]
+    void ratsStuckGetsNewPeerId();   // [iss-7]
 };
 
 // overlay/enabled and rats/enabled: the core's NetworkManager starts and stops the real plugins as
@@ -539,6 +541,78 @@ void TstNetSettingsOvl::ratsDhtPortIsTheDhtSource()
         QCOMPARE(c.plugin->node()->dhtPort(), dht);
     }
     qunsetenv("MX_RATS_DHT_ROUTERS");
+}
+
+// [iss-7] a Rats start without peers says what it waits for: no DHT (discovery off), the DHT asking
+// routers that do not answer, then "0 nodes after N s: is UDP blocked?"; the Connection Test shows
+// no DHT item without a DHT (not "0 nodes", which blames UDP) and the bound DHT port with one
+void TstNetSettingsOvl::ratsStuckSaysWhy()
+{
+    {
+        RatsClient off;   // MX_OVERLAY_DISCOVERY=0 and no routers: no DHT
+        off.start();
+        QVERIFY2(off.plugin->status().statusText.contains(QStringLiteral("no DHT")), qPrintable(off.plugin->status().statusText));
+        QCOMPARE(off.plugin->status().state, mx::ConnState::Connecting);
+        QCOMPARE(off.plugin->diagnostics().dhtNodes, -1);
+    }
+    QUdpSocket dead;   // a router that never answers
+    QVERIFY(dead.bind(QHostAddress::LocalHost, 0));
+    qputenv("MX_RATS_DHT_ROUTERS", QStringLiteral("127.0.0.1:%1").arg(dead.localPort()).toLatin1());
+    qputenv("MX_RATS_UDP_BLOCKED_AFTER_MS", "1500");
+    {
+        RatsClient c;
+        c.start();
+        QVERIFY2(c.plugin->status().statusText.contains(QStringLiteral("DHT: asking the routers")), qPrintable(c.plugin->status().statusText));
+        QVERIFY(waitFor([&] { return c.plugin->status().statusText.contains(QStringLiteral("is UDP blocked?")); }, 5000));
+        QVERIFY2(c.plugin->status().statusText.contains(QStringLiteral("DHT: 0 nodes after")), qPrintable(c.plugin->status().statusText));
+        const mx::PluginDiagnostics d = c.plugin->diagnostics();
+        QCOMPARE(d.dhtNodes, 0);
+        bool dhtBinding = false;
+        for (const auto &b : d.bindings)
+            if (b.purpose.contains(QLatin1String("DHT"))) {
+                dhtBinding = true;
+                QCOMPARE(b.port, int(c.plugin->node()->dhtPort()));
+            }
+        QVERIFY(dhtBinding || c.plugin->node()->dhtPort() == c.plugin->node()->listenPort());
+    }
+    qunsetenv("MX_RATS_DHT_ROUTERS");
+    qunsetenv("MX_RATS_UDP_BLOCKED_AFTER_MS");
+}
+
+// [iss-7] no peer for a while with the DHT working: the node starts again once with a new peer id
+// (the old key kept as identity.key.old); here the thresholds are lowered (MX_RATS_RENEW_*) and the
+// DHT router answers nothing
+void TstNetSettingsOvl::ratsStuckGetsNewPeerId()
+{
+    QUdpSocket dead;
+    QVERIFY(dead.bind(QHostAddress::LocalHost, 0));
+    qputenv("MX_RATS_DHT_ROUTERS", QStringLiteral("127.0.0.1:%1").arg(dead.localPort()).toLatin1());
+    qputenv("MX_RATS_RENEW_AFTER_MS", "1500");
+    qputenv("MX_RATS_RENEW_MIN_NODES", "0");
+    {
+        RatsClient c;
+        c.start();
+        QVERIFY(c.plugin->node() && c.plugin->node()->isRunning());
+        const QString first = c.plugin->node()->nodeId();
+        QVERIFY(QFile::exists(c.dir + QStringLiteral("/rats/identity.key")));
+        QVERIFY(waitFor([&] { return c.plugin->node()->isRunning() && c.plugin->node()->nodeId() != first; }, 6000));
+        QVERIFY(QFile::exists(c.dir + QStringLiteral("/rats/identity.key.old")));
+        QVERIFY(QFile::exists(c.dir + QStringLiteral("/rats/identity.key")));
+        const QString second = c.plugin->node()->nodeId();
+        QTest::qWait(3000);   // once per start
+        QCOMPARE(c.plugin->node()->nodeId(), second);
+        QCOMPARE(c.plugin->status().state, mx::ConnState::Connecting);
+    }
+    {   // the DHT off (discovery off, no routers): nothing to judge by, the id stays
+        qunsetenv("MX_RATS_DHT_ROUTERS");
+        RatsClient c;
+        c.start();
+        const QString first = c.plugin->node()->nodeId();
+        QTest::qWait(2500);
+        QCOMPARE(c.plugin->node()->nodeId(), first);
+    }
+    qunsetenv("MX_RATS_RENEW_AFTER_MS");
+    qunsetenv("MX_RATS_RENEW_MIN_NODES");
 }
 
 QTEST_GUILESS_MAIN(TstNetSettingsOvl)

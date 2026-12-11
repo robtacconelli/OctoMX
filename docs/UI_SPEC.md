@@ -2041,3 +2041,31 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
     files are in its folder already (they did not come over I2P) stops before it takes them up:
     `Paused (its files were in its folder already, and they did not come over I2P...)`, with what to do.
   * Add Link: a box `Torrents:` with the same three for the links added now.
+* **Links and Files** [iss-7] (the owner: magnet links still opened another program with every box
+  ticked): Settings ▸ Miscellaneous ▸ `Links and Files`, a page of its own (the group left System
+  Integration). Three boxes, `OctoMX opens magnet: links` / `OctoMX opens ed2k:// links` / `OctoMX
+  opens .torrent files` (misc/associateMagnet, misc/associateEd2k, misc/associateTorrent), each with a
+  line under it that says what the system does now, read from the system each time the page is
+  shown and after every change: `The system opens them with OctoMX.` / `Now opened by <program>.` /
+  `No program opens them now.`, and, where only the user can change it, what to do (Windows 11:
+  "Default apps, OctoMX"; Windows 10: "Choose default apps by protocol / by file type"; macOS: Get
+  Info on a .torrent file, Open with, Change All). The box shows whether OctoMX has the type, not
+  the setting. Ticking a box does all the system allows (Windows: ProgIDs, the scheme keys,
+  Capabilities and RegisteredApplications under HKEY_CURRENT_USER; Linux: the default in
+  mimeapps.list and in every <desktop>-mimeapps.list that names another program, the desktop
+  entry; macOS: Launch Services); unticking gives a type back only when OctoMX has it. A button
+  `Default apps...` (Windows, macOS has none) opens the system page (ms-settings:defaultapps, on
+  Windows 11 with ?registeredAppUser=OctoMX) and is the default button when only the user can
+  change a type. A note says that Firefox keeps its own choice for links (Settings, Applications).
+  Below: `Check these associations at every start` (misc/checkAssociations). Every control has a tool
+  tip. The Setup Wizard's association box says which program has the types now. At start the log
+  has one line per type: "OS integration: magnet opens with ...".
+* **A Rats start that finds no peer** [iss-7] says what it waits for in the Networks list: `Connecting... (no DHT:
+  only the bootstrap peers and the peers known from before)`, `Connecting... (DHT: asking the routers)`,
+  `Connecting... (DHT: 0 nodes after 60 s: is UDP blocked?)`, `Connecting... (DHT: 143 nodes, no rats-search peers
+  found yet)` or `Connecting... (DHT: 143 nodes; 3 rats-search link(s) closed at once: <reason>)`. While it has no
+  peer the log has one line a minute (ports, DHT nodes, known peer addresses, links closed). After 90 s with no
+  peer and at least 8 DHT nodes the Rats node starts again once with a new peer id (peers that still hold a link
+  of an earlier run refuse the old one). The OctoMX network adds the DHT the same way: `Connecting... (DHT: 12
+  node(s))`, `Connected (no other OctoMX users found yet; DHT: 0 nodes after 75 s: is UDP blocked?)`. The
+  Connection Test shows no DHT line when the DHT is off and names the DHT on a shared UDP port.

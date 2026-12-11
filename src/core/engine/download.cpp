@@ -3956,7 +3956,20 @@ void Download::tick(qint64 now)
                                  && btRank(better, now) > btRank(m_rec.hashes.btih, now);
         qint64 limitMs = qint64(qMax(1, sec)) * 1000 / (betterKnown ? 3 : 1);
         if (streamRestricts()) limitMs = qMin<qint64>(limitMs, m_host->tuning().streamMetadataFallbackMs);   // [str-1] a player waits
+        // [iss-7] a web source of a known size does not wait the metadata timeout (90 s): libtorrent
+        // cannot use a web seed before the metadata and web seeds cannot give it; the part file checks
+        // what it can (nothing but the size when the link has no other hash) and the torrent's pieces
+        // check every byte once the metadata comes (promotion, then libtorrent's recheck)
+        bool web = false;
+        if (m_rec.size > 0)
+            for (const auto &sl : m_slots) if (!sl->banned && sl->desc.net == Net::Http) { web = true; break; }
+        const bool webEarly = web && !betterKnown;
+        if (webEarly)
+            limitMs = qMin<qint64>(limitMs, qint64(m_host->tuning().webSeedMetadataWaitMs) * (sn0.peers + sn0.seeds == 0 ? 1 : 3));
         if (now - m_activatedMs > limitMs) {
+            if (webEarly)
+                qCInfo(lcEngine) << m_rec.id << "no torrent metadata after" << (now - m_activatedMs) / 1000 << "s with"
+                                 << sn0.peers + sn0.seeds << "peer(s): the web source starts now";
             if (betterKnown)
                 qCInfo(lcEngine) << m_rec.id << "torrent" << m_torrentId.left(8) << "has no peers after" << (now - m_activatedMs) / 1000
                                  << "s; the search knows" << btLabel(better) << "with a larger swarm";

@@ -43,6 +43,7 @@ private slots:
     void searchPlan();
     void routingRules();
     void routingSplitAndAging();
+    void estimateUsersCost();   // [iss-7]
     void nodesDat();
     void index();
     void fuzzParsers();
@@ -446,6 +447,30 @@ void TstKad::routingSplitAndAging()
     }
     QCOMPARE(b.count(), 1);
     QVERIFY(b.find(x)->type <= 2);
+}
+
+// [iss-7] what one users estimate costs on a full table (KadNode::estimatedUsers keeps it 10 s; the
+// status was asked for it about once a second and more often on every Kad event)
+void TstKad::estimateUsersCost()
+{
+    const KadId me = KadId::random();
+    RoutingTable t(me);
+    const qint64 now = 1700000000;
+    // contacts at every distance from us: the table splits deep and holds about as many as eMule's
+    for (int i = 0; i < 20000; ++i) {
+        const int keep = 1 + int(QRandomGenerator::global()->bounded(40));
+        const KadId id = KadId::randomWithPrefix(me, keep);   // the first `keep` bits as ours
+        bool v = true;
+        t.add(peerAt(0x20000001u + (quint32(i) << 8), id), 0, 0, v, false, false, now);
+    }
+    QVERIFY2(t.count() > 500, qPrintable(QString::number(t.count())));
+    QElapsedTimer el;
+    el.start();
+    quint32 sink = 0;
+    const int n = 2000;
+    for (int i = 0; i < n; ++i) sink ^= t.estimateUsers();
+    const double us = double(el.nsecsElapsed()) / 1000.0 / n;
+    qInfo("estimateUsers: %d contacts, %d zones, %.1f us per call (%u)", t.count(), t.zoneCount(), us, sink);
 }
 
 void TstKad::nodesDat()

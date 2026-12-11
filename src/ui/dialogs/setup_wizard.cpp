@@ -26,6 +26,7 @@
 #include "ui/kit/theme.h"
 #include "ui/kit/widgets.h"
 #include "ui/kit/scale.h"
+#include "ui/os_integration.h"
 
 namespace mx::ui {
 
@@ -453,8 +454,32 @@ QWizardPage *SetupWizard::makeNetworks()
         }
     }
     m_assoc->setToolTip(tr("Clicking such a link in the web browser or opening a .torrent file starts the download in OctoMX. "
-                           "Partly checked: as set on Settings > System Integration."));
+                           "Partly checked: as set on Settings > Links and Files."));
     lay->addWidget(m_assoc);
+    // [iss-7] what the system does now, when another program has a type (Windows: only the user can
+    // give it back, on Settings > Links and Files > Default apps...)
+    if (OsIntegration *os = OsIntegration::active()) {
+        QStringList others;
+        bool userOnly = false;
+        const struct { OsIntegration::Assoc a; QString what; } types[] = {
+            {OsIntegration::Assoc::Magnet, tr("magnet: links")}, {OsIntegration::Assoc::Ed2k, tr("ed2k:// links")},
+            {OsIntegration::Assoc::Torrent, tr(".torrent files")}};
+        for (const auto &t : types) {
+            const OsIntegration::HandlerState st = os->handlerState(t.a);
+            if (!st.ours && !st.holder.isEmpty())
+                others << tr("%1: %2").arg(t.what, st.holder);
+            userOnly = userOnly || st.userOnly;
+        }
+        if (!others.isEmpty()) {
+            WrapLabel *now = wrapped(tr("Now opened by another program (%1).").arg(others.join(QStringLiteral(", "))) +
+                                     (userOnly ? QLatin1Char(' ') + tr("The system lets only you change some of them: Settings > "
+                                                                       "Miscellaneous > Links and Files, Default apps...")
+                                               : QString()));
+            now->setObjectName(QStringLiteral("wizAssocState"));
+            now->setToolTip(tr("Which programs the system starts for these links and files now."));
+            lay->addWidget(now);
+        }
+    }
     m_autostart = new QCheckBox(tr("Start OctoMX when the computer starts (hidden in the tray)"));
     m_autostart->setObjectName(QStringLiteral("wizAutostart"));
     m_autostart->setChecked(m_core->settings()->b(misc::StartWithOs));
@@ -534,6 +559,11 @@ void SetupWizard::applySettings()
         s->setValue(misc::AssociateMagnet, assoc);
         s->setValue(misc::AssociateEd2k, assoc);
         s->setValue(misc::AssociateTorrent, assoc);
+        // [iss-7] a setting that was already on changes nothing: the backend is asked again
+        if (OsIntegration *os = OsIntegration::active())
+            for (OsIntegration::Assoc a : {OsIntegration::Assoc::Magnet, OsIntegration::Assoc::Ed2k, OsIntegration::Assoc::Torrent})
+                if (assoc && !os->isHandler(a))
+                    os->setHandler(a, true);
     }
     s->setValue(misc::StartWithOs, !rec && m_autostart->isChecked() ? true : (rec ? s->b(misc::StartWithOs) : false));
     s->setValue(network::ConnectOnStart, m_connectNow->isChecked() || rec);

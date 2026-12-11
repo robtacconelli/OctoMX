@@ -64,6 +64,7 @@ void KadNode::start()
     ro.allowLan = m_cfg.allowLan;
     ro.allowSameIp = m_cfg.allowSameIp;
     m_routing = std::make_unique<RoutingTable>(m_id, ro);
+    m_usersCacheAge.invalidate();   // [iss-7] a new table: the estimate is computed again
     loadNodesFile();
     m_nextSelfLookup = now + (m_cfg.fastStart ? 5 : 180);
     m_nextFirewallCheck = now + 3600;
@@ -179,7 +180,15 @@ quint32 KadNode::estimatedUsers() const
 {
     if (!m_routing) return 0;
     if (m_cfg.allowLan && m_cfg.allowSameIp) return quint32(m_routing->count());   // LAN mode: count what we see
-    return m_routing->estimateUsers();
+    // [iss-7] a coarse figure for the status line (eMule shows it rounded): the routing table changes
+    // over tens of seconds (zone timers 60 s, contacts expire after minutes), so a value 10 s old says
+    // the same; the first call computes it, a node without a routing table answers 0 above
+    static constexpr qint64 kUsersCacheMs = 10000;
+    if (!m_usersCacheAge.isValid() || m_usersCacheAge.elapsed() >= kUsersCacheMs) {
+        m_usersCache = m_routing->estimateUsers();
+        m_usersCacheAge.start();
+    }
+    return m_usersCache;
 }
 
 quint32 KadNode::ourEd2kIp() const

@@ -56,7 +56,25 @@ private:
         o.dataHome = m_root + QLatin1Char('/') + sub + QStringLiteral("/data");
         o.runXdgTools = tools;
         o.registryIni = m_root + QLatin1Char('/') + sub + QStringLiteral("/registry.ini");
+        // [iss-7] the system folders and the desktop of the lookup: inside the sandbox too
+        o.configDirs = {m_root + QLatin1Char('/') + sub + QStringLiteral("/etc-xdg")};
+        o.dataDirs = {m_root + QLatin1Char('/') + sub + QStringLiteral("/usr-share")};
+        o.desktopsSet = true;
+        o.registryMachineIni = m_root + QLatin1Char('/') + sub + QStringLiteral("/registry-machine.ini");
         return o;
+    }
+    static void write(const QString &path, const QByteArray &text)
+    {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(text);
+    }
+    static QString lastUrl;
+    static bool recordUrl(const QString &url)
+    {
+        lastUrl = url;
+        return true;
     }
 
 private slots:
@@ -229,6 +247,16 @@ private slots:
         QVERIFY(ini.value(QStringLiteral("Classes/ed2k/shell/open/command/.")).toString().endsWith(QStringLiteral(" \"%1\"")));
         QCOMPARE(ini.value(QStringLiteral("Classes/.torrent/.")).toString(), QStringLiteral("OctoMX.torrent"));
         QVERIFY(os->isHandler(OsIntegration::Assoc::Torrent));
+        // [iss-7] our own ProgIDs and Capabilities, so that Default apps lists OctoMX
+        QVERIFY(ini.value(QStringLiteral("Classes/OctoMX.magnet/shell/open/command/.")).toString().contains(QStringLiteral("octomx")));
+        QVERIFY(ini.contains(QStringLiteral("Classes/OctoMX.magnet/URL Protocol")));
+        QCOMPARE(ini.value(QStringLiteral("Classes/OctoMX.magnet/Application/ApplicationName")).toString(), QStringLiteral("OctoMX"));
+        QCOMPARE(ini.value(QStringLiteral("RegisteredApplications/OctoMX")).toString(), QStringLiteral("Software\\OctoMX\\Capabilities"));
+        QCOMPARE(ini.value(QStringLiteral("OctoMX/Capabilities/URLAssociations/magnet")).toString(), QStringLiteral("OctoMX.magnet"));
+        QCOMPARE(ini.value(QStringLiteral("OctoMX/Capabilities/URLAssociations/ed2k")).toString(), QStringLiteral("OctoMX.ed2k"));
+        QCOMPARE(ini.value(QStringLiteral("OctoMX/Capabilities/FileAssociations/.torrent")).toString(), QStringLiteral("OctoMX.torrent"));
+        QVERIFY(!ini.value(QStringLiteral("OctoMX/Capabilities/ApplicationDescription")).toString().isEmpty());
+        QVERIFY(ini.contains(QStringLiteral("Classes/.torrent/OpenWithProgids/OctoMX.torrent")));
         // a handler that belongs to another program is left alone
         ini.setValue(QStringLiteral("Classes/ed2k/shell/open/command/."), QStringLiteral("\"C:\\eMule\\emule.exe\" \"%1\""));
         ini.sync();
@@ -241,6 +269,194 @@ private slots:
         QSettings ini3(o.registryIni, QSettings::IniFormat);
         QVERIFY(!ini3.contains(QStringLiteral("Classes/.torrent/.")));
         QVERIFY(!ini3.contains(QStringLiteral("Microsoft/Windows/CurrentVersion/Run/OctoMX")));
+        QVERIFY(!ini3.contains(QStringLiteral("Classes/OctoMX.torrent/shell/open/command/.")));
+        QVERIFY(!ini3.contains(QStringLiteral("OctoMX/Capabilities/FileAssociations/.torrent")));
+        QVERIFY(ini3.contains(QStringLiteral("RegisteredApplications/OctoMX")));   // magnet: is still ours
+        QVERIFY(os->setHandler(OsIntegration::Assoc::Magnet, false));
+        QSettings ini4(o.registryIni, QSettings::IniFormat);
+        QVERIFY(!ini4.contains(QStringLiteral("RegisteredApplications/OctoMX")));
+        QVERIFY(!ini4.contains(QStringLiteral("OctoMX/Capabilities/ApplicationName")));
+        QVERIFY(!ini4.contains(QStringLiteral("Classes/magnet/shell/open/command/.")));
+    }
+
+    // [iss-7] Windows: the user chose another program in Default apps (UserChoice, which no program
+    // can write): the box does not pretend, the state names the program and says what to do; the
+    // scheme key alone (no UserChoice) is ours after setHandler
+    void registryUserChoice()
+    {
+        const OsIntegration::Options o = opts(QStringLiteral("regchoice"), false);
+        const QString qbt = QStringLiteral("\"C:\\Program Files\\qBittorrent\\qbittorrent.exe\" \"%1\"");
+        {
+            // what a qBittorrent install leaves in HKLM: its ProgIDs and Capabilities
+            QSettings m(o.registryMachineIni, QSettings::IniFormat);
+            m.setValue(QStringLiteral("Classes/qBittorrent.Url.Magnet/shell/open/command/."), qbt);
+            m.setValue(QStringLiteral("Classes/qBittorrent.File.Torrent/shell/open/command/."), qbt);
+            m.setValue(QStringLiteral("Classes/magnet/shell/open/command/."), qbt);
+            m.setValue(QStringLiteral("RegisteredApplications/qBittorrent"), QStringLiteral("Software\\qBittorrent\\Capabilities"));
+            m.setValue(QStringLiteral("qBittorrent/Capabilities/ApplicationName"), QStringLiteral("qBittorrent"));
+            m.setValue(QStringLiteral("qBittorrent/Capabilities/UrlAssociations/magnet"), QStringLiteral("qBittorrent.Url.Magnet"));
+            // and the user's choice for magnet: and .torrent
+            QSettings u(o.registryIni, QSettings::IniFormat);
+            u.setValue(QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet/UserChoice/ProgId"), QStringLiteral("qBittorrent.Url.Magnet"));
+            u.setValue(QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet/UserChoice/Hash"), QStringLiteral("dGVzdA=="));
+            u.setValue(QStringLiteral("Microsoft/Windows/CurrentVersion/Explorer/FileExts/.torrent/UserChoice/ProgId"), QStringLiteral("qBittorrent.File.Torrent"));
+        }
+        std::unique_ptr<OsIntegration> os(OsIntegration::createRegistry(o));
+        using A = OsIntegration::Assoc;
+        // before: qBittorrent has them (HKLM scheme key for ed2k? none: no program)
+        QCOMPARE(os->handlerState(A::Magnet).holder, QStringLiteral("qBittorrent"));
+        QVERIFY(os->handlerState(A::Magnet).userOnly);
+        QVERIFY(os->handlerState(A::Ed2k).holder.isEmpty() && !os->handlerState(A::Ed2k).userOnly);
+        for (A a : {A::Magnet, A::Ed2k, A::Torrent})
+            QVERIFY(os->setHandler(a, true));
+        // the registration is written (the old check read only this key: it said "ours")
+        QSettings u(o.registryIni, QSettings::IniFormat);
+        QVERIFY(u.value(QStringLiteral("Classes/magnet/shell/open/command/.")).toString().contains(QStringLiteral("octomx")));
+        // but the user's choice wins: not ours, who has it, what to do
+        const OsIntegration::HandlerState m = os->handlerState(A::Magnet);
+        QVERIFY(!m.ours && !os->isHandler(A::Magnet));
+        QCOMPARE(m.holder, QStringLiteral("qBittorrent"));
+        QVERIFY(m.userOnly);
+        QVERIFY2(m.note.contains(QStringLiteral("Default apps")), qPrintable(m.note));
+        const OsIntegration::HandlerState t = os->handlerState(A::Torrent);
+        QVERIFY(!t.ours && t.userOnly);
+        QCOMPARE(t.holder, QStringLiteral("qbittorrent"));   // no Capabilities entry: the program file's name
+        QVERIFY(t.note.contains(QStringLiteral(".torrent")));
+        QVERIFY(os->isHandler(A::Ed2k));   // no choice of the user: the scheme key decides
+        // the system page
+        QVERIFY(os->hasSystemPage());
+        QVERIFY(os->systemPageUrl(A::Magnet).startsWith(QStringLiteral("ms-settings:defaultapps")));
+        OsIntegration::setOpenUrlHook(&TstOsIntegration::recordUrl);
+        lastUrl.clear();
+        QVERIFY(os->openSystemPage(A::Magnet));
+        QCOMPARE(lastUrl, os->systemPageUrl(A::Magnet));
+        OsIntegration::setOpenUrlHook(nullptr);
+        // the user picks OctoMX in Default apps (Windows writes our ProgID into UserChoice)
+        u.setValue(QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet/UserChoice/ProgId"), QStringLiteral("OctoMX.magnet"));
+        u.setValue(QStringLiteral("Microsoft/Windows/CurrentVersion/Explorer/FileExts/.torrent/UserChoice/ProgId"), QStringLiteral("OctoMX.torrent"));
+        u.sync();
+        QVERIFY(os->isHandler(A::Magnet) && os->isHandler(A::Torrent));
+        // a choice of the scheme key itself is the scheme key's command: ours
+        u.setValue(QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet/UserChoice/ProgId"), QStringLiteral("magnet"));
+        u.sync();
+        QVERIFY(os->isHandler(A::Magnet));
+        // the newer key of Windows 11 wins over UserChoice
+        u.setValue(QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet/UserChoiceLatest/ProgId/ProgId"),
+                   QStringLiteral("qBittorrent.Url.Magnet"));
+        u.sync();
+        QCOMPARE(os->handlerState(A::Magnet).holder, QStringLiteral("qBittorrent"));
+        // unchecking gives back only what is ours: qBittorrent's ProgID and HKLM key stay
+        QVERIFY(os->setHandler(A::Magnet, false));
+        QSettings m2(o.registryMachineIni, QSettings::IniFormat);
+        QCOMPARE(m2.value(QStringLiteral("Classes/magnet/shell/open/command/.")).toString(), qbt);
+        u.remove(QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet"));
+        u.sync();
+        // without a choice and without our key: HKLM's scheme key, qBittorrent's program
+        QCOMPARE(os->handlerState(A::Magnet).holder, QStringLiteral("qbittorrent"));
+        QVERIFY(!os->handlerState(A::Magnet).userOnly);
+    }
+
+    // [iss-7] Linux: the lookup of xdg-mime; a desktop-specific list wins over mimeapps.list (the
+    // box used to read mimeapps.list only), a system default loses against the user's; checking
+    // the box changes the list that decides; unchecking gives back only our own entries
+    void xdgEffectiveDefault()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("the XDG backend is not used on Windows");
+#endif
+        OsIntegration::Options o = opts(QStringLiteral("xdgeff"), false);
+        o.desktops = {QStringLiteral("GNOME")};
+        const QString sys = o.dataDirs.first() + QStringLiteral("/applications/");
+        write(sys + QStringLiteral("org.qbittorrent.qBittorrent.desktop"),
+              "[Desktop Entry]\nType=Application\nName=qBittorrent\nExec=qbittorrent %U\n"
+              "MimeType=application/x-bittorrent;x-scheme-handler/magnet;\n");
+        write(sys + QStringLiteral("mimeinfo.cache"), "[MIME Cache]\nx-scheme-handler/magnet=org.qbittorrent.qBittorrent.desktop;\n");
+        std::unique_ptr<OsIntegration> os(OsIntegration::createXdg(o));
+        using A = OsIntegration::Assoc;
+        // nothing chosen: the cache of desktop files names qBittorrent
+        QCOMPARE(os->handlerState(A::Magnet).holder, QStringLiteral("qBittorrent"));
+        QVERIFY(!os->handlerState(A::Magnet).userOnly);
+        // a system default (/etc/xdg/gnome-mimeapps.list) loses against the user's mimeapps.list
+        write(o.configDirs.first() + QStringLiteral("/gnome-mimeapps.list"),
+              "[Default Applications]\nx-scheme-handler/magnet=org.qbittorrent.qBittorrent.desktop\n");
+        QVERIFY(os->setHandler(A::Magnet, true));
+        QVERIFY(os->isHandler(A::Magnet));
+        // the user's own desktop-specific list wins over mimeapps.list
+        write(o.configHome + QStringLiteral("/gnome-mimeapps.list"),
+              "[Default Applications]\nx-scheme-handler/magnet=org.qbittorrent.qBittorrent.desktop\ntext/plain=gedit.desktop\n"
+              "[Removed Associations]\nx-scheme-handler/magnet=octomx.desktop;\n");
+        QVERIFY(readAll(o.configHome + QStringLiteral("/mimeapps.list")).contains(QStringLiteral("x-scheme-handler/magnet=octomx.desktop")));
+        QVERIFY(!os->isHandler(A::Magnet));
+        QCOMPARE(os->handlerState(A::Magnet).holder, QStringLiteral("qBittorrent"));
+        // checking again changes that list too
+        QVERIFY(os->setHandler(A::Magnet, true));
+        QVERIFY(os->isHandler(A::Magnet));
+        const QString gnome = readAll(o.configHome + QStringLiteral("/gnome-mimeapps.list"));
+        QVERIFY(gnome.contains(QStringLiteral("x-scheme-handler/magnet=octomx.desktop\n")));
+        QVERIFY(gnome.contains(QStringLiteral("text/plain=gedit.desktop")));
+        QVERIFY(!gnome.contains(QStringLiteral("[Removed Associations]\nx-scheme-handler/magnet")));
+        // a type the user's desktop list does not name stays out of it
+        QVERIFY(os->setHandler(A::Torrent, true));
+        QVERIFY(!readAll(o.configHome + QStringLiteral("/gnome-mimeapps.list")).contains(QStringLiteral("application/x-bittorrent")));
+        QVERIFY(os->isHandler(A::Torrent));
+        // unchecking: our entries go everywhere, the type falls back to the system's choice
+        QVERIFY(os->setHandler(A::Magnet, false));
+        QVERIFY(!readAll(o.configHome + QStringLiteral("/gnome-mimeapps.list")).contains(QStringLiteral("magnet=octomx")));
+        QCOMPARE(os->handlerState(A::Magnet).holder, QStringLiteral("qBittorrent"));
+        // our desktop file of another copy (another folder) is not "ours"
+        write(o.dataHome + QStringLiteral("/applications/octomx.desktop"),
+              "[Desktop Entry]\nType=Application\nName=OctoMX\nExec=/elsewhere/bin/octomx %U\nMimeType=application/x-bittorrent;\n");
+        QVERIFY(!os->isHandler(A::Torrent));
+        QVERIFY(os->handlerState(A::Torrent).holder.contains(QStringLiteral("/elsewhere/bin")));
+        QVERIFY(!os->hasSystemPage());
+    }
+
+    // [iss-7] checking a box from the package writes the same menu entry as install-desktop-entry.sh
+    // (the start script, the icon) and unchecking the last type keeps it in the menu
+    void xdgPackageEntry()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("the XDG backend is not used on Windows");
+#endif
+        OsIntegration::Options o = opts(QStringLiteral("xdgpkg"), false);
+        const QString pkg = m_root + QStringLiteral("/xdgpkg/OctoMX-5.14-linux-x86_64");
+        o.exePath = pkg + QStringLiteral("/bin/octomx");
+        o.exeArgs.clear();
+        write(pkg + QStringLiteral("/octomx"), "#!/bin/sh\n");
+        write(pkg + QStringLiteral("/share/applications/octomx.desktop"),
+              "[Desktop Entry]\nType=Application\nName=OctoMX\nExec=@PREFIX@/octomx %U\nTryExec=@PREFIX@/octomx\nIcon=octomx\n"
+              "MimeType=x-scheme-handler/magnet;x-scheme-handler/ed2k;application/x-bittorrent;\nStartupWMClass=octomx\n");
+        write(pkg + QStringLiteral("/share/icons/hicolor/48x48/apps/octomx.png"), "icon");
+        std::unique_ptr<OsIntegration> os(OsIntegration::createXdg(o));
+        QVERIFY(os->setHandler(OsIntegration::Assoc::Magnet, true));
+        const QString app = readAll(o.dataHome + QStringLiteral("/applications/octomx.desktop"));
+        QVERIFY2(app.contains(QStringLiteral("Exec=%1/octomx %U\n").arg(pkg)), qPrintable(app));
+        QVERIFY(app.contains(QStringLiteral("Icon=octomx\n")));
+        QVERIFY(app.contains(QStringLiteral("StartupWMClass=octomx")));
+        QVERIFY(app.contains(QStringLiteral("MimeType=x-scheme-handler/magnet;\n")));
+        QVERIFY(QFile::exists(o.dataHome + QStringLiteral("/icons/hicolor/48x48/apps/octomx.png")));
+        QVERIFY(os->isHandler(OsIntegration::Assoc::Magnet));
+        QVERIFY(os->setHandler(OsIntegration::Assoc::Magnet, false));
+        const QString after = readAll(o.dataHome + QStringLiteral("/applications/octomx.desktop"));
+        QVERIFY(after.contains(QStringLiteral("Icon=octomx")));
+        QVERIFY(!after.contains(QStringLiteral("MimeType=")));
+        QVERIFY(!os->isHandler(OsIntegration::Assoc::Magnet));
+    }
+
+    // [iss-7] the fake backend: a type another program keeps (the UI test seam)
+    void fakeBlocked()
+    {
+        auto *os = static_cast<FakeOsIntegration *>(OsIntegration::createFake(this));
+        os->holders[0] = QStringLiteral("qBittorrent");
+        os->blocked[0] = true;
+        QVERIFY(os->setHandler(OsIntegration::Assoc::Magnet, true));
+        QVERIFY(!os->isHandler(OsIntegration::Assoc::Magnet));
+        QCOMPARE(os->handlerState(OsIntegration::Assoc::Magnet).holder, QStringLiteral("qBittorrent"));
+        QVERIFY(os->handlerState(OsIntegration::Assoc::Magnet).userOnly);
+        os->blocked[0] = false;
+        QVERIFY(os->setHandler(OsIntegration::Assoc::Magnet, true));
+        QVERIFY(os->isHandler(OsIntegration::Assoc::Magnet));
+        delete os;
     }
 
     // [ren-1] Linux: the legacy autostart entry and application / menu entry (Exec into this
@@ -406,7 +622,74 @@ private slots:
         QVERIFY(!os->isAutostart() && !os->isHandler(OsIntegration::Assoc::Magnet));
 #endif
     }
+
+    // [iss-7] the same in the real registry (a disposable wine prefix): another program chosen by
+    // the user (UserChoice) wins over our keys; the page names it; without a choice we have it
+    void nativeUserChoice()
+    {
+#ifndef Q_OS_WIN
+        QSKIP("Windows only");
+#else
+        if (qEnvironmentVariable("MX_TEST_NATIVE_REGISTRY") != QLatin1String("1"))
+            QSKIP("set MX_TEST_NATIVE_REGISTRY=1 (disposable wine prefix only)");
+        using A = OsIntegration::Assoc;
+        const QString qbt = QStringLiteral("\"C:\\Program Files\\qBittorrent\\qbittorrent.exe\" \"%1\"");
+        QSettings m(QStringLiteral("HKEY_LOCAL_MACHINE\\Software"), QSettings::NativeFormat);
+        m.setValue(QStringLiteral("Classes/qBittorrent.Url.Magnet/shell/open/command/Default"), qbt);
+        m.setValue(QStringLiteral("Classes/qBittorrent.File.Torrent/shell/open/command/Default"), qbt);
+        m.setValue(QStringLiteral("RegisteredApplications/qBittorrent"), QStringLiteral("Software\\qBittorrent\\Capabilities"));
+        m.setValue(QStringLiteral("qBittorrent/Capabilities/ApplicationName"), QStringLiteral("qBittorrent"));
+        m.setValue(QStringLiteral("qBittorrent/Capabilities/UrlAssociations/magnet"), QStringLiteral("qBittorrent.Url.Magnet"));
+        m.setValue(QStringLiteral("qBittorrent/Capabilities/FileAssociations/.torrent"), QStringLiteral("qBittorrent.File.Torrent"));
+        m.sync();
+        QSettings u(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat);
+        const QString uc = QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet/UserChoice/");
+        const QString tc = QStringLiteral("Microsoft/Windows/CurrentVersion/Explorer/FileExts/.torrent/UserChoice/");
+        u.setValue(uc + QStringLiteral("ProgId"), QStringLiteral("qBittorrent.Url.Magnet"));
+        u.setValue(uc + QStringLiteral("Hash"), QStringLiteral("dGVzdA=="));
+        u.setValue(tc + QStringLiteral("ProgId"), QStringLiteral("qBittorrent.File.Torrent"));
+        u.sync();
+        OsIntegration::Options o;
+        o.exePath = qEnvironmentVariable("MX_TEST_NATIVE_EXE", QStringLiteral("C:/OctoMXTest/octomx.exe"));
+        std::unique_ptr<OsIntegration> os(OsIntegration::createRegistry(o));
+        for (A a : {A::Magnet, A::Ed2k, A::Torrent})
+            QVERIFY(os->setHandler(a, true));
+        for (A a : {A::Magnet, A::Torrent}) {
+            const OsIntegration::HandlerState h = os->handlerState(a);
+            qInfo("%s with UserChoice: ours=%d holder=%s userOnly=%d note=%s", qPrintable(OsIntegration::assocName(a)), h.ours,
+                  qPrintable(h.holder), h.userOnly, qPrintable(h.note));
+            QVERIFY(!h.ours);
+            QCOMPARE(h.holder, QStringLiteral("qBittorrent"));
+            QVERIFY(h.userOnly && !h.note.isEmpty());
+        }
+        QVERIFY(os->isHandler(A::Ed2k));
+        QVERIFY(os->systemPageUrl(A::Magnet).startsWith(QStringLiteral("ms-settings:defaultapps")));
+        // OctoMX is offered in Default apps: Capabilities and RegisteredApplications
+        QCOMPARE(u.value(QStringLiteral("RegisteredApplications/OctoMX")).toString(), QStringLiteral("Software\\OctoMX\\Capabilities"));
+        QCOMPARE(u.value(QStringLiteral("OctoMX/Capabilities/URLAssociations/magnet")).toString(), QStringLiteral("OctoMX.magnet"));
+        QVERIFY(!u.value(QStringLiteral("OctoMX/Capabilities/ApplicationDescription")).toString().isEmpty());
+        // the user's choice goes (or was never made): ours
+        u.remove(QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/magnet/UserChoice"));
+        u.remove(QStringLiteral("Microsoft/Windows/CurrentVersion/Explorer/FileExts/.torrent/UserChoice"));
+        u.sync();
+        QVERIFY(os->isHandler(A::Magnet));
+        QVERIFY(os->isHandler(A::Torrent));
+        // MX_TEST_NATIVE_KEEP=1: leave the registration for a "start magnet:" check
+        if (qEnvironmentVariable("MX_TEST_NATIVE_KEEP") == QLatin1String("1"))
+            return;
+        for (A a : {A::Magnet, A::Ed2k, A::Torrent})
+            QVERIFY(os->setHandler(a, false));
+        QVERIFY(!u.contains(QStringLiteral("RegisteredApplications/OctoMX")));
+        QVERIFY(!os->isHandler(A::Magnet));
+        m.remove(QStringLiteral("qBittorrent"));
+        m.remove(QStringLiteral("RegisteredApplications/qBittorrent"));
+        m.remove(QStringLiteral("Classes/qBittorrent.Url.Magnet"));
+        m.remove(QStringLiteral("Classes/qBittorrent.File.Torrent"));
+#endif
+    }
 };
+
+QString TstOsIntegration::lastUrl;
 
 QTEST_MAIN(TstOsIntegration)
 #include "tst_os_integration.moc"

@@ -116,6 +116,7 @@ private slots:
     void documentToCompletion();
     void pauseStopsTheBytes();
     void linkDownloads();
+    void ed2kLinkWebSource();
     void deleteKeepAndContinue();
     void deleteWithFiles();
     void deleteSwitch();
@@ -508,6 +509,47 @@ void TstApiDownloads::linkDownloads()
     const QJsonObject ho = getDl(env, hid);
     QCOMPARE(ho.value(QStringLiteral("name")).toString(), QStringLiteral("ubuntu-24.04-live-server-amd64.iso"));
     QCOMPARE(readFile(pathOf(ho)), mxtest::generated(mxtest::seedFor("/f/ubuntu-24.04-live-server-amd64.iso"), 0, size));
+}
+
+// [iss-7] an eD2k link's web source (|s=<url>|) is an HTTP source: the file comes from there with
+// nobody on eD2k, checked by the link's eD2k hash (more than one part: the whole file at the end);
+// a web source whose size differs from the link's is not used
+void TstApiDownloads::ed2kLinkWebSource()
+{
+    StreamEnv env(QStringLiteral("dl-ed2k-ws"));
+    TestPlugin *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    Q_UNUSED(ed);   // eD2k is there, nobody has the file
+    mxtest::TestServer http;
+    env.up({createHttpPlugin()});
+    const QString name = QStringLiteral("debian-12.8.0-amd64-netinst.iso");
+    const qint64 size = 11 * MiB + 77;   // two eD2k parts
+    const QString path = QStringLiteral("/f/") + name;
+    const QByteArray data = mxtest::generated(mxtest::seedFor(path.toLatin1()), 0, size);
+    const FileHashes h = hashesOf(data, 2);
+    QString link = hash::formatEd2kLink(name, size, h);
+    QVERIFY(link.endsWith(QLatin1String("|/")));
+    link.chop(1);
+    link += QStringLiteral("s=%1%2?size=%3|/").arg(QString::fromLatin1(http.base()), path).arg(size);
+    const Reply r = env.api("POST", "/api/v1/downloads", QJsonObject{{QStringLiteral("link"), link}});
+    QCOMPARE(r.status, 201);
+    const QString id = r.json().value(QStringLiteral("id")).toString();
+    QVERIFY(waitState(env, id, QStringLiteral("completed"), 30000));
+    QCOMPARE(readFile(pathOf(getDl(env, id))), data);
+    QVERIFY(http.count("GET", "/f/") >= 1);   // the bytes came from the web source
+    // a web source of another size: not used, the download waits for other sources
+    const QString name2 = QStringLiteral("debian-12.8.0-arm64-netinst.iso");
+    const QString path2 = QStringLiteral("/f/") + name2;
+    const QByteArray data2 = mxtest::generated(mxtest::seedFor(path2.toLatin1()), 0, 3 * MiB);
+    QString link2 = hash::formatEd2kLink(name2, data2.size(), hashesOf(data2, 2));
+    link2.chop(1);
+    link2 += QStringLiteral("s=%1%2?size=%3|/").arg(QString::fromLatin1(http.base()), path2).arg(data2.size() + 1);
+    const Reply r2 = env.api("POST", "/api/v1/downloads", QJsonObject{{QStringLiteral("link"), link2}});
+    QCOMPARE(r2.status, 201);
+    const QString id2 = r2.json().value(QStringLiteral("id")).toString();
+    QTest::qWait(4000);
+    const QJsonObject o2 = getDl(env, id2);
+    QVERIFY2(o2.value(QStringLiteral("state")).toString() != QLatin1String("completed"), QJsonDocument(o2).toJson().constData());
+    QCOMPARE(o2.value(QStringLiteral("done")).toDouble(), 0.0);
 }
 
 // ---------------------------------------------------------------- off the list, the data kept

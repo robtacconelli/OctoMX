@@ -1606,6 +1606,12 @@ void OverlayPlugin::tick()
     // alone: dial the bootstrap peers again (5 s after losing the last peer, then every minute)
     if (m_peers.isEmpty() && now - m_lastBootstrapMs > (now - m_lastPeerLostMs < 15000 ? 5000 : 60000)) dialBootstrap();
     if (m_tickCount % 4 == 0) updateStatus();
+    // [iss-7] alone: one line a minute in the log (ports, DHT, what was dialled)
+    if (m_tickCount % 240 == 0 && m_running && m_node && m_node->peerCount() == 0 && !hiddenMode())
+        qCInfo(lcOverlay).noquote() << QStringLiteral("no other OctoMX user after %1 s: listen port %2, DHT port %3, %4 DHT nodes, "
+                                                      "%5 peer address(es) known from before")
+                                           .arg(m_startedAt.elapsed() / 1000).arg(m_node->listenPort()).arg(m_node->dhtPort())
+                                           .arg(m_node->dhtNodes()).arg(m_node->knownPeerAddresses(1000).size());
     if (m_tickCount % 1200 == 0) {   // ~5 min
         saveHashLinks();
         m_peerGate.prune();
@@ -1651,12 +1657,20 @@ void OverlayPlugin::updateStatus(bool force)
             st.state = ConnState::Connecting;
             st.statusText = m_ctx.i2p ? m_ctx.i2p->waitingText() : tr("Waiting for I2P");
         } else if (peers == 0) {
+            // [iss-7] with the DHT running: what the search for other users stands at
+            QString dht;
+            if (m_node && m_node->dhtPort() > 0) {
+                const int nodes = m_node->dhtNodes();
+                const qint64 sec = m_startedAt.elapsed() / 1000;
+                dht = nodes == 0 && sec >= 60 ? tr("DHT: 0 nodes after %1 s: is UDP blocked?").arg(sec) : tr("DHT: %n node(s)", nullptr, nodes);
+            }
             if (m_startedAt.elapsed() < m_t.aloneAfterMs) {
                 st.state = ConnState::Connecting;
-                st.statusText = tr("Connecting...");
+                st.statusText = dht.isEmpty() ? tr("Connecting...") : tr("Connecting... (%1)").arg(dht);
             } else {
                 st.state = ConnState::Connected;
-                st.statusText = tr("Connected (no other OctoMX users found yet)");
+                st.statusText = dht.isEmpty() ? tr("Connected (no other OctoMX users found yet)")
+                                              : tr("Connected (no other OctoMX users found yet; %1)").arg(dht);
             }
         } else {
             st.state = ConnState::Connected;

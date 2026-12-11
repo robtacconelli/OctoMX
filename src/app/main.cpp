@@ -473,7 +473,12 @@ int main(int argc, char **argv)
     // profile, so a test or portable run never writes into the user's own Downloads folder.
     if (cl.isSet(oProfile))
         qputenv("MX_PROFILE_EXPLICIT", "1");
-    const QStringList links = cl.positionalArguments();
+    // [iss-7] a .torrent file named relative to this process's folder: absolute, so that the
+    // running instance (another current folder) finds it when the links are handed over
+    QStringList links = cl.positionalArguments();
+    for (QString &l : links)
+        if (!l.contains(QLatin1Char(':')) && QFileInfo(l).isFile())
+            l = QFileInfo(l).absoluteFilePath();
     const bool automation = cl.isSet(oShot) || cl.isSet(oScript);
 
     // [upd-1] after an update restart: wait until the previous process has ended (it held the

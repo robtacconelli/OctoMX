@@ -20,6 +20,8 @@
 #include <QtWidgets/QStyle>
 #include <QtWidgets/QTreeWidget>
 
+#include <memory>
+
 #include "mx/services.h"
 #include "ui/kit/file_types.h"
 #include "ui/kit/format.h"
@@ -27,6 +29,7 @@
 #include "ui/kit/theme.h"
 #include "ui/kit/widgets.h"
 #include "ui/kit/scale.h"
+#include "ui/os_integration.h"
 #include "ui/speed_limits.h"
 
 namespace mx::ui {
@@ -906,6 +909,134 @@ void buildTransferPages(SettingsDialog *d)
 
 // ================================================================================= Miscellaneous
 
+namespace {
+
+// [iss-7] Settings > Miscellaneous > Links and Files: each box shows what the system really does
+// (OsIntegration::handlerState, read again when the page is shown and after every change), names
+// the program that has the type otherwise, and says what to do where only the user can change it
+// (Windows: Default apps, with a button to that page). Without OS integration (demo, tests without
+// a backend) the boxes show the settings.
+void buildLinksPage(SettingsDialog *d)
+{
+    PageKit k(d, d->addPage(QStringLiteral("misc/links"), QObject::tr("Links and Files"), QStringLiteral("misc")));
+    Form f(k);
+    using Assoc = OsIntegration::Assoc;
+    struct Row {
+        Assoc a;
+        QString key;
+        QString text;
+        QString what;
+        QCheckBox *box = nullptr;
+        WrapLabel *state = nullptr;
+    };
+    auto rows = std::make_shared<QList<Row>>(QList<Row>{
+        {Assoc::Magnet, QString(misc::AssociateMagnet), QObject::tr("OctoMX opens magnet: links"), QObject::tr("magnet: links")},
+        {Assoc::Ed2k, QString(misc::AssociateEd2k), QObject::tr("OctoMX opens ed2k:// links"), QObject::tr("ed2k:// links")},
+        {Assoc::Torrent, QString(misc::AssociateTorrent), QObject::tr("OctoMX opens .torrent files"), QObject::tr(".torrent files")},
+    });
+    f.group(QObject::tr("Links and Files"));
+    for (Row &r : *rows) {
+        r.box = k.place(new QCheckBox(r.text), f.left(), f.y, f.width(), 16);
+        r.box->setObjectName(PageKit::nameFor(r.key));
+        r.box->setToolTip(QObject::tr("Checked when the system really starts OctoMX for %1 (read from the system each time this "
+                                      "page opens). Check it to make OctoMX the program for them where the system lets a program "
+                                      "do that; uncheck it to give them back (only if OctoMX has them).")
+                              .arg(r.what));
+        f.y += 17;
+        r.state = k.wrap(QString(), f.left() + 18, f.y, f.width() - 18, 39);
+        r.state->setObjectName(QStringLiteral("assocState_") + OsIntegration::assocName(r.a));
+        r.state->setToolTip(QObject::tr("Which program the system starts for %1 now.").arg(r.what));
+        f.y += 43;
+    }
+    f.endGroup();
+    PushButton *sys = k.button(QObject::tr("Default apps..."), f.left(), f.y, 110);
+    sys->setObjectName(QStringLiteral("assocSystemPage"));
+    sys->setToolTip(QObject::tr("Open the system's page for default programs, where you choose OctoMX yourself "
+                                "(Windows: Settings > Apps > Default apps). Windows does not let a program take a type "
+                                "that you gave to another program there."));
+    // no system page (Linux): no room kept for the hidden button
+    if (!OsIntegration::active() || OsIntegration::active()->hasSystemPage())
+        f.y += 28;
+    WrapLabel *note = f.text(QObject::tr("A browser may keep its own choice: Firefox remembers the program it asked about once "
+                                         "(Settings > General > Applications, \"magnet\"); Chrome and Edge ask the system."),
+                             3);
+    note->setObjectName(QStringLiteral("assocBrowserNote"));
+    note->setToolTip(QObject::tr("When the box is checked and a link still opens another program, the browser decides: change it "
+                                 "in the browser's own settings."));
+    f.check(misc::CheckAssociations, QObject::tr("Check these associations at every start"));
+
+    Settings *s = k.s;
+    QWidget *page = k.page;
+    auto refreshRow = [s](const Row &r) {
+        OsIntegration *os = OsIntegration::active();
+        QSignalBlocker b(r.box);
+        if (!os) {
+            r.box->setChecked(s->b(r.key));
+            r.state->setText(QString());
+            return false;
+        }
+        const OsIntegration::HandlerState st = os->handlerState(r.a);
+        r.box->setChecked(st.ours);
+        QString text;
+        if (st.ours)
+            text = QObject::tr("The system opens them with OctoMX.");
+        else if (!st.holder.isEmpty())
+            text = QObject::tr("Now opened by %1.").arg(st.holder);
+        else
+            text = QObject::tr("No program opens them now.");
+        if (!st.ours && !st.note.isEmpty())
+            text += QLatin1Char(' ') + st.note;
+        r.state->setText(text);
+        return st.userOnly;
+    };
+    auto refreshAll = [rows, refreshRow, sys] {
+        bool userOnly = false;
+        for (const Row &r : *rows)
+            userOnly = refreshRow(r) || userOnly;
+        OsIntegration *os = OsIntegration::active();
+        sys->setVisible(os && os->hasSystemPage());
+        sys->setDefault(userOnly);
+    };
+    for (Row &r : *rows) {
+        const Row row = r;
+        k.b->bindCustom({r.box}, {r.key}, [refreshRow, row] { refreshRow(row); });
+        QObject::connect(r.box, &QCheckBox::toggled, page, [s, row, refreshAll, b = k.b](bool on) {
+            OsIntegration *os = OsIntegration::active();
+            // a change of the setting reaches the backend (OsIntegration::apply); the same value
+            // again (the box showed the system's state, not the setting) goes to it directly
+            if (s->b(row.key) != on)
+                b->commit(row.key, on, row.box);
+            else if (os)
+                os->setHandler(row.a, on);
+            refreshAll();
+        });
+    }
+    QObject::connect(sys, &QPushButton::clicked, page, [rows] {
+        if (OsIntegration *os = OsIntegration::active()) {
+            // the first type only the user can change, else the first that is not ours
+            int userOnly = -1, notOurs = -1;
+            for (int i = 0; i < rows->size(); ++i) {
+                const OsIntegration::HandlerState st = os->handlerState(rows->at(i).a);
+                if (st.userOnly && userOnly < 0)
+                    userOnly = i;
+                if (!st.ours && notOurs < 0)
+                    notOurs = i;
+            }
+            const int i = userOnly >= 0 ? userOnly : notOurs >= 0 ? notOurs : 0;
+            os->openSystemPage(rows->at(i).a);
+        }
+    });
+    if (OsIntegration *os = OsIntegration::active())
+        QObject::connect(os, &OsIntegration::changed, page, refreshAll);
+    QObject::connect(d, &SettingsDialog::pageShown, page, [refreshAll](const QString &id) {
+        if (id == QLatin1String("misc/links"))
+            refreshAll();
+    });
+    refreshAll();
+}
+
+} // namespace
+
 void buildMiscPages(SettingsDialog *d)
 {
     // [obs: settings_miscellaneous_patched.png]
@@ -962,13 +1093,8 @@ void buildMiscPages(SettingsDialog *d)
             }
         }
         f.endGroup();
-        f.group(QObject::tr("Links and Files"));
-        f.check(misc::AssociateMagnet);
-        f.check(misc::AssociateEd2k);
-        f.check(misc::AssociateTorrent);
-        f.check(misc::CheckAssociations, QObject::tr("Check these associations at every start"));
-        f.endGroup();
     }
+    buildLinksPage(d);
     {
         PageKit k(d, d->addPage(QStringLiteral("misc/interface"), QObject::tr("Interface and Logs"), QStringLiteral("misc")));
         Form f(k);

@@ -18,7 +18,7 @@ target_include_directories(mxui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(mxui PUBLIC mxapi Qt6::Core Qt6::Gui Qt6::Widgets)
 # [ui-h] alert sounds (kit/sound.cpp): PlaySound
 if(WIN32)
-    target_link_libraries(mxui PUBLIC winmm shlwapi)   # [ui-h] + AssocQueryString (File Launching verbs)
+    target_link_libraries(mxui PUBLIC winmm shlwapi ole32)   # [ui-h] + AssocQueryString (File Launching verbs); [iss-7] ole32: QueryCurrentDefault
 endif()
 if(APPLE)
     # [mac-1] Launch Services (os_integration_mac.cpp)

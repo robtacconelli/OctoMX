@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // rats_probe: live check of the Net::Rats plugin through the mx::NetworkPlugin interface.
 //
-//   rats_probe [--data DIR] [--seconds N] [--port P] [--wait-peers N] [--no-safe] "<query>" ...
+//   rats_probe [--data DIR] [--seconds N] [--port P] [--wait-peers N] [--no-safe] [--stay] "<query>" ...
 //
 // Starts the plugin (rats-search/4), waits until N peers are connected (default 5, max 40 s),
 // runs each query through search(), prints hits / latency / peers, asks one bundle's file list via
@@ -44,6 +44,7 @@ int main(int argc, char **argv)
     QString data = QDir::currentPath() + QStringLiteral("/rats_probe_data");
     int seconds = 120, waitPeers = 5, port = 0;
     bool safe = true;
+    bool stay = false;
     QStringList queries;
     const QStringList args = app.arguments().mid(1);
     for (int i = 0; i < args.size(); ++i) {
@@ -54,6 +55,7 @@ int main(int argc, char **argv)
         else if (a == QLatin1String("--wait-peers")) waitPeers = next().toInt();
         else if (a == QLatin1String("--port")) port = next().toInt();
         else if (a == QLatin1String("--no-safe")) safe = false;
+        else if (a == QLatin1String("--stay")) stay = true;   // [iss-7] keep the node running until --seconds
         else queries << a;
     }
     if (queries.isEmpty()) queries << QStringLiteral("ubuntu");
@@ -76,6 +78,17 @@ int main(int argc, char **argv)
     plugin->init(ctx);
 
     int firstPeerMs = -1;
+    // [iss-7] every 5 s: peers, DHT routing table size and the DHT port (what a stuck start waits for)
+    QTimer every5s;
+    QObject::connect(&every5s, &QTimer::timeout, [&] {
+        const mx::PluginDiagnostics d = plugin->diagnostics();
+        int dhtPort = 0;
+        for (const auto &b : d.bindings)
+            if (b.purpose.contains(QLatin1String("DHT")))
+                dhtPort = b.port;
+        out(QStringLiteral("TICK peers=%1 dht_nodes=%2 dht_port=%3 '%4'").arg(plugin->status().peers).arg(d.dhtNodes).arg(dhtPort).arg(plugin->status().statusText));
+    });
+    every5s.start(5000);
     QObject::connect(plugin, &mx::NetworkPlugin::statusChanged, [&](const mx::NetworkStatus &st) {
         if (firstPeerMs < 0 && st.peers > 0) firstPeerMs = static_cast<int>(g_t.elapsed());
         out(QStringLiteral("STATUS state=%1 peers=%2 '%3' port=%4").arg(int(st.state)).arg(st.peers).arg(st.statusText).arg(st.listenPort));
@@ -133,6 +146,10 @@ int main(int argc, char **argv)
                 out(QStringLiteral("SUMMARY first_peer_ms=%1 peers=%2 status='%3' total_hits=%4").arg(firstPeerMs).arg(st.peers).arg(st.statusText).arg(totalHits));
                 for (int i = 0; i < qs.size(); ++i)
                     out(QStringLiteral("  q%1 '%2' hits=%3 first_ms=%4").arg(i + 1).arg(qs[i].text).arg(qs[i].hits).arg(qs[i].firstMs));
+                if (stay) {   // [iss-7] a long session: the node stays up (TICK lines go on)
+                    out(QStringLiteral("STAYING until --seconds"));
+                    return;
+                }
                 QElapsedTimer st2;
                 st2.start();
                 plugin->stop();

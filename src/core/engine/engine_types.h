@@ -58,6 +58,10 @@ struct Tuning {
     // [str-1] a stream whose torrent gives no file list goes on as a part file from the other networks
     // after this (a normal download waits transfers/metadataTimeoutSec)
     int     streamMetadataFallbackMs = 10000;
+    // [iss-7] a magnet with a web source (ws=) and its size (xl): the web source starts as a part file
+    // when no peer gave the metadata after this long (three times as long while peers are connected);
+    // the metadata search goes on and the part file becomes the torrent when it comes
+    int     webSeedMetadataWaitMs = 5000;
 };
 
 // [merge-1] eD2k and Kad serve the same copy (one hash family); every other network is its own

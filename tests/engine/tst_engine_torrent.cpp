@@ -51,6 +51,7 @@ private slots:
     void metadataTimeoutSaysStillLooking();
     void indexTorrentSaysFetching();
     void metadataTimeoutUnknownSize();   // [engine-3]
+    void webSourceDoesNotWaitTheMetadataTimeout();   // [iss-7]
 };
 
 void TstEngineTorrent::metadataAndMirroring()
@@ -328,6 +329,45 @@ void TstEngineTorrent::metadataTimeoutUnknownSize()
     QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("part"), 5000);
     QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 0, 5000);
     QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("torrent"), 15000);
+    QVERIFY2(env.waitDone(id, 60000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+}
+
+// [iss-7] a magnet with a web source and its size: the web source starts after a few seconds without
+// metadata (not after transfers/metadataTimeoutSec, 90 s); the metadata that comes later turns the part
+// file into the torrent, whose pieces check every byte. Without the size it still waits the timeout.
+void TstEngineTorrent::webSourceDoesNotWaitTheMetadataTimeout()
+{
+    Env env(QStringLiteral("t-meta-web"));
+    env.settings.setValue(QString(keys::transfers::MetadataTimeoutSec), 90);
+    env.tuning.webSeedMetadataWaitMs = 1000;
+    FakeTorrentBackend be;
+    be.metadataDelayMs = 4000;   // no peer for a while, then one gives the metadata
+    auto *http = env.addPlugin(Net::Http, NetworkPlugin::CanFetchRanges);
+    const QByteArray data = randomBytes(3 * 1024 * 1024 + 5, 42);
+    const QString tid = be.makeTorrent(QStringLiteral("web.bin"), {{QStringLiteral("web.bin"), data}}, 128 * 1024);
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 400 * 1024;
+    const SearchSource s = http->addSource(QStringLiteral("https://mirror/web.bin"), c);
+    const QByteArray other = randomBytes(2 * 1024 * 1024, 43);
+    const QString tid2 = be.makeTorrent(QStringLiteral("nosize.bin"), {{QStringLiteral("nosize.bin"), other}}, 128 * 1024);
+    SourceConfig c2;
+    c2.data = other;
+    const SearchSource s2 = http->addSource(QStringLiteral("https://mirror/nosize.bin"), c2);
+    env.engineUp(&be);
+    QElapsedTimer t;
+    t.start();
+    const QString id = env.engine->download(torrentReq(tid, QStringLiteral("web.bin"), data.size(), {s}));
+    const QString id2 = env.engine->download(torrentReq(tid2, QStringLiteral("nosize.bin"), 0, {s2}));
+    QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("part"), 3000);
+    qInfo("the web source started after %lld ms", t.elapsed());
+    QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 0, 3000);
+    // no size: no early start (the size check is what a web source of a bare magnet can be judged by)
+    QCOMPARE(env.engine->debugInfo(id2).value(QStringLiteral("store")).toString(), QStringLiteral("torrent"));
+    // the metadata comes: promoted, every piece checked by libtorrent
+    QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("torrent"), 15000);
+    QVERIFY(be.rechecks.contains(tid));
     QVERIFY2(env.waitDone(id, 60000), qPrintable(env.info(id).statusText));
     QCOMPARE(readFile(env.info(id).savePath), data);
 }

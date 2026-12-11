@@ -125,11 +125,22 @@ NetworksPage::NetworksPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     refreshStatus();
 }
 
+void NetworksPage::showEvent(QShowEvent *e)
+{
+    Page::showEvent(e);
+    if (m_statusStale)
+        refreshStatus();
+}
+
 void NetworksPage::refreshI2p()
 {
     I2p *i2p = core()->network()->i2p();   // the core makes it when it starts
     if (i2p)
         connect(i2p, &I2p::changed, this, &NetworksPage::refreshI2p, Qt::UniqueConnection);
+    if (!isVisible()) {   // [iss-7] hidden: once when it is shown again
+        m_statusStale = true;
+        return;
+    }
     m_i2p->setText(tr("I2P: %1").arg(i2p ? i2p->status().text : tr("Off")));
 }
 
@@ -356,6 +367,15 @@ void NetworksPage::saveState()
 
 void NetworksPage::refreshStatus()
 {
+    // [iss-7] every status report of every network came here, also while another page is shown (the
+    // status bar of a hidden page is not shown, the lamp and texts are not seen): only a mark now,
+    // the refresh runs once when the page is shown again (showEvent)
+    if (!isVisible()) {
+        m_statusStale = true;
+        return;
+    }
+    m_statusStale = false;
+    ++m_statusRefreshes;
     refreshI2p();
     NetworkService *net = core()->network();
     const ConnState s = net->overallState();

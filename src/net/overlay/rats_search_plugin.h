@@ -106,6 +106,21 @@ private:
     NetworkStatus m_lastStatus;
     QString m_lastError;
     bool m_serversDirty = false;
+    // [iss-7] while there is no peer: what the start is waiting for (status text, once-a-minute log)
+    bool m_dht = false;              // the DHT runs (off with MX_OVERLAY_DISCOVERY=0 and no routers)
+    int m_shortLinks = 0;            // links that closed within 10 s of opening, since the last peer
+    QString m_lastDropReason;
+    int m_stuckLogged = 0;           // minutes without a peer already logged
+    qint64 m_udpBlockedAfterMs = 60000;
+    // [iss-7] no peer for a while although the DHT works: start the node again with a new peer id,
+    // once per start (rats-search peers that still hold a link of the previous run under the old
+    // id refuse a new one; measured: a new id is taken at once)
+    RatsNodeConfig m_cfg;
+    bool m_renewed = false;
+    qint64 m_renewAfterMs = 90000;
+    int m_renewMinNodes = 8;
+    void renewIdentity();
+    QString stuckText() const;
 };
 
 } // namespace mx::ovl

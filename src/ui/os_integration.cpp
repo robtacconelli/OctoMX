@@ -6,13 +6,23 @@
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QLibrary>
+#include <QtCore/QOperatingSystemVersion>
+#include <QtCore/QPointer>
 #include <QtCore/QProcess>
 #include <QtCore/QSaveFile>
 #include <QtCore/QSettings>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTextStream>
+#include <QtCore/QUrl>
+#include <QtGui/QDesktopServices>
 
 #include <memory>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
+#endif
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
@@ -128,12 +138,127 @@ public:
             options.configHome = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
         if (options.dataHome.isEmpty())
             options.dataHome = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+        // [iss-7] the system folders and desktop names, as xdg-mime and GLib read them
+        auto envList = [](const char *var, const QString &fallback) {
+            const QString v = qEnvironmentVariable(var);
+            return (v.isEmpty() ? fallback : v).split(QLatin1Char(':'), Qt::SkipEmptyParts);
+        };
+        if (options.configDirs.isEmpty())
+            options.configDirs = envList("XDG_CONFIG_DIRS", QStringLiteral("/etc/xdg"));
+        if (options.dataDirs.isEmpty())
+            options.dataDirs = envList("XDG_DATA_DIRS", QStringLiteral("/usr/local/share:/usr/share"));
+        if (!options.desktopsSet)
+            options.desktops = envList("XDG_CURRENT_DESKTOP", QString());
+        for (QString &d : options.desktops)
+            d = d.toLower();
     }
     QString backendName() const override { return m_redirected ? QStringLiteral("xdg (redirected)") : QStringLiteral("xdg"); }
 
     QString autostartFile() const { return options.configHome + QStringLiteral("/autostart/") + QLatin1String(kDesktopId); }
     QString appFile() const { return options.dataHome + QStringLiteral("/applications/") + QLatin1String(kDesktopId); }
     QString mimeappsFile() const { return options.configHome + QStringLiteral("/mimeapps.list"); }
+    // [iss-7] $XDG_CONFIG_HOME/<desktop>-mimeapps.list: wins over mimeapps.list on that desktop
+    QString desktopMimeappsFile(const QString &desktop) const
+    {
+        return options.configHome + QLatin1Char('/') + desktop + QStringLiteral("-mimeapps.list");
+    }
+    // the folders with desktop files, in the order of precedence
+    QStringList applicationDirs() const
+    {
+        QStringList out{options.dataHome + QStringLiteral("/applications")};
+        for (const QString &d : options.dataDirs)
+            out << d + QStringLiteral("/applications");
+        return out;
+    }
+    // the installed desktop file of an id (the first one found), empty if none
+    QString findDesktopFile(const QString &id) const
+    {
+        for (const QString &dir : applicationDirs()) {
+            const QString p = dir + QLatin1Char('/') + id;
+            if (QFileInfo(p).isFile())
+                return p;
+            // desktop file ids: "vendor-app.desktop" may be vendor/app.desktop
+            const int dash = id.indexOf(QLatin1Char('-'));
+            if (dash > 0 && QFileInfo(dir + QLatin1Char('/') + id.left(dash) + QLatin1Char('/') + id.mid(dash + 1)).isFile())
+                return dir + QLatin1Char('/') + id.left(dash) + QLatin1Char('/') + id.mid(dash + 1);
+        }
+        return QString();
+    }
+    // the [Default Applications] ids of a type in one list file
+    static QStringList defaultsIn(const QString &file, const QString &type)
+    {
+        const QString text = readText(file);
+        bool inDefaults = false;
+        for (const QString &raw : text.split(QLatin1Char('\n'))) {
+            const QString line = raw.trimmed();
+            if (line.startsWith(QLatin1Char('[')))
+                inDefaults = line == QLatin1String("[Default Applications]") || line == QLatin1String("[MIME Cache]");
+            else if (inDefaults && line.startsWith(type + QLatin1Char('=')))
+                return line.mid(type.size() + 1).split(QLatin1Char(';'), Qt::SkipEmptyParts);
+        }
+        return {};
+    }
+    // [iss-7] the desktop file id the system starts for a type: the lookup of xdg-mime (defapp_generic,
+    // xdg-utils 1.2): in $XDG_CONFIG_HOME, $XDG_CONFIG_DIRS, then the applications folders of
+    // $XDG_DATA_HOME and $XDG_DATA_DIRS, first <desktop>-mimeapps.list for each name of
+    // $XDG_CURRENT_DESKTOP, then mimeapps.list ([Default Applications]: the first id that is
+    // installed); then defaults.list and mimeinfo.cache; last a desktop file that lists the type.
+    // GLib (gio, GNOME, browsers) reads the same files in the same order.
+    QString effectiveId(const QString &type, QString *where = nullptr) const
+    {
+        auto check = [&](const QString &dir) -> QString {
+            QStringList files;
+            for (const QString &d : options.desktops)
+                files << dir + QLatin1Char('/') + d + QStringLiteral("-mimeapps.list");
+            files << dir + QStringLiteral("/mimeapps.list");
+            for (const QString &f : files)
+                for (const QString &id : defaultsIn(f, type))
+                    if (!findDesktopFile(id).isEmpty()) {
+                        if (where)
+                            *where = f;
+                        return id;
+                    }
+            return QString();
+        };
+        QStringList dirs{options.configHome};
+        dirs << options.configDirs << applicationDirs();
+        for (const QString &dir : dirs) {
+            const QString id = check(dir);
+            if (!id.isEmpty())
+                return id;
+        }
+        const QString prefix = qEnvironmentVariable("XDG_MENU_PREFIX");
+        for (const QString &dir : applicationDirs())
+            for (const QString &p : QStringList{prefix, QString()})
+                for (const char *name : {"defaults.list", "mimeinfo.cache"}) {
+                    const QString f = dir + QLatin1Char('/') + p + QLatin1String(name);
+                    const QStringList ids = defaultsIn(f, type);
+                    if (!ids.isEmpty()) {
+                        if (where)
+                            *where = f;
+                        return ids.first();
+                    }
+                }
+        // last: any desktop file that lists the type (the highest InitialPreference)
+        QString best;
+        int pref = -1;
+        for (const QString &dir : applicationDirs()) {
+            const QStringList entries = QDir(dir).entryList({QStringLiteral("*.desktop")}, QDir::Files, QDir::Name);
+            for (const QString &e : entries) {
+                const QString text = readText(dir + QLatin1Char('/') + e);
+                if (!desktopValue(text, QStringLiteral("MimeType")).split(QLatin1Char(';')).contains(type))
+                    continue;
+                const int p = desktopValue(text, QStringLiteral("InitialPreference")).toInt();
+                if (p > pref) {
+                    pref = p;
+                    best = e;
+                    if (where)
+                        *where = dir + QLatin1Char('/') + e;
+                }
+            }
+        }
+        return best;
+    }
     static QString mimeOf(Assoc a)
     {
         switch (a) {
@@ -145,7 +270,8 @@ public:
     }
 
     // Exec= value (desktop entry spec: quote args with spaces, escape '%')
-    QString desktopExec(bool minimized, bool withUrl) const
+    QString desktopExec(bool minimized, bool withUrl) const { return desktopExecFor(options.exePath, options.exeArgs, minimized, withUrl); }
+    static QString desktopExecFor(const QString &exe, const QStringList &args, bool minimized, bool withUrl)
     {
         QStringList parts;
         auto q = [](QString s) {
@@ -154,8 +280,8 @@ public:
                 return QLatin1Char('"') + s.replace(QLatin1Char('\\'), QStringLiteral("\\\\")).replace(QLatin1Char('"'), QStringLiteral("\\\"")) + QLatin1Char('"');
             return s;
         };
-        parts << q(options.exePath);
-        for (const QString &a : options.exeArgs)
+        parts << q(exe);
+        for (const QString &a : args)
             parts << q(a);
         if (minimized)
             parts << QStringLiteral("--minimized");
@@ -214,29 +340,20 @@ public:
         return {};
     }
 
-    // the [Default Applications] value for a type in mimeapps.list
-    QString defaultFor(const QString &type) const
+    // the [Default Applications] value for a type in a list file (default: mimeapps.list)
+    QString defaultFor(const QString &type, const QString &file = QString()) const
     {
-        QFile f(mimeappsFile());
-        if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
-            return QString();
-        bool inDefaults = false;
-        for (const QString &raw : QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'))) {
-            const QString line = raw.trimmed();
-            if (line.startsWith(QLatin1Char('[')))
-                inDefaults = line == QLatin1String("[Default Applications]");
-            else if (inDefaults && line.startsWith(type + QLatin1Char('=')))
-                return line.mid(type.size() + 1).section(QLatin1Char(';'), 0, 0);
-        }
-        return QString();
+        return defaultsIn(file.isEmpty() ? mimeappsFile() : file, type).value(0);
     }
 
-    // set (or remove, value empty) a key in a section of mimeapps.list, keeping everything else
-    bool editMimeapps(const QString &section, const QString &type, const QString &value)
+    // set (or remove, value empty) a key in a section of a list file (default: mimeapps.list),
+    // keeping everything else
+    bool editMimeapps(const QString &section, const QString &type, const QString &value, const QString &file = QString())
     {
+        const QString path = file.isEmpty() ? mimeappsFile() : file;
         QStringList lines;
         {
-            QFile f(mimeappsFile());
+            QFile f(path);
             if (f.open(QIODevice::ReadOnly | QIODevice::Text))
                 lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
         }
@@ -272,7 +389,34 @@ public:
                 --ins;
             lines.insert(ins, type + QLatin1Char('=') + value);
         }
-        return writeFile(mimeappsFile(), lines.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+        return writeFile(path, lines.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+    }
+    // [iss-7] drop our id from a type's line in a section (e.g. [Removed Associations]); the line goes when empty
+    bool dropFromSection(const QString &file, const QString &section, const QString &type, const QString &id)
+    {
+        const QString text = readText(file);
+        if (text.isEmpty() || !text.contains(id))
+            return true;
+        bool in = false, changed = false;
+        QStringList lines = text.split(QLatin1Char('\n'));
+        for (int i = 0; i < lines.size(); ++i) {
+            const QString t = lines[i].trimmed();
+            if (t.startsWith(QLatin1Char('['))) {
+                in = t == section;
+                continue;
+            }
+            if (!in || !t.startsWith(type + QLatin1Char('=')))
+                continue;
+            QStringList ids = t.mid(type.size() + 1).split(QLatin1Char(';'), Qt::SkipEmptyParts);
+            if (ids.removeAll(id) == 0)
+                continue;
+            changed = true;
+            if (ids.isEmpty())
+                lines.removeAt(i--);
+            else
+                lines[i] = type + QLatin1Char('=') + ids.join(QLatin1Char(';')) + QLatin1Char(';');
+        }
+        return !changed || writeFile(file, lines.join(QLatin1Char('\n')));
     }
 
     void runTool(const QString &program, const QStringList &args)
@@ -301,12 +445,69 @@ public:
             p.kill();
     }
 
+    // [iss-7] the folder of the Linux package (bin/octomx inside it, its start script ./octomx and the
+    // menu entry template share/applications/octomx.desktop), empty when not run from one
+    QString packageDir() const
+    {
+        const QString exeDir = QFileInfo(options.exePath).absolutePath();
+        if (QFileInfo(exeDir).fileName() != QLatin1String("bin"))
+            return QString();
+        const QString pkg = QDir::cleanPath(exeDir + QStringLiteral("/.."));
+        return QFileInfo::exists(pkg + QStringLiteral("/share/applications/") + QLatin1String(kDesktopId)) ? pkg : QString();
+    }
+    // copy the package's icons to $XDG_DATA_HOME/icons (the menu entry's Icon=octomx)
+    void installIcons(const QString &pkg)
+    {
+        for (const char *size : {"48x48", "256x256"}) {
+            const QString icons = options.dataHome + QStringLiteral("/icons/hicolor/%1/apps/").arg(QLatin1String(size));
+            const QString src = pkg + QStringLiteral("/share/icons/hicolor/%1/apps/octomx.png").arg(QLatin1String(size));
+            if (QFile::exists(src)) {
+                QDir().mkpath(icons);
+                QFile::remove(icons + QStringLiteral("octomx.png"));
+                QFile::copy(src, icons + QStringLiteral("octomx.png"));
+            }
+        }
+    }
+
     bool writeHandlerFile(const QStringList &types)
     {
-        if (types.isEmpty()) {
+        const QString current = readText(appFile());
+        // [iss-7] the menu entry (install-desktop-entry.sh, or written here from the package): it
+        // stays in the menu when no type is left, only its MimeType line goes
+        const bool menuEntry = !desktopValue(current, QStringLiteral("Icon")).isEmpty();
+        if (types.isEmpty() && !menuEntry) {
             if (QFile::exists(appFile()))
                 QFile::remove(appFile());
             return true;
+        }
+        // [iss-7] from the package: the same entry as install-desktop-entry.sh writes (icon, the start
+        // script that picks the platform plugin), with this program's options and the types asked for
+        const QString pkg = packageDir();
+        QString tmpl = !pkg.isEmpty() ? readText(pkg + QStringLiteral("/share/applications/") + QLatin1String(kDesktopId)) : QString();
+        if (tmpl.isEmpty() && menuEntry)
+            tmpl = current;
+        if (!tmpl.isEmpty()) {
+            QString exe = options.exePath;
+            if (!pkg.isEmpty() && QFileInfo(pkg + QStringLiteral("/octomx")).isFile())
+                exe = pkg + QStringLiteral("/octomx");
+            QStringList out;
+            for (const QString &line : QString(tmpl).replace(QStringLiteral("@PREFIX@"), pkg).split(QLatin1Char('\n'))) {
+                if (line.startsWith(QLatin1String("Exec=")))
+                    out << QStringLiteral("Exec=") + desktopExecFor(exe, options.exeArgs, false, true);
+                else if (line.startsWith(QLatin1String("TryExec=")))
+                    out << QStringLiteral("TryExec=") + exe;
+                else if (line.startsWith(QLatin1String("MimeType=")))
+                    continue;
+                else
+                    out << line;
+            }
+            while (!out.isEmpty() && out.last().isEmpty())
+                out.removeLast();
+            if (!types.isEmpty())
+                out << QStringLiteral("MimeType=") + types.join(QLatin1Char(';')) + QLatin1Char(';');
+            if (!pkg.isEmpty())
+                installIcons(pkg);
+            return writeFile(appFile(), out.join(QLatin1Char('\n')) + QLatin1Char('\n'));
         }
         return writeFile(appFile(), QStringLiteral("[Desktop Entry]\nType=Application\nName=%1\nGenericName=File Sharing\n"
                                                    "Comment=Download magnet:, ed2k:// links and .torrent files\nExec=%2\n"
@@ -365,7 +566,12 @@ public:
             const QString pkg = QFileInfo(exeDir).fileName() == QLatin1String("bin") ? QDir::cleanPath(exeDir + QStringLiteral("/..")) : QString();
             const QString tmpl = pkg.isEmpty() ? QString() : readText(pkg + QStringLiteral("/share/applications/") + newId);
             if (menuEntry && !tmpl.isEmpty()) {
-                writeFile(appFile(), QString(tmpl).replace(QStringLiteral("@PREFIX@"), pkg));
+                // [iss-7] with the types the legacy entry had (the template lists all three)
+                QStringList lines = QString(tmpl).replace(QStringLiteral("@PREFIX@"), pkg).split(QLatin1Char('\n'));
+                for (QString &l : lines)
+                    if (l.startsWith(QLatin1String("MimeType=")))
+                        l = types.isEmpty() ? QString() : QStringLiteral("MimeType=") + types.join(QLatin1Char(';')) + QLatin1Char(';');
+                writeFile(appFile(), lines.join(QLatin1Char('\n')));
                 for (const char *size : {"48x48", "256x256"}) {
                     const QString icons = options.dataHome + QStringLiteral("/icons/hicolor/%1/apps/").arg(QLatin1String(size));
                     const QString src = pkg + QStringLiteral("/share/icons/hicolor/%1/apps/octomx.png").arg(QLatin1String(size));
@@ -397,12 +603,23 @@ public:
             types.removeAll(t);
         bool ok = writeHandlerFile(types);
         const QString ours = QLatin1String(kDesktopId);
+        // [iss-7] the user's desktop-specific lists ($XDG_CONFIG_HOME/<desktop>-mimeapps.list) win
+        // over mimeapps.list: a default there is changed too (only one that exists, only for this type)
+        QStringList lists{mimeappsFile()};
+        for (const QString &d : options.desktops)
+            if (QFileInfo::exists(desktopMimeappsFile(d)))
+                lists << desktopMimeappsFile(d);
         if (on) {
-            ok &= editMimeapps(QStringLiteral("[Default Applications]"), t, ours);
+            for (const QString &f : lists) {
+                if (f == mimeappsFile() || !defaultFor(t, f).isEmpty())
+                    ok &= editMimeapps(QStringLiteral("[Default Applications]"), t, ours, f);
+                ok &= dropFromSection(f, QStringLiteral("[Removed Associations]"), t, ours);
+            }
             ok &= editMimeapps(QStringLiteral("[Added Associations]"), t, ours + QLatin1Char(';'));
         } else {
-            if (defaultFor(t) == ours)
-                ok &= editMimeapps(QStringLiteral("[Default Applications]"), t, QString());
+            for (const QString &f : lists)
+                if (defaultFor(t, f) == ours)
+                    ok &= editMimeapps(QStringLiteral("[Default Applications]"), t, QString(), f);
             ok &= editMimeapps(QStringLiteral("[Added Associations]"), t, QString());
         }
         runTool(QStringLiteral("update-desktop-database"), {options.dataHome + QStringLiteral("/applications")});
@@ -411,10 +628,36 @@ public:
         emit changed();
         return ok;
     }
-    bool isHandler(Assoc a) const override
+    // the Exec= of a desktop file starts this copy: this program file, the package's start script,
+    // or a program file of ours (also a legacy name) in this program's folder
+    bool execIsOurs(const QString &exec) const
     {
-        const QString t = mimeOf(a);
-        return registeredTypes().contains(t) && defaultFor(t) == QLatin1String(kDesktopId);
+        const QString prog = QDir::cleanPath(firstToken(exec));
+        if (prog.isEmpty())
+            return false;
+        if (prog == QDir::cleanPath(options.exePath))
+            return true;
+        const QString pkg = packageDir();
+        if (!pkg.isEmpty() && prog == QDir::cleanPath(pkg + QStringLiteral("/octomx")))
+            return true;
+        return pointsHere(exec, options.exePath);
+    }
+    HandlerState handlerState(Assoc a) const override
+    {
+        HandlerState st;
+        QString where;
+        const QString id = effectiveId(mimeOf(a), &where);
+        const QString file = id.isEmpty() ? QString() : findDesktopFile(id);
+        const QString text = readText(file);
+        st.ours = id == QLatin1String(kDesktopId) && execIsOurs(desktopValue(text, QStringLiteral("Exec")));
+        if (!st.ours && !id.isEmpty()) {
+            st.holder = desktopValue(text, QStringLiteral("Name"));
+            if (st.holder.isEmpty())
+                st.holder = QString(id).remove(QStringLiteral(".desktop"));
+            if (id == QLatin1String(kDesktopId))
+                st.holder = QStringLiteral("%1 (%2)").arg(st.holder, QFileInfo(firstToken(desktopValue(text, QStringLiteral("Exec")))).absolutePath());
+        }
+        return st;
     }
     void shutdownComputer() override { QProcess::startDetached(QStringLiteral("systemctl"), {QStringLiteral("poweroff")}); }
 
@@ -487,37 +730,273 @@ public:
         }
         return QString();
     }
+    // [iss-7] the scheme or extension, and our own ProgID per type (what Default apps lists)
+    static QString typeName(Assoc a)
+    {
+        return a == Assoc::Magnet ? QStringLiteral("magnet") : a == Assoc::Ed2k ? QStringLiteral("ed2k") : QStringLiteral(".torrent");
+    }
+    static QString progIdOf(Assoc a)
+    {
+        return a == Assoc::Torrent ? QString::fromLatin1(kTorrentClass) : QLatin1String(kAppName) + QLatin1Char('.') + typeName(a);
+    }
+    static QString capabilities() { return QLatin1String(kAppName) + QStringLiteral("/Capabilities"); }
+    static QString capabilityKey(Assoc a)
+    {
+        return capabilities() + (a == Assoc::Torrent ? QStringLiteral("/FileAssociations/.torrent") : QStringLiteral("/URLAssociations/") + typeName(a));
+    }
+    static QString registeredAppValue() { return QStringLiteral("RegisteredApplications/") + QLatin1String(kAppName); }
+
+    // HKLM\Software (read only): the real one, or the INI file of the tests; null when there is none
+    std::unique_ptr<QSettings> machine() const
+    {
+        if (options.registryIni.isEmpty())
+            return std::make_unique<QSettings>(QStringLiteral("HKEY_LOCAL_MACHINE\\Software"), QSettings::NativeFormat);
+        if (options.registryMachineIni.isEmpty())
+            return nullptr;
+        return std::make_unique<QSettings>(options.registryMachineIni, QSettings::IniFormat);
+    }
+    // a value under HKCR (HKCU\Software\Classes over HKLM\Software\Classes)
+    QString classesValue(const QString &key) const
+    {
+        const QString k = QStringLiteral("Classes/") + QString(key).replace(QLatin1Char('\\'), QLatin1Char('/'));
+        auto u = root();
+        if (u->contains(k))
+            return u->value(k).toString();
+        auto m = machine();
+        return m ? m->value(k).toString() : QString();
+    }
+    // the command a ProgID (or a scheme key) starts: its default verb, else "open"
+    QString commandOf(const QString &progId) const
+    {
+        if (progId.isEmpty())
+            return QString();
+        QString verb = classesValue(progId + QStringLiteral("/shell/."));
+        if (verb.isEmpty())
+            verb = QStringLiteral("open");
+        QString cmd = classesValue(progId + QStringLiteral("/shell/") + verb + QStringLiteral("/command/."));
+        if (cmd.isEmpty() && verb != QLatin1String("open"))
+            cmd = classesValue(progId + QStringLiteral("/shell/open/command/."));
+        return cmd;
+    }
+    // The user's choice (Windows 8 and later): HKCU\...\Shell\Associations\UrlAssociations\<scheme>
+    // or \Explorer\FileExts\<ext>, key UserChoice (and UserChoiceLatest of current Windows 11) with
+    // the ProgId. It carries a hash of the user, the type and the ProgId that only Windows writes: no
+    // program can make itself the default once it exists; the user changes it in Default apps.
+    QString userChoice(Assoc a) const
+    {
+        const QString base = a == Assoc::Torrent ? QStringLiteral("Microsoft/Windows/CurrentVersion/Explorer/FileExts/.torrent/")
+                                                 : QStringLiteral("Microsoft/Windows/Shell/Associations/UrlAssociations/") + typeName(a) + QLatin1Char('/');
+        auto u = root();
+        for (const char *k : {"UserChoiceLatest/ProgId/ProgId", "UserChoiceLatest/ProgId", "UserChoice/ProgId"}) {
+            const QVariant v = u->value(base + QLatin1String(k));
+            if (v.typeId() == QMetaType::QString && !v.toString().isEmpty())
+                return v.toString();
+        }
+        return QString();
+    }
+#ifdef Q_OS_WIN
+    // what ShellExecute uses now (IApplicationAssociationRegistration::QueryCurrentDefault, AL_EFFECTIVE)
+    static QString queryCurrentDefault(Assoc a)
+    {
+        QString out;
+        const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        // the ids of shobjidl.h, here so that no uuid library is needed
+        static const GUID clsid = {0x591209c7, 0x767b, 0x42b2, {0x9f, 0xba, 0x44, 0xee, 0x46, 0x15, 0xf2, 0xc7}};
+        static const GUID iid = {0x4e530b0a, 0xe611, 0x4c77, {0xa3, 0xac, 0x90, 0x31, 0xd0, 0x22, 0x28, 0x1b}};
+        IApplicationAssociationRegistration *reg = nullptr;
+        if (SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, iid, reinterpret_cast<void **>(&reg))) && reg) {
+            LPWSTR id = nullptr;
+            const std::wstring q = typeName(a).toStdWString();
+            if (SUCCEEDED(reg->QueryCurrentDefault(q.c_str(), a == Assoc::Torrent ? AT_FILEEXTENSION : AT_URLPROTOCOL, AL_EFFECTIVE, &id)) && id) {
+                out = QString::fromWCharArray(id);
+                CoTaskMemFree(id);
+            }
+            reg->Release();
+        }
+        if (SUCCEEDED(init))
+            CoUninitialize();
+        return out;
+    }
+    static QString friendlyAppName(const QString &progId)
+    {
+        wchar_t buf[512];
+        DWORD n = 512;
+        const std::wstring p = progId.toStdWString();
+        if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME, p.c_str(), L"open", buf, &n)) && n > 1)
+            return QString::fromWCharArray(buf, int(n) - 1);
+        return QString();
+    }
+#endif
+    // the name of the program a ProgID belongs to: the application that lists it in its Capabilities
+    // (RegisteredApplications), the ProgID's Application\ApplicationName, the program file's own
+    // description (real Windows), else the name of the program file
+    QString appNameOf(const QString &progId, const QString &cmd, Assoc a) const
+    {
+        const QString assoc = a == Assoc::Torrent ? QStringLiteral("FileAssociations/.torrent") : QStringLiteral("URLAssociations/") + typeName(a);
+        const QString assoc2 = a == Assoc::Torrent ? assoc : QStringLiteral("UrlAssociations/") + typeName(a);
+        auto u = root();
+        auto m = machine();
+        for (QSettings *s : {u.get(), m.get()}) {
+            if (!s)
+                continue;
+            s->beginGroup(QStringLiteral("RegisteredApplications"));
+            const QStringList apps = s->childKeys();
+            QStringList paths;
+            for (const QString &app : apps)
+                paths << s->value(app).toString();
+            s->endGroup();
+            for (int i = 0; i < apps.size(); ++i) {
+                QString path = QString(paths[i]).replace(QLatin1Char('\\'), QLatin1Char('/'));
+                if (path.startsWith(QLatin1String("Software/"), Qt::CaseInsensitive))
+                    path = path.mid(9);
+                if (path.isEmpty())
+                    continue;
+                const QString v = s->value(path + QLatin1Char('/') + assoc, s->value(path + QLatin1Char('/') + assoc2)).toString();
+                if (v.compare(progId, Qt::CaseInsensitive) != 0)
+                    continue;
+                const QString name = s->value(path + QStringLiteral("/ApplicationName")).toString();
+                return name.isEmpty() || name.startsWith(QLatin1Char('@')) ? apps[i] : name;
+            }
+        }
+        const QString name = classesValue(progId + QStringLiteral("/Application/ApplicationName"));
+        if (!name.isEmpty() && !name.startsWith(QLatin1Char('@')))
+            return name;
+#ifdef Q_OS_WIN
+        if (options.registryIni.isEmpty()) {
+            const QString f = friendlyAppName(progId);
+            if (!f.isEmpty())
+                return f;
+        }
+#endif
+        const QString exe = QString(firstToken(cmd)).replace(QLatin1Char('\\'), QLatin1Char('/'));
+        return exe.isEmpty() ? progId : QFileInfo(exe).completeBaseName();
+    }
+
+    void writeProgId(QSettings &s, const QString &key, Assoc a)
+    {
+        if (a == Assoc::Torrent) {
+            s.setValue(key + QStringLiteral("/."), QStringLiteral("BitTorrent File"));
+        } else {
+            s.setValue(key + QStringLiteral("/."), a == Assoc::Magnet ? QStringLiteral("URL:Magnet link") : QStringLiteral("URL:ed2k link"));
+            s.setValue(key + QStringLiteral("/URL Protocol"), QString());
+        }
+        s.setValue(key + QStringLiteral("/DefaultIcon/."), exeNative() + QStringLiteral(",0"));
+        s.setValue(key + QStringLiteral("/shell/."), QStringLiteral("open"));
+        s.setValue(key + QStringLiteral("/shell/open/command/."), commandLine(false, QStringLiteral("%1")));
+    }
+
+    // [iss-7] on: our ProgID (OctoMX.magnet, OctoMX.ed2k, OctoMX.torrent) with the program's name,
+    // OctoMX's Capabilities (URLAssociations, FileAssociations) under HKCU\Software\OctoMX and the
+    // RegisteredApplications value, so OctoMX is listed in Settings > Apps > Default apps and in "How
+    // do you want to open this?"; and the scheme key / .torrent class of HKCU\Software\Classes, what
+    // Windows starts while the user has made no choice (no UserChoice). A UserChoice of another
+    // program stays: handlerState() then says so and the Settings page offers Default apps.
+    // off: everything of ours for the type goes; the scheme key and .torrent only where they are ours.
     bool setHandler(Assoc a, bool on) override
     {
         auto s = root();
         const QString k = classKey(a);
+        const QString pid = QStringLiteral("Classes/") + progIdOf(a);
         if (on) {
-            const QString icon = exeNative() + QStringLiteral(",0");
+            writeProgId(*s, pid, a);
+            s->setValue(pid + QStringLiteral("/Application/ApplicationName"), QLatin1String(kAppName));
+            s->setValue(pid + QStringLiteral("/Application/ApplicationIcon"), exeNative() + QStringLiteral(",0"));
             if (a == Assoc::Torrent) {
                 s->setValue(QStringLiteral("Classes/.torrent/."), QLatin1String(kTorrentClass));
                 s->setValue(QStringLiteral("Classes/.torrent/Content Type"), QStringLiteral("application/x-bittorrent"));
-                s->setValue(k + QStringLiteral("/."), QStringLiteral("BitTorrent File"));
+                s->setValue(QStringLiteral("Classes/.torrent/OpenWithProgids/") + QLatin1String(kTorrentClass), QString());
             } else {
-                s->setValue(k + QStringLiteral("/."), a == Assoc::Magnet ? QStringLiteral("URL:Magnet link") : QStringLiteral("URL:ed2k link"));
-                s->setValue(k + QStringLiteral("/URL Protocol"), QString());
+                writeProgId(*s, k, a);
             }
-            s->setValue(k + QStringLiteral("/DefaultIcon/."), icon);
-            s->setValue(k + QStringLiteral("/shell/."), QStringLiteral("open"));
-            s->setValue(k + QStringLiteral("/shell/open/command/."), commandLine(false, QStringLiteral("%1")));
-        } else if (isHandler(a)) {
-            s->remove(k);
-            if (a == Assoc::Torrent && s->value(QStringLiteral("Classes/.torrent/.")).toString() == QLatin1String(kTorrentClass))
-                s->remove(QStringLiteral("Classes/.torrent"));
+            s->setValue(capabilities() + QStringLiteral("/ApplicationName"), QLatin1String(kAppName));
+            s->setValue(capabilities() + QStringLiteral("/ApplicationDescription"),
+                        QStringLiteral("File sharing on BitTorrent, eD2k/Kad, Gnutella and the OctoMX network: magnet: and ed2k:// links, .torrent files"));
+            s->setValue(capabilities() + QStringLiteral("/ApplicationIcon"), exeNative() + QStringLiteral(",0"));
+            s->setValue(capabilityKey(a), progIdOf(a));
+            s->setValue(registeredAppValue(), QStringLiteral("Software\\%1\\Capabilities").arg(QLatin1String(kAppName)));
+        } else {
+            if (a == Assoc::Torrent) {
+                if (s->value(QStringLiteral("Classes/.torrent/.")).toString() == QLatin1String(kTorrentClass)) {
+                    s->remove(QStringLiteral("Classes/.torrent/."));
+                    s->remove(QStringLiteral("Classes/.torrent/Content Type"));
+                }
+                s->remove(QStringLiteral("Classes/.torrent/OpenWithProgids/") + QLatin1String(kTorrentClass));
+                s->beginGroup(QStringLiteral("Classes/.torrent/OpenWithProgids"));
+                const bool noOpenWith = s->allKeys().isEmpty();
+                s->endGroup();
+                if (noOpenWith)
+                    s->remove(QStringLiteral("Classes/.torrent/OpenWithProgids"));
+                s->beginGroup(QStringLiteral("Classes/.torrent"));
+                const bool empty = s->allKeys().isEmpty();
+                s->endGroup();
+                if (empty)
+                    s->remove(QStringLiteral("Classes/.torrent"));
+            } else if (s->value(k + QStringLiteral("/shell/open/command/.")).toString().contains(exeNative(), Qt::CaseInsensitive)) {
+                s->remove(k);
+            }
+            s->remove(pid);
+            s->remove(capabilityKey(a));
+            bool any = false;
+            for (Assoc o : kAllAssoc)
+                any = any || s->contains(capabilityKey(o));
+            if (!any) {
+                s->remove(capabilities());
+                s->remove(registeredAppValue());
+                s->beginGroup(QLatin1String(kAppName));
+                const bool empty = s->allKeys().isEmpty();
+                s->endGroup();
+                if (empty)
+                    s->remove(QLatin1String(kAppName));
+            }
         }
         return finish(*s);
     }
-    bool isHandler(Assoc a) const override
+    HandlerState handlerState(Assoc a) const override
     {
-        auto s = root();
-        const bool cmd = s->value(classKey(a) + QStringLiteral("/shell/open/command/.")).toString().contains(exeNative(), Qt::CaseInsensitive);
-        if (a == Assoc::Torrent)
-            return cmd && s->value(QStringLiteral("Classes/.torrent/.")).toString() == QLatin1String(kTorrentClass);
-        return cmd;
+        HandlerState st;
+        QString pid = userChoice(a);
+        const bool fromUser = !pid.isEmpty();
+#ifdef Q_OS_WIN
+        if (pid.isEmpty() && options.registryIni.isEmpty())
+            pid = queryCurrentDefault(a);
+#endif
+        if (pid.isEmpty())
+            pid = a == Assoc::Torrent ? classesValue(QStringLiteral(".torrent/.")) : typeName(a);
+        // QueryCurrentDefault may answer with a command line (a protocol registered the old way)
+        const bool isCommand = pid.contains(QLatin1Char('"')) || pid.contains(QLatin1String(".exe"), Qt::CaseInsensitive);
+        const QString cmd = isCommand ? pid : commandOf(pid);
+        st.ours = !cmd.isEmpty() && cmd.contains(exeNative(), Qt::CaseInsensitive);
+        if (st.ours)
+            return st;
+        if (!cmd.isEmpty())
+            st.holder = appNameOf(isCommand ? QString() : pid, cmd, a);
+        // a choice of the user for a ProgID that is not ours (the scheme key itself we can write)
+        st.userOnly = fromUser && pid.compare(progIdOf(a), Qt::CaseInsensitive) != 0 && pid.compare(typeName(a), Qt::CaseInsensitive) != 0;
+        if (st.userOnly) {
+            const bool win11 = QOperatingSystemVersion::current() >= QOperatingSystemVersion::Windows11;
+            const QString t = a == Assoc::Torrent ? QStringLiteral(".torrent") : typeName(a).toUpper();
+            st.note = win11 ? QStringLiteral("Windows lets only you change this: click Default apps..., then under OctoMX click %1 and choose OctoMX.").arg(t)
+                            : QStringLiteral("Windows lets only you change this: click Default apps..., then \"Choose default apps by %1\", %2, and choose OctoMX.")
+                                  .arg(a == Assoc::Torrent ? QStringLiteral("file type") : QStringLiteral("protocol"), t);
+        }
+        return st;
+    }
+    bool hasSystemPage() const override
+    {
+#ifdef Q_OS_WIN
+        return true;
+#else
+        return !options.registryIni.isEmpty();   // the layout tested on Linux
+#endif
+    }
+    // Settings > Apps > Default apps; on Windows 11 the page of OctoMX itself (registeredAppUser, the
+    // name under RegisteredApplications: "Windows 11, version 21H2 (with 2023-04 Cumulative Update)
+    // or 22H2" and later, Microsoft's "Launch the Windows Settings app")
+    QString systemPageUrl(Assoc) const override
+    {
+        if (QOperatingSystemVersion::current() >= QOperatingSystemVersion::Windows11)
+            return QStringLiteral("ms-settings:defaultapps?registeredAppUser=") + QLatin1String(kAppName);
+        return QStringLiteral("ms-settings:defaultapps");
     }
     void shutdownComputer() override
     {
@@ -633,6 +1112,32 @@ OsIntegration *OsIntegration::createForApp(bool sandboxed, const QStringList &ex
 
 // ============================================================================== shared logic
 
+namespace {
+QPointer<OsIntegration> g_active;
+OsIntegration::OpenUrlHook g_openUrlHook = nullptr;
+} // namespace
+
+OsIntegration::~OsIntegration() = default;
+
+OsIntegration *OsIntegration::active()
+{
+    return g_active.data();
+}
+
+void OsIntegration::setOpenUrlHook(OpenUrlHook h)
+{
+    g_openUrlHook = h;
+}
+
+bool OsIntegration::openSystemPage(Assoc a)
+{
+    const QString url = systemPageUrl(a);
+    if (url.isEmpty())
+        return false;
+    qInfo("octomx: OS integration: opening %s", qPrintable(url));
+    return g_openUrlHook ? g_openUrlHook(url) : QDesktopServices::openUrl(QUrl(url));
+}
+
 QString OsIntegration::assocName(Assoc a)
 {
     switch (a) {
@@ -659,6 +1164,7 @@ QString OsIntegration::commandLine(bool minimized, const QString &argPlaceholder
 void OsIntegration::attach(mx::Settings *s)
 {
     m_settings = s;
+    g_active = this;
     connect(s, &Settings::changed, this, [this](const QString &key, const QVariant &) { apply(key); });
     // [ren-1] legacy registrations (pre-5.0) for this copy of the program move to the current names first
     const QStringList moved = migrateLegacy();
@@ -672,6 +1178,13 @@ void OsIntegration::attach(mx::Settings *s)
         for (Assoc a : kAllAssoc)
             if (s->b(assocKey(a)) && !isHandler(a))
                 setHandler(a, true);
+    }
+    // [iss-7] what the system really does with each type, once in the log (problem reports)
+    for (Assoc a : kAllAssoc) {
+        const HandlerState st = handlerState(a);
+        qInfo("octomx: OS integration: %s opens with %s%s", qPrintable(assocName(a)),
+              st.ours ? "OctoMX" : st.holder.isEmpty() ? "no program" : qPrintable(st.holder),
+              st.userOnly ? " (a choice of the user in the system settings: only the user can change it)" : "");
     }
 }
 

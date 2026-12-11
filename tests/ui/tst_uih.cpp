@@ -665,7 +665,7 @@ private slots:
         for (const char *id : {"connection", "connection/options", "wpn", "wpn/overlay", "other", "ed2k", "web", "messages",
                                "messages/private", "messages/autoreply", "library", "channels/options", "search/options",
                                "transfers", "transfers/queuing", "transfers/downloads", "throttle", "throttle/schedule",
-                               "launching/options", "misc", "misc/system", "misc/interface", "appearance/channel",
+                               "launching/options", "misc", "misc/system", "misc/links", "misc/interface", "appearance/channel",
                                "appearance/library", "appearance/search", "appearance/private", "advanced"}) {
             QVERIFY2(d.showPage(QString::fromLatin1(id)), id);
             QTest::qWait(20);
