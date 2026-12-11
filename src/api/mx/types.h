@@ -16,10 +16,10 @@
 // [post-1] defined by the top-level CMakeLists.txt from project(OctoMX VERSION ...); these
 // fallbacks only serve a build without it
 #ifndef MX_VERSION_FULL
-#define MX_VERSION_FULL "5.14.0"
+#define MX_VERSION_FULL "5.15.0"
 #endif
 #ifndef MX_VERSION_STRING
-#define MX_VERSION_STRING "5.14"
+#define MX_VERSION_STRING "5.15"
 #endif
 
 namespace mx {
