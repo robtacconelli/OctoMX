@@ -2,6 +2,7 @@
 // OctoMX: a big shared library seeded as torrents (bt/seedLibrary) must not keep downloads from finding
 // peers and metadata, at the start of the program and while the library is added (issue #6).
 #include "bt_test_util.h"
+#include "bt_plugin_impl.h"   // [iss-9] the plugin's counts
 
 #include "mx/hash_gate.h"
 
@@ -15,6 +16,11 @@
 using namespace bttest;
 
 namespace {
+
+mx::bt::BtPlugin::Counts countsOf(const Node &n)
+{
+    return static_cast<const mx::bt::BtPlugin *>(n.plugin.get())->counts();
+}
 
 // n small files, every one different
 QList<mx::SharedFile> makeLibrary(const QString &dir, int n)
@@ -60,6 +66,8 @@ private slots:
     void uploadsAreCountedOverRestarts();
     void refusedPortIsReplaced();
     void magnetLinkAsksTheDhtFirst();
+    void addingALibraryDoesNotGoThroughItPerFile();
+    void libraryComesAfterTheStart();
 };
 
 void TstBtLibrary::downloadsFindPeersWhileALibraryIsSeeded()
@@ -321,6 +329,111 @@ void TstBtLibrary::magnetLinkAsksTheDhtFirst()
     const bool ok = QTest::qWaitFor([&] { return a.metadata.contains(id); }, 60000);
     qInfo("%d library seeds: metadata of a magnet link through the DHT after %lld ms", n, static_cast<long long>(t.elapsed()));
     QVERIFY(ok);
+}
+
+// [iss-9] Adding N shared files as torrents: every file is read once, and the index of the seeded files is
+// gone through once per shared list, with a few lookups per file, never once per file (a list of every
+// seeded id for every new torrent made the adding cost N * N: 45,000 entries here)
+void TstBtLibrary::addingALibraryDoesNotGoThroughItPerFile()
+{
+    const int n = 300;
+    const QString root = freshDir(QStringLiteral("linear"));
+    const QList<mx::SharedFile> lib = makeLibrary(root + QStringLiteral("/lib"), n);
+    QCOMPARE(int(lib.size()), n);
+    Node a(root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    a.plugin->setSharedFiles(lib);
+    QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() >= n; }, 120000));
+    a.plugin->setSharedFiles(lib);   // the next list: nothing is read again
+    QTest::qWait(300);
+    const mx::bt::BtPlugin::Counts c = countsOf(a);
+    qInfo("%d files: %d read, %lld entries of the seeded-file index looked at", n, c.seedHashes, static_cast<long long>(c.seedIndexSteps));
+    QCOMPARE(c.seedHashes, n);
+    QVERIFY2(c.seedIndexSteps <= 10 * n, qPrintable(QString::number(c.seedIndexSteps)));
+    QCOMPARE(a.be->torrents().size(), n);
+    // idle: the alerts come ten times a second, and each time only torrents with piece events are looked at
+    // (every torrent each time: 20 * n here)
+    const qint64 before = countsOf(a).pieceFlushSteps;
+    QTest::qWait(2000);
+    const qint64 idle = countsOf(a).pieceFlushSteps - before;
+    qInfo("idle for 2 s: %lld torrents looked at for piece events", static_cast<long long>(idle));
+    QVERIFY2(idle < n, qPrintable(QString::number(idle)));
+}
+
+// [iss-9] After a restart the library seeds are not part of init(): it hands the user's own torrents to
+// libtorrent and returns; the library seeds are in torrents() at once (with what they uploaded) and come to
+// libtorrent afterwards. Nothing is read again, a file unshared meanwhile goes, and a close in the middle
+// loses nothing
+void TstBtLibrary::libraryComesAfterTheStart()
+{
+    const int n = 150;   // three batches
+    const QString root = freshDir(QStringLiteral("after"));
+    const QList<mx::SharedFile> lib = makeLibrary(root + QStringLiteral("/lib"), n);
+    const QString mine = root + QStringLiteral("/dl/notes.bin");
+    makeFile(mine, 200000, 3);
+    const QByteArray torrent = makeTorrent(mine, 16384);
+    QString err, own;
+    QHash<QString, QString> seeded;
+    {
+        Node a(root + QStringLiteral("/a"));
+        a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        a.create();
+        QVERIFY(a.start());
+        own = a.be->addTorrent(QString(), torrent, root + QStringLiteral("/dl"), false, {}, &err);
+        QVERIFY2(!own.isEmpty(), qPrintable(err));
+        a.plugin->setSharedFiles(lib);
+        QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() >= n; }, 120000));
+        QVERIFY(QTest::qWaitFor([&] { return a.snap(own).finished; }, 30000));
+        seeded = a.seeded;
+        a.plugin->stop();
+    }
+    const QString first = lib.first().path, firstId = seeded.value(QFileInfo(first).canonicalFilePath());
+    QVERIFY(!firstId.isEmpty());
+    auto ids = [](const Node &x) {
+        const QStringList l = x.be->torrents();
+        return QSet<QString>(l.cbegin(), l.cend());
+    };
+    QSet<QString> all(seeded.cbegin(), seeded.cend());
+    all.insert(own);
+    {
+        Node b(root + QStringLiteral("/a"));
+        b.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        b.create();
+        QCOMPARE(countsOf(b).addedInInit, 1);   // the user's torrent only; was 1 + n
+        QCOMPARE(ids(b), all);                  // every one of them is known at once
+        QVERIFY(b.snap(own).hasMetadata);
+        b.plugin->setSharedFiles(lib);          // the library's first list comes before they are all there
+        QVERIFY(b.start());
+        QVERIFY(QTest::qWaitFor([&] { return countsOf(b).libraryArrived == n; }, 60000));
+        QCOMPARE(ids(b), all);
+        QCOMPARE(countsOf(b).seedHashes, 0);
+        QVERIFY(b.snap(firstId).hasMetadata);
+        QFile f(first);   // its piece hash, from libtorrent's own copy
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(b.be->pieceHash(firstId, 0), QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha1));
+        b.plugin->stop();
+    }
+    {   // closed at once: what did not come yet is still there the next time
+        Node c(root + QStringLiteral("/a"));
+        c.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        c.create();
+        c.plugin->start();
+    }
+    Node d(root + QStringLiteral("/a"));
+    d.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    d.create();
+    QCOMPARE(ids(d), all);
+    d.plugin->setSharedFiles(lib.mid(1));   // the first file is not shared any more: it goes, also before it came
+    QVERIFY(d.start());
+    QVERIFY(QTest::qWaitFor([&] { return d.removed.contains(firstId); }, 30000));
+    QVERIFY(QTest::qWaitFor([&] { return countsOf(d).libraryArrived >= n - 1; }, 60000));
+    QTest::qWait(500);
+    all.remove(firstId);
+    QCOMPARE(ids(d), all);
+    QCOMPARE(countsOf(d).seedHashes, 0);
+    QVERIFY(!QFile::exists(root + QStringLiteral("/a/bt/torrents/") + firstId + QStringLiteral(".json")));
 }
 
 QTEST_GUILESS_MAIN(TstBtLibrary)

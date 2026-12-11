@@ -87,6 +87,11 @@ public:
 
     // ---- extras for the core / engine
     QList<QByteArray> aichPartHashes(const FileHashes &h) const;
+    // [iss-9] The file files() lists under this path (the same spelling as QFileInfo::absoluteFilePath()),
+    // hashed or not: one lookup instead of the whole list (the engine asks once per seeded file)
+    bool sharedFileAt(const QString &path, SharedFile *out) const;
+    // [iss-9] entries that files() and sharedFiles() went through since the start (tests count them)
+    qint64 entriesListed() const { return m_listed.load(); }
     QStringList excludedPaths() const;
     void reshareFile(const QString &path);            // undo unshareFile
     // Hash a file now (front of the queue), whether shared or not; the result is cached in the DB
@@ -209,6 +214,7 @@ private:
     QString m_current;
     std::atomic<bool> m_cancel{false};
     std::atomic<int> m_hashRuns{0};
+    mutable std::atomic<qint64> m_listed{0};   // [iss-9] entriesListed()
     std::atomic<int> m_hashingNow{0}, m_hashPeak{0};   // [set-1]
     bool m_started = false;
     bool m_stopped = false;

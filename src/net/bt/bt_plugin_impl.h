@@ -106,7 +106,27 @@ public:
 
     // WorkerSink (called on the main thread)
     void wTorrentAdded(const TorrentSnapshot &snap, const QString &seededPath) override;
-    void wTorrentMetadata(const QString &id, const QByteArray &pieceHashes, const TorrentSnapshot &snap) override;
+    void wTorrentMetadata(const QString &id, const QByteArray &pieceHashes, const TorrentSnapshot &snap,
+                          const std::shared_ptr<const lt::torrent_info> &ti) override;
+    void wLibraryBatch(const QList<RestoredSeed> &seeds, const QList<QPair<QString, QString>> &notRestored) override;   // [iss-9]
+
+    // [iss-9] what the plugin did, for the tests (they count work instead of timing it)
+    struct Counts {
+        int addedInInit = 0;         // torrents handed to libtorrent while init() ran
+        int libraryArrived = 0;      // library seeds of the last session that libtorrent got after init()
+        int seedHashes = 0;          // files read to make a torrent of them
+        qint64 seedIndexSteps = 0;   // entries of the seeded-file index looked at (SeedIndex)
+        qint64 pieceFlushSteps = 0;  // torrents the worker looked at for piece events to pass on
+    };
+    Counts counts() const
+    {
+        Counts c = m_counts;
+        c.addedInInit = m_worker ? m_worker->addedInInit() : 0;
+        c.seedIndexSteps = m_seeds.steps();
+        c.pieceFlushSteps = m_worker ? m_worker->pieceFlushSteps() : 0;
+        return c;
+    }
+
     void wSnapshots(const QList<TorrentSnapshot> &snaps) override;
     void wPieces(const QString &id, const QList<int> &finished, const QList<int> &failed) override;
     void wPiecesOnDisk(const QString &id, const QList<int> &pieces) override;
@@ -173,8 +193,33 @@ private:
     QHash<QString, TorrentSnapshot> m_snap;
     QStringList m_order;
     QHash<QString, QByteArray> m_pieceHashes;
+    QHash<QString, std::shared_ptr<const lt::torrent_info>> m_seedTi;   // [iss-9] library seeds: no copy of their hashes
     QHash<QString, TrackerEdit> m_trackerEdits;   // [trk-1] for torrents that are not added yet
-    QHash<QString, QString> m_seedPathToId;      // canonical path → id
+    // the library files seeded as torrents: canonical path → id, and [iss-9] the other way (one lookup per id).
+    // Every entry looked at is counted, so a test sees when something goes through all of them per file again
+    class SeedIndex
+    {
+    public:
+        bool hasPath(const QString &path) const { ++m_steps; return m_byPath.contains(path); }
+        QString idOf(const QString &path) const { ++m_steps; return m_byPath.value(path); }
+        bool hasId(const QString &id) const { ++m_steps; return m_byId.contains(id); }
+        void note(const QString &path, const QString &id);
+        void forgetId(const QString &id);
+        template <typename F> void forEach(F &&f) const
+        {
+            for (auto it = m_byPath.cbegin(); it != m_byPath.cend(); ++it) {
+                ++m_steps;
+                f(it.key(), it.value());
+            }
+        }
+        qint64 steps() const { return m_steps; }
+    private:
+        QHash<QString, QString> m_byPath;
+        QMultiHash<QString, QString> m_byId;
+        mutable qint64 m_steps = 0;
+    };
+    SeedIndex m_seeds;
+    void forgetQuietly(const QString &id);   // [iss-9]
     QSet<QString> m_hashing;                      // canonical paths being hashed
     QList<SharedFile> m_lastShared;               // [net-3] the Library's last list
     QHash<QString, QString> m_canon;    // [hash-1] shared path -> canonicalPath()
@@ -184,6 +229,7 @@ private:
     QSet<QString> m_confirmed;                    // ids the worker confirmed (torrentAdded emitted)
     QSet<QString> m_metaEmitted;
     bool m_restoring = false;
+    Counts m_counts;
     QStringList m_userNodes, m_userTrackers;
     QHash<QString, qint64> m_lastChanged;
     QSet<QString> m_dirty;

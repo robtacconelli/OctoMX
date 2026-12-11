@@ -1311,6 +1311,7 @@ QList<SharedFile> Library::files(const QString &folder) const
     QList<SharedFile> out;
     QReadLocker l(&m_lock);
     out.reserve(m_entries.size());
+    m_listed += m_entries.size();
     for (auto it = m_entries.constBegin(); it != m_entries.constEnd(); ++it) {
         if (!it->shared || busyLocked(it.key())) continue;
         if (!f.isEmpty() && !isUnder(it.key(), f)) continue;
@@ -1343,9 +1344,22 @@ QList<SharedFile> Library::sharedFiles() const
 {
     QList<SharedFile> out;
     QReadLocker l(&m_lock);
+    m_listed += m_entries.size();
     for (const Entry &e : m_entries)
         if (e.shared && e.file.hashed && !busyLocked(e.file.path)) out << e.file;
     return out;
+}
+
+bool Library::sharedFileAt(const QString &path, SharedFile *out) const
+{
+    const QString key = normPath(path);
+    QReadLocker l(&m_lock);
+    const auto it = m_entries.constFind(key);
+    // what files() lists (shared, not written by a download), compared the way callers spelled it
+    if (it == m_entries.constEnd() || !it->shared || busyLocked(it.key()) || QFileInfo(it->file.path).absoluteFilePath() != path)
+        return false;
+    if (out) *out = it->file;
+    return true;
 }
 
 bool Library::findByHash(const FileHashes &h, SharedFile *out) const

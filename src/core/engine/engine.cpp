@@ -212,11 +212,10 @@ struct DownloadEngine::Private : public engine::EngineHost {
     {
         const QString id = pendingSeeds.value(path);
         if (id.isEmpty() || !ctx.library) return;
+        // [iss-9] one lookup: going through the whole list for every seeded file made adding a library of
+        // N files cost N * N
         SharedFile f;
-        bool found = false;
-        for (const SharedFile &x : ctx.library->files())
-            if (x.hashed && QFileInfo(x.path).absoluteFilePath() == path) { f = x; found = true; break; }
-        if (!found) return;   // fileHashed will call us again
+        if (!ctx.library->sharedFileAt(path, &f) || !f.hashed) return;   // fileHashed will call us again
         pendingSeeds.remove(path);
         if (!uploadTotals->ofFile(f.hashes).isEmpty()) uploadTotals->add(f.hashes, 0, path);   // [lt-1] where it lies now
         FileHashes all = f.hashes;

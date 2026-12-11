@@ -12,6 +12,7 @@
 #include <QtCore/QTimer>
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -33,12 +34,28 @@
 namespace mx {
 namespace bt {
 
+// [iss-9] a library seed of the last session that libtorrent got after init() (see WorkerSink::wLibraryBatch())
+struct RestoredSeed {
+    TorrentSnapshot snap;
+    std::shared_ptr<const lt::torrent_info> ti;
+    QString seededPath;
+    QString recordId;   // the id its record had (another one only when the record held another torrent)
+};
+
 // What the worker reports to the facade (all calls arrive queued on the main thread).
 class WorkerSink {
 public:
     virtual ~WorkerSink() = default;
     virtual void wTorrentAdded(const TorrentSnapshot &snap, const QString &seededPath) = 0;
-    virtual void wTorrentMetadata(const QString &id, const QByteArray &pieceHashes, const TorrentSnapshot &snap) = 0;
+    // [iss-9] a library seed comes with libtorrent's torrent_info instead of a copy of its piece hashes
+    virtual void wTorrentMetadata(const QString &id, const QByteArray &pieceHashes, const TorrentSnapshot &snap,
+                                  const std::shared_ptr<const lt::torrent_info> &ti) = 0;
+    // [iss-9] The library seeds of the last session come with init() as snapshots of their records only
+    // (wTorrentAdded: torrents() and their uploads are right at once); libtorrent gets them afterwards, a
+    // batch at a time, and each batch ends with this: the full snapshots, and (seeded path, id) of those
+    // that do not come (a bad record: as at the start, they go without a torrentRemoved)
+    virtual void wLibraryBatch(const QList<RestoredSeed> &seeds, const QList<QPair<QString, QString>> &notRestored)
+    { Q_UNUSED(seeds) Q_UNUSED(notRestored) }
     virtual void wSnapshots(const QList<TorrentSnapshot> &snaps) = 0;
     virtual void wPieces(const QString &id, const QList<int> &finished, const QList<int> &failed) = 0;
     // [str-1] the bytes of these verified pieces are in the torrent's files
@@ -143,6 +160,9 @@ public:
     void banPeerAddress(const QString &address);
 
     static QString torrentsDir(const QString &dataDir) { return dataDir + QStringLiteral("/torrents"); }
+    static constexpr int kLibraryBatch = 64;   // [iss-9]
+    int addedInInit() const { return m_addedInInit.load(); }   // [iss-9] torrents init() handed to libtorrent (tests)
+    qint64 pieceFlushSteps() const { return m_pieceFlushSteps.load(); }   // [iss-9] torrents looked at for piece events (tests)
 
 private:
     struct Inject {
@@ -245,12 +265,32 @@ private:
     void saveSessionState();
     int saveAllResume(int timeoutMs, bool flush);  // returns number saved
     void flushPieceEvents();
+    Torrent &notePieces(Torrent &t);   // [iss-9] before adding to its pieceDone, pieceFail or pieceOnDisk
+    QSet<QString> m_pieceEvents;       // [iss-9] ids of the torrents that have some
+    std::atomic<qint64> m_pieceFlushSteps{0};
 
     Torrent *find(const QString &id);
     // true if the command was queued because the torrent is not in the session yet
     bool defer(Torrent *t, std::function<void()> op);
     Torrent *find(const lt::torrent_handle &h);
     void loadPersisted();
+    // [iss-9] the library seeds of the last session: after init(), kLibraryBatch at a time, each batch when
+    // libtorrent has added the one before
+    struct RecordFiles {   // a record's resume data and .torrent, read beforehand (side by side)
+        QByteArray resume, torrent;
+        bool torrentExists = false;
+    };
+    bool restoreRecord(Record rec, bool haveRecord, QList<TorrentSnapshot> *snaps, const RecordFiles *files = nullptr);
+    void scheduleLibraryBatch();
+    void restoreLibraryBatch();
+    void libraryBatchLanded();
+    std::deque<Record> m_libQueue;
+    QSet<QString> m_libPendingIds;   // record ids in the queue (one removed meanwhile is not there any more)
+    QSet<QString> m_libInFlight;     // added from the queue, their add alert is not here yet
+    std::atomic<int> m_addedInInit{0};
+    int m_libTotal = 0, m_libDone = 0;
+    qint64 m_libStartMs = 0, m_libBatchMs = 0;
+    bool m_libBatchPosted = false;
     void persistRecord(const Torrent &t);
     // [i2p-1] about to run in the normal session (libtorrent announces at once): no longer "never run", on the disk first
     void noteRunsOpenly(Torrent &t, const lt::add_torrent_params *atp = nullptr);

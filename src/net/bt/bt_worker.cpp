@@ -309,8 +309,26 @@ void Worker::loadPersisted()
     const QVariantMap sent = QJsonDocument::fromJson(readFile(seedUploadsFile(m_dataDir))).object().toVariantMap();   // [lt-1]
     for (auto it = sent.cbegin(); it != sent.cend(); ++it)
         m_seedUploads.insert(it.key(), it.value().toLongLong());
-    for (const QString &fn : recs) {
-        const QJsonDocument doc = QJsonDocument::fromJson(readFile(d.filePath(fn)));
+    // [iss-9] the records are read side by side: thousands of small files (one per torrent), and with a cold
+    // disk cache most of the time goes to waiting for each of them
+    QElapsedTimer clock;
+    clock.start();
+    std::vector<QJsonDocument> docs(std::size_t(recs.size()));
+    {
+        const int parts = int(qBound(qsizetype(1), recs.size() / 64, qsizetype(8)));
+        std::vector<std::future<void>> readers;
+        for (int p = 0; p < parts; ++p)
+            readers.push_back(std::async(std::launch::async, [&recs, &docs, &d, p, parts] {
+                for (qsizetype i = p; i < recs.size(); i += parts)
+                    docs[std::size_t(i)] = QJsonDocument::fromJson(readFile(d.filePath(recs.at(i))));
+            }));
+        for (auto &r : readers)
+            r.get();
+    }
+    const qint64 readMs = clock.elapsed();
+    for (qsizetype i = 0; i < recs.size(); ++i) {
+        const QString &fn = recs.at(i);
+        const QJsonDocument &doc = docs[std::size_t(i)];
         Record rec = Record::fromVariant(doc.object().toVariantMap());
         if (rec.id.isEmpty())
             rec.id = QFileInfo(fn).completeBaseName();
@@ -320,134 +338,265 @@ void Worker::loadPersisted()
             deletePersisted(rec.id);
             continue;
         }
-        lt::add_torrent_params atp;
-        bool haveResume = false;
-        const QByteArray fr = readFile(resumeFile(m_dataDir, rec.id));
-        if (!fr.isEmpty()) {
-            lt::error_code ec;
-            atp = lt::read_resume_data(lt::span<char const>(fr.constData(), fr.size()), ec);
-            haveResume = !ec;
-            if (ec)
-                qCWarning(lcBt) << "fastresume of" << rec.id << "rejected:" << qs(ec.message());
-        }
-        if (!doc.isObject() && (!haveResume || (atp.flags & lt::torrent_flags::seed_mode))) {
-            m_droppedSeeds.insert(rec.id);
-            deletePersisted(rec.id);   // [lt-1] a library seed whose record a crash took: the library seeds it again
+        // [iss-9] a shared file seeded as a torrent (bt/seedLibrary): added after init(), a batch at a time
+        // (restoreLibraryBatch()). There can be thousands, and the program's start waits for init(): the
+        // session listens, and the user's own torrents are back, without waiting for them
+        if (doc.isObject() && !rec.seededPath.isEmpty() && !m_cfg.i2pOnly && rec.startAfter <= 0 && !m_libPendingIds.contains(rec.id)) {
+            m_libPendingIds.insert(rec.id);
+            m_libQueue.push_back(rec);
             continue;
         }
-        // the .torrent file: the metadata, and what belongs to it but not to its info part (trackers, web
-        // seeds, piece layers). Resume data written before libtorrent 2.1 (an add that never got to its
-        // first save) may not have them, they were part of the torrent_info then
-        if (!atp.ti || (atp.trackers.empty() && atp.url_seeds.empty())) {
-            const QByteArray tf = readFile(torrentFile(m_dataDir, rec.id));
-            if (!tf.isEmpty()) {
-                lt::error_code ec;
-                lt::add_torrent_params fromFile = lt::load_torrent_buffer(lt::span<char const>(tf.constData(), tf.size()), ec, lt::load_torrent_limits{});
-                if (!ec) {
-                    if (!haveResume) {
-                        atp = std::move(fromFile);
-                    } else {
-                        if (!atp.ti) atp.ti = fromFile.ti;
-                        if (atp.trackers.empty()) {
-                            atp.trackers = fromFile.trackers;
-                            atp.tracker_tiers = fromFile.tracker_tiers;
-                        }
-                        if (atp.url_seeds.empty()) atp.url_seeds = fromFile.url_seeds;
-                        if (atp.merkle_trees.empty()) {
-                            atp.merkle_trees = fromFile.merkle_trees;
-                            atp.merkle_tree_mask = fromFile.merkle_tree_mask;
-                            atp.verified_leaf_hashes = fromFile.verified_leaf_hashes;
-                        }
+        if (restoreRecord(rec, doc.isObject(), &snaps))
+            ++loaded;
+    }
+    m_libTotal = int(m_libQueue.size());
+    m_libDone = 0;
+    m_addedInInit = loaded;
+    for (auto it = m_seedUploads.begin(); it != m_seedUploads.end();)   // [lt-1] removed since ([iss-9] or still to come)
+        it = m_t.count(it.key()) || m_droppedSeeds.contains(it.key()) || m_libPendingIds.contains(it.key()) ? std::next(it) : m_seedUploads.erase(it);
+    qCInfo(lcBt) << "restored" << loaded << "torrents from" << torrentsDir(m_dataDir) << "in" << clock.elapsed() << "ms ("
+                 << recs.size() << "records read in" << readMs << "ms)";
+    // [iss-9] the library seeds still to come: what their records say (the uploads of all sessions are in
+    // m_seedUploads), so torrents() and what they uploaded are complete when init() returns
+    for (const Record &rec : m_libQueue) {
+        TorrentSnapshot sn;
+        sn.id = rec.id;
+        sn.name = !rec.name.isEmpty() ? rec.name : QFileInfo(rec.seededPath).fileName();
+        sn.savePath = rec.savePath;
+        sn.seededPath = rec.seededPath;
+        sn.added = rec.added;
+        sn.uploadedBytes = m_seedUploads.value(rec.id);
+        sn.i2pMode = rec.i2p;
+        sn.ranOpenly = !rec.notRun;
+        sn.seedPaused = rec.seedPaused;
+        sn.state = TransferState::Queued;
+        sn.statusText = transferStateText(sn.state);
+        TorrentFile f;
+        f.path = sn.name;
+        sn.files << f;
+        snaps.append(sn);
+    }
+    // hand the preliminary snapshots to the facade (it is blocked in init(); it will process them).
+    // [iss-9] in one go: thousands of queued calls cost the main thread more than the work they carry
+    struct Prelim {
+        TorrentSnapshot snap;
+        QByteArray hashes;
+        std::shared_ptr<const lt::torrent_info> ti;
+    };
+    std::vector<Prelim> prelim;
+    prelim.reserve(std::size_t(snaps.size()));
+    for (const TorrentSnapshot &s : snaps) {
+        const Torrent *t = find(s.id);
+        const bool lib = t && librarySeed(*t);
+        prelim.push_back({s, t && t->ti && !lib ? v1PieceHashes(*t->ti) : QByteArray(), lib ? t->ti : nullptr});
+    }
+    post([sink = m_sink, prelim = std::move(prelim)] {
+        for (const Prelim &p : prelim) {
+            sink->wTorrentAdded(p.snap, p.snap.seededPath);   // [iss-9] also of a library seed still to come
+            if (p.snap.hasMetadata)
+                sink->wTorrentMetadata(p.snap.id, p.hashes, p.snap, p.ti);
+        }
+    });
+    if (m_libTotal > 0) {
+        qCInfo(lcBt) << m_libTotal << "shared files seeded as torrents follow, at most" << kLibraryBatch << "at a time";
+        m_libStartMs = m_clock.elapsed();
+        scheduleLibraryBatch();
+    }
+}
+
+// [iss-9] the restore of one record (its resume data, its .torrent): false when it is not added (and why is logged)
+bool Worker::restoreRecord(Record rec, bool haveRecord, QList<TorrentSnapshot> *snaps, const RecordFiles *files)
+{
+    lt::add_torrent_params atp;
+    bool haveResume = false;
+    const QString recordId = rec.id;   // the files were read under this name
+    const QByteArray fr = files ? files->resume : readFile(resumeFile(m_dataDir, rec.id));
+    if (!fr.isEmpty()) {
+        lt::error_code ec;
+        atp = lt::read_resume_data(lt::span<char const>(fr.constData(), fr.size()), ec);
+        haveResume = !ec;
+        if (ec)
+            qCWarning(lcBt) << "fastresume of" << rec.id << "rejected:" << qs(ec.message());
+    }
+    if (!haveRecord && (!haveResume || (atp.flags & lt::torrent_flags::seed_mode))) {
+        m_droppedSeeds.insert(rec.id);
+        deletePersisted(rec.id);   // [lt-1] a library seed whose record a crash took: the library seeds it again
+        return false;
+    }
+    // the .torrent file: the metadata, and what belongs to it but not to its info part (trackers, web
+    // seeds, piece layers). Resume data written before libtorrent 2.1 (an add that never got to its
+    // first save) may not have them, they were part of the torrent_info then
+    if (!atp.ti || (atp.trackers.empty() && atp.url_seeds.empty())) {
+        const QByteArray tf = files ? files->torrent : readFile(torrentFile(m_dataDir, rec.id));
+        if (!tf.isEmpty()) {
+            lt::error_code ec;
+            lt::add_torrent_params fromFile = lt::load_torrent_buffer(lt::span<char const>(tf.constData(), tf.size()), ec, lt::load_torrent_limits{});
+            if (!ec) {
+                if (!haveResume) {
+                    atp = std::move(fromFile);
+                } else {
+                    if (!atp.ti) atp.ti = fromFile.ti;
+                    if (atp.trackers.empty()) {
+                        atp.trackers = fromFile.trackers;
+                        atp.tracker_tiers = fromFile.tracker_tiers;
+                    }
+                    if (atp.url_seeds.empty()) atp.url_seeds = fromFile.url_seeds;
+                    if (atp.merkle_trees.empty()) {
+                        atp.merkle_trees = fromFile.merkle_trees;
+                        atp.merkle_tree_mask = fromFile.merkle_tree_mask;
+                        atp.verified_leaf_hashes = fromFile.verified_leaf_hashes;
                     }
                 }
             }
         }
-        if (!haveResume && !atp.ti) {
-            if (rec.uri.startsWith(QLatin1String("magnet:"))) {
-                lt::error_code ec;
-                lt::parse_magnet_uri(rec.uri.toStdString(), atp, ec);
-                if (ec) {
-                    qCWarning(lcBt) << "cannot restore" << rec.id << ":" << qs(ec.message());
-                    continue;
-                }
-            } else {
-                qCWarning(lcBt) << "cannot restore" << rec.id << ": no resume data, no metadata";
-                if (!rec.seededPath.isEmpty()) {   // [lt-1] as above
-                    m_droppedSeeds.insert(rec.id);
-                    deletePersisted(rec.id);
-                }
-                continue;
-            }
-        }
-        if (!haveResume) {
-            atp.flags = (lt::torrent_flags::default_flags | lt::torrent_flags::auto_managed) & ~lt::torrent_flags::paused;
-            if (!rec.seededPath.isEmpty())   // [lt-1] a crash took the resume data (see librarySeed())
-                atp.flags |= lt::torrent_flags::seed_mode;
-        }
-        if (!rec.seededPath.isEmpty())   // [lt-1] a library file is never written to (seeds of earlier versions)
-            atp.flags |= lt::torrent_flags::upload_mode;
-        if (atp.save_path.empty())
-            atp.save_path = rec.savePath.toStdString();
-        // reservations are never persisted: piece priorities are re-derived from file priorities
-        atp.piece_priorities.clear();
-        atp.flags &= ~lt::torrent_flags::duplicate_is_error;
-        const QString id = hexId(atp.ti ? atp.ti->info_hashes() : atp.info_hashes);
-        if (id != rec.id)
-            qCWarning(lcBt) << "record" << rec.id << "holds torrent" << id;
-        if (m_t.count(id))
-            continue;
-        rec.id = id;
-        Torrent &t = m_t[id];
-        t.id = id;
-        t.rec = rec;
-        t.torrentFileWritten = QFileInfo::exists(torrentFile(m_dataDir, id));
-        if (atp.ti == nullptr || !atp.ti->priv()) {
-            for (const QString &u : m_userTrackers)
-                if (std::find(atp.trackers.begin(), atp.trackers.end(), u.toStdString()) == atp.trackers.end())
-                    atp.trackers.push_back(u.toStdString());
-        }
-        applyTrackerEdit(atp, rec.trackers);   // [trk-1]
-        atp.max_connections = m_cfg.maxConnectionsPerTorrent;
-        atp.max_uploads = m_cfg.maxUploadsPerTorrent;
-        if (!m_cfg.pex)
-            atp.flags |= lt::torrent_flags::disable_pex;
-        stripWebSeeds(atp, m_cfg.webSeeds);   // [net-3] off: libtorrent must never see them
-        // torrent::init() calls we_have() → piece_finished_alert for every piece in the resume
-        // data; those are not new verifications, so they are not reported again
-        t.replayed.assign(atp.have_pieces.size(), false);
-        for (std::size_t i = 0; i < t.replayed.size(); ++i)
-            t.replayed[i] = atp.have_pieces[lt::piece_index_t(int(i))];
-        if (librarySeed(t))   // [lt-1]
-            atp.total_uploaded = qMax<std::int64_t>(atp.total_uploaded, m_seedUploads.value(id));
-        t.uploadedAtStart = atp.total_uploaded;   // [ui-l]
-        if (rec.seedPaused)   // [iss-5] the user paused its seeding: also when the resume data was lost or older
-            atp.flags = (atp.flags | lt::torrent_flags::paused) & ~lt::torrent_flags::auto_managed;
-        prepareI2p(atp, m_cfg, rec);
-        snaps.append(snapshotFromParams(atp, rec));
-        if (atp.ti)
-            t.ti = atp.ti;
-        if (const qint64 wait = rec.startAfter - QDateTime::currentMSecsSinceEpoch(); wait > 0) {   // [i2p-1] see releaseTorrent()
-            t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
-            QTimer::singleShot(int(qMin<qint64>(wait, 24 * 3600000LL)), this, [this, id] { releaseTorrent(id); });
-        } else {
-            noteRunsOpenly(t, &atp);
-            m_ses->async_add_torrent(std::move(atp));
-        }
-        ++loaded;
     }
-    for (auto it = m_seedUploads.begin(); it != m_seedUploads.end();)   // [lt-1] removed since
-        it = m_t.count(it.key()) || m_droppedSeeds.contains(it.key()) ? std::next(it) : m_seedUploads.erase(it);
-    qCInfo(lcBt) << "restored" << loaded << "torrents from" << torrentsDir(m_dataDir);
-    // hand the preliminary snapshots to the facade (it is blocked in init(); it will process them)
-    for (const TorrentSnapshot &s : snaps) {
-        const Torrent *t = find(s.id);
-        const QByteArray hashes = t && t->ti ? v1PieceHashes(*t->ti) : QByteArray();
-        const QString seeded = t ? t->rec.seededPath : QString();
-        post([sink = m_sink, s, hashes, seeded] {
-            sink->wTorrentAdded(s, seeded);
-            if (s.hasMetadata)
-                sink->wTorrentMetadata(s.id, hashes, s);
-        });
+    if (!haveResume && !atp.ti) {
+        if (rec.uri.startsWith(QLatin1String("magnet:"))) {
+            lt::error_code ec;
+            lt::parse_magnet_uri(rec.uri.toStdString(), atp, ec);
+            if (ec) {
+                qCWarning(lcBt) << "cannot restore" << rec.id << ":" << qs(ec.message());
+                return false;
+            }
+        } else {
+            qCWarning(lcBt) << "cannot restore" << rec.id << ": no resume data, no metadata";
+            if (!rec.seededPath.isEmpty()) {   // [lt-1] as above
+                m_droppedSeeds.insert(rec.id);
+                deletePersisted(rec.id);
+            }
+            return false;
+        }
+    }
+    if (!haveResume) {
+        atp.flags = (lt::torrent_flags::default_flags | lt::torrent_flags::auto_managed) & ~lt::torrent_flags::paused;
+        if (!rec.seededPath.isEmpty())   // [lt-1] a crash took the resume data (see librarySeed())
+            atp.flags |= lt::torrent_flags::seed_mode;
+    }
+    if (!rec.seededPath.isEmpty())   // [lt-1] a library file is never written to (seeds of earlier versions)
+        atp.flags |= lt::torrent_flags::upload_mode;
+    if (atp.save_path.empty())
+        atp.save_path = rec.savePath.toStdString();
+    // reservations are never persisted: piece priorities are re-derived from file priorities
+    atp.piece_priorities.clear();
+    atp.flags &= ~lt::torrent_flags::duplicate_is_error;
+    const QString id = hexId(atp.ti ? atp.ti->info_hashes() : atp.info_hashes);
+    if (id != rec.id)
+        qCWarning(lcBt) << "record" << rec.id << "holds torrent" << id;
+    if (m_t.count(id))
+        return false;
+    rec.id = id;
+    Torrent &t = m_t[id];
+    t.id = id;
+    t.rec = rec;
+    t.torrentFileWritten = files && id == recordId ? files->torrentExists : QFileInfo::exists(torrentFile(m_dataDir, id));
+    if (atp.ti == nullptr || !atp.ti->priv()) {
+        for (const QString &u : m_userTrackers)
+            if (std::find(atp.trackers.begin(), atp.trackers.end(), u.toStdString()) == atp.trackers.end())
+                atp.trackers.push_back(u.toStdString());
+    }
+    applyTrackerEdit(atp, rec.trackers);   // [trk-1]
+    atp.max_connections = m_cfg.maxConnectionsPerTorrent;
+    atp.max_uploads = m_cfg.maxUploadsPerTorrent;
+    if (!m_cfg.pex)
+        atp.flags |= lt::torrent_flags::disable_pex;
+    stripWebSeeds(atp, m_cfg.webSeeds);   // [net-3] off: libtorrent must never see them
+    // torrent::init() calls we_have() → piece_finished_alert for every piece in the resume
+    // data; those are not new verifications, so they are not reported again
+    t.replayed.assign(atp.have_pieces.size(), false);
+    for (std::size_t i = 0; i < t.replayed.size(); ++i)
+        t.replayed[i] = atp.have_pieces[lt::piece_index_t(int(i))];
+    if (librarySeed(t))   // [lt-1]
+        atp.total_uploaded = qMax<std::int64_t>(atp.total_uploaded, m_seedUploads.value(id));
+    t.uploadedAtStart = atp.total_uploaded;   // [ui-l]
+    if (rec.seedPaused)   // [iss-5] the user paused its seeding: also when the resume data was lost or older
+        atp.flags = (atp.flags | lt::torrent_flags::paused) & ~lt::torrent_flags::auto_managed;
+    prepareI2p(atp, m_cfg, rec);
+    snaps->append(snapshotFromParams(atp, rec));
+    if (atp.ti)
+        t.ti = atp.ti;
+    if (const qint64 wait = rec.startAfter - QDateTime::currentMSecsSinceEpoch(); wait > 0) {   // [i2p-1] see releaseTorrent()
+        t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
+        QTimer::singleShot(int(qMin<qint64>(wait, 24 * 3600000LL)), this, [this, id] { releaseTorrent(id); });
+    } else {
+        noteRunsOpenly(t, &atp);
+        m_ses->async_add_torrent(std::move(atp));
+    }
+    return true;
+}
+
+void Worker::scheduleLibraryBatch()
+{
+    if (m_libBatchPosted)
+        return;
+    m_libBatchPosted = true;
+    QMetaObject::invokeMethod(this, [this] { restoreLibraryBatch(); }, Qt::QueuedConnection);
+}
+
+// [iss-9] the next batch of the library seeds of the last session. The next one follows when libtorrent has
+// added these (their add alerts are here): libtorrent's own queue never holds more than a batch, so a
+// change of the settings (going online: listening) or a torrent the user adds meanwhile waits for one batch
+// at most, and the main thread gets one batch of snapshots at a time
+void Worker::restoreLibraryBatch()
+{
+    m_libBatchPosted = false;
+    if (!m_ses || !m_libInFlight.isEmpty() || m_libQueue.empty())
+        return;
+    QList<RestoredSeed> items;
+    QList<QPair<QString, QString>> gone;   // (seeded path, record id) of those that do not come
+    std::vector<Record> batch;
+    while (int(batch.size()) < kLibraryBatch && !m_libQueue.empty()) {
+        Record rec = std::move(m_libQueue.front());
+        m_libQueue.pop_front();
+        ++m_libDone;
+        if (m_libPendingIds.remove(rec.id))   // else removed meanwhile (removeTorrent())
+            batch.push_back(std::move(rec));
+    }
+    // their files side by side: with a cold disk cache the time goes to waiting for each of them
+    std::vector<RecordFiles> files(batch.size());
+    {
+        const QString dir = m_dataDir;
+        const int parts = int(qBound(std::size_t(1), batch.size() / 8, std::size_t(8)));
+        std::vector<std::future<void>> readers;
+        for (int p = 0; p < parts; ++p)
+            readers.push_back(std::async(std::launch::async, [&batch, &files, &dir, p, parts] {
+                for (std::size_t i = std::size_t(p); i < batch.size(); i += std::size_t(parts)) {
+                    files[i].resume = readFile(resumeFile(dir, batch[i].id));
+                    files[i].torrent = readFile(torrentFile(dir, batch[i].id));
+                    files[i].torrentExists = !files[i].torrent.isEmpty() || QFileInfo::exists(torrentFile(dir, batch[i].id));
+                }
+            }));
+        for (auto &r : readers)
+            r.get();
+    }
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        const Record &rec = batch[i];
+        QList<TorrentSnapshot> one;
+        const Torrent *t = restoreRecord(rec, true, &one, &files[i]) && !one.isEmpty() ? find(one.first().id) : nullptr;
+        if (!t) {
+            gone.append(qMakePair(rec.seededPath, rec.id));
+            continue;
+        }
+        m_libInFlight.insert(t->id);
+        items.append({one.first(), t->ti, t->rec.seededPath, rec.id});
+    }
+    m_libBatchMs = m_clock.elapsed();
+    if (!items.isEmpty() || !gone.isEmpty())
+        post([sink = m_sink, items, gone] { sink->wLibraryBatch(items, gone); });
+    if (m_libInFlight.isEmpty())   // none of them was added: the next batch at once
+        libraryBatchLanded();
+}
+
+// [iss-9] the add alerts of the batch are here (or the batch had nothing to add)
+void Worker::libraryBatchLanded()
+{
+    if (!m_libQueue.empty()) {
+        scheduleLibraryBatch();
+        return;
+    }
+    if (m_libTotal > 0) {
+        qCInfo(lcBt) << "library seeds added:" << m_libDone << "of" << m_libTotal << "in" << (m_clock.elapsed() - m_libStartMs) << "ms";
+        m_libTotal = m_libDone = 0;
+        updateStatus();
     }
 }
 
@@ -1129,6 +1278,13 @@ void Worker::checkSharing(Torrent &t)
 void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet)
 {
     Torrent *t = find(id);
+    if (!t && m_libPendingIds.remove(id)) {   // [iss-9] a library seed still to come: it never will
+        if (m_seedUploads.remove(id))
+            m_seedUploadsDirty = true;
+        deletePersisted(id);
+        post([sink = m_sink, id] { sink->wTorrentRemoved(id); });
+        return;
+    }
     if (!t)
         return;
     t->removing = true;
@@ -1678,7 +1834,7 @@ void Worker::inject(const QString &id, int piece, const QByteArray &data)
     Torrent *t = find(id);
     auto fail = [&] {
         if (t)
-            t->pieceFail << piece;
+            notePieces(*t).pieceFail << piece;
         else
             post([sink = m_sink, id, piece] { sink->wPieces(id, {}, {piece}); });
     };
@@ -1696,7 +1852,7 @@ void Worker::inject(const QString &id, int piece, const QByteArray &data)
     }
     if (t->inSession && t->h.have_piece(lt::piece_index_t(piece))) {
         if (!t->unwritten.count(piece))
-            t->pieceDone << piece;   // no-op, but settle the caller's bookkeeping
+            notePieces(*t).pieceDone << piece;   // no-op, but settle the caller's bookkeeping
         flushPieceEvents();
         return;
     }
@@ -1909,7 +2065,7 @@ void Worker::onFlushed(Torrent &t)
     t.fenceAt = 0;
     for (const int p : std::exchange(t.fenced, {}))
         if (t.unwritten.erase(p)) {
-            t.pieceDone << p;
+            notePieces(t).pieceDone << p;
             if (t.streamOn)
                 askOnDisk(t, p);
         }
@@ -1953,7 +2109,7 @@ void Worker::checkWritten()
                 it = t.unwritten.erase(it);
                 if (p >= int(st.pieces.size()) || !st.pieces[lt::piece_index_t(p)])   // writing it failed
                     continue;
-                t.pieceDone << p;
+                notePieces(t).pieceDone << p;
                 if (t.streamOn)   // [str-1] a player may wait for it: told as soon as the files hold it
                     askOnDisk(t, p);
             }
@@ -1971,10 +2127,25 @@ void Worker::checkWritten()
         m_writtenTimer->start(10);
 }
 
+// [iss-9] the torrents with piece events waiting: the alerts are drained ten times a second, and going
+// through every torrent each time was most of the idle time with thousands of library seeds
+Worker::Torrent &Worker::notePieces(Torrent &t)
+{
+    m_pieceEvents.insert(t.id);
+    return t;
+}
+
 void Worker::flushPieceEvents()
 {
-    for (auto &kv : m_t) {
-        Torrent &t = kv.second;
+    if (m_pieceEvents.isEmpty())
+        return;
+    const QSet<QString> ids = std::exchange(m_pieceEvents, {});
+    m_pieceFlushSteps += ids.size();
+    for (const QString &id : ids) {
+        Torrent *found = find(id);
+        if (!found)
+            continue;
+        Torrent &t = *found;
         if (!t.pieceDone.isEmpty() || !t.pieceFail.isEmpty()) {
             const QList<int> done = std::exchange(t.pieceDone, {});
             const QList<int> fail = std::exchange(t.pieceFail, {});
@@ -2020,9 +2191,12 @@ void Worker::onMetadata(Torrent &t)
         t.rec.name = qs(ti->name());
         persistRecord(t);
     }
-    const QByteArray hashes = v1PieceHashes(*ti);
+    // [iss-9] a library seed: the facade reads its piece hashes from libtorrent's own torrent_info (one copy)
+    const bool lib = librarySeed(t);
+    const QByteArray hashes = lib ? QByteArray() : v1PieceHashes(*ti);
+    const std::shared_ptr<const lt::torrent_info> shared = lib ? ti : nullptr;
     const TorrentSnapshot snap = makeSnapshot(t);
-    post([sink = m_sink, id = t.id, hashes, snap] { sink->wTorrentMetadata(id, hashes, snap); });
+    post([sink = m_sink, id = t.id, hashes, snap, shared] { sink->wTorrentMetadata(id, hashes, snap, shared); });
 }
 
 bool Worker::reallyFinished(const Torrent &t) const
@@ -2079,6 +2253,8 @@ void Worker::handleAlert(lt::alert *a)
     case lt::add_torrent_alert::alert_type: {
         auto *aa = static_cast<lt::add_torrent_alert *>(a);
         const QString id = hexId(aa->params.ti ? aa->params.ti->info_hashes() : aa->params.info_hashes);
+        if (m_libInFlight.remove(id) && m_libInFlight.isEmpty())   // [iss-9] the batch is in: the next one
+            libraryBatchLanded();
         Torrent *t = find(id);
         if (aa->error) {
             const QString msg = qs(aa->error.message());
@@ -2206,7 +2382,7 @@ void Worker::handleAlert(lt::alert *a)
                 // written, it was left out of the piece map until a flush came back, while the check was already
                 // reported done: Verify File called those intact pieces damaged (several checks at once: the disk
                 // is busy, the flush late)
-                t->pieceDone << p;
+                notePieces(*t).pieceDone << p;
             } else {
                 t->unsynced.insert(p);   // [lt-1]
                 t->unwritten.insert(p);  // [lt-1] checkWritten() tells of it
@@ -2239,7 +2415,7 @@ void Worker::handleAlert(lt::alert *a)
                 qCInfo(lcBt).noquote() << QStringLiteral("torrent %1 piece %2 was verified before its file held it (%3 more looks); "
                                                          "%4 such pieces so far").arg(t->id.left(8)).arg(p).arg(it->second.tries).arg(t->onDiskLate);
             t->onDiskAsk.erase(it);
-            t->pieceOnDisk << p;
+            notePieces(*t).pieceOnDisk << p;
             break;
         }
         if (++it->second.tries > kOnDiskTries) {
@@ -2274,7 +2450,7 @@ void Worker::handleAlert(lt::alert *a)
             } else {
                 if (it != t->injected.end())
                     t->injected.erase(it);
-                t->pieceFail << p;
+                notePieces(*t).pieceFail << p;
             }
         }
         break;
@@ -2557,6 +2733,12 @@ void Worker::tick()
     m_ses->post_torrent_updates(kStatusFlags);   // [bw-2] session stats: m_statsTimer
     const qint64 now = m_clock.elapsed();
     checkListening(now);   // [lt-1]
+    // [iss-9] an add alert of the library batch that never came (the alert queue was full): go on
+    if (!m_libInFlight.isEmpty() && now - m_libBatchMs > 10000) {
+        qCWarning(lcBt) << m_libInFlight.size() << "library seeds were not confirmed by libtorrent in 10 s, going on";
+        m_libInFlight.clear();
+        libraryBatchLanded();
+    }
     QStringList toRemove;
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
@@ -3124,6 +3306,7 @@ void Worker::updateStatus()
         if (kv.second.haveStatus && kv.second.st.num_peers > 0)
             anyPeer = true;
     }
+    active += int(m_libPendingIds.size());   // [iss-9] they are the user's torrents too, only not added yet
     if (!m_online) {
         ns.state = ConnState::Disconnected;
         ns.statusText = QStringLiteral("Offline, %1").arg(countNoun(active, QStringLiteral("torrent")));
@@ -3137,6 +3320,8 @@ void Worker::updateStatus()
         if (m_listen.isEmpty())
             ns.statusText += QStringLiteral(", not listening");
     }
+    if (m_libTotal > 0)   // [iss-9] the shared files of the last session are being added
+        ns.statusText += QStringLiteral(", adding shared files (%1 of %2)").arg(m_libDone).arg(m_libTotal);
     ns.peers = m_dhtNodes;
     ns.firewalled = !m_incoming;
     ns.listenPort = m_listenPort;

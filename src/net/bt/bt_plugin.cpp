@@ -421,9 +421,10 @@ void BtPlugin::setSharedFiles(const QList<SharedFile> &files)
     // bt/seedLibrary off) stops being offered at once: its peers' rows end with the reason, the torrent
     // goes; a file still being hashed for it is dropped when the hash is done
     QList<QPair<QString, QString>> drop;
-    for (auto it = m_seedPathToId.cbegin(); it != m_seedPathToId.cend(); ++it)
-        if (!seedLibrary || !paths.contains(it.key()))
-            drop << qMakePair(it.key(), it.value());
+    m_seeds.forEach([&](const QString &path, const QString &id) {
+        if (!seedLibrary || !paths.contains(path))
+            drop << qMakePair(path, id);
+    });
     const QString why = seedLibrary ? QStringLiteral("Stopped: the file is no longer shared")
                                     : QStringLiteral("Stopped: shared files are not offered on BitTorrent any more");
     for (const auto &d : std::as_const(drop)) {
@@ -447,7 +448,7 @@ void BtPlugin::setSharedFiles(const QList<SharedFile> &files)
         if (f.size <= 0)
             continue;
         const QString c = m_canon.value(f.path);
-        if (m_seedPathToId.contains(c) || m_hashing.contains(c) || m_libraryDupes.contains(c))
+        if (m_seeds.hasPath(c) || m_hashing.contains(c) || m_libraryDupes.contains(c))
             continue;
         QString err;
         startSeed(f.path, &err, true);
@@ -605,10 +606,12 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
     showI2pWait(snap);
     m_snap.insert(id, snap);
     m_order.append(id);
-    if (atp->ti)
+    if (atp->ti && !rec.seededPath.isEmpty())
+        m_seedTi.insert(id, atp->ti);   // [iss-9] the object libtorrent keeps: its hashes once in memory
+    else if (atp->ti)
         m_pieceHashes.insert(id, v1PieceHashes(*atp->ti));
     if (!rec.seededPath.isEmpty())
-        m_seedPathToId.insert(rec.seededPath, id);
+        m_seeds.note(rec.seededPath, id);
     AddRequest req;
     req.id = id;
     req.atp = atp;
@@ -668,10 +671,10 @@ void BtPlugin::removeTorrent(const QString &id, bool deleteFiles)
     m_snap.remove(id);
     m_order.removeAll(id);
     m_pieceHashes.remove(id);
+    m_seedTi.remove(id);
     m_confirmed.remove(id);
     m_dirty.remove(id);
-    for (auto it = m_seedPathToId.begin(); it != m_seedPathToId.end();)
-        it = it.value() == id ? m_seedPathToId.erase(it) : std::next(it);
+    m_seeds.forgetId(id);
     Worker *w = m_worker;
     const bool quiet = m_moving.contains(id);   // [i2p-1] to the other session: nobody is told that it stopped
     toWorker([w, id, deleteFiles, quiet] { w->removeTorrent(id, deleteFiles, quiet); });
@@ -827,6 +830,12 @@ QByteArray BtPlugin::pieceHash(const QString &id, int piece) const
 {
     if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
         return h->pieceHash(id, piece);
+    if (const auto ti = m_seedTi.value(id)) {   // [iss-9]
+        if (piece < 0 || piece >= ti->num_pieces() || !ti->info_hashes().has_v1())
+            return QByteArray();
+        const lt::sha1_hash h = ti->hash_for_piece(lt::piece_index_t(piece));
+        return QByteArray(h.data(), int(h.size()));
+    }
     const QByteArray &h = m_pieceHashes.value(id);
     if (piece < 0 || qint64(piece) * 20 + 20 > h.size())
         return QByteArray();
@@ -942,7 +951,7 @@ bool BtPlugin::startSeed(const QString &path, QString *error, bool background)
     const QString c = canonicalPath(path);
     if (error)
         error->clear();
-    const QString existing = m_seedPathToId.value(c);
+    const QString existing = m_seeds.idOf(c);
     if (!existing.isEmpty() && m_snap.contains(existing)) {
         QMetaObject::invokeMethod(this, [this, path, existing] { emit m_events->seedReady(path, existing); }, Qt::QueuedConnection);
         return true;
@@ -950,6 +959,7 @@ bool BtPlugin::startSeed(const QString &path, QString *error, bool background)
     if (m_hashing.contains(c))
         return true;
     m_hashing.insert(c);
+    ++m_counts.seedHashes;
     const QString name = fi.fileName();
     const qint64 size = fi.size();
     auto cancel = m_cancelHashing;
@@ -1044,6 +1054,29 @@ bool BtPlugin::startSeed(const QString &path, QString *error, bool background)
     return true;
 }
 
+// [iss-9] both directions in step: an id is found without going through every seeded file
+void BtPlugin::SeedIndex::note(const QString &path, const QString &id)
+{
+    ++m_steps;
+    const auto it = m_byPath.constFind(path);
+    if (it != m_byPath.constEnd()) {
+        if (it.value() == id)
+            return;
+        m_byId.remove(it.value(), path);
+    }
+    m_byPath.insert(path, id);
+    m_byId.insert(id, path);
+}
+
+void BtPlugin::SeedIndex::forgetId(const QString &id)
+{
+    for (const QString &p : m_byId.values(id)) {
+        ++m_steps;
+        m_byPath.remove(p);
+    }
+    m_byId.remove(id);
+}
+
 void BtPlugin::onSeedHashed(const QString &path, const QByteArray &torrent, const QString &error)
 {
     m_hashing.remove(path);
@@ -1070,14 +1103,14 @@ void BtPlugin::onSeedHashed(const QString &path, const QByteArray &torrent, cons
             // it stays the user's download, seeded under bt/seedCompleted and stopped when its file
             // leaves the shares, never taken over (and later removed) as a library seed
             const QString existing = hexId(atp->ti->info_hashes());
-            if (m_snap.contains(existing) && !m_seedPathToId.values().contains(existing)) {
+            if (m_snap.contains(existing) && !m_seeds.hasId(existing)) {   // [iss-9] one lookup, not a list per file
                 m_libraryDupes.insert(path, existing);
                 emit m_events->seedReady(path, existing);
                 return;
             }
             const QString id = addParams(atp, rec, torrent, {}, &err);
             if (!id.isEmpty()) {
-                m_seedPathToId.insert(path, id);
+                m_seeds.note(path, id);
                 qCInfo(lcBt) << "seeding" << path << "as" << id;
                 emit m_events->seedReady(path, id);
                 return;
@@ -1134,7 +1167,7 @@ void BtPlugin::wTorrentAdded(const TorrentSnapshot &snap, const QString &seededP
     s = snap;
     showI2pWait(s);
     if (!seededPath.isEmpty())
-        m_seedPathToId.insert(seededPath, snap.id);
+        m_seeds.note(seededPath, snap.id);
     if (!m_confirmed.contains(snap.id)) {
         m_confirmed.insert(snap.id);
         emit m_events->torrentAdded(snap.id);
@@ -1143,11 +1176,56 @@ void BtPlugin::wTorrentAdded(const TorrentSnapshot &snap, const QString &seededP
     }
 }
 
-void BtPlugin::wTorrentMetadata(const QString &id, const QByteArray &pieceHashes, const TorrentSnapshot &snap)
+// [iss-9] see WorkerSink::wLibraryBatch(). A seed the user's side removed meanwhile is not taken back
+void BtPlugin::wLibraryBatch(const QList<RestoredSeed> &seeds, const QList<QPair<QString, QString>> &notRestored)
+{
+    for (const RestoredSeed &r : seeds) {
+        const bool replaced = r.recordId != r.snap.id && m_snap.contains(r.recordId);   // the record held another torrent
+        if (!m_snap.contains(r.snap.id) && !replaced)
+            continue;
+        if (replaced)
+            forgetQuietly(r.recordId);
+        ++m_counts.libraryArrived;
+        m_restoring = replaced;
+        wTorrentAdded(r.snap, r.seededPath);
+        m_restoring = false;
+        if (r.snap.hasMetadata)
+            wTorrentMetadata(r.snap.id, QByteArray(), r.snap, r.ti);
+    }
+    for (const auto &g : notRestored) {   // as a bad record at the start: gone without a word, seeded again
+        if (!m_snap.contains(g.second))
+            continue;
+        forgetQuietly(g.second);
+        QString err;
+        if (m_haveShared && m_seedWanted.contains(g.first) && !m_seeds.hasPath(g.first) && !m_libraryDupes.contains(g.first))
+            startSeed(g.first, &err, true);
+    }
+}
+
+// [iss-9] a torrent that was announced at the start and does not come: nobody counts its uploads twice
+void BtPlugin::forgetQuietly(const QString &id)
+{
+    m_snap.remove(id);
+    m_order.removeAll(id);
+    m_pieceHashes.remove(id);
+    m_seedTi.remove(id);
+    m_confirmed.remove(id);
+    m_metaEmitted.remove(id);
+    m_dirty.remove(id);
+    m_seeds.forgetId(id);
+}
+
+void BtPlugin::wTorrentMetadata(const QString &id, const QByteArray &pieceHashes, const TorrentSnapshot &snap,
+                                const std::shared_ptr<const lt::torrent_info> &ti)
 {
     if (!m_snap.contains(id))
         return;
-    m_pieceHashes.insert(id, pieceHashes);
+    if (ti) {   // [iss-9]
+        m_seedTi.insert(id, ti);
+        m_pieceHashes.remove(id);
+    } else {
+        m_pieceHashes.insert(id, pieceHashes);
+    }
     showI2pWait(*m_snap.insert(id, snap));
     if (!m_metaEmitted.contains(id)) {
         m_metaEmitted.insert(id);
@@ -1213,11 +1291,11 @@ void BtPlugin::wTorrentRemoved(const QString &id)
         return;
     }
     noteAlso(id, false);
-    for (auto it = m_seedPathToId.begin(); it != m_seedPathToId.end();)   // [lt-1] removed by the worker
-        it = it.value() == id ? m_seedPathToId.erase(it) : std::next(it);
+    m_seeds.forgetId(id);   // [lt-1] removed by the worker
     m_snap.remove(id);
     m_order.removeAll(id);
     m_pieceHashes.remove(id);
+    m_seedTi.remove(id);
     m_metaEmitted.remove(id);
     m_confirmed.remove(id);
     emit m_events->torrentRemoved(id);

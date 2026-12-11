@@ -219,7 +219,9 @@ the DB by path+size+mtime), and pushes the list to every plugin (`setSharedFiles
 `CanServe` serve data through `LibraryAccess::read()`. Uploads are reported with
 `uploadChanged` and shown in the lower Transfers pane. BitTorrent: completed torrents keep
 seeding; library files can additionally be seeded as single-file torrents (`seedLocalFile`,
-setting `bt/seedLibrary`).
+setting `bt/seedLibrary`). [iss-9] After a restart those library seeds are in `torrents()` at once
+(from their records), but libtorrent gets them after the plugin's `init()`, 64 at a time, so the
+start and the listening socket do not wait for thousands of them.
 
 ## Bandwidth
 

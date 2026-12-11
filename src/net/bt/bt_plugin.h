@@ -14,7 +14,11 @@
 //
 // Lifecycle: init(ctx) creates the session OFFLINE (paused, no listen socket, no DHT) and loads
 // every persisted torrent from ctx.dataDir (<profile>/bt/), so torrents()/snapshot() work before
-// start(). start() applies the configured network settings and resumes the session. stop() saves
+// start(). [iss-9] Shared files seeded as torrents (a seeded path) are in torrents() at once with a
+// snapshot of their record (name, save path, what they uploaded; no metadata yet), but libtorrent gets
+// them after init(), 64 at a time, each batch when it has added the one before: the start does not wait
+// for thousands of them, and the session listens after one batch at most. Commands for one of them that
+// is not added yet are dropped, except removeTorrent(). start() applies the configured network settings and resumes the session. stop() saves
 // resume data of every torrent + session state (DHT nodes), waiting up to ~3 s for libtorrent,
 // and takes the session offline again (torrents keep their own paused/running flags; nothing is
 // lost). The destructor stops if needed and tears the session down (bounded by a 1 s tracker timeout).
