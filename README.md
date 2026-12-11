@@ -53,6 +53,11 @@ https://github.com/robtacconelli/OctoMX
 > components keep their own licences (`THIRD-PARTY-NOTICES.txt` in the packages). See
 > [Legal](#legal).
 
+## Support the project
+
+OctoMX is free and has no ads. If you would like to support my projects, you can leave a tip at
+https://ko-fi.com/robtacconelli. Thank you.
+
 ## Screenshots
 
 The Windows build (run under Wine with the Windows 2000 colours). The first five

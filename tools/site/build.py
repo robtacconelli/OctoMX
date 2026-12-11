@@ -365,8 +365,8 @@ ED2K_NOTE = ("<b>Torrent, magnet and eD2k</b> links lead to the same files, with
 ED2K_NOTE_WEB = ("<b>Torrent, magnet and eD2k</b> links lead to the same files, with the same SHA-256: open them in "
                  "OctoMX or in any client of that network (with the recommended settings of its Setup Wizard, "
                  "OctoMX opens them itself). The torrent, and the magnet link in OctoMX, also fetch from GitHub "
-                 "when nobody shares the file yet. The eD2k link names GitHub as a web source for the clients "
-                 "that use one; OctoMX does not use it yet, so there it needs somebody who shares the file on eD2k or Kad.")
+                 "when nobody shares the file yet. The eD2k link names GitHub as a web source too: OctoMX 5.15 and "
+                 "newer fetch from it; other eD2k clients may need somebody who shares the file on eD2k or Kad.")
 
 
 def downloads_html(rel, date, mirrors, arts, ed2k_web=False):
