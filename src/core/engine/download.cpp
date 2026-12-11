@@ -220,6 +220,7 @@ void Download::restoreState(const QByteArray &blob)
     if (m.contains(QStringLiteral("linkHashes"))) m_linkHashes = FileHashes::fromVariant(m.value(QStringLiteral("linkHashes")).toMap());
     m_sizeTried = m.value(QStringLiteral("sizeTried")).toBool();
     m_linkConfirmed = m.value(QStringLiteral("linkConfirmed")).toBool();
+    m_sizeProven = m.value(QStringLiteral("sizeProven")).toBool();
     if (m_sizeTried && m_rec.size != linkSize() && !isFinished())
         QTimer::singleShot(m_host->tuning().sizeTrialMs, this, &Download::sizeTrialOver);
     m_trackers = m.value(QStringLiteral("trackers")).toStringList();
@@ -350,6 +351,7 @@ QByteArray Download::saveState() const
     if (!m_linkHashes.isEmpty()) m.insert(QStringLiteral("linkHashes"), m_linkHashes.toVariant());
     if (m_sizeTried) m.insert(QStringLiteral("sizeTried"), true);
     if (m_linkConfirmed) m.insert(QStringLiteral("linkConfirmed"), true);
+    if (m_sizeProven) m.insert(QStringLiteral("sizeProven"), true);
     if (!m_trackers.isEmpty()) m.insert(QStringLiteral("trackers"), m_trackers);
     if (!m_trackerEdit.isEmpty()) m.insert(QStringLiteral("trackerEdit"), trackerEditState(m_trackerPending));   // [trk-1]
     QVariantMap vbn;
@@ -1720,6 +1722,9 @@ bool Download::slotUsable(const SourceSlot *s) const
         if (!m_part && !m_torrent) return false;
     }
     if (s->aeqParked && s->retryAtMs > nowMs()) return false;   // [engine-4] queue longer than AEQ
+    // [ed3k-1] another size on trial: the other networks' sources were found by the link's hashes, of the link's
+    // size, and nothing checks their data before the whole file: they wait for the proof or the way back
+    if (s->desc.net != Net::Ed3k && sizeOnTrial()) return false;
     return true;
 }
 
@@ -1892,7 +1897,15 @@ void Download::onSourceState(SourceSlot *s)
     const RangeSource::State st = rs->state();
     // [ed3k-1] the size an ed3k source has the file at (its FileStatus, 12.3), read only of sources opened
     // through the plugin of Net::Ed3k: the key means nothing coming from any other plugin
-    const qint64 fileSize = s->desc.net == Net::Ed3k ? rs->descriptor().extra.value(QStringLiteral("fileSize")).toLongLong() : 0;
+    const bool ed3k = s->desc.net == Net::Ed3k;
+    const qint64 fileSize = ed3k ? rs->descriptor().extra.value(QStringLiteral("fileSize")).toLongLong() : 0;
+    // ... and the size the plugin proved: the final block checked under the root with that size
+    if (ed3k && !m_sizeProven && m_rec.size > 0 && rs->descriptor().extra.value(QStringLiteral("sizeProven")).toLongLong() == m_rec.size) {
+        m_sizeProven = true;
+        m_dirtyBlob = true;
+        qCInfo(lcEngine) << m_rec.id << "size" << m_rec.size << "proven by" << s->key;
+        persist(true);
+    }
     if (st == RangeSource::Failed || st == RangeSource::Closed) {
         closeSlot(s, true, stateTextOf(rs));
         markDirty();
@@ -1910,10 +1923,12 @@ void Download::onSourceState(SourceSlot *s)
         const SearchSource d = rs->descriptor();
         if (d.extra != s->desc.extra && !d.extra.isEmpty()) {
             const bool slsk = s->desc.net == Net::Soulseek;   // [slsk-1] the path it was opened with is not news
+            const QVariantMap before = s->desc.extra;
             for (auto it = d.extra.constBegin(); it != d.extra.constEnd(); ++it)
-                if ((!slsk || (it.key() != QLatin1String("path") && it.key() != QLatin1String("latin1"))) && it.key() != QLatin1String("fileSize"))
-                    s->desc.extra.insert(it.key(), it.value());   // [ed3k-1] a size answer is of this connection only
-            if (recordDao()) recordDao()->addSources(m_rec.id, {s->desc});   // etag & co survive a restart [str-1]
+                if ((!slsk || (it.key() != QLatin1String("path") && it.key() != QLatin1String("latin1")))
+                    && it.key() != QLatin1String("fileSize") && it.key() != QLatin1String("sizeProven"))
+                    s->desc.extra.insert(it.key(), it.value());   // [ed3k-1] what a connection said is of it only
+            if (s->desc.extra != before && recordDao()) recordDao()->addSources(m_rec.id, {s->desc});   // etag & co survive a restart [str-1]
         }
         // unknown size / name from an HTTP-like source (http plugin contract)
         if (m_part && !m_torrent) {
@@ -6891,14 +6906,14 @@ QByteArray Download::restartBlob(bool keepTorrent, bool newSize) const
     const bool torrent = torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId);
     m.insert(QStringLiteral("store"), torrent ? QStringLiteral("torrent") : QStringLiteral("part"));
     if (torrent && keepTorrent && !m_torrentId.isEmpty()) m.insert(QStringLiteral("torrentId"), m_torrentId);
-    // [ed3k-1] another size (noteSize): the link's size and hashes go with it, and the other size counts as
-    // tried; a source that had the link's size is a fact of the download's life, kept by Restart Download too
+    // [ed3k-1] another size (noteSize): the link's size and hashes go with it, the other size counts as tried and
+    // a source that had the link's size stays a fact. The user's Restart Download is a fresh start: none of it
     if (newSize) {
         m.insert(QStringLiteral("linkSize"), linkSize());
         m.insert(QStringLiteral("linkHashes"), linkHashes().toVariant());
         m.insert(QStringLiteral("sizeTried"), true);
+        if (m_linkConfirmed) m.insert(QStringLiteral("linkConfirmed"), true);
     }
-    if (m_linkConfirmed) m.insert(QStringLiteral("linkConfirmed"), true);
     // what is known about the file (not about the data): the trusted block hashes, proven-wrong claims; none of
     // a file of another size than the one started with
     if (!m_noChecksum && !newSize && m_rec.size == linkSize()) {
@@ -7001,13 +7016,6 @@ QString Download::sizeSwitchRefused(qint64 size) const
             if (st == RangeSource::Ready || st == RangeSource::Busy || st == RangeSource::Queued) return QStringLiteral("a source is in use");
         }
     return QString();
-}
-
-bool Download::sizeProven() const
-{
-    // the final block held: an ed3k source passes it on only once it was checked against the root under this
-    // size (12.3)
-    return m_part && m_rec.size > 0 && m_part->held().contains(m_rec.size - 1);
 }
 
 static QString minutesText(qint64 ms)

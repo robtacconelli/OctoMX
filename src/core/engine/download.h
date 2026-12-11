@@ -391,7 +391,9 @@ private:
     // [ed3k-1] a source of the ed3k plugin said what size it has the file at (descriptor().extra "fileSize")
     void noteSize(SourceSlot *s, qint64 size);
     void sizeTrialOver();
-    bool sizeProven() const;
+    bool sizeProven() const { return m_sizeProven; }
+    // another size than the link's, not proven yet: only ed3k sources, which pass on checked blocks only, are used
+    bool sizeOnTrial() const { return m_rec.size != linkSize() && !m_sizeProven; }
     void onSourceData(SourceSlot *s, qint64 off, const QByteArray &bytes);
     void onSourceFinished(SourceSlot *s, qint64 off, qint64 len, bool ok, const QString &err);
     void strike(SourceSlot *s, const QString &why);
@@ -531,6 +533,9 @@ private:
     FileHashes m_linkHashes;
     QHash<QString, qint64> m_sizeVotes;
     bool m_sizeTried = false, m_linkConfirmed = false, m_sizeSwitching = false, m_trialOver = false;
+    // [ed3k-1] the ed3k plugin checked the final block under the root with the size in use (12.3): descriptor()
+    // extra "sizeProven" of an ed3k source (persisted)
+    bool m_sizeProven = false;
     std::unique_ptr<TorrentStore> m_torrent;
     QString m_torrentId;
     QString m_pendingTorrentUrl;

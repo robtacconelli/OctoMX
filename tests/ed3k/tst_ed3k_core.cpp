@@ -232,7 +232,7 @@ private slots:
     {
         QTest::addColumn<QString>("row");
         for (const char *r : {"E liars first", "E honest first", "E as fast", "E honest after the switch", "a confirmer gone",
-                              "one source alone", "the link is wrong", "liars alone", "another network"})
+                              "one source alone", "the link is wrong", "liars alone", "another network", "a proven size stays"})
             QTest::newRow(r) << QString(r);
     }
     void linkWithAnotherSize()
@@ -242,7 +242,7 @@ private slots:
         auto index = indexNode(&c);
         const QByteArray data = mx::ed3k::randomBytes(2 * int(kBlock) + 4321);
         const QByteArray other = mx::ed3k::randomBytes(3 * int(kBlock) + 17);       // what the liars have
-        const bool wrongLink = row == "the link is wrong" || row == "one source alone";
+        const bool wrongLink = row == "the link is wrong" || row == "one source alone" || row == "a proven size stays";
         mx::ed3k::test::FakeUp h1(wrongLink ? data : other, kNet), h2(wrongLink ? data : other, kNet), u3(data, kNet), u4(data, kNet);
         if (row == "E liars first")   // their answers 1.5 s after the liars'
 
@@ -326,6 +326,32 @@ private slots:
             QVERIFY2(notices.first().at(1).toString().startsWith(forward), qPrintable(texts()));
             QCOMPARE(env.info(id).size, qint64(data.size()));
             QCOMPARE(readFile(env.info(id).savePath), data);
+        } else if (row == "a proven size stays") {
+            // review of 1107f1a: the plugin checked the final block under the root with the sources' size; a source
+            // with the link's size afterwards, and the end of the trial, change nothing
+            h1.hold = h2.hold = true;
+            emit mine->sourcesFound(id, {named(h1), named(h2)});
+            QTRY_VERIFY_WITH_TIMEOUT(notices.size() == 1 && env.info(id).size == data.size(), 20000);
+            const qint64 last = blockCount(data.size()) - 1;
+            QTRY_VERIFY_WITH_TIMEOUT(h1.asked.contains(last) || h2.asked.contains(last), 20000);
+            for (auto *h : {&h1, &h2}) {                // only the final block goes out
+                const int i = int(h->asked.indexOf(last));
+                if (i < 0) continue;
+                h->asked.removeAt(i);
+                h->held.takeAt(i)();
+            }
+            QTest::qWait(1500);                          // checked by the plugin; the engine asks from the start
+            mx::ed3k::test::FakeUp x5(mx::ed3k::randomBytes(int(linkSize)), kNet);
+            emit mine->sourcesFound(id, {named(x5)});
+            QTRY_VERIFY_WITH_TIMEOUT(!x5.requests.isEmpty(), 20000);
+            QTest::qWait(7000);                          // past the 6 s trial too
+            QVERIFY2(notices.size() == 1, qPrintable(texts()));
+            QCOMPARE(env.info(id).size, qint64(data.size()));
+            h1.hold = h2.hold = false;
+            h1.release();
+            h2.release();
+            QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText + " | " + texts()));
+            QCOMPARE(readFile(env.info(id).savePath), data);
         } else if (row == "liars alone") {
             emit mine->sourcesFound(id, {named(h1), named(h2)});
             QTRY_VERIFY_WITH_TIMEOUT(notices.size() == 1 && env.info(id).size == other.size(), 20000);
@@ -375,8 +401,10 @@ private slots:
     {
         QTest::addColumn<QString>("row");
         for (const char *r : {"two for Y", "one for Y", "no majority", "the link's size first", "refused when it acts", "data held",
-                              "another network", "a source in use", "back on the link's size", "back after the trial", "proven",
-                              "Restart Download", "program restart", "repair in place", "manually resumed"})
+                              "another network", "a source in use", "back on the link's size", "back after the trial",
+                              "held is no proof", "proven by the plugin", "Restart Download", "Restart Download, a link-size answer",
+                              "program restart", "repair in place", "manually resumed", "Gnutella on trial", "Gnutella control",
+                              "HTTP on trial", "HTTP control"})
             QTest::newRow(r) << QString(r);
     }
     void sizeVotes()
@@ -388,6 +416,7 @@ private slots:
         env.tuning.sizeTrialMs = 4000;
         auto *p = env.addPlugin(Net::Ed3k, NetworkPlugin::CanFetchRanges);
         auto *g = env.addPlugin(Net::Gnutella, NetworkPlugin::CanFetchRanges);
+        auto *web = env.addPlugin(Net::Http, NetworkPlugin::CanFetchRanges);
         const QByteArray data = etest::randomBytes(600 * 1000, 7);
         const qint64 X = data.size(), Y = X + 1000, Z = X + 2000;
         int named = 0;
@@ -479,18 +508,40 @@ private slots:
             QCOMPARE(notices->size(), 2);
             QCOMPARE(env.info(id).size, X);
             QCOMPARE(env.info(id).hashes.blake3, r.hashes.blake3);
-        } else if (row == "proven") {
+        } else if (row == "held is no proof" || row == "proven by the plugin") {
+            // review of 1107f1a: a final block held is not a proof; the plugin's word that it checked one is
             vote(p, {Y, Y});
             QVERIFY(switched());
-            SourceConfig sc;                             // holds the end of the Y-byte file only: its final block
+            SourceConfig sc;                             // the end of a Y-byte file of garbage: its final block
             sc.data = etest::randomBytes(int(Y), 8);
             sc.avail = {qMakePair(Y - 1000, Y)};
+            if (row == "proven by the plugin") sc.extra.insert(QStringLiteral("sizeProven"), Y);
             emit p->sourcesFound(id, {p->addSource(QStringLiteral("ed3k:end"), sc, QStringLiteral("192.0.2.201:4680"))});
             QVERIFY(QTest::qWaitFor([&] { return env.info(id).done > 0; }, 8000));
             vote(p, {X});
-            QTest::qWait(5000);                          // past the trial too
-            QCOMPARE(notices->size(), 1);
-            QCOMPARE(env.info(id).size, Y);
+            if (row == "held is no proof") {
+                QVERIFY(QTest::qWaitFor([&] { return notices->size() == 2 && env.info(id).size == X; }, 8000));
+            } else {
+                QTest::qWait(5000);                      // past the trial too
+                QCOMPARE(notices->size(), 1);
+                QCOMPARE(env.info(id).size, Y);
+                p->configs[QStringLiteral("ed3k:end")].failOpen = true;   // gone: the proof is what was saved
+                env.engineDown(true);
+                env.engineUp();
+                notices = std::make_unique<QSignalSpy>(env.engine.get(), &DownloadEngine::downloadNotice);
+                vote(p, {X});
+                QTest::qWait(5000);
+                QVERIFY(notices->isEmpty());
+                QCOMPARE(env.info(id).size, Y);
+            }
+        } else if (row == "Restart Download, a link-size answer") {
+            vote(p, {X});                                // forbids another size for this start
+            QTest::qWait(500);
+            vote(p, {Y, Y});
+            QVERIFY(none(1500));
+            p->configs[QStringLiteral("ed3k:v1")].extraWhenFailed = false;   // that source answers no more
+            QVERIFY(env.engine->restartDownload(id));   // the user's fresh start: its answer is forgotten
+            QVERIFY(QTest::qWaitFor([&] { return !notices->isEmpty() && env.info(id).size == Y; }, 5000));
         } else if (row == "Restart Download") {
             vote(p, {Y, Y});
             QVERIFY(switched());
@@ -550,6 +601,32 @@ private slots:
             QVERIFY(p->source(QStringLiteral("ed3k:v2")));
             QVERIFY(QFileInfo::exists(path));             // the user's file stays
             QVERIFY2(notices->isEmpty(), qPrintable(notices->isEmpty() ? QString() : notices->first().at(1).toString()));
+        } else if (row.endsWith(" on trial") || row.endsWith(" control")) {
+            // review of 1107f1a, experiment F: a source of another network, found by the link's hashes and still
+            // connecting at the switch, has a Y-byte file of garbage and serves its end (control: the right file).
+            // While Y is on trial it is not used; an ed3k source with the link's size brings the download back
+            TestPlugin *other = row.startsWith("HTTP") ? web : g;
+            const QString uri = row.startsWith("HTTP") ? QStringLiteral("http://192.0.2.150/x.bin") : QStringLiteral("gnut:other");
+            SourceConfig sc;
+            sc.openDelayMs = 1500;
+            if (row.endsWith(" on trial")) {
+                sc.data = etest::randomBytes(int(Y), 8);
+                sc.avail = {qMakePair(Y - 1000, Y)};
+            } else {
+                sc.data = data;
+            }
+            emit other->sourcesFound(id, {other->addSource(uri, sc, QStringLiteral("192.0.2.150:6346"))});
+            QTest::qWait(100);
+            vote(p, {Y, Y});
+            QVERIFY(switched());
+            QTest::qWait(3000);
+            QCOMPARE(other->served(uri), 0);             // nothing of it while Y is on trial
+            vote(p, {X});
+            QVERIFY(QTest::qWaitFor([&] { return notices->size() == 2 && env.info(id).size == X; }, 8000));
+            if (row.endsWith(" control")) {              // asked again at the link's size: it completes
+                QVERIFY2(env.waitDone(id, 20000), qPrintable(env.info(id).statusText));
+                QVERIFY(other->served(uri) > 0);
+            }
         }
         env.engineDown(true);
     }

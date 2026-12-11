@@ -352,6 +352,9 @@ Ed3kSource::~Ed3kSource()
 SearchSource Ed3kSource::descriptor() const
 {
     SearchSource d = m_desc;
+    // [ed3k-1] the size is proven: a final block passed the check under the root with this size (12.3). Only this
+    // plugin says it, and the engine reads it of its sources only (Download::onSourceState)
+    if (m_f->sizeProven) d.extra.insert(QStringLiteral("sizeProven"), m_f->size);
     if (m_state == Queued && m_rank > 0) d.extra.insert(QStringLiteral("queueRank"), int(qMin<quint32>(m_rank, 1000000)));
     return d;
 }
@@ -1062,9 +1065,11 @@ void Ed3kSource::blockComplete()
         m_unverified.insert(b, d);
         return askMore();
     }
+    const bool proven = m_f->sizeProven;
     if (!takeBlock(b, d)) return;
     const QPointer<Ed3kSource> self(this);
     deliver();
+    if (self && !proven && m_f->sizeProven) emit stateChanged();   // the engine reads the proof (descriptor())
     if (self && m_f->sizeProven) verifyHeld();       // its own held blocks, the size proven by this one
     if (self) askMore();
 }

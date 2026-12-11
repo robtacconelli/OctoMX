@@ -188,7 +188,8 @@ public:
     using QObject::QObject;
     // [ed3k-1] extra "fileSize" (qint64), from the ed3k plugin's sources only: the size the remote says it
     // has the file at (its FileStatus), the download's size or another. The engine reads it of sources it
-    // opened through the plugin of Net::Ed3k only (Download::noteSize)
+    // opened through the plugin of Net::Ed3k only (Download::noteSize). And "sizeProven" (qint64): the plugin
+    // checked the file's final block under its root with that size (Protocol.md 12.3)
     virtual SearchSource descriptor() const = 0;
     virtual State state() const = 0;
     virtual QString stateText() const = 0;          // "Remotely Queued (17)", "Connecting..."
