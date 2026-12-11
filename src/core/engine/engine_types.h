@@ -58,6 +58,9 @@ struct Tuning {
     // [str-1] a stream whose torrent gives no file list goes on as a part file from the other networks
     // after this (a normal download waits transfers/metadataTimeoutSec)
     int     streamMetadataFallbackMs = 10000;
+    // [ed3k-1] a download that tries another size than its link's goes back to the link's size when no final
+    // block proved the other size within this time (Download::noteSize; below deadEndMs)
+    int     sizeTrialMs = 4 * 60 * 1000;
 };
 
 // [merge-1] eD2k and Kad serve the same copy (one hash family); every other network is its own

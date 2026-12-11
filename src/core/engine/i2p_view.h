@@ -50,7 +50,7 @@ public:
     void completedFile(Download *d) override { m_real->completedFile(d); }
     void notice(Download *d, const QString &text) override { m_real->notice(d, text); }
     void sharingChanged() override { m_real->sharingChanged(); }
-    void restartWithSize(Download *d, qint64 size, const QString &why) override { m_real->restartWithSize(d, size, why); }
+    void restartWithSize(Download *d, qint64 size, const QString &text) override { m_real->restartWithSize(d, size, text); }
 
 private:
     // ---- TorrentBackend

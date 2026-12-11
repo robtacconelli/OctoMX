@@ -223,29 +223,34 @@ private slots:
         env.engineDown(true);
     }
 
-    // review of 0862668, the authors' answer 3: a link with a wrong size. The sources have the file at another
-    // size; when two or more agree on it and nothing else serves the link's size, the download starts again once
-    // with that size and gets the file (every block checked against the root under it). Hostile sources that
-    // claim a false size get the one start and nothing more: their bytes never match the root, and no second
-    // start follows, whatever sizes come after
+    // the authors' answer 3 (Protocol.md 12.3) over the real ed3k network. Review of b567f20: the reviewer's
+    // experiment E, a right link and two sources that claim another size beside two honest ones (slower, as fast,
+    // or found only after the switch): the download ends with the link's size. A wrong link with an honest
+    // majority ends with their size, the final block proving it; two liars alone: back to the link's size after
+    // the trial; one source alone changes nothing; a source of another network keeps the link's size
     void linkWithAnotherSize_data()
     {
-        QTest::addColumn<bool>("honest");
-        QTest::addColumn<int>("sources");
-        QTest::newRow("the sources are right") << true << 2;
-        QTest::newRow("one source only") << true << 1;
-        QTest::newRow("a hostile majority") << false << 2;
+        QTest::addColumn<QString>("row");
+        for (const char *r : {"E liars first", "E honest first", "E as fast", "E honest after the switch", "a confirmer gone",
+                              "one source alone", "the link is wrong", "liars alone", "another network"})
+            QTest::newRow(r) << QString(r);
     }
     void linkWithAnotherSize()
     {
-        QFETCH(bool, honest);
-        QFETCH(int, sources);
+        QFETCH(QString, row);
         Contact c;
         auto index = indexNode(&c);
         const QByteArray data = mx::ed3k::randomBytes(2 * int(kBlock) + 4321);
-        const QByteArray other = mx::ed3k::randomBytes(3 * int(kBlock) + 17);     // what the hostile ones send
-        const QByteArray &served = honest ? data : other;
-        mx::ed3k::test::FakeUp u1(served, kNet), u2(served, kNet), u3(data, kNet), u4(data, kNet);
+        const QByteArray other = mx::ed3k::randomBytes(3 * int(kBlock) + 17);       // what the liars have
+        const bool wrongLink = row == "the link is wrong" || row == "one source alone";
+        mx::ed3k::test::FakeUp h1(wrongLink ? data : other, kNet), h2(wrongLink ? data : other, kNet), u3(data, kNet), u4(data, kNet);
+        if (row == "E liars first")   // their answers 1.5 s after the liars'
+
+            for (auto *u : {&u3, &u4})
+                u->first = [u](Exchange *x, const FileRequestMsg &) {
+                    const QPointer<Exchange> px(x);
+                    QTimer::singleShot(1500, [u, px] { if (px) u->grant(px, true); });
+                };
         QTemporaryDir dir;
         auto mine = std::make_unique<Ed3kPlugin>(nullptr, kNet);
         PluginContext x;
@@ -257,11 +262,14 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(mine->status().state, ConnState::Connected, 10000);
         Env env(QStringLiteral("ed3k-size"));
         env.settings.setValue(keys::ed3k::Enabled, true);
+        env.settings.setValue(keys::gnutella::Enabled, true);
+        env.tuning.sizeTrialMs = 6000;
+        auto *g = env.addPlugin(Net::Gnutella, NetworkPlugin::CanFetchRanges);
         EngineContext ctx;
         ctx.settings = &env.settings;
         ctx.db = env.db.get();
         ctx.uploads = env.uploads.get();
-        ctx.plugins << mine.get();
+        ctx.plugins << mine.get() << g;
         ctx.profileDir = env.root;
         env.engine = std::make_unique<DownloadEngine>(ctx);
         env.engine->setTuning(env.tuning);
@@ -269,11 +277,12 @@ private slots:
         QSignalSpy notices(env.engine.get(), &DownloadEngine::downloadNotice);
         FileHashes root;
         root.blake3 = mx::hash::Blake3::hash(data);
-        const qint64 linkSize = honest ? data.size() + 1000 : data.size();     // honest sources: the link is wrong
+        const qint64 linkSize = wrongLink ? data.size() + 1000 : data.size();
         DownloadRequest r;
         r.uri = mx::hash::formatEd3kLink(QStringLiteral("debian-test.iso"), linkSize, root);
         QString err;
         QVERIFY2(resolveDownloadRequest(r, &err), qPrintable(err));
+        if (row == "another network") r.hashes.sha1 = QCryptographicHash::hash(data, QCryptographicHash::Sha1);   // Gnutella's sources
         const QString id = env.engine->download(r);
         const auto named = [&](mx::ed3k::test::FakeUp &up) {
             SearchSource s = up.source();
@@ -284,31 +293,263 @@ private slots:
             s.connection = QStringLiteral("ed3k");
             return s;
         };
-        if (sources == 1) {                                             // one source alone starts nothing again
-            emit mine->sourcesFound(id, {named(u1)});
-            QTRY_VERIFY_WITH_TIMEOUT(!u1.requests.isEmpty(), 20000);
+        const QString forward = QStringLiteral("'debian-test.iso': the link says %1 bytes, 2 of the 2 sources that answered have %2 bytes.")
+                                    .arg(linkSize).arg(wrongLink ? data.size() : other.size());
+        const auto texts = [&] {
+            QStringList l;
+            for (const auto &n : notices) l << n.at(1).toString();
+            return l.join(" | ");
+        };
+        if (row == "a confirmer gone") {
+            u3.first = [&u3](Exchange *x, const FileRequestMsg &) {   // has the link's size, then the file is gone
+                u3.status(x, true, 0, 0);
+                x->error(Err::NotFound);
+            };
+            emit mine->sourcesFound(id, {named(u3)});
+            QTRY_VERIFY_WITH_TIMEOUT(!u3.requests.isEmpty(), 20000);
+            QTest::qWait(500);
+            emit mine->sourcesFound(id, {named(h1), named(h2)});
+            QTRY_VERIFY_WITH_TIMEOUT(!h1.requests.isEmpty() && !h2.requests.isEmpty(), 20000);
+            QTest::qWait(3000);
+            QVERIFY2(notices.isEmpty(), qPrintable(texts()));
+            QCOMPARE(env.info(id).size, linkSize);
+        } else if (row == "one source alone") {
+            emit mine->sourcesFound(id, {named(h1)});
+            QTRY_VERIFY_WITH_TIMEOUT(!h1.requests.isEmpty(), 20000);
             QTest::qWait(3000);
             QVERIFY(notices.isEmpty());
             QCOMPARE(env.info(id).size, linkSize);
-            env.engineDown(true);
-            return;
-        }
-        emit mine->sourcesFound(id, {named(u1), named(u2)});
-        QTRY_VERIFY_WITH_TIMEOUT(!notices.isEmpty(), 20000);
-        const QString text = notices.first().at(1).toString();
-        QVERIFY2(text.contains(QString("The link says %1 bytes, the sources have %2 (2 of 2").arg(linkSize).arg(served.size())), qPrintable(text));
-        QTRY_COMPARE_WITH_TIMEOUT(env.info(id).size, qint64(served.size()), 5000);
-        QCOMPARE(env.info(id).hashes.blake3, root.blake3);
-        if (honest) {
-            QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText));
-            QCOMPARE(readFile(env.info(id).savePath), data);
-        } else {
-            QVERIFY(!env.waitDone(id, 8000));                           // nothing of theirs matches the root
-            QCOMPARE(env.info(id).done, qint64(0));
-            emit mine->sourcesFound(id, {named(u3), named(u4)});        // the link's size again: no second start
-            QTest::qWait(5000);
+        } else if (row == "the link is wrong") {
+            emit mine->sourcesFound(id, {named(h1), named(h2)});
+            QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText + " | " + texts()));
             QCOMPARE(notices.size(), 1);
-            QCOMPARE(env.info(id).size, qint64(other.size()));
+            QVERIFY2(notices.first().at(1).toString().startsWith(forward), qPrintable(texts()));
+            QCOMPARE(env.info(id).size, qint64(data.size()));
+            QCOMPARE(readFile(env.info(id).savePath), data);
+        } else if (row == "liars alone") {
+            emit mine->sourcesFound(id, {named(h1), named(h2)});
+            QTRY_VERIFY_WITH_TIMEOUT(notices.size() == 1 && env.info(id).size == other.size(), 20000);
+            QVERIFY2(notices.first().at(1).toString().startsWith(forward), qPrintable(texts()));
+            QTRY_VERIFY_WITH_TIMEOUT(notices.size() == 2 && env.info(id).size == data.size(), 20000);   // after the 6 s trial
+            QVERIFY2(notices.at(1).at(1).toString().contains("nothing proved"), qPrintable(texts()));
+            emit mine->sourcesFound(id, {named(u3)});                 // found later: it completes
+            QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText + " | " + texts()));
+            QCOMPARE(readFile(env.info(id).savePath), data);
+            QCOMPARE(notices.size(), 2);
+        } else if (row == "another network") {
+            SourceConfig sc;
+            sc.data = data;
+            sc.bytesPerSec = 200 * 1000;
+            emit mine->sourcesFound(id, {named(h1), named(h2)});
+            emit g->sourcesFound(id, {g->addSource(QStringLiteral("gnut:x"), sc, QStringLiteral("192.0.2.30:6346"))});
+            QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText + " | " + texts()));
+            QCOMPARE(readFile(env.info(id).savePath), data);
+            QVERIFY2(notices.isEmpty(), qPrintable(texts()));
+        } else {
+            if (row == "E honest after the switch") {
+                emit mine->sourcesFound(id, {named(h1), named(h2)});
+                QTRY_VERIFY_WITH_TIMEOUT(notices.size() == 1, 20000);
+                QVERIFY2(notices.first().at(1).toString().startsWith(forward), qPrintable(texts()));
+                emit mine->sourcesFound(id, {named(u3), named(u4)});
+            } else if (row == "E honest first") {
+                emit mine->sourcesFound(id, {named(u3), named(u4)});
+                QTRY_VERIFY_WITH_TIMEOUT(!u3.requests.isEmpty() && !u4.requests.isEmpty(), 20000);
+                emit mine->sourcesFound(id, {named(h1), named(h2)});
+            } else {
+                emit mine->sourcesFound(id, {named(h1), named(h2), named(u3), named(u4)});
+            }
+            QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText + " | " + texts()));
+            QCOMPARE(env.info(id).size, qint64(data.size()));
+            QCOMPARE(readFile(env.info(id).savePath), data);
+            QVERIFY2(notices.size() <= 2, qPrintable(texts()));       // at worst there and back
+            if (row == "E honest after the switch") QVERIFY2(notices.size() == 2 && notices.at(1).at(1).toString().contains("a source has the file at the link's size"), qPrintable(texts()));
+            qInfo("%s: %s", qPrintable(row), qPrintable(texts()));
+        }
+        env.engineDown(true);
+    }
+
+    // review of b567f20 (answer 3, Protocol.md 12.3): the engine's rules for another size, with the engine's fake
+    // sources of the ed3k network that say what size they have the file at (descriptor().extra "fileSize") and
+    // fail, as an ed3k source does at another size. X is the link's size, Y and Z others
+    void sizeVotes_data()
+    {
+        QTest::addColumn<QString>("row");
+        for (const char *r : {"two for Y", "one for Y", "no majority", "the link's size first", "refused when it acts", "data held",
+                              "another network", "a source in use", "back on the link's size", "back after the trial", "proven",
+                              "Restart Download", "program restart", "repair in place", "manually resumed"})
+            QTest::newRow(r) << QString(r);
+    }
+    void sizeVotes()
+    {
+        QFETCH(QString, row);
+        Env env(QStringLiteral("ed3k-votes"));
+        env.settings.setValue(keys::ed3k::Enabled, true);
+        env.settings.setValue(keys::gnutella::Enabled, true);
+        env.tuning.sizeTrialMs = 4000;
+        auto *p = env.addPlugin(Net::Ed3k, NetworkPlugin::CanFetchRanges);
+        auto *g = env.addPlugin(Net::Gnutella, NetworkPlugin::CanFetchRanges);
+        const QByteArray data = etest::randomBytes(600 * 1000, 7);
+        const qint64 X = data.size(), Y = X + 1000, Z = X + 2000;
+        int named = 0;
+        const auto voter = [&](TestPlugin *plugin, qint64 size) {
+            SourceConfig sc;
+            sc.failOpen = true;
+            sc.extraWhenFailed = true;
+            sc.extra.insert(QStringLiteral("fileSize"), size);
+            ++named;
+            return plugin->addSource(QStringLiteral("ed3k:v%1").arg(named), sc, QStringLiteral("192.0.2.%1:4680").arg(named));
+        };
+        env.engineUp();
+        auto notices = std::make_unique<QSignalSpy>(env.engine.get(), &DownloadEngine::downloadNotice);
+        DownloadRequest r;
+        r.name = "x.bin";
+        r.size = X;
+        r.hashes.blake3 = mx::hash::Blake3::hash(data);
+        r.hashes.sha1 = QCryptographicHash::hash(data, QCryptographicHash::Sha1);   // Gnutella's sources are found by it
+        QString id = env.engine->download(r);
+        const auto vote = [&](TestPlugin *plugin, const QList<qint64> &sizes) {
+            QList<SearchSource> l;
+            for (const qint64 v : sizes) l << voter(plugin, v);
+            emit plugin->sourcesFound(id, l);
+        };
+        const auto none = [&](int ms) {
+            QTest::qWait(ms);
+            return notices->isEmpty() && env.info(id).size == X;
+        };
+        const auto switched = [&] {
+            if (!QTest::qWaitFor([&] { return !notices->isEmpty() && env.info(id).size == Y; }, 5000)) return false;
+            return notices->first().at(1).toString().contains(QStringLiteral("the link says %1 bytes, 2 of the 2 sources that answered have %2 bytes").arg(X).arg(Y));
+        };
+        if (row == "two for Y") {
+            vote(p, {Y, Y});
+            QVERIFY2(switched(), qPrintable(notices->isEmpty() ? QString() : notices->first().at(1).toString()));
+            QCOMPARE(env.info(id).hashes.blake3, r.hashes.blake3);
+        } else if (row == "one for Y") {
+            vote(p, {Y});
+            QVERIFY(none(2000));
+        } else if (row == "no majority") {
+            vote(p, {Y, Y, Z, Z});
+            QVERIFY(none(2000));
+        } else if (row == "the link's size first") {
+            vote(p, {X});
+            QTest::qWait(500);
+            vote(p, {Y, Y});
+            QVERIFY(none(2000));
+        } else if (row == "refused when it acts") {
+            vote(p, {Y, Y, X});                          // the third answer comes before the switch is made
+            QVERIFY(none(2000));
+        } else if (row == "data held") {
+            SourceConfig sc;                             // its first block, then it is gone
+            sc.data = data;
+            sc.avail = {qMakePair(qint64(0), qint64(262144))};
+            emit g->sourcesFound(id, {g->addSource(QStringLiteral("gnut:part"), sc, QStringLiteral("192.0.2.203:6346"))});
+            QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 262144; }, 8000));
+            for (TestSource *t : std::as_const(g->sources))
+                if (t) t->close();
+            QTest::qWait(300);
+            vote(p, {Y, Y});
+            QVERIFY(none(2000));
+            QVERIFY(env.info(id).done >= 262144);
+        } else if (row == "another network") {
+            vote(g, {Y});                                // the key means nothing from another plugin
+            QTRY_VERIFY_WITH_TIMEOUT(g->source(QStringLiteral("ed3k:v1")), 5000);   // opened, failed, its key ignored
+            vote(p, {Y});
+            QVERIFY(none(2000));
+        } else if (row == "a source in use") {
+            SourceConfig sc;
+            sc.data = data;
+            sc.queuedMs = 60000;                         // in its uploader's queue
+            emit g->sourcesFound(id, {g->addSource(QStringLiteral("gnut:ready"), sc, QStringLiteral("192.0.2.200:6346"))});
+            QTest::qWait(500);
+            QTRY_VERIFY_WITH_TIMEOUT(g->source(QStringLiteral("gnut:ready")), 5000);   // opened
+            vote(p, {Y, Y});
+            QVERIFY(none(2000));
+        } else if (row == "back on the link's size" || row == "back after the trial") {
+            vote(p, {Y, Y});
+            QVERIFY(switched());
+            if (row == "back on the link's size") vote(p, {X});
+            QVERIFY(QTest::qWaitFor([&] { return notices->size() == 2 && env.info(id).size == X; }, 8000));
+            const QString back = notices->at(1).at(1).toString();
+            if (row == "back on the link's size")
+                QCOMPARE(back, QStringLiteral("'x.bin': a source has the file at the link's size, %1 bytes. It starts again with %1 bytes and keeps that size.").arg(X));
+            else
+                QCOMPARE(back, QStringLiteral("'x.bin': nothing proved %1 bytes within 4 s. It starts again with the link's size, %2 bytes, and keeps that size.").arg(Y).arg(X));
+            vote(p, {Y, Y, Y});                          // never another size again
+            QTest::qWait(2000);
+            QCOMPARE(notices->size(), 2);
+            QCOMPARE(env.info(id).size, X);
+            QCOMPARE(env.info(id).hashes.blake3, r.hashes.blake3);
+        } else if (row == "proven") {
+            vote(p, {Y, Y});
+            QVERIFY(switched());
+            SourceConfig sc;                             // holds the end of the Y-byte file only: its final block
+            sc.data = etest::randomBytes(int(Y), 8);
+            sc.avail = {qMakePair(Y - 1000, Y)};
+            emit p->sourcesFound(id, {p->addSource(QStringLiteral("ed3k:end"), sc, QStringLiteral("192.0.2.201:4680"))});
+            QVERIFY(QTest::qWaitFor([&] { return env.info(id).done > 0; }, 8000));
+            vote(p, {X});
+            QTest::qWait(5000);                          // past the trial too
+            QCOMPARE(notices->size(), 1);
+            QCOMPARE(env.info(id).size, Y);
+        } else if (row == "Restart Download") {
+            vote(p, {Y, Y});
+            QVERIFY(switched());
+            QVERIFY(env.engine->restartDownload(id));
+            QTRY_COMPARE_WITH_TIMEOUT(env.info(id).size, X, 5000);
+            notices->clear();
+            vote(p, {Y, Y});                             // the other size was not tried in this start
+            QVERIFY(switched());
+        } else if (row == "program restart") {
+            vote(p, {Y, Y});
+            QVERIFY(switched());
+            env.engineDown(true);
+            env.engineUp();
+            notices = std::make_unique<QSignalSpy>(env.engine.get(), &DownloadEngine::downloadNotice);
+            QCOMPARE(env.info(id).size, Y);
+            QVERIFY(env.info(id).hashes.sha1.isEmpty());   // the root only, under Y
+            // the link's size, its hashes and the trial were kept over the restart
+            QVERIFY(QTest::qWaitFor([&] { return notices->size() == 1 && env.info(id).size == X; }, 8000));
+            QVERIFY(notices->first().at(1).toString().contains(QStringLiteral("nothing proved %1 bytes").arg(Y)));
+            QCOMPARE(env.info(id).hashes.sha1, r.hashes.sha1);
+        } else if (row == "repair in place") {
+            SourceConfig sc;                             // the file from a source, then damaged in the library
+            sc.data = data;
+            const SearchSource good = p->addSource(QStringLiteral("ed3k:good"), sc, QStringLiteral("192.0.2.202:4680"));
+            emit p->sourcesFound(id, {good});
+            QVERIFY2(env.waitDone(id, 20000), qPrintable(env.info(id).statusText));
+            const QString path = env.info(id).savePath;
+            p->configs[good.uri].failOpen = true;        // gone now
+            QByteArray bad = data;
+            for (int i = 0; i < bad.size(); i += 4096) bad[i] = char(bad[i] ^ 0x5a);
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(bad);
+            f.close();
+            QVERIFY(env.engine->verifyDownload(id));
+            QVERIFY(QTest::qWaitFor([&] { return env.info(id).state != TransferState::Completed && !env.info(id).statusText.contains("Verif"); }, 15000));
+            notices->clear();
+            vote(p, {Y, Y});
+            QTest::qWait(2000);
+            QVERIFY(p->source(QStringLiteral("ed3k:v2")));   // the votes were counted by a running download
+            QVERIFY(QFileInfo::exists(path));             // the library file stays where it is
+            QCOMPARE(QFileInfo(path).size(), X);
+            QVERIFY2(notices->isEmpty(), qPrintable(notices->isEmpty() ? QString() : notices->first().at(1).toString()));
+        } else if (row == "manually resumed") {
+            const QString path = QDir(env.root).filePath(QStringLiteral("mine.bin"));   // the user's file, empty
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.close();
+            DownloadRequest r2 = r;
+            const QByteArray other = etest::randomBytes(X, 9);
+            r2.hashes.blake3 = mx::hash::Blake3::hash(other);
+            r2.hashes.sha1 = QCryptographicHash::hash(other, QCryptographicHash::Sha1);
+            id = env.engine->resumeDownload(r2, path);
+            QVERIFY(!id.isEmpty());
+            vote(p, {Y, Y});
+            QTest::qWait(2000);
+            QVERIFY(p->source(QStringLiteral("ed3k:v2")));
+            QVERIFY(QFileInfo::exists(path));             // the user's file stays
+            QVERIFY2(notices->isEmpty(), qPrintable(notices->isEmpty() ? QString() : notices->first().at(1).toString()));
         }
         env.engineDown(true);
     }

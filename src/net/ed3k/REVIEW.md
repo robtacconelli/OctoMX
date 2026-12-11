@@ -3,12 +3,60 @@
 This branch answers the review in ed3k-protocol/ed3k-spec issue 3. Every item has a test that failed with the fix
 taken out again (the line it failed at is in brackets). After the fixes for your review, eight more rounds of our own
 review went over the queue, slot and router code; their fixes are in the same commits (see the commit messages).
-Our reviewer's round on 0862668 comes first; it also builds your answer 3 (one retry with the most common size).
+Our reviewer's rounds on b567f20 and 0862668 come first; the one on b567f20 builds your answer 3 (12.3: a size that is
+not proven retries with another size, preferring the link's) again.
 The answers to your third audit (comment 7596836854) and the changes of d674522 follow; the second audit and your
 earlier answers come further down.
 Router mode is on by default and takes effect only while the node is reachable from outside.
 
 ed3k is still experimental in OctoMX: it is not in OctoMX's main branch and not in any release.
+
+## Ninth fix round (our reviewer, after b567f20)
+Our reviewer approved every ed3k fix of the eighth round and rejected b567f20 for your answer 3: only the sources
+with another size were counted, so two liars were always "2 of 2"; the guard "no other source working at that
+moment" was a race; nothing led back (a persisted flag, the record's size overwritten, Restart Download kept the
+false size). His experiment E (a right link of 528,609 bytes, two sources claiming 786,449, two honest ones) ended
+with the false size for good, and our own test asserted it. 12.3 says a size that is not proven "retries with
+another size (preferring the link or record size if not yet tried ...)". Each test fails at the line in brackets
+with that condition taken out alone (measured on this tree; all rows in tests/ed3k/tst_ed3k_core.cpp, functions
+`linkWithAnotherSize` over the real ed3k network and `sizeVotes` with the engine's fake ed3k sources).
+
+| item | done | test (failing line) |
+|---|---|---|
+| The link's size kept | The download keeps the size (and the hashes) of its link or record beside the size in use, for its whole life and over a program restart (`Download::linkSize()`, `linkHashes()`; saved in the engine state as `linkSize`, `linkHashes`, with `sizeTried` and `linkConfirmed`) | sizeVotes "program restart": switched to Y, the program stops and starts, the download goes back to the link's size with the link's hashes (511 the size not saved; 513 the hashes not saved; 511 the trial not armed again) |
+| Every answer is a vote | The ed3k source puts the size of every `FileStatus` it gets into `descriptor().extra["fileSize"]`, the download's size or another (`Ed3kSource::onStatus`; a key of that connection only: dropped in the source's constructor, never copied into the stored descriptor). The engine counts one vote per source (`Download::noteSize`). Another size Y is tried only when: at least 2 sources have Y; more than half of all sources that answered have Y (the ones with the link's size counted); no source ever had the link's size in this download's life (persisted); nothing of the file is held; no source of any network is ready, transferring or queued | sizeVotes "one for Y" (429), "no majority" 2 Y and 2 Z (432), "the link's size first" X then Y Y (437), "data held" (451), "a source in use" (466); linkWithAnotherSize "one source alone" (320), "a confirmer gone": a source answers the link's size and goes, then two liars (314; and 314 with the ed3k source counting only the sizes that differ) |
+| Reversible until proven | While another size Y is in use and no final block proved it under the root (the final block is fetched first and passed on only after it was checked, 12.3; the engine reads "proven" as the final block held), a source with the link's size brings the download back to the link's size; so does the end of the trial, `Tuning::sizeTrialMs` (4 min) after the switch, without a proof. Back at the link's size the download never takes another size again (`sizeTried`, persisted). Once Y is proven it stays | sizeVotes "back on the link's size" (474), "back after the trial" (471; 479 a second switch when the size was tried), "proven" (492); linkWithAnotherSize "E honest after the switch" (365), "liars alone" (333) |
+| Restart Download | The user's Restart Download always goes back to the link's size and hashes and clears the tried flag (a source that had the link's size stays a fact of the download's life) | sizeVotes "Restart Download" (498 the size; 501 the tried flag) |
+| Only its own empty part file | Refused for: a torrent, a bundle (a multi-file torrent: `isBundle` is set from a torrent's file list only, so it is a torrent too; checked again on its own), a stream, a download without a root, a repair in place of a library file (`m_repairPath`), a finished file's row (`m_notOwned`), a download whose part file is not its own `<id>.part` / `<id>-xxxxxxxx.part` (Manually Resume, which uses the user's file in place), a download that is paused, finishing, being verified or moved. When the size changes, the engine removes the download's own part file only, never the paths of a repair or of a resumed file (`engine.cpp`, `restart`) | sizeVotes "repair in place": a finished file damaged in the library, verified, repaired in place, two sources vote Y: no switch and the file stays (536; 534 with the engine's own-part-only rule taken out too: the file is gone). "manually resumed" from an empty file of the user's, two votes for Y: no switch (552) and the file stays (551 with the own-part-only rule taken out too) |
+| Checked again when it acts | `EngineHost::restartWithSize` asks `Download::sizeSwitchRefused()` again at the moment it acts: all of the above, the votes, nothing held, the file kind | sizeVotes "refused when it acts": Y, Y, then the link's size before the switch is made (440) |
+| ed3k sources only | The engine reads "fileSize" only from a source whose slot is of `Net::Ed3k`: a slot's source is opened through `pluginFor(slot net)`, which gives only a plugin whose `net()` is that net (`engine.cpp`, `pluginFor`), so it is the ed3k plugin's source. Any other plugin's key is ignored | sizeVotes "another network": a Gnutella source (the engine's fake source of another plugin) with "fileSize" Y and one ed3k vote for Y: no switch (457); linkWithAnotherSize "another network": two liars and a Gnutella source of the right file: completes, no notice |
+| Experiment E | A right link of 528,609 bytes, two sources claiming 786,449, two honest ones | linkWithAnotherSize "E liars first" (the honest answer 1.5 s later: there and back), "E honest first" (no switch), "E as fast", "E honest after the switch" (exactly there and back, 365): all complete with the link's size and the right bytes |
+| A wrong link | Two honest sources of the real size, the link 1,000 bytes off | linkWithAnotherSize "the link is wrong": one notice, completes at their size, the root and the final block prove it (324 when no switch is made) |
+
+**What two liars can do now**, and what the user sees. Before anything of the file is held, with no other source
+answering the link's size and none working, two sources claiming Y (and no third answering) move the download to Y:
+"'NAME': the link says X bytes, 2 of the 2 sources that answered have Y bytes. It starts again with Y bytes; what it
+gets is checked against the file's hash. It goes back to X bytes if a source has that size or nothing proves Y bytes
+within 4 min." Nothing is lost (nothing was held). Under Y every block they send fails the root check, the final
+block first. The download comes back to X when any source answers X (at once: the download's known sources are
+asked again under Y right after the start, and an honest one answers X), with "'NAME': a source has the file at the
+link's size, X bytes. It starts again with X bytes and keeps that size.", or at the latest 4 min after the switch:
+"'NAME': nothing proved Y bytes within 4 min. It starts again with the link's size, X bytes, and keeps that size."
+(If the download is paused or busy then, it goes back as soon as it can, looked at every minute.) **Worst case: a
+delay of 4 min** plus the time of the two starts, once in the download's life; then it keeps X for good, the liars
+are avoided at X for 4 h (the key is the root and the size), and it is found as before (the ed3k source search is by
+the root only). The reverse: one source with the link's size, at any time, stops a switch for good; so a liar can
+keep a download with a wrong link at that size, as it was before answer 3.
+
+**Only reasoned, not tested**: the torrent, stream and bundle exclusions (a torrent's download has no ed3k sources);
+the exclusions while paused, finishing, verified or moved; that the delay is not longer than 4 min plus the starts
+when the trial ends while the program is stopped (the trial starts again with the program).
+
+**Stated openly, as our reviewer asks.** (1) A host's expired keyword records still hold its room for 3.5 days
+(10.8: kept for `kind lifetime / 2` for the quota, H-1 above), so a host that filled its 20,000 records at a router
+(`maxPerHost`) has no room there for 3.5 days. (2) The scan budget is bounded per site like the N1 budgets, so about
+6 hosts in 3 sites (taking the part outside the reserve) plus about 16 more /24s (taking the reserve) can still
+exhaust it for a minute.
 
 ## Eighth fix round (our reviewer, after 0862668)
 Our reviewer rejected 0862668: one High, two Medium and six Low points, and your answer 3 was still owed. All are
@@ -26,7 +74,7 @@ and in the two after it was measured again on this tree.
 | Low 4: a magnet with `xt=urn:btmh` only still merged the manifest's root | `btmh` counts as a torrent's like `btih` for this rule: the `ed3k:file` link in `xs` stays an opaque source. Ordinary links unchanged | network fileLinks: btmh with `xs` before and after `xt` gives no root, size or name (1085, btmh; 1076, btih) |
 | Low 5: N5, the per-kind counter counted requests `admit()` refused | One line moved: the counter is read before and counted after `admit()` | router refusedTakesNoAnswer: 5 requests refused by `admit()` do not use up a per-kind limit of 3 (1848; 1842, the place given back) |
 | Low 6: failing lines | every failing line in this section and in "Spec d674522" and "Third audit" was measured again by running the mutation on this tree (N6 and Hello were off before) | |
-| Your answer 3: one retry with the most common `FileStatus.size` | Built in the download engine. The ed3k source that meets another size names it to the engine (`RangeSource::descriptor().extra["otherSize"]`) as it fails with "Different size: the link says X bytes, this user has Y"; it is avoided for 4 h for that size only (the key is the root and the size), so it can serve the same root at its own size. The engine (`Download::considerOtherSize`) counts the sizes per source. When two sources or more agree on one size, that size has more than half of the reports, nothing of the file is held and no other source of any network is ready, transferring or queued, the download starts again from zero once, with that size and its root only (`EngineHost::restartWithSize`, the Restart Download path: the empty part file goes, the sources stay). The user is told: "'name': The link says X bytes, the sources have Y (2 of 2 that answered). It starts again with Y bytes, once; what it gets is checked against the file's hash under that size." **Once**: a persisted flag; no second start, whatever sizes come later. **A hostile majority** gets the one start and nothing more: every block is checked against the root under the new size and the final block proves the size (12.3); a false size fails that check ("Wrong hash values") and its sources are avoided; nothing they sent is kept. The user can add the link again. **Other networks**: the start happens only when no source of any network holds data or a slot, so nothing they did is lost; their sources stay listed and are asked again under the new size, by their own checks (an HTTP source of another size is dropped with "File Mismatch (size)"). The other hashes of the record (eD2K, TTH and the like) are not carried over: they came with the old size. A torrent download never starts again this way. With one source only, nothing starts again | core linkWithAnotherSize: two sources have the file at another size than the link's: the notice, then the file completes at their size, matching the root (297, no start; 297, the size not named; 303, avoided for the root). One source alone: no start (299). A hostile majority claiming a false size: one start, no byte kept, and two honest sources of the link's size after it start nothing more (310) |
+| Your answer 3 | Built here first as one retry with the most common size; our reviewer rejected that (two hostile sources could move a download with a correct link to a false size for good). Built again: see "Ninth fix round" | see there |
 
 ## Spec d674522
 The branch now follows Protocol.md at d674522 (2026-12-10; `ed3k_version.h`), the one commit after 6609a35

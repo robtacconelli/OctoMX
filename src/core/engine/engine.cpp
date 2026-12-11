@@ -343,19 +343,25 @@ struct DownloadEngine::Private : public engine::EngineHost {
     struct Disposal {
         QStringList trashed, deleted, failed, errors;
     };
-    // [ed3k-1] once, with another size (Download::considerOtherSize): nothing is held, so the empty part file goes
-    // for good; only the root is kept (the other hashes named a file of the old size)
-    void restartWithSize(Download *old, qint64 size, const QString &why) override
+    // [ed3k-1] another size (Download::noteSize), every condition asked again now. Only the download's own part
+    // file goes, for good; another size than the link's keeps the root only (the other hashes named a file of
+    // the link's size), the link's size gets the link's hashes back
+    void restartWithSize(Download *old, qint64 size, const QString &text) override
     {
-        if (!byId.contains(old->id()) || byId.value(old->id()) != old || old->isFinished() || size <= 0) return;
-        restart(old, size, why);
+        if (byId.value(old->id()) != old) return;
+        const QString no = old->sizeSwitchRefused(size);
+        if (!no.isEmpty()) {
+            qCInfo(lcEngine) << old->id() << "no size change to" << size << ":" << no;
+            return;
+        }
+        restart(old, size, text);
     }
-    void restart(Download *old, qint64 newSize = -1, const QString &why = QString())
+    void restart(Download *old, qint64 newSize = -1, const QString &text = QString())
     {
         const QString id = old->id();
         const int idx = int(list.indexOf(old));
         QStringList prune;
-        const DownloadDiskInfo di = old->diskInfo(&prune);
+        DownloadDiskInfo di = old->diskInfo(&prune);
         TorrentBackend *be = ctx.torrents;
         const QString tid = old->torrentId();
         // a torrent leaves the session (libtorrent lets go of its files), its files go, then the same
@@ -367,9 +373,11 @@ struct DownloadEngine::Private : public engine::EngineHost {
         r.engineState = old->restartBlob(false, newSize > 0);
         if (newSize > 0) {
             r.size = newSize;
-            FileHashes root;
-            root.blake3 = r.hashes.blake3;
-            r.hashes = root;
+            if (newSize != old->linkSize()) {
+                FileHashes root;
+                root.blake3 = r.hashes.blake3;
+                r.hashes = root;
+            }
         }
         auto *n = new Download(this, r, q);
         n->restoreState(r.engineState);
@@ -383,6 +391,13 @@ struct DownloadEngine::Private : public engine::EngineHost {
             for (const SourceRecord &s : daoPtr->sources(id)) srcs << s.source;
         n->addSources(srcs, nullptr, true);
         old->deleteLater();
+        if (newSize > 0) {   // [ed3k-1] the download's own part file and nothing else
+            QStringList own;
+            for (const QString &p : std::as_const(di.paths))
+                if (old->ownPart(p)) own << p;
+            di.paths = own;
+            prune.clear();
+        }
         qCInfo(lcEngine) << "restart" << id << r.name << ": disposing of" << di.paths << (inBackend ? "(once the torrent left the session)" : "");
         const bool forGood = !di.trash || newSize > 0;   // the question said "deleted for good" where there is no trash
         if (inBackend) {
@@ -396,8 +411,6 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 if (QFileInfo(dir).isDir() && !QFileInfo(dir).isSymLink()) QDir().rmdir(dir);
             if (ctx.library && (!res.trashed.isEmpty() || !res.deleted.isEmpty())) ctx.library->forgetPaths(res.trashed + res.deleted);
             if (newSize > 0) {
-                const QString text = QStringLiteral("'%1': %2. It starts again with %3 bytes, once; what it gets is checked against the file's hash under that size.")
-                                         .arg(r.name, why).arg(newSize);
                 qCInfo(lcEngine).noquote() << id << text;
                 notice(n, text);
             } else {

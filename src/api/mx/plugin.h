@@ -186,9 +186,9 @@ public:
     enum State { Idle = 0, Connecting, Queued, Ready, Busy, Failed, Closed };
     Q_ENUM(State)
     using QObject::QObject;
-    // [ed3k-1] extra "otherSize" (qint64), as the source fails: the remote has the file (by its hash) at
-    // that size, not at the download's; the engine may start the download again with it once (download.cpp,
-    // Download::considerOtherSize)
+    // [ed3k-1] extra "fileSize" (qint64), from the ed3k plugin's sources only: the size the remote says it
+    // has the file at (its FileStatus), the download's size or another. The engine reads it of sources it
+    // opened through the plugin of Net::Ed3k only (Download::noteSize)
     virtual SearchSource descriptor() const = 0;
     virtual State state() const = 0;
     virtual QString stateText() const = 0;          // "Remotely Queued (17)", "Connecting..."

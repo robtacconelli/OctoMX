@@ -16,7 +16,7 @@ namespace {
 constexpr qint64 kAvoid = 4 * 3600;                  // seconds a source is not used after wrong data (12.3, 12.4)
 
 // [ed3k-1] the key under which a source with another size is avoided: the root and the size, so the download that
-// starts again with the size it has (Download::considerOtherSize) may use it
+// starts again with the size it has (Download::noteSize) may use it
 QByteArray sizeKey(const FileValues &f)
 {
     return mx::hash::Blake3::hash(f.root + "/size/" + QByteArray::number(f.size));
@@ -252,6 +252,7 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
                        const SearchSource &desc)
     : m_node(n), m_hub(hub), m_limiter(limiter), m_f(std::move(f)), m_peer(peer), m_desc(desc)
 {
+    m_desc.extra.remove(QStringLiteral("fileSize"));   // said by this connection's FileStatus only
     m_f->sources.insert(this);
     m_again.setSingleShot(true);
     m_comeBack.setSingleShot(true);
@@ -768,14 +769,16 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
 {
     const QPointer<Ed3kSource> self(this);
     if (!m_known) {
+        // [ed3k-1] every answer is a vote on the size for the engine (Download::noteSize, 12.3): this size or another
+        if (s.size > 0 && s.size <= quint64(std::numeric_limits<qint64>::max()))
+            m_desc.extra.insert(QStringLiteral("fileSize"), qint64(s.size));
         if (s.size != quint64(m_f->size)) {
-            // [ed3k-1] the engine counts the sizes the sources have (Download::considerOtherSize); this source is
-            // not used for this size for 4 h, for another size it may be
-            if (s.size > 0 && s.size <= quint64(std::numeric_limits<qint64>::max()))
-                m_desc.extra.insert(QStringLiteral("otherSize"), qint64(s.size));
+            // not used for this size for 4 h; for another size it may be
             if (m_hub) m_hub->avoid(sizeKey(*m_f), m_peer.id, kAvoid);
-            return fail(QStringLiteral("Different size: the link says %1 bytes, this user has %2").arg(m_f->size).arg(s.size), false);
+            return fail(QStringLiteral("Different size: this download is %1 bytes, this user has %2").arg(m_f->size).arg(s.size), false);
         }
+        emit stateChanged();                         // the engine reads the size it confirmed
+        if (!self) return;
         if (s.ed2k.size() == 16) emit ed2kHashSeen(s.ed2k);
         if (!self) return;
         m_named = true;
