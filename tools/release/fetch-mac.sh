@@ -46,7 +46,7 @@ refuse() { echo "REFUSED: $*" >&2; exit 1; }
 gh run view "$RUN" --json status,conclusion,headSha,jobs > "$W/run.json"
 read -r STATUS CONCL SHA < <(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["status"], d["conclusion"] or "-", d["headSha"])' "$W/run.json")
 echo "run $RUN: $STATUS / $CONCL, workflow commit $SHA"
-[ "$STATUS" = completed ] && [ "$CONCL" = success ] || refuse "the run is not complete and green"
+[ "$STATUS" = completed ] && [ "$CONCL" = success ] || refuse "the run is not complete and green (a failed job, or one no runner took: gh run rerun $RUN --failed, when it has ended)"
 PARTS=$(python3 -I "$ROOT/tools/mac/test-parts.py" parts-json)
 LIVE_PART=$(python3 -I - "$ROOT/tools/mac/test-parts.txt" <<'PY'
 import sys
@@ -85,7 +85,9 @@ PY
 case "$LAYOUT" in
   parts) echo "every job green: for arm64 and x86_64 the build job and the test parts $(echo "$PARTS" | tr -d '[]"' | tr ',' ' ')" ;;
   single) echo "every job green (a run from before the test parts: one job per kind of Mac)" ;;
-  *) refuse "not every job of the run is green, or a job is missing" ;;
+  *) refuse "not every job of the run is green, or a job is missing. A job that failed, or was cancelled because no
+         runner took it (\"The job was not acquired by Runner\": GitHub had no Mac free), is repeated with
+         gh run rerun $RUN --failed; then run this again" ;;
 esac
 
 # 2. the artifact
@@ -130,7 +132,7 @@ if [ "$LAYOUT" = parts ]; then
       d=$(ls -d "$W/logs/octomx-macos-logs-$a-part-$p-attempt"* 2>/dev/null | sort -V | tail -n 1)
       [ -n "$d" ] || { echo "note: no logs of part $p on $a"; continue; }
       find "$d" -name 'retried-*.txt' -size +0 -exec cat {} + 2>/dev/null | while IFS=$'\t' read -r t why; do
-        echo "PASSED ON THE SECOND TRY: $t (part $p on $a, $(basename "$d" | sed 's/.*-//'); first try: $why)"
+        echo "PASSED ON THE SECOND TRY: $t (part $p on $a, attempt $(basename "$d" | sed 's/.*-attempt//'); first try: $why)"
       done
     done
   done

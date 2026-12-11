@@ -56,8 +56,12 @@ pack)
                     lipo "$src" -thin "$ARCH" -output "$dst"
                     chmod "$(stat -f %Lp "$src")" "$dst"
                     NTHIN=$((NTHIN + 1))
-                    # a program on Apple Silicon must carry a valid signature (the linker signs every slice)
-                    if ! codesign -v "$dst" > /dev/null 2>&1; then codesign -f -s - "$dst" > /dev/null 2>&1 && NRESIGN=$((NRESIGN + 1)); fi
+                    # a program on Apple Silicon must carry a valid signature (the linker signs the arm64 slice and lipo
+                    # keeps it; in run 48810514660 one program of 164 needed a new signature). On Intel the
+                    # linker signs nothing and the programs run unsigned, as before the test parts
+                    if [ "$ARCH" = arm64 ] && ! codesign -v "$dst" > /dev/null 2>&1; then
+                        codesign -f -s - "$dst" > /dev/null 2>&1 && NRESIGN=$((NRESIGN + 1))
+                    fi
                 else
                     ln "$src" "$dst" 2>/dev/null || cp -p "$src" "$dst"
                 fi ;;

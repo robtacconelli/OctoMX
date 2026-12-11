@@ -190,16 +190,23 @@ build with the tests, the release build, the package, its verification, the scre
 `octomx-macos-package-built-on-<arch>` and the test programs `octomx-macos-tests-<arch>`) and then
 one test job per part of `tools/mac/test-parts.txt` ("Test part 1" to "Test part 4"), all at the same
 time, each on its own runner: it restores Qt from the cache, downloads and unpacks the test programs
-and runs its part without compiling. Part 1 alone gets the 1,167 extra loopback addresses of the
-Soulseek tests; part 4 also runs the UI tests with Cocoa and the live smoke test with the package of
-its build job. Each job writes a summary (tests run, failed, retried, the slowest ten, the duration)
-and uploads its logs as `octomx-macos-logs-<arch>-part-<part>-attempt<n>` (the build job:
-`-build-attempt<n>`). GitHub runs at most 5 macOS jobs of the account at once (free plan), so the 10
-jobs of a run queue; a green run takes about 70 minutes, where the single job per Mac took about 110.
+and runs its part without compiling (the test programs are about 0.3 GB, downloaded and unpacked in
+under a minute). Parts 1 to 3 run the offscreen ctest suite, about 18 minutes each; part 1 alone gets
+the 1,167 extra loopback addresses of the Soulseek tests; part 4 runs the UI tests with Cocoa and the
+live smoke test with the package of its build job. Each job writes a summary (tests run, failed,
+retried, the slowest ten, the duration) and uploads its logs as
+`octomx-macos-logs-<arch>-part-<part>-attempt<n>` (the build job: `-build-attempt<n>`). GitHub runs at
+most 5 macOS jobs of the account at once (free plan), so the 10 jobs of a run queue. A green run took
+51 minutes with a warm compiler cache (run 48810514660; builds of 9 and 16 minutes) and takes about 70
+when the cache is only partly warm (builds of 30 and 42 minutes); the single job per Mac took about
+110. A longer build adds its minutes to the run one for one: the tests wait for it.
 
-* **A failed part** (a lost runner, a failed test): `gh run rerun <run id> --failed` repeats only
-  that part (about 20 minutes); the build job is not run again, and the part takes the test programs
-  the build job uploaded in the first attempt (kept 7 days; after that rerun the whole run).
+* **A failed part** (a lost runner, a failed test, or "The job was not acquired by Runner of type
+  hosted": GitHub had no Mac of that kind free and cancelled the job): when the run has ended,
+  `gh run rerun <run id> --failed` repeats only the failed and cancelled parts (23 minutes in run
+  48810514660, 5 of them waiting for a runner); the build job is not run again, and the parts take the
+  test programs the build job uploaded in the first attempt (kept 7 days; after that rerun the whole
+  run). `fetch-mac.sh` refuses the run until every job is green and says so.
 * **Which test runs where** is only in `tools/mac/test-parts.txt`. Every test of the build is in
   exactly one part: a test listed twice fails the run; a test that is not listed runs in the part
   marked `new` and the run shows a warning to add it. After a run, share the tests out again from

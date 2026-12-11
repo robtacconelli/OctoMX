@@ -53,7 +53,7 @@ class Parts:
             for n, raw in enumerate(f, 1):
                 line = raw.rstrip('\n')
                 if not line.strip() or line.lstrip().startswith('#'):
-                    if not seen_test:
+                    if not seen_test and not line.startswith('# ---- part '):
                         self.header.append(line)
                     continue
                 cols = line.split('\t')
@@ -437,7 +437,7 @@ def cmd_plan(args):
         lines.pop()
     lines.append('')
     for q in targets:
-        lines.append('# ---- part %s: about %.0f min' % (q, end(q) / 60))
+        lines.append('# ---- part %s: about %.0f min%s' % (q, end(q) / 60, ', %s' % '+'.join(p.opts[q]['run']) if p.opts[q]['run'] != ['offscreen'] else ''))
         for t in sorted((t for t in assign if assign[t] == q), key=lambda t: (-secs[t], t)):
             lines.append('%s\t%s\t%.0f%s' % (t, q, secs[t], '\tpin' if t in p.tests and p.tests[t][2] else ''))
     text = '\n'.join(lines) + '\n'
