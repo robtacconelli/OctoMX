@@ -1,0 +1,428 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# [macci-1] The macOS work of one kind of Mac, called by macos.yml once for arm64 and once for x86_64:
+#   build   restore the caches, build with the tests, release build, package, verify, screenshots; uploads
+#           the package (octomx-macos-package-built-on-<arch>) and the test programs
+#           (octomx-macos-tests-<arch>, tools/mac/test-tree.sh: the tree without objects, one slice)
+#   test    one job per part of tools/mac/test-parts.txt (the matrix comes from that file), all at the same
+#           time: downloads the test programs (and the package for the live test), runs its part, uploads
+#           its logs; no compiling, no cache saved
+# A failed part is repeated alone ("gh run rerun <id> --failed"): the build job is not run again and the
+# test job takes the artifacts the build job uploaded in the earlier attempt.
+name: macOS (one kind of Mac)
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        description: "arm64 or x86_64"
+        type: string
+        required: true
+      runner:
+        description: "The runner label of that kind of Mac"
+        type: string
+        required: true
+      ref:
+        description: "The commit to build"
+        type: string
+        required: true
+      fail_part:
+        description: "Only to prove a rerun: this part (or <arch>/<part>) fails on purpose in the first attempt"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+  CCACHE_MAXSIZE: 2G
+  CCACHE_COMPRESS: "1"
+  # THE switch for the second try of a failed test (ctest --repeat until-pass:2): 1 on, 0 off. A test that
+  # needed it is named in the job summary ("passed on the second try") and as a warning of the run.
+  MX_TEST_RETRY: "1"
+
+jobs:
+  build:
+    name: Build, package
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 150
+    outputs:
+      parts: ${{ steps.parts.outputs.parts }}
+      deps-key: ${{ steps.deps.outputs.cache-primary-key }}
+      tools-key: ${{ steps.tools.outputs.cache-primary-key }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Restore dependencies (Qt, static libraries)
+        id: deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            toolchain/qt
+            third_party/mac
+            third_party/src
+            third_party/i2pd
+          key: mac-deps-v2-${{ hashFiles('tools/mac/deps.sh', 'tools/build-i2pd.sh', 'src/i2p_router/*', 'tools/mac/env.sh', 'tools/build-third-party.sh', 'tools/install-toolchain.sh', 'toolchain/env.sh') }}
+
+      - name: Install and build dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: tools/mac/deps.sh
+
+      - name: Save dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            toolchain/qt
+            third_party/mac
+            third_party/src
+            third_party/i2pd
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      # Homebrew has no bottles for macOS on Intel any more (it compiled for over three hours there), so
+      # the two tools come from their own releases, on both kinds of Mac: tools/mac/build-tools.sh
+      - name: Restore build tools (ccache, bash 5)
+        id: tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/mac-tools
+          key: mac-tools-v1-${{ inputs.arch }}-${{ hashFiles('tools/mac/build-tools.sh') }}
+
+      - name: Build tools (ccache, bash 5)
+        timeout-minutes: 20
+        run: |
+          tools/mac/build-tools.sh
+          echo "Qt floor / deployment target: $(source tools/mac/env.sh; echo "$MACOSX_DEPLOYMENT_TARGET")"
+          echo "QtCore built for macOS $(otool -l toolchain/qt/*/macos/lib/QtCore.framework/QtCore | awk '/LC_BUILD_VERSION/ {f=1} f && $1 == "minos" {print $2; exit}') (minos)"
+          grep -h -E 'freetype|QT_ARCHS' toolchain/qt/*/macos/mkspecs/qconfig.pri toolchain/qt/*/macos/mkspecs/modules/qt_lib_gui_private.pri 2>/dev/null | head -n 6 || true
+          echo "runner: $(sysctl -n hw.ncpu) processors, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB, macOS $(sw_vers -productVersion), $(cmake --version | head -n 1), zstd $(zstd --version 2>/dev/null | head -n 1 || echo missing)"
+          df -h . | tail -n 1
+
+      - name: Save build tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/mac-tools
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/cache/ccache
+          key: mac-ccache-v1-${{ inputs.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mac-ccache-v1-${{ inputs.arch }}-
+            mac-ccache-v1-
+
+      - name: Build
+        id: build
+        env:
+          MX_WERROR: "1"
+        run: tools/mac/build.sh build/mac
+
+      # One save per job: here only when the build did not succeed (failed, cancelled or timed out), so that the next
+      # run does not start from nothing; after a good build the save below also holds the release build. Two saves a
+      # job filled the cache space of the repository (10 GB), where the oldest entries are then dropped. The test jobs
+      # save no cache.
+      - name: Save compiler cache (the build did not succeed)
+        if: ${{ always() && steps.build.outcome != 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/cache/ccache
+          key: mac-ccache-v1-${{ inputs.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # every test of this build in exactly one part (a test in two parts fails here; one in no part runs in the part
+      # marked "new" and is named as a warning); the part names are the matrix of the test jobs
+      - name: Test parts (check, matrix)
+        id: parts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          mkdir -p build/out/tests
+          ctest --test-dir build/mac -N > build/out/tests/all-tests.txt
+          python3 -I tools/mac/test-parts.py check build/out/tests/all-tests.txt
+          echo "parts=$(python3 -I tools/mac/test-parts.py parts-json)" >> "$GITHUB_OUTPUT"
+
+      - name: Pack the test programs
+        id: pack
+        if: ${{ !cancelled() && steps.parts.outcome == 'success' }}
+        run: tools/mac/test-tree.sh pack build/mac build/out/test-tree ${{ inputs.arch }}
+
+      # zstd has packed it already: stored as it is (compression-level 0); kept 7 days, the time in which a failed
+      # part is usually run again (a later rerun of a part fails at the download: then rerun the whole run)
+      - name: Upload the test programs
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: octomx-macos-tests-${{ inputs.arch }}
+          path: build/out/test-tree/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+      - name: Release build (the package, without tests and test hooks)
+        id: release
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          MX_WERROR: "1"
+        run: tools/mac/build.sh build/mac-release --release
+
+      - name: Save compiler cache (with the release build)
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/cache/ccache
+          key: mac-ccache-v1-${{ inputs.arch }}-${{ github.run_id }}-${{ github.run_attempt }}-r
+
+      - name: Package
+        id: package
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        run: tools/mac/package.sh build/mac-release build/out/package
+
+      - name: Verify the package
+        id: verify
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: tools/mac/verify.sh build/out/package/OctoMX-*.zip build/out/verify
+
+      - name: Screenshots (Cocoa, 1x and 2x)
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          EXE=$(ls -d build/out/verify/unpacked/*/OctoMX.app)/Contents/MacOS/octomx
+          system_profiler SPDisplaysDataType 2>/dev/null | grep -E 'Resolution|Retina|Main Display' | head -n 4 || true
+          tools/mac/shots.sh "$EXE" build/out/shots/1x || true
+          QT_SCALE_FACTOR=2 MX_SHOTS_SIZE=900x500 tools/mac/shots.sh "$EXE" build/out/shots/2x || true
+          rm -rf build/out/shots/*/.work/prof-* build/out/shots/*/.work/os-root
+
+      - name: Crash reports (if any)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          mkdir -p build/out/crash
+          find ~/Library/Logs/DiagnosticReports -type f \( -name 'tst_*' -o -name 'octomx*' -o -name 'mxcli*' \) -newer build/mac.build.log -exec cp {} build/out/crash/ \; 2>/dev/null || true
+          ls build/out/crash | head -n 20
+
+      # the test jobs run their live part with this very archive and record its SHA-256 (fetch-mac.sh compares)
+      - name: Upload the package
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: octomx-macos-package-built-on-${{ inputs.arch }}
+          path: |
+            build/out/package/OctoMX-*.zip
+            build/out/package/octomx.dSYM.zip
+            build/out/package/package-info.txt
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Upload the build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: octomx-macos-logs-${{ inputs.arch }}-build-attempt${{ github.run_attempt }}
+          path: |
+            build/out/tests/all-tests.txt
+            build/out/verify/*.txt
+            build/out/verify/*.out
+            build/out/verify/demo.png
+            build/out/shots/
+            build/out/crash/
+            build/out/package/package-info.txt
+            build/out/package/macdeployqt.log
+            build/mac.cmake.log
+            build/mac.build.log
+            build/mac-release.cmake.log
+            build/mac-release.build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  test:
+    name: Test part ${{ matrix.part }}
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.build.outputs.parts) }}
+    env:
+      MX_TEST_PART: ${{ matrix.part }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: The part
+        id: part
+        run: |
+          mkdir -p build/out/tests build/out/crash
+          date +%s > build/out/part-start
+          python3 -I tools/mac/test-parts.py info "$MX_TEST_PART" --github | tee -a "$GITHUB_OUTPUT"
+
+      # the same Qt and libraries the build job used (the test programs load Qt from there); never saved here
+      - name: Restore dependencies (Qt, static libraries)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            toolchain/qt
+            third_party/mac
+            third_party/src
+            third_party/i2pd
+          key: ${{ needs.build.outputs.deps-key }}
+          fail-on-cache-miss: true
+
+      # bash 5 runs the tools_check_* tests (its path is in CTestTestfile.cmake)
+      - name: Restore build tools (bash 5)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: toolchain/mac-tools
+          key: ${{ needs.build.outputs.tools-key }}
+          fail-on-cache-miss: true
+
+      - name: Build tools (from the cache)
+        run: tools/mac/build-tools.sh
+
+      # through the API (github-token, run-id): it lists the artifacts of the whole run, so a rerun of this job in a
+      # later attempt finds the ones the build job uploaded in the first
+      - name: Download the test programs
+        id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: octomx-macos-tests-${{ inputs.arch }}
+          path: build/artifacts/tests
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+
+      - name: Unpack the test programs
+        id: unpack
+        run: |
+          tools/mac/test-tree.sh unpack build/artifacts/tests build/mac
+          rm -rf build/artifacts/tests
+
+      - name: Download the package (live test)
+        id: download-package
+        if: ${{ steps.part.outputs.live == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: octomx-macos-package-built-on-${{ inputs.arch }}
+          path: build/artifacts/package
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+
+      - name: Unpack the package (live test)
+        id: package
+        if: ${{ steps.part.outputs.live == 'true' }}
+        run: |
+          ZIP=$(ls build/artifacts/package/OctoMX-*-macos-*.zip)
+          GOT=$(shasum -a 256 "$ZIP" | cut -d' ' -f1)
+          WANT=$(sed -n 's/^sha256: \([0-9a-f]*\) .*/\1/p' build/artifacts/package/package-info.txt)
+          mkdir -p build/out/smoke build/out/live-app
+          { echo "package: $(basename "$ZIP")"
+            echo "sha256: $GOT"
+            echo "built: $(grep -E '^(commit|built on):' build/artifacts/package/package-info.txt | tr '\n' ' ')"
+            echo "run: ${{ github.run_id }} attempt ${{ github.run_attempt }}, part $MX_TEST_PART on ${{ inputs.arch }}"; } | tee build/out/smoke/tested-package.txt
+          [ "$GOT" = "$WANT" ] || { echo "the archive is not the one the build job made (package-info.txt: $WANT)"; exit 1; }
+          ditto -x -k "$ZIP" build/out/live-app
+
+      # every part: the second loopback address (several tests use 127.0.0.2) and no App Nap (the test programs are
+      # background processes: App Nap would slow their timers; the program itself opts out, main.cpp
+      # keepRunningInBackground, the test executables do not). The 1,167 extra addresses only in the part marked
+      # setup=loopback (tools/mac/test-parts.txt)
+      - name: Test machine set-up
+        if: ${{ steps.unpack.outcome == 'success' }}
+        run: |
+          sudo ifconfig lo0 alias 127.0.0.2 up
+          defaults write NSGlobalDomain NSAppSleepDisabled -bool YES
+          if [ "${{ steps.part.outputs.setup }}" = loopback ]; then
+            # tst_soulseek_review hK and hM: hundreds of users, each at an address of his own (127.1.0.1 on, 1000 of them;
+            # 127.2.0.1 on, 160; gF, hJ: 127.0.9.1; hN: 127.0.0.16 to 21). macOS has only the addresses added to lo0; without them those tests are skipped
+            sudo sh -c 'for i in $(seq 0 999); do n=$((i + 1)); ifconfig lo0 alias 127.1.$((n / 256)).$((n % 256)) up; done;
+                        for n in $(seq 1 160); do ifconfig lo0 alias 127.2.0.$n up; done;
+                        for n in $(seq 16 21); do ifconfig lo0 alias 127.0.0.$n up; done; ifconfig lo0 alias 127.0.9.1 up'
+            echo "$(ifconfig lo0 | grep -c 'inet 127\.') loopback addresses"
+          fi
+
+      - name: Test (offscreen)
+        id: test
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' && steps.part.outputs.offscreen == 'true' }}
+        run: tools/mac/test.sh build/mac build/out/tests
+
+      # the 1167 extra loopback addresses are only for the Soulseek tests above: with them the system resolver of the
+      # arm64 runners stops answering (every name, localhost too), so the uploads below would fail
+      - name: Remove the extra loopback addresses
+        if: ${{ always() && steps.part.outputs.setup == 'loopback' }}
+        run: |
+          sudo sh -c 'for i in $(seq 0 999); do n=$((i + 1)); ifconfig lo0 -alias 127.1.$((n / 256)).$((n % 256)) 2>/dev/null; done;
+                      for n in $(seq 1 160); do ifconfig lo0 -alias 127.2.0.$n 2>/dev/null; done;
+                      for n in $(seq 16 21); do ifconfig lo0 -alias 127.0.0.$n 2>/dev/null; done; ifconfig lo0 -alias 127.0.9.1 2>/dev/null; true'
+          sudo killall -HUP mDNSResponder 2>/dev/null || true
+          for h in localhost archive.org github.com; do
+            perl -MTime::HiRes=time -MSocket -e '$t=time; @a=gethostbyname($ARGV[0]); printf("resolver: %s %s in %.1f s\n", $ARGV[0], (@a ? "found" : "NOT FOUND"), time-$t)' "$h"
+          done
+
+      - name: Test UI with the Cocoa platform
+        id: cocoa
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' && steps.part.outputs.cocoa == 'true' }}
+        run: tools/mac/test-cocoa.sh build/mac build/out/tests
+
+      - name: Live smoke test (real networks)
+        id: live
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' && steps.package.outcome == 'success' && steps.part.outputs.live == 'true' }}
+        run: |
+          tools/mac/smoke.sh "$(ls -d build/out/live-app/*/OctoMX.app)" build/mac build/out/smoke
+          # keep the logs, not the downloaded films and profiles
+          find build/out/smoke -type f \( -name '*.mp4' -o -name '*.mkv' -o -name '*.avi' -o -name '*.part' -o -name '*.db' \) -delete
+          rm -rf build/out/smoke/*-profile/bt build/out/smoke/*-profile/incomplete build/out/smoke/*-profile/incoming
+
+      - name: Crash reports of test programs (if any)
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        run: |
+          find ~/Library/Logs/DiagnosticReports -type f \( -name 'tst_*' -o -name 'octomx*' -o -name 'mxcli*' \) -newer build/out/part-start -exec cp {} build/out/crash/ \; 2>/dev/null || true
+          ls build/out/crash | head -n 20
+
+      - name: Job summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RUNS: ${{ steps.part.outputs.run }}
+          JOBS: ${{ steps.part.outputs.jobs }}
+        run: |
+          L=part-$MX_TEST_PART
+          EXTRA=()
+          case " $RUNS " in *" cocoa "*) EXTRA+=(--extra "Cocoa (every ui_ test once more)=build/out/tests/summary-cocoa.txt") ;; esac
+          case " $RUNS " in *" live "*) EXTRA+=(--extra "live smoke test=build/out/smoke/smoke-summary.txt" --extra "package tested=build/out/smoke/tested-package.txt") ;; esac
+          python3 -I tools/mac/test-parts.py summary --part "$MX_TEST_PART" --arch "${{ inputs.arch }}" \
+            --junit "build/out/tests/ctest-$L.xml" --log "build/out/tests/ctest-$L.log" --planned "build/out/tests/planned-$L.txt" \
+            --seconds $(( $(date +%s) - $(cat build/out/part-start 2>/dev/null || date +%s) )) --jobs "${JOBS:-2}" --retry "$MX_TEST_RETRY" \
+            --rc "$([ "$JOB_STATUS" = success ] && echo 0 || echo 1)" ${EXTRA[@]+"${EXTRA[@]}"} >> "$GITHUB_STEP_SUMMARY" || true
+          echo "attempt ${{ github.run_attempt }}, download of the test programs: ${{ steps.download.outcome }}, unpack: ${{ steps.unpack.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: octomx-macos-logs-${{ inputs.arch }}-part-${{ matrix.part }}-attempt${{ github.run_attempt }}
+          path: |
+            build/out/tests/
+            build/out/smoke/
+            build/out/crash/
+            build/out/part-start
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # only when the run was started with fail_part: proves that "gh run rerun <id> --failed" repeats this part alone
+      - name: Fail on purpose (fail_part, first attempt only)
+        if: ${{ inputs.fail_part != '' && (inputs.fail_part == matrix.part || inputs.fail_part == format('{0}/{1}', inputs.arch, matrix.part)) && github.run_attempt == '1' }}
+        run: |
+          echo "fail_part=${{ inputs.fail_part }}: this part fails on purpose in attempt 1 (its tests ran above)"
+          exit 1

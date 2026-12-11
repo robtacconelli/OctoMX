@@ -179,20 +179,52 @@ step is a script in `tools/mac/` that also runs by hand on a Mac:
 | release build | `tools/mac/build.sh build/mac-release --release` | Release `-O2 -g`, `MX_BUILD_TESTS=OFF`, `MX_TEST_HOOKS=OFF` |
 | package | `tools/mac/package.sh build/mac-release out/package` | `OctoMX.app` (macdeployqt, only the plugins we use, fonts and notices in `Contents/Resources`, `notices.sh mac`), ad-hoc signature, `MANIFEST.txt` beside the app (`tools/mac/manifest.sh`), `OctoMX-<X.Y>-macos-universal.zip` (ditto), `octomx.dSYM.zip` (keep it, not shipped) |
 | verification | `tools/mac/verify.sh <zip> out/verify` | unpacks the zip, Info.plist, architectures and links of every Mach-O file, codesign / spctl, no test hooks, `octomx --verify-manifest`, a demo start with the real Cocoa platform |
-| tests | `tools/mac/test.sh`, `tools/mac/test-cocoa.sh` | the whole ctest suite (offscreen), the UI tests again with Cocoa; skips with reasons in `tools/mac/test-skips.txt` |
+| tests | `tools/mac/test.sh`, `tools/mac/test-cocoa.sh` | the whole ctest suite (offscreen), the UI tests again with Cocoa; skips with reasons in `tools/mac/test-skips.txt`; `MX_TEST_PART=<part>` runs one part of `tools/mac/test-parts.txt` |
+| test programs for the test jobs | `tools/mac/test-tree.sh pack build/mac <dir> <arch>` / `unpack <dir> build/mac` | the test build tree without object files, static libraries and CMake's work folders, each program thinned to the runner's architecture, `tar` + `zstd --long` |
 | screenshots | `tools/mac/shots.sh` | the real app (Cocoa), 1x and `QT_SCALE_FACTOR=2` |
 | live smoke test | `tools/mac/smoke.sh` | the packaged app with the real core and networks, a Big Buck Bunny download from a merged row (mxcli), the Internet Archive file through the HTTP network with its SHA-1 checked |
+
+**How a run is laid out [macci-1].** `macos.yml` calls `macos-arch.yml` once per kind of Mac
+(arm64 on `macos-26`, x86_64 on `macos-15-intel`). Each has one build job ("Build, package": the
+build with the tests, the release build, the package, its verification, the screenshots; it uploads
+`octomx-macos-package-built-on-<arch>` and the test programs `octomx-macos-tests-<arch>`) and then
+one test job per part of `tools/mac/test-parts.txt` ("Test part 1" to "Test part 4"), all at the same
+time, each on its own runner: it restores Qt from the cache, downloads and unpacks the test programs
+and runs its part without compiling. Part 1 alone gets the 1,167 extra loopback addresses of the
+Soulseek tests; part 4 also runs the UI tests with Cocoa and the live smoke test with the package of
+its build job. Each job writes a summary (tests run, failed, retried, the slowest ten, the duration)
+and uploads its logs as `octomx-macos-logs-<arch>-part-<part>-attempt<n>` (the build job:
+`-build-attempt<n>`). GitHub runs at most 5 macOS jobs of the account at once (free plan), so the 10
+jobs of a run queue; a green run takes about 70 minutes, where the single job per Mac took about 110.
+
+* **A failed part** (a lost runner, a failed test): `gh run rerun <run id> --failed` repeats only
+  that part (about 20 minutes); the build job is not run again, and the part takes the test programs
+  the build job uploaded in the first attempt (kept 7 days; after that rerun the whole run).
+* **Which test runs where** is only in `tools/mac/test-parts.txt`. Every test of the build is in
+  exactly one part: a test listed twice fails the run; a test that is not listed runs in the part
+  marked `new` and the run shows a warning to add it. After a run, share the tests out again from
+  its durations: `python3 tools/mac/test-parts.py plan <the ctest-part-*.xml of both kinds of Mac> --write`.
+* **A second try** of a failed test (`ctest --repeat until-pass:2`) is on: the run stays green only
+  if the second try passes, and the test is named "passed on the second try" in the job summary, as
+  a warning of the run and by `fetch-mac.sh`. The switch is `MX_TEST_RETRY` in `macos-arch.yml`.
+* The `ref` input must name a commit that has `tools/mac/test-parts.txt` and `tools/mac/test-tree.sh`
+  (commits after 5.15): the workflow runs the scripts of the commit it builds.
 
 **For a release commit:**
 
 1. Start the workflow for the commit (or tag) that is being released:
    `gh workflow run macOS --ref main -f ref=<commit sha>` (any branch that has the
    workflow file works as `--ref`; the `ref` input is what gets built). `gh run watch <run id>`.
-2. When the run is green: `tools/release/fetch-mac.sh <run id>` downloads the package artifact
-   (`octomx-macos-package-built-on-arm64`, else `-x86_64`), checks that the run built HEAD and
-   that the version matches, unpacks it here with its symbolic links, checks every file against
-   `MANIFEST.txt` (`tools/mac/check-manifest.py`), reads `Info.plist` back and prints the
-   signature lines of the run, then copies `OctoMX-<X.Y>-macos-universal.zip` into `dist/`.
+2. When the run is green: `tools/release/fetch-mac.sh <run id>` checks that every job of the run
+   is green (for both kinds of Mac the build job and every part of `tools/mac/test-parts.txt`),
+   downloads the package artifact (`octomx-macos-package-built-on-arm64`, else `-x86_64`; the arm64
+   one is published: built with the newer Xcode, and its live test ran on Apple Silicon), checks
+   that it was built from HEAD (`commit:` in `package-info.txt`; `--any-commit` makes that a
+   warning), that it is the archive the build recorded and the one the live test part ran (its
+   SHA-256), lists the tests that passed only on the second try, checks the version, unpacks it here
+   with its symbolic links, checks every file against `MANIFEST.txt` (`tools/mac/check-manifest.py`),
+   reads `Info.plist` back and prints the signature lines of the run, then copies
+   `OctoMX-<X.Y>-macos-universal.zip` into `dist/`.
 3. `tools/release.sh` as usual: `SHA256SUMS` lists the macOS zip next to the Windows and Linux
    archives (same version), and `sign.sh` signs it with the others.
 4. Upload the zip with the other assets.

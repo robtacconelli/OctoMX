@@ -1,0 +1,226 @@
+# tools/mac/test-parts.txt: the parts of the macOS test run, the ONE place that says which test runs where.
+#
+# .github/workflows/macos.yml builds once per kind of Mac and then runs one test job per part, all at the
+# same time; a failed part is repeated alone ("gh run rerun <id> --failed"). Read by tools/mac/test-parts.py
+# (the job matrix, the check, the selection, the job summary) and tools/mac/test.sh.
+#
+# Part lines:  part<TAB><name><TAB><options>
+#   jobs=N          ctest -jN in this part (2: the timing tests need the quiet they have had so far)
+#   setup=loopback  the 1,167 extra loopback addresses of tst_soulseek_review (hK, hM, gF, hJ, hN), only in
+#                   this part, and removed after its tests (with them the resolver of the arm64 runners stops
+#                   answering, so nothing that needs a name may run after them in the same job)
+#   run=a,b,c       what the part runs: offscreen (its ctest tests below), cocoa (tools/mac/test-cocoa.sh, every
+#                   ui_ test once more with the real platform), live (tools/mac/smoke.sh with the package)
+#   base=S          seconds of the part that are not offscreen tests (Cocoa about 530, live about 430): the planner
+#                   counts them when it shares the tests out
+#   new             a test of the build that is not listed below runs in this part (so it is never skipped)
+#                   and the check names it as a warning in the job and in its summary; without a part marked
+#                   new, a test that is in no part fails the run
+#
+# Test lines:  <ctest name><TAB><part><TAB><seconds><TAB>[pin]
+#   seconds: the mean of its durations on arm64 and x86_64 in a green run (ctest -j2), used to share the
+#   tests out and to start the longest first (ctest's cost file). pin: the planner keeps it in its part.
+#   A test in two parts fails the check. Tests in tools/mac/test-skips.txt run nowhere.
+#
+# To share the tests out again after a run (durations from its logs artifacts):
+#   python3 tools/mac/test-parts.py plan <dir>/arm64/ctest-1.xml <dir>/arm64/ctest-2.xml ... --write
+#
+# Timing tests (they measure rates or wait for timers; under load they can miss, so -j2 everywhere):
+#   core_ratelimiter, bt_limits, http, engine_engine, engine_engine_bt, engine_crash_throughput,
+#   engine_crash_cut_merged, stream_stream_bt, stream_stream_play, netpolicy_unshare, netpolicy_settings_bt
+#   (tools/mac/test.sh and the default list of .github/workflows/macos-stress.yml).
+part	1	jobs=2 setup=loopback
+part	2	jobs=2
+part	3	jobs=2 new
+part	4	jobs=2 run=offscreen,cocoa,live base=960
+
+# ---- part 1: about 17 min
+soulseek_engine	1	319
+soulseek_review	1	165	pin
+i2p_privacy	1	153
+netpolicy_settings_p2p	1	132
+engine_engine_safe	1	124
+engine_set1_engine	1	110
+engine_engine_verify	1	101
+engine_engine_serve	1	90
+engine_engine_join	1	87
+engine_crash_throughput	1	64
+engine_crash_lie_whole	1	59
+engine_engine_torrent	1	57
+engine_crash_lie_merged	1	52
+ui_tst_set1_colors	1	45
+overlay_tst_overlay_transfer	1	42
+engine_engine_sources	1	40
+tools_check_content	1	39
+stream_api_downloads_bt	1	37
+engine_crash_cut_tth	1	35
+overlay_tst_overlay_upload	1	32
+netpolicy_bt	1	30
+ui_tst_ver1	1	29
+core_diag	1	26
+engine_engine_map	1	22
+engine_crash_term_torrent	1	22
+engine_crash_slowquit_whole	1	21
+overlay_tst_set1_overlay	1	20
+engine_crash_closenow_tth	1	17
+engine_crash_quit_ed2k	1	15
+gnutella_loopback	1	14
+web	1	13
+engine_engine_remove_finishing	1	10
+engine_engine_seedlinks	1	9
+ui_tst_update_install	1	8
+ui_tst_uih	1	8
+netpolicy_upload_pool	1	7
+ui_tst_iss3	1	6
+ui_tst_uib_shared	1	5
+ui_tst_uij	1	5
+overlay_tst_overlay_users	1	3
+overlay_tst_overlay_probe	1	3
+ui_tst_str1	1	2
+ui_tst_dl1	1	2
+tools_check_names	1	1
+ui_tst_uif	1	1
+ui_tst_format	1	1
+ui_tst_uig_lang	1	1
+ui_tst_mac	1	0
+ui_tst_uid_fonts	1	0
+ui_tst_colors	1	0
+ui_tst_os_integration	1	0
+core_mac_core	1	0
+# ---- part 2: about 17 min
+stream_stream_play	2	226
+netpolicy_settings_bt	2	178
+engine_engine_seedpause	2	146
+engine_crash_kill_ed2k	2	143
+engine_crash_kill_merged	2	124
+ed2k_unit	2	111
+stream_api_downloads	2	104
+stream_stream_bt	2	91
+ui_tst_safe_app	2	89
+bt_limits	2	75
+ui_tst_iss1_uploads	2	62
+engine_engine_order	2	57
+netpolicy_settings_web	2	54
+overlay_tst_overlay_net	2	53
+engine_crash_lie_ed2k	2	43
+engine_crash_movekill	2	43
+engine_crash_cut_merged	2	40
+ui_tst_set2	2	40
+engine_crash_cut_whole	2	37
+netpolicy_settings	2	35
+overlay_tst_overlay_chat	2	33
+http	2	29
+i2p_overlay	2	29
+bt_library	2	25
+engine_crash_closenow_ed2k	2	22
+engine_crash_slowquit_ed2k	2	22
+engine_crash_quit_torrent	2	21
+bt_inject	2	21
+overlay_tst_overlay_ignore	2	17
+engine_crash_term_tth	2	15
+ui_tst_update	2	15
+gnutella_glue3	2	13
+core_search	2	10
+engine_crash_closenow_torrent	2	10
+overlay_tst_overlay_misc	2	9
+ui_tst_tray_close	2	8
+ed2k_upload_rows	2	7
+engine_engine_i2p	2	6
+ui_tst_safe_quit	2	6
+core_hashing	2	5
+ui_tst_nodashes	2	3
+ui_tst_settings_dialog	2	2
+ui_tst_smoke	2	2
+hash	2	2
+ui_tst_set1	2	1
+ui_tst_uib_windows	2	1
+ui_tst_perf	2	1
+ui_tst_iss1_scale	2	1
+soulseek_unit	2	0
+core_settings	2	0
+core_legacy_names	2	0
+ui_tst_transfer_model	2	0
+bt_pacing	2	0
+ui_tst_update_bridge	2	0
+# ---- part 3: about 17 min
+kad_unit	3	201
+i2p_bt	3	190
+engine_crash_kill_tth	3	145
+engine_crash_kill_whole	3	144
+engine_engine_bt	3	122
+engine_engine	3	120
+engine_crash_lie_torrent	3	98
+engine_crash_kill_torrent	3	94
+netpolicy_unit	3	79
+soulseek_loopback	3	76
+core_ratelimiter	3	68
+overlay_tst_netsettings_ovl	3	65
+engine_crash_cut_torrent	3	55
+bt_restart	3	55
+core_set1_core	3	49
+engine_engine_verify_net	3	40
+engine_crash_lie_tth	3	40
+engine_crash_cut_ed2k	3	38
+netpolicy_unshare	3	37
+engine_engine_merge	3	34
+engine_engine_hashonce	3	33
+ed2k_glue3	3	30
+engine_crash_closenow_whole	3	27
+bt_autotrackers	3	27
+engine_engine_remove	3	25
+overlay_tst_overlay_search	3	22
+engine_crash_quit_merged	3	21
+stream_stream_api	3	20
+ui_tst_uig	3	16
+engine_crash_term_whole	3	15
+engine_crash_term_ed2k	3	14
+stream_api_compat	3	12
+engine_crash_slowquit_merged	3	10
+engine_crash_slowquit_torrent	3	9
+ui_tst_iss5	3	9
+engine_engine_folder	3	8
+core_library	3	7
+core_glue2	3	6
+ui_tst_crash	3	6
+ui_tst_uil	3	4
+ui_tst_bw1	3	3
+gnutella_tls	3	2
+ui_tst_uib_bandwidth	3	2
+ui_tst_conntest	3	2
+ui_tst_trk1	3	1
+ui_tst_uib_chat	3	1
+ui_tst_qa1_behaviour	3	1
+ui_tst_settings_registry	3	1
+ui_tst_problem_report	3	0
+ui_tst_mac_release	3	0
+ui_tst_search_model	3	0
+core_chat	3	0
+core_upload_rows	3	0
+# ---- part 4: about 17 min
+bt_transfer	4	18
+engine_crash_term_merged	4	18
+engine_crash_quit_tth	4	15
+engine_crash_quit_whole	4	15
+engine_crash_slowquit_tth	4	14
+engine_crash_closenow_merged	4	11
+engine_engine_userstate	4	11
+engine_engine_remove_finishing_copy	4	9
+i2p_router	4	9
+ui_tst_restart	4	8
+overlay_tst_rats_node	4	6
+bt_trackers	4	6
+core_glue3	4	5
+ui_tst_qa2	4	4
+ui_tst_uid_wiring	4	4
+core_realcore	4	2
+ui_tst_uie	4	2
+ui_tst_theme	4	1
+ui_tst_uik	4	1
+ui_tst_logo	4	1
+ui_tst_qa1_fidelity	4	1
+tools_check_no_dashes	4	1
+ui_tst_piece_bar	4	0
+gnutella_unit	4	0
+core_database	4	0
+ui_tst_iss1_upmemory	4	0
+core_network	4	0

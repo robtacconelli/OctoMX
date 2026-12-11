@@ -101,6 +101,7 @@ fi
 {
     echo "package: $NAME"
     echo "version: $VFULL"
+    echo "commit: $(git -C "$R" rev-parse HEAD 2>/dev/null || echo unknown)"
     echo "architectures: $ARCHS"
     echo "minimum macOS: $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
     echo "bundle id: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
@@ -129,3 +130,5 @@ bash "$R/tools/mac/manifest.sh" "$DEST" "$VFULL" "$TAG"
 [ -d "$OUT/octomx.dSYM" ] && (cd "$OUT" && ditto -c -k --keepParent octomx.dSYM octomx.dSYM.zip && rm -rf octomx.dSYM)
 echo "archive: $OUT/$NAME.zip ($(du -h "$OUT/$NAME.zip" | cut -f1)), unpacked $(du -sh "$DEST" | cut -f1)"
 shasum -a 256 "$OUT/$NAME.zip"
+# tools/release/fetch-mac.sh compares the archive it downloads with this line and with the one the live test ran
+echo "sha256: $(shasum -a 256 "$OUT/$NAME.zip" | cut -d' ' -f1)  $NAME.zip" >> "$INFO"

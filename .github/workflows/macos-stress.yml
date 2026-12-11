@@ -108,7 +108,7 @@ jobs:
           MX_STRESS_TESTS: ${{ inputs.tests }}
           MX_STRESS_REPEAT: ${{ inputs.repeat }}
           MX_TEST_JOBS: ${{ inputs.jobs }}
-          MX_TEST_RERUN: "0"   # a failure counts at once: this run looks for them
+          MX_TEST_RETRY: "0"   # a failure counts at once: this run looks for them (test.sh adds no second try)
         run: |
           case "$MX_STRESS_REPEAT" in ''|*[!0-9]*) echo "repeat must be a number" >&2; exit 2;; esac
           case "$MX_TEST_JOBS" in ''|*[!0-9]*) echo "jobs must be a number" >&2; exit 2;; esac
