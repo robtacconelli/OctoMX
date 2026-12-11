@@ -2479,17 +2479,31 @@ private slots:
         Node::s_nowShift = 0;
     }
 
-    // third audit, H1 (12.4, spec d674522): after BUSY with retry_after the downloader asks that source again no
-    // sooner, for half as many values, and the rest of the part after (here parts of 8 blocks, the final part 4)
-    void hashBusyHalvesTheCount()
+    // third audit, H1 (12.4, spec d674522), and review of 0862668, M-1 (the reviewer's experiment A): after BUSY to a
+    // HashRequest the one source waits as told (60 s without retry_after, up to 24 h) and is never given up for "No
+    // hash values" meanwhile. The range lacking values goes back to the engine (no fault) and the part is not
+    // offered while it waits, the state says why; then it asks again by itself for half as many, and a full answer
+    // doubles the count again (parts of 8 blocks here, the final part 4; seconds scaled: 60 s are 6 s)
+    void hashBusyWaitsAsTold_data()
     {
+        QTest::addColumn<int>("retry");
+        QTest::newRow("none (60 s)") << 0;
+        QTest::newRow("3") << 3;
+        QTest::newRow("59") << 59;
+        QTest::newRow("60") << 60;
+        QTest::newRow("61") << 61;
+        QTest::newRow("2 h") << 7200;
+    }
+    void hashBusyWaitsAsTold()
+    {
+        QFETCH(int, retry);
         Node::setSecondForTests(100);
         Ed3kSource::setPartBlocksForTests(8);
         const qint64 n = 12;
         const QByteArray content = randomBytes(int(n * kBlock));
         FakeUp u(content);
         u.hashBusy = 1;
-        u.hashRetry = 3;                                // 300 ms here
+        u.hashRetry = quint32(retry);
         User b;
         b.p->start();
         Client c(b.p->openSource("d", hashesOf(u.root), content.size(), u.source()), content.size());
@@ -2499,12 +2513,58 @@ private slots:
         t.start();
         c.s->request(0, kBlock);
         QTRY_COMPARE_WITH_TIMEOUT(u.hashFirsts.size(), 1, 3000);
-        QTRY_VERIFY_WITH_TIMEOUT(u.hashFirsts.size() >= 2, 3000);
-        QVERIFY2(t.elapsed() >= 280, qPrintable(QString::number(t.elapsed())));   // not before retry_after
+        QTRY_COMPARE_WITH_TIMEOUT(c.errors, QStringList({RangeSource::rangeNotAvailableError()}), 3000);
+        QVERIFY2(c.s->stateText().startsWith("Hash values busy at this user, asks again in"), qPrintable(c.s->stateText()));
+        QVERIFY(c.s->available().isEmpty());            // no block has values yet: none offered while it waits
+        const qint64 wait = qint64(retry ? retry : 60) * 100;
+        if (retry > 3600) {
+            QCOMPARE(c.s->stateText(), QString("Hash values busy at this user, asks again in 120 min"));
+            QTest::qWait(7000);                          // past the 60 s after which no values were a fault
+            QVERIFY(c.s->state() != RangeSource::Failed);
+            QCOMPARE(u.hashFirsts.size(), 1);
+            Node::s_nowShift += wait;
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(u.hashFirsts.size() >= 2 || c.s->state() == RangeSource::Failed, wait + 3000);
+        QVERIFY2(c.s->state() != RangeSource::Failed, qPrintable(c.s->stateText()));
+        if (retry <= 3600) QVERIFY2(t.elapsed() >= wait - 50, qPrintable(QString::number(t.elapsed())));   // not sooner
+        QTRY_VERIFY_WITH_TIMEOUT(!c.s->available().isEmpty(), 3000);
+        c.s->request(0, kBlock);
         QTRY_VERIFY_WITH_TIMEOUT(c.done == kBlock, 10000);
-        QCOMPARE(u.hashFirsts.mid(0, 3), QList<quint64>({8, 8, 10}));
-        QCOMPARE(u.hashCounts.mid(0, 3), QList<quint32>({4, 2, 2}));
-        QCOMPARE(u.hashCounts.last(), quint32(2));      // part 0 too, at most 2 at once from this source
+        QCOMPARE(u.hashFirsts.mid(0, 4), QList<quint64>({8, 8, 10, 0}));
+        QCOMPARE(u.hashCounts.mid(0, 4), QList<quint32>({4, 2, 2, 4}));   // halved, then doubled after a full answer
+        Node::s_nowShift = 0;
+    }
+
+    // review of 0862668, M-1: a source that says "come back in 2 h" holds up nothing another source can do: its range
+    // goes back at once, it offers nothing without values, and the other source brings the values and the block
+    void hashBusyLongWaitHoldsNothing()
+    {
+        Node::setSecondForTests(100);
+        const qint64 n = 6;
+        const QByteArray content = randomBytes(int(n * kBlock));
+        FakeUp u1(content), u2(content);
+        u1.hashBusy = 1;
+        u1.hashRetry = 7200;
+        User b;
+        b.p->start();
+        const FileHashes h = hashesOf(u1.root);
+        Client c1(b.p->openSource("d", h, content.size(), u1.source()), content.size());
+        Client c2(b.p->openSource("d", h, content.size(), u2.source()), content.size());
+        c1.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(c1.ready(), 10000);
+        QElapsedTimer t;
+        t.start();
+        c1.s->request(0, kBlock);
+        QTRY_COMPARE_WITH_TIMEOUT(c1.errors, QStringList({RangeSource::rangeNotAvailableError()}), 3000);
+        QVERIFY2(t.elapsed() < 2000, qPrintable(QString::number(t.elapsed())));
+        QVERIFY(c1.s->available().isEmpty());
+        c2.s->open();
+        QTRY_VERIFY_WITH_TIMEOUT(c2.ready(), 10000);
+        c2.s->request(0, kBlock);
+        QTRY_VERIFY_WITH_TIMEOUT(c2.done == kBlock, 10000);
+        QVERIFY(c1.s->state() != RangeSource::Failed);
+        QCOMPARE(u1.hashFirsts.size(), 1);              // not asked again before its 2 h
+        QTRY_VERIFY_WITH_TIMEOUT(!c1.s->available().isEmpty(), 3000);   // values from the other source: offered
     }
 
     // third audit, L2: a hash Error (BUSY) that comes after the 30 s give-up is the late answer of that request:

@@ -54,6 +54,8 @@ public:
     virtual void completedFile(class Download *d) = 0;             // downloadCompleted
     virtual void notice(class Download *d, const QString &text) = 0;   // [ver-1] → downloadNotice
     virtual void sharingChanged() = 0;                             // [ver-1] busy paths / partial sharing: now
+    // [ed3k-1] start the download again from zero with another size, once (Download::considerOtherSize)
+    virtual void restartWithSize(class Download *d, qint64 size, const QString &why) { Q_UNUSED(d) Q_UNUSED(size) Q_UNUSED(why) }
 };
 
 class HostView;
@@ -226,7 +228,9 @@ public:
     // the record and the engine-state blob the restarted download starts from: identity, place,
     // priority, wanted files, per-download options and the trusted block hashes; nothing of its data
     DownloadRecord restartRecord() const;
-    QByteArray restartBlob(bool keepTorrent) const;
+    // newSize: for a start with another size (considerOtherSize): no block hashes, and no second such start
+    QByteArray restartBlob(bool keepTorrent, bool newSize = false) const;
+    bool sizeRetried() const { return m_sizeRetried; }
     // stop everything for a restart: sources, checks, the part file (closed, pending writes dropped);
     // keepTorrent: the torrent stays in the backend, paused (its files are disposed of, then rechecked)
     void stopForRestart(bool keepTorrent);
@@ -373,6 +377,8 @@ private:
     void closeAllSources(const QString &code = QStringLiteral("dropped"));   // [up-1] code: RangeSource::setCloseReason
     void connectSource(SourceSlot *s);
     void onSourceState(SourceSlot *s);
+    // [ed3k-1] a source has the file (by its hash) at another size (descriptor().extra "otherSize")
+    void considerOtherSize(SourceSlot *s, qint64 size);
     void onSourceData(SourceSlot *s, qint64 off, const QByteArray &bytes);
     void onSourceFinished(SourceSlot *s, qint64 off, qint64 len, bool ok, const QString &err);
     void strike(SourceSlot *s, const QString &why);
@@ -504,6 +510,10 @@ private:
     bool m_repairWhole = false;                // ... the repair of damage only the whole-file checksum shows (persisted)
     qint64 m_awaitSetsUntil = 0;               // ... it waits for block hashes from the networks until then
     bool m_restartPending = false;             // restarted torrent: its old files go first (persisted)
+    // [ed3k-1] the sizes sources reported instead of the record's (size -> source keys); whether the
+    // download already started again with another size (persisted: once only)
+    QHash<qint64, QSet<QString>> m_otherSizes;
+    bool m_sizeRetried = false;
     std::unique_ptr<TorrentStore> m_torrent;
     QString m_torrentId;
     QString m_pendingTorrentUrl;

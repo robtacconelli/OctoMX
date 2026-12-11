@@ -177,6 +177,7 @@ public:
     int refusedSites(Kind kind, const QByteArray &target, const QByteArray &group) const;          // tests
     int refusedZones(Kind kind, const QByteArray &target) const;                                   // tests
     qint64 heldBytesForTests() const;                   // counted afresh: targets, records, remembered sites
+    int quotaHeldForTests() const;                      // items kept for the quota only
     // per target (initial values of the documents)
     int notesPerTarget = 64, peersPerTarget = 10000, partsPerTarget = 1024, friendsPerTarget = 32, anonPerTarget = 64,
         groupsPerTarget = 64, mailPerTarget = 4096, adsPerTarget = 64, refusedPerTarget = 64;
@@ -197,7 +198,7 @@ private:
         qint64 expires = 0, end = 0, stored = 0, first = 0;    // record's expires, deletion, last and first store
         bool exempt = false;
         bool viaSigner = false;                         // stored from a Store with signer (10.7)
-        bool quotaOnly = false;                         // expired, kept for 10.8 only: counted in no total (N2)
+        bool quotaOnly = false;                         // expired, kept for 10.8 only: no body, counted at its size
         int bytes = 0;
     };
     struct Refused { QMap<QByteArray, qint64> sites; QSet<QByteArray> keys; qint64 since = 0; };

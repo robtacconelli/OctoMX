@@ -215,6 +215,7 @@ void Download::restoreState(const QByteArray &blob)
     m_copyMixed = m.value(QStringLiteral("copyMixed")).toBool();
     m_partNoSum = m.value(QStringLiteral("partNoSum")).toBool();
     m_wholeFileFailures = m.value(QStringLiteral("wholeFails")).toInt();
+    m_sizeRetried = m.value(QStringLiteral("sizeRetried")).toBool();   // [ed3k-1]
     m_trackers = m.value(QStringLiteral("trackers")).toStringList();
     const QVariantMap te = m.value(QStringLiteral("trackerEdit")).toMap();   // [trk-1]
     m_trackerEdit = TrackerEdit::fromVariant(te);
@@ -339,6 +340,7 @@ QByteArray Download::saveState() const
     if (m_copyMixed) m.insert(QStringLiteral("copyMixed"), true);
     if (m_partNoSum) m.insert(QStringLiteral("partNoSum"), true);
     if (m_wholeFileFailures) m.insert(QStringLiteral("wholeFails"), m_wholeFileFailures);
+    if (m_sizeRetried) m.insert(QStringLiteral("sizeRetried"), true);   // [ed3k-1]
     if (!m_trackers.isEmpty()) m.insert(QStringLiteral("trackers"), m_trackers);
     if (!m_trackerEdit.isEmpty()) m.insert(QStringLiteral("trackerEdit"), trackerEditState(m_trackerPending));   // [trk-1]
     QVariantMap vbn;
@@ -1880,8 +1882,10 @@ void Download::onSourceState(SourceSlot *s)
     if (!rs) return;
     const RangeSource::State st = rs->state();
     if (st == RangeSource::Failed || st == RangeSource::Closed) {
+        const qint64 other = rs->descriptor().extra.value(QStringLiteral("otherSize")).toLongLong();   // [ed3k-1]
         closeSlot(s, true, stateTextOf(rs));
         markDirty();
+        if (other > 0) considerOtherSize(s, other);
         return;
     }
     if (st == RangeSource::Queued) {   // [engine-4] Auto Enter Queue
@@ -6867,15 +6871,17 @@ TorrentTrackers Download::plannedTrackers() const
     return r;
 }
 
-QByteArray Download::restartBlob(bool keepTorrent) const
+QByteArray Download::restartBlob(bool keepTorrent, bool newSize) const
 {
     QVariantMap m;
     m.insert(QStringLiteral("v"), 1);
     const bool torrent = torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId);
     m.insert(QStringLiteral("store"), torrent ? QStringLiteral("torrent") : QStringLiteral("part"));
     if (torrent && keepTorrent && !m_torrentId.isEmpty()) m.insert(QStringLiteral("torrentId"), m_torrentId);
+    // [ed3k-1] another size: the block hashes were of a file of the old size; and no further start of this kind
+    if (newSize || m_sizeRetried) m.insert(QStringLiteral("sizeRetried"), true);
     // what is known about the file (not about the data): the trusted block hashes, proven-wrong claims
-    if (!m_noChecksum) {
+    if (!m_noChecksum && !newSize) {
         QVariantList parts, leaves;
         if (!m_ed2kProvisional)
             for (const QByteArray &b : m_ed2kParts) parts << b;
@@ -6935,6 +6941,40 @@ void Download::stopForRestart(bool keepTorrent)
     if (m_part) m_part->close();
     QFile::remove(PartStore::moveMarkerPath(partPath()));   // [safe-1] a move of the old data is history now
     dropPreview();
+}
+
+// [ed3k-1] the authors' answer 3 (review of 0862668): sources that hold the file by its hash at another size than
+// the record's (an ed3k:file link with a wrong sz) say so in descriptor().extra "otherSize" as they fail. When
+// two sources or more agree on a size, that size has more than half of those reports, nothing of the file is
+// held and no other source is ready, transferring or queued (so no source of any network serves the record's
+// size), the download starts again once from zero with that size and only its root. The new size is only a
+// claim: every block is checked against the root under it and the final block proves it (Protocol.md 12.3)
+void Download::considerOtherSize(SourceSlot *s, qint64 size)
+{
+    if (size <= 0 || size == m_rec.size || m_sizeRetried || isFinished() || !m_active || !m_part || m_torrent
+        || streamRestricts() || m_rec.hashes.blake3.isEmpty())
+        return;
+    m_otherSizes[size].insert(s->key);
+    int all = 0, most = 0;
+    qint64 best = -1;
+    for (auto it = m_otherSizes.constBegin(); it != m_otherSizes.constEnd(); ++it) {
+        all += int(it.value().size());
+        if (int(it.value().size()) > most || (int(it.value().size()) == most && it.key() < best)) {
+            most = int(it.value().size());
+            best = it.key();
+        }
+    }
+    if (most < 2 || 2 * most <= all || m_part->heldBytes() > 0) return;
+    for (const auto &o : m_slots)
+        if (o->rs && o.get() != s) {
+            const RangeSource::State st = o->rs->state();
+            if (st == RangeSource::Ready || st == RangeSource::Busy || st == RangeSource::Queued) return;
+        }
+    m_sizeRetried = true;
+    const QString why = QStringLiteral("The link says %1 bytes, the sources have %2 (%3 of %4 that answered)")
+                            .arg(m_rec.size).arg(best).arg(most).arg(all);
+    qCInfo(lcEngine).noquote() << m_rec.id << why;
+    QTimer::singleShot(0, this, [this, best, why] { m_host->restartWithSize(this, best, why); });
 }
 
 void Download::setRestartPending(bool on)

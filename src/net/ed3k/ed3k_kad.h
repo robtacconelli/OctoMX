@@ -54,7 +54,8 @@ public:
     void expire(qint64 nowSec);                                 // also replaces the paging salt every 24 h
     int files() const;
     int sources() const;
-    int records() const { return m_records; }
+    int records() const { return m_records; }                   // records kept for the quota only included
+    int quotaHeld() const;                                     // of them, kept for the quota only (tests)
     qint64 bytes() const { return m_bytes; }                   // what the records take in the heap
     int verified() const { return m_verified; }                // signature checks made (tests)
     // asked before each signature check (the publisher's host); false: the record is answered BUSY
@@ -191,6 +192,7 @@ public:
     static inline qint64 s_sleepForTests = 0;                 // ms added to awakeNow(): a sleep that never happened
     int refreshes() const { return m_refreshes; }             // contacts asked again (10.2 maintenance)
     int bucketRefreshes() const { return m_bucketRefreshes; } // lookups for a bucket no lookup touched (10.2)
+    int maintenanceRoundsForTests() const { return m_refreshSoon; }   // refreshSoon() calls
     void ownAddressChanged();
     // routers for somebody's reach test (9.3 step 2): in random order, not the asker, none connected to it
     // as far as we know
@@ -222,10 +224,14 @@ public:
     // of that reserve. So hosts at their eighth fill three quarters (6 hosts, not 8), and to shut out a light user
     // as well takes 6 heavy hosts in 3 sites and then the reserve in 4 more sites
     static constexpr int kReserve = 4, kLight = 64;
-    // third audit, N3: records a keyword search of a host may look at a minute (all hosts: 8 times that); -1: the
-    // default, 1,000,000 (10,000,000 for an index node)
+    // third audit, N3: records a keyword search of a host may look at a minute; -1: the default, 1,000,000
+    // (10,000,000 for an index node). Review of 0862668, M-2: the same shape as the other budgets: all hosts 8 times
+    // a host's, a site a quarter of that (at least 2 hosts' worth), and the last quarter kept for light hosts (under
+    // a 64th of all up to now this minute), one site taking at most a quarter of that reserve
     qint64 maxScanPerHost = -1;
     qint64 scanPerHost() const { return maxScanPerHost >= 0 ? maxScanPerHost : (m_node->options().indexNode ? 10000000 : 1000000); }
+    qint64 scanAll() const { return scanPerHost() * kHostShare; }
+    qint64 scanPerSite() const { return qMax(kSiteHosts * scanPerHost(), scanAll() / kSiteShare); }
     int answersPerHost() const { return qMax(1, maxAnswers / kHostShare); }
     int answersPerSite() const { return qMax(kSiteHosts * answersPerHost(), maxAnswers / kSiteShare); }
     int recordsPerSite() const { return qMax(kSiteHosts * maxRecordsPerHost, maxRecordsInAll / kSiteShare); }
@@ -262,7 +268,7 @@ private:
     void checkLocalAddresses(qint64 t);                        // a new local address: a local network signal
     // 10.2 per bucket (third audit, round 2 item): when a lookup last touched each bucket, and its spread
     QHash<int, QPair<qint64, qint64>> m_bucketTouched;
-    int m_bucketRefreshes = 0;
+    int m_bucketRefreshes = 0, m_refreshSoon = 0;
     qint64 m_addrCheckedAt = 0;
     QSet<QHostAddress> m_local4, m_local6;
     QList<Contact> closest(const QByteArray &target, int n) const;
@@ -280,6 +286,9 @@ private:
     QList<QPair<qint64, qint64>> m_load;                       // answers of the last minute: time, bytes
     qint64 m_loadBytes = 0;                                    // their sum
     QHash<QByteArray, qint64> m_blocked;                       // host + node ID -> until: stores refused (bad signatures)
+    // review of 0862668, Low 3: a host whose stores failed the signature check 3 times in a minute, under any node
+    // IDs, has a 16th of a host's checks (at least 3 a minute) for 10 min: host -> until
+    QHash<QByteArray, qint64> m_badHosts;
     QByteArray m_asker;                                        // node ID of the request being answered
     QTimer m_timer;
     QString m_file;

@@ -8,11 +8,19 @@
 
 #include "ed3k_tree.h"
 #include "ed3k_zstd.h"
+#include "mxhash/blake3.h"
 
 namespace mx::ed3k {
 
 namespace {
 constexpr qint64 kAvoid = 4 * 3600;                  // seconds a source is not used after wrong data (12.3, 12.4)
+
+// [ed3k-1] the key under which a source with another size is avoided: the root and the size, so the download that
+// starts again with the size it has (Download::considerOtherSize) may use it
+QByteArray sizeKey(const FileValues &f)
+{
+    return mx::hash::Blake3::hash(f.root + "/size/" + QByteArray::number(f.size));
+}
 constexpr qint64 kProofWait = 20;                    // seconds sources wait for the size proof, at most (12.3; askMore)
 constexpr qint64 kHoldEnd = 45;                      // seconds from the first wait blocks are then held unchecked, at most
 constexpr int kHeldMax = 16;                         // blocks held unchecked per download (4 MiB), asked ones included; at
@@ -277,6 +285,8 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
         if (m_noHashes && m_hashRetryAt && t >= m_hashRetryAt) {   // BUSY's retry_after is over (H1)
             m_noHashes = false;
             m_hashRetryAt = 0;
+            askValuesAgain(t);
+            if (!m_x) return;
         }
         // one file stream per uploader (12.5), so the downloads at one uploader take turns on its slot (the
         // uploader holds it 30 s for a new stream), while queued nothing is given away (the place is this one's):
@@ -311,9 +321,23 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
         const QPointer<Ed3kSource> self(this);
         verifyHeld();                                        // values another source brought
         if (!self) return;
-        if (m_noValuesSince && t - m_noValuesSince > 60 * Node::second()) return fail(QStringLiteral("No hash values"));
+        if (m_noValuesSince && !m_hashRetryAt && t - m_noValuesSince > 60 * Node::second()) return fail(QStringLiteral("No hash values"));
         askMore();
     });
+}
+
+void Ed3kSource::askValuesAgain(qint64 t)
+{
+    const qint64 n = blockCount(m_f->size), last = n - 1;
+    if (!m_x || !m_slot || m_hashFirst >= 0 || n <= 1) return;
+    if (m_text.startsWith(QLatin1String("Hash values busy"))) setState(m_state, m_reqs.isEmpty() ? QStringLiteral("Ready") : QStringLiteral("Transferring"));
+    const auto has = [&](qint64 b) {
+        const qint64 i = b * kBlock / kPiece;
+        return i / 8 >= m_have.size() || (quint8(m_have[i / 8]) >> (i % 8) & 1);
+    };
+    if (!m_f->sizeProven && !m_f->cv.contains(last) && has(last)) return askValues(last, t);   // the final part first
+    for (qint64 b = 0; b < n; ++b)
+        if (!m_f->cv.contains(b) && has(b) && !m_partsRefused.contains(b / s_partBlocks * s_partBlocks)) return askValues(b, t);
 }
 
 Ed3kSource::~Ed3kSource()
@@ -446,12 +470,23 @@ QList<QPair<qint64, qint64>> Ed3kSource::available() const
     QList<QPair<qint64, qint64>> l;
     if (!m_known) return l;
     const qint64 pieces = (m_f->size + kPiece - 1) / kPiece;
+    const qint64 n = blockCount(m_f->size);
+    // review of 0862668, M-1: while it waits after BUSY to a HashRequest, blocks without values are not offered
+    const bool waiting = m_hashRetryAt && n > 1;
+    const auto add = [&](qint64 a, qint64 b) {
+        if (!l.isEmpty() && l.last().second == a) l.last().second = b;
+        else l << qMakePair(a, b);
+    };
     for (qint64 i = 0; i < pieces; ++i) {
         const bool has = i / 8 >= m_have.size() || (quint8(m_have[i / 8]) >> (i % 8) & 1);
         if (!has) continue;
         const qint64 a = i * kPiece, b = qMin(m_f->size, a + kPiece);
-        if (!l.isEmpty() && l.last().second == a) l.last().second = b;
-        else l << qMakePair(a, b);
+        if (!waiting) {
+            add(a, b);
+            continue;
+        }
+        for (qint64 x = a / kBlock; x * kBlock < b; ++x)
+            if (m_f->cv.contains(x)) add(x * kBlock, qMin(b, (x + 1) * kBlock));
     }
     return l;
 }
@@ -465,10 +500,13 @@ void Ed3kSource::open()
     }
     m_hub->allow(m_peer.id, m_f->root);                       // the engine wants this source again
     const bool avoid = m_hub->avoided(m_f->root, m_peer.id) || m_node->banned(m_peer.id);
-    if (avoid || (m_peer.ep.isValid() && !m_node->mayDial(m_peer.ep, m_f->root) && !m_node->connectionTo(m_peer.id))) {
+    const bool sized = m_hub->avoided(sizeKey(*m_f), m_peer.id);
+    if (avoid || sized || (m_peer.ep.isValid() && !m_node->mayDial(m_peer.ep, m_f->root) && !m_node->connectionTo(m_peer.id))) {
         setState(Connecting, QStringLiteral("Connecting..."));
-        QTimer::singleShot(0, this, [this, avoid] {
-            setState(Failed, avoid ? QStringLiteral("Not used: it sent wrong data") : QStringLiteral("Not reachable now"));
+        QTimer::singleShot(0, this, [this, avoid, sized] {
+            setState(Failed, avoid ? QStringLiteral("Not used: it sent wrong data")
+                             : sized ? QStringLiteral("Not used: it has the file at another size")
+                                     : QStringLiteral("Not reachable now"));
         });
         return;
     }
@@ -669,6 +707,7 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
         if (!ok) { fail(QStringLiteral("Wrong hash values"), true); return false; }
         for (int i = 0; i < m_hashCount; ++i) m_f->cv.insert(m_hashFirst + i, a.cvs.mid(i * 32, 32));
         m_f->valuesFrom.insert(m_peer.id);
+        if (m_hashCount >= m_hashMax) m_hashMax = qMin<qint64>(32000, 2 * m_hashMax);   // M-1: back up after BUSY
         m_hashFirst = -1;
         const QPointer<Ed3kSource> self(this);
         verifyHeld();
@@ -683,9 +722,22 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
             // 12.4: another source is asked for the values. Third audit, H1 (spec d674522): not the same request
             // again; after BUSY this one is asked again after its retry_after, for half as many
             if (e.code == Err::Busy) {
+                // review of 0862668, M-1: retry_after as told (5.6: 60 s without one, a value above 24 h read as
+                // 24 h); the ranges whose values are missing go back to the engine (available() no longer offers
+                // them: no fault), so a source that says "in hours" holds nothing up that other sources can do;
+                // alone, it waits and says so
+                const qint64 wait = e.retryAfter ? qMin<quint32>(e.retryAfter, 24 * 3600) : 60;
                 m_hashMax = qMax(1, m_hashCount / 2);
-                m_hashRetryAt = Node::now() + qint64(e.retryAfter ? qMin<quint32>(e.retryAfter, 3600) : 60) * Node::second();
+                m_hashRetryAt = Node::now() + wait * Node::second();
                 m_noHashes = true;
+                m_noValuesSince = 0;
+                m_hashFirst = -1;
+                const QPointer<Ed3kSource> self(this);
+                askMore();                           // gives back the ranges lacking values: available() leaves them out
+                if (!self || !m_x) return false;
+                setState(m_reqs.isEmpty() ? Ready : m_state,
+                         QStringLiteral("Hash values busy at this user, asks again in %1").arg(wait >= 120 ? QStringLiteral("%1 min").arg((wait + 59) / 60) : QStringLiteral("%1 s").arg(wait)));
+                return true;
             } else {                                 // L1: not held there; other parts may be (a partial source)
                 m_partsRefused.insert(m_hashFirst / s_partBlocks * s_partBlocks);
             }
@@ -716,7 +768,14 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
 {
     const QPointer<Ed3kSource> self(this);
     if (!m_known) {
-        if (s.size != quint64(m_f->size)) return fail(QStringLiteral("Different size"), true);
+        if (s.size != quint64(m_f->size)) {
+            // [ed3k-1] the engine counts the sizes the sources have (Download::considerOtherSize); this source is
+            // not used for this size for 4 h, for another size it may be
+            if (s.size > 0 && s.size <= quint64(std::numeric_limits<qint64>::max()))
+                m_desc.extra.insert(QStringLiteral("otherSize"), qint64(s.size));
+            if (m_hub) m_hub->avoid(sizeKey(*m_f), m_peer.id, kAvoid);
+            return fail(QStringLiteral("Different size: the link says %1 bytes, this user has %2").arg(m_f->size).arg(s.size), false);
+        }
         if (s.ed2k.size() == 16) emit ed2kHashSeen(s.ed2k);
         if (!self) return;
         m_named = true;
@@ -971,7 +1030,7 @@ void Ed3kSource::askMore()
         }
     }
     // values neither here nor from another source: given up after a minute (watch)
-    if (!lacking || m_hashFirst >= 0) m_noValuesSince = 0;
+    if (!lacking || m_hashFirst >= 0 || m_hashRetryAt) m_noValuesSince = 0;
     else if (!m_noValuesSince) m_noValuesSince = Node::now();
     if (!m.offset.isEmpty()) {
         if (m_asked.size() == m.offset.size()) m_lastBytes = Node::now();     // nothing was outstanding

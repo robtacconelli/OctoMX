@@ -82,7 +82,9 @@ int MsgIds::pick(const QByteArray &to, qint64 now)
     QList<int> free;
     for (int i = 0; i < 256; ++i) free << i;
     for (const auto &x : std::as_const(l)) free.removeOne(x.second);
-    const int id = free.isEmpty() ? rnd(256) : free.at(rnd(int(free.size())));   // 256 messages in 3 s: none is free
+    // review of 0862668, Low 1 (4.4): 256 messages in 3 s, none is free: -1, and the message goes whole (MAY)
+    if (free.isEmpty()) return -1;
+    const int id = free.at(rnd(int(free.size())));
     l << qMakePair(now, id);
     return id;
 }

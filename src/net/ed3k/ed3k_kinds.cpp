@@ -705,6 +705,14 @@ qint64 KindStore::heldBytesForTests() const
     return n;
 }
 
+int KindStore::quotaHeldForTests() const
+{
+    int n = 0;
+    for (const Bucket &b : m_buckets)
+        for (const Item &x : b.items) n += x.quotaOnly;
+    return n;
+}
+
 void KindStore::add(const QByteArray &bk, Bucket &b, const QByteArray &id, const Item &e)
 {
     m_rs.count(e.host, e.site, e.bytes, 1);
@@ -721,7 +729,7 @@ void KindStore::drop(Bucket &b, int kind, const QByteArray &id)
 {
     const auto it = b.items.find(id);
     if (it == b.items.end()) return;
-    if (!it->quotaOnly) m_rs.count(it->host, it->site, it->bytes, -1);
+    m_rs.count(it->host, it->site, it->bytes, -1);
     dec(b.hosts, it->host);
     dec(b.sites, it->site);
     if (const int c = overall(kind); c >= 0) {
@@ -1522,16 +1530,18 @@ void KindStore::expire(qint64 t)
         for (auto x = b.items.constBegin(); x != b.items.constEnd(); ++x)
             if (x->end <= t && (!quota || x->stored + lifetime(kind) / 2 <= t)) gone << x.key();
         for (const QByteArray &id : std::as_const(gone)) drop(b, kind, id);
-        // third audit, N2: one kept for the quota only keeps its key, group, site and times, not its body; it counts
-        // in no total of the node (it stays in the target's own counts, which the quota is)
+        // third audit, N2: one kept for the quota only keeps its key, group, site and times, not its body. Review of
+        // 0862668, H-1: it still counts as a record of its host and site and of the node, at its reduced size, as
+        // RecordStore::toQuota (these kinds have no limit of their own over all targets: overall() is -1)
         for (Item &x : b.items)
             if (x.end <= t && !x.quotaOnly) {
                 m_rs.count(x.host, x.site, x.bytes, -1);
                 x.s = SignedMsg();
                 x.p = PeerRec();
                 x.data.clear();
-                x.bytes = 0;
+                x.bytes = itemBytes(x);
                 x.quotaOnly = true;
+                m_rs.count(x.host, x.site, x.bytes, 1);
             }
         if (kind == int(Kind::Mail) && !gone.isEmpty()) {
             // a record left the order: a new random mail_epoch, so readers fetch again from 0 (mail.md 4, spec

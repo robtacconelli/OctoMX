@@ -1012,6 +1012,60 @@ private slots:
 
     // 10.8 (spec 334c62b): a set counts for its key at least half the kind's lifetime from its store, also when its
     // record expired earlier: short-lived records cannot use the 4 sets of a key again and again
+    // review of 0862668, H-1: MEMBER, ALIAS and CLAIM records kept for the quota only (these kinds have no bound of
+    // their own over all targets: overall() is -1) still count for their host: a host at maxPerHost whose records
+    // expired stores no further record until they go, half the kind's lifetime after their store
+    void kindQuotaCountsForTheHost_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::newRow("MEMBER") << int(Kind::Member);
+        QTest::newRow("ALIAS") << int(Kind::Alias);
+        QTest::newRow("CLAIM") << int(Kind::Claim);
+    }
+    void kindQuotaCountsForTheHost()
+    {
+        QFETCH(int, kind);
+        RecordStore rs(false);
+        rs.maxPerHost = 8;
+        KindStore &k = *rs.kinds();
+        int named = 0;
+        // one key a record (the kinds' own per-key limits play no part), one host
+        const auto put = [&](qint64 now) {
+            const auto who = Identity::generate();
+            const int i = named++;
+            QByteArray target, body;
+            if (kind == int(Kind::Member)) {
+                target = H("member host test", QByteArray::number(i), 16);
+                body = memberBody(QByteArray(32, char('a' + i % 26)), now + 600);
+            } else if (kind == int(Kind::Alias)) {
+                const QByteArray id = QByteArray::number(i).rightJustified(24, '0');
+                target = aliasTarget("ed2k", id);
+                body = aliasBody("ed2k", id, QByteArray(32, 'r'), now + 600);
+            } else {
+                const QByteArray name = "name" + QByteArray(1, char('a' + i % 26)) + QByteArray(1, char('a' + i / 26 % 26));
+                target = claimTarget(name);
+                body = claimBody(name, QByteArray(32, 'z'), now + 600);
+            }
+            return k.putSigned(Kind(kind), target, sign(*who, Kind(kind), target, body), who->publicKey(), at(1), now);
+        };
+        for (int i = 0; i < 8; ++i) QCOMPARE(put(T), Stored);
+        QCOMPARE(put(T), Rejected);
+        // the reviewer's experiment C for these kinds: records with a short `expires`, a batch after each expiry.
+        // Kept for 10.8 only, they still count for the host, so no later batch gets past its limit
+        for (int c = 1; c <= 5; ++c) {
+            rs.expire(T + c * 700 - 99);
+            QCOMPARE(rs.records(), 8);
+            QCOMPARE(rs.quotaHeld(), 8);
+            int more = 0;
+            for (int i = 0; i < 8; ++i) more += put(T + c * 700) == Stored;
+            QCOMPARE(more, 0);
+        }
+        rs.expire(T + 7 * kD / 2);                      // half the lifetime from their store: gone
+        QCOMPARE(rs.records(), 0);
+        QCOMPARE(rs.quotaHeld(), 0);
+        QCOMPARE(put(T + 7 * kD / 2), Stored);
+    }
+
     void memberQuotaHeld()
     {
         RecordStore rs(false);
@@ -1026,10 +1080,13 @@ private slots:
         QCOMPARE(rs.records(), 4);
         const qint64 before = rs.bytes();
         rs.expire(T + 601);
-        // third audit, N2: kept for the quota only, they count in no total of the node and keep no body (64 B of
-        // signature each at least); what stays is the target's own entry
-        QCOMPARE(rs.records(), 0);
-        QVERIFY2(rs.bytes() <= before - 4 * 64, qPrintable(QString("%1 %2").arg(rs.bytes()).arg(before)));
+        // third audit, N2: kept for the quota only, they keep no body (here 384 B less each: 224 B of body and
+        // signature, 160 B of other bookkeeping); review of 0862668, H-1: they still count as records of the
+        // node, at their reduced size
+        QCOMPARE(rs.records(), 4);
+        QCOMPARE(rs.quotaHeld(), 4);
+        QVERIFY2(rs.bytes() <= before - 4 * 300, qPrintable(QString("%1 %2").arg(rs.bytes()).arg(before)));
+        QCOMPARE(rs.bytes(), k.heldBytesForTests());
         KadAnswerMsg a;
         k.find(Kind::Member, target, 0, &a, T + 601);
         QCOMPARE(a.sets.size(), 0);                                    // expired: no longer answered

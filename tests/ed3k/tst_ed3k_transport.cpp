@@ -31,6 +31,7 @@ private slots:
         QSet<int> seen;
         for (int i = 0; i < 256; ++i) seen.insert(g.pick("a", 1000 + i));
         QCOMPARE(seen.size(), 256);                     // 256 messages within 3 s: all different
+        QCOMPARE(g.pick("a", 1300), -1);               // review of 0862668, Low 1: none free, none reused
         QSet<int> late;
         for (int i = 0; i < 256; ++i) late.insert(g.pick("a", 4000 + i));
         QCOMPARE(late.size(), 256);                     // those of 1,000 ms on are free again at 4,000 ms
@@ -38,6 +39,43 @@ private slots:
         QVERIFY(b >= 0 && b < 256);
         const auto parts = maskHandshake({}, QByteArray(12, 'a'), ToAcceptor, QByteArray(200, 'q'), true, 77);
         QVERIFY(parts.size() >= 2);
+    }
+
+    // review of 0862668, Low 1: on the wire. 160 dials of one endpoint to one silent address within 2.5 s, each
+    // sending its first two Initials split: every message's msg_id differs from the others' (past 256 messages in
+    // 3 s the rest go whole, none reused)
+    void msgIdsOnTheWire()
+    {
+        auto a = endpoint();
+        QUdpSocket raw;
+        QVERIFY(raw.bind(QHostAddress::LocalHost, 0));
+        raw.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 8 * 1024 * 1024);
+        const Endpoint to = Endpoint::from(QHostAddress(QHostAddress::LocalHost), raw.localPort());
+        const auto peer = Identity::generate();
+        const QByteArray netId = netIdOf("octomx test"), obfId = obfIdOf(peer->nodeId());
+        QElapsedTimer t;
+        t.start();
+        QList<QPointer<QuicConn>> cs;
+        for (int i = 0; i < 160; ++i) cs << a->dial(peer->nodeId(), to);
+        QList<int> ids;
+        int whole = 0;
+        while (t.elapsed() < 2500) {
+            QTest::qWait(20);
+            while (raw.hasPendingDatagrams()) {
+                QByteArray d(int(raw.pendingDatagramSize()), Qt::Uninitialized);
+                raw.readDatagram(d.data(), d.size());
+                Dgram g;
+                if (!unmaskDatagram(netId, obfId, ToAcceptor, d, &g)) continue;
+                if (g.kind == DgramKind::Handshake) ++whole;
+                else if (g.kind == DgramKind::Fragment && g.body.size() > 2 && (quint8(g.body[1]) >> 4) == 0) ids << quint8(g.body[0]);
+            }
+        }
+        // at least 100 (datagrams may be lost): 100 random ids of 256 collide but with a chance of 4 in 10^9
+        QVERIFY2(ids.size() >= 100, qPrintable(QString::number(ids.size())));
+        QCOMPARE(QSet<int>(ids.cbegin(), ids.cend()).size(), ids.size());
+        qInfo("%lld split messages, %d whole", qint64(ids.size()), whole);
+        for (const auto &c : std::as_const(cs))
+            if (c) c->close(CloseNormal);
     }
 
     void datagramVectors()

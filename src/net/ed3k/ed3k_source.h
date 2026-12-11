@@ -174,7 +174,12 @@ private:
     qint64 m_lateFirst = -1;                         // a HashRequest given up after 30 s: its answer may still come
     // third audit, H1 (12.4, spec d674522): after a BUSY to a HashRequest this source is asked again no sooner than
     // its retry_after (60 s without one) and for half as many values
+    // third audit, H1; review of 0862668, M-1: after BUSY to a HashRequest the source waits as told (retry_after, 60 s
+    // without one, up to 24 h). Meanwhile the parts it has no values for are not offered to the engine (available()),
+    // so other sources take them, its no-values clock stands still, and when the wait is over it asks again by
+    // itself, for half as many; each full answer doubles the count again up to 32,000
     qint64 m_hashMax = 32000, m_hashRetryAt = 0;
+    void askValuesAgain(qint64 t);                   // the wait is over: values for a part it has, none asked
     QSet<qint64> m_partsRefused;                     // parts this stream said NOT_FOUND to (a partial source, 12.4)
     void askValues(qint64 block, qint64 t);          // the values of the part of `block` not in yet, at most m_hashMax
     int m_lateCount = 0;

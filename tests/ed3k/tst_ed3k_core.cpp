@@ -223,6 +223,96 @@ private slots:
         env.engineDown(true);
     }
 
+    // review of 0862668, the authors' answer 3: a link with a wrong size. The sources have the file at another
+    // size; when two or more agree on it and nothing else serves the link's size, the download starts again once
+    // with that size and gets the file (every block checked against the root under it). Hostile sources that
+    // claim a false size get the one start and nothing more: their bytes never match the root, and no second
+    // start follows, whatever sizes come after
+    void linkWithAnotherSize_data()
+    {
+        QTest::addColumn<bool>("honest");
+        QTest::addColumn<int>("sources");
+        QTest::newRow("the sources are right") << true << 2;
+        QTest::newRow("one source only") << true << 1;
+        QTest::newRow("a hostile majority") << false << 2;
+    }
+    void linkWithAnotherSize()
+    {
+        QFETCH(bool, honest);
+        QFETCH(int, sources);
+        Contact c;
+        auto index = indexNode(&c);
+        const QByteArray data = mx::ed3k::randomBytes(2 * int(kBlock) + 4321);
+        const QByteArray other = mx::ed3k::randomBytes(3 * int(kBlock) + 17);     // what the hostile ones send
+        const QByteArray &served = honest ? data : other;
+        mx::ed3k::test::FakeUp u1(served, kNet), u2(served, kNet), u3(data, kNet), u4(data, kNet);
+        QTemporaryDir dir;
+        auto mine = std::make_unique<Ed3kPlugin>(nullptr, kNet);
+        PluginContext x;
+        x.profileDir = dir.path();
+        x.dataDir = dir.filePath("ed3k");
+        mine->init(x);
+        mine->start();
+        mine->addServer(nodeLink(c), {});
+        QTRY_COMPARE_WITH_TIMEOUT(mine->status().state, ConnState::Connected, 10000);
+        Env env(QStringLiteral("ed3k-size"));
+        env.settings.setValue(keys::ed3k::Enabled, true);
+        EngineContext ctx;
+        ctx.settings = &env.settings;
+        ctx.db = env.db.get();
+        ctx.uploads = env.uploads.get();
+        ctx.plugins << mine.get();
+        ctx.profileDir = env.root;
+        env.engine = std::make_unique<DownloadEngine>(ctx);
+        env.engine->setTuning(env.tuning);
+        env.engine->start();
+        QSignalSpy notices(env.engine.get(), &DownloadEngine::downloadNotice);
+        FileHashes root;
+        root.blake3 = mx::hash::Blake3::hash(data);
+        const qint64 linkSize = honest ? data.size() + 1000 : data.size();     // honest sources: the link is wrong
+        DownloadRequest r;
+        r.uri = mx::hash::formatEd3kLink(QStringLiteral("debian-test.iso"), linkSize, root);
+        QString err;
+        QVERIFY2(resolveDownloadRequest(r, &err), qPrintable(err));
+        const QString id = env.engine->download(r);
+        const auto named = [&](mx::ed3k::test::FakeUp &up) {
+            SearchSource s = up.source();
+            s.user.net = Net::Ed3k;
+            s.user.id = QString::fromLatin1(up.n->id().toHex());
+            s.user.name = s.user.id.left(12);
+            s.user.address = up.n->adopted().toString();
+            s.connection = QStringLiteral("ed3k");
+            return s;
+        };
+        if (sources == 1) {                                             // one source alone starts nothing again
+            emit mine->sourcesFound(id, {named(u1)});
+            QTRY_VERIFY_WITH_TIMEOUT(!u1.requests.isEmpty(), 20000);
+            QTest::qWait(3000);
+            QVERIFY(notices.isEmpty());
+            QCOMPARE(env.info(id).size, linkSize);
+            env.engineDown(true);
+            return;
+        }
+        emit mine->sourcesFound(id, {named(u1), named(u2)});
+        QTRY_VERIFY_WITH_TIMEOUT(!notices.isEmpty(), 20000);
+        const QString text = notices.first().at(1).toString();
+        QVERIFY2(text.contains(QString("The link says %1 bytes, the sources have %2 (2 of 2").arg(linkSize).arg(served.size())), qPrintable(text));
+        QTRY_COMPARE_WITH_TIMEOUT(env.info(id).size, qint64(served.size()), 5000);
+        QCOMPARE(env.info(id).hashes.blake3, root.blake3);
+        if (honest) {
+            QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText));
+            QCOMPARE(readFile(env.info(id).savePath), data);
+        } else {
+            QVERIFY(!env.waitDone(id, 8000));                           // nothing of theirs matches the root
+            QCOMPARE(env.info(id).done, qint64(0));
+            emit mine->sourcesFound(id, {named(u3), named(u4)});        // the link's size again: no second start
+            QTest::qWait(5000);
+            QCOMPARE(notices.size(), 1);
+            QCOMPARE(env.info(id).size, qint64(other.size()));
+        }
+        env.engineDown(true);
+    }
+
     void engineRefusesAnotherFile()
     {
         // bytes from anywhere that do not make the file of this root are never a finished download

@@ -482,11 +482,12 @@ void Node::addReport(const Endpoint &peer, const Endpoint &seen)
     reclassify();
 }
 
-void Node::localSignal()
+void Node::localSignal(bool v4)
 {
+    m_unreachable.clear();                                     // 9.5 "Address change": in either family
+    if (!v4) return;                                           // review of 0862668, Low 2: IPv4 only here (9.2)
     m_signalAt = now();
     m_nextTest = 0;
-    m_unreachable.clear();                                     // 9.5 "Address change": its local address changed
 }
 
 void Node::reclassify()

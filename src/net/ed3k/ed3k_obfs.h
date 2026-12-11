@@ -25,7 +25,7 @@ bool unmaskDatagram(const QByteArray &netId, const QByteArray &obfId, Direction 
 // msg_id: a random one not used towards that address in the last 3 s (4.4; third audit, round 2 item)
 class MsgIds {
 public:
-    int pick(const QByteArray &to, qint64 nowMs);
+    int pick(const QByteArray &to, qint64 nowMs);         // -1: all 256 used towards it within 3 s
 private:
     QHash<QByteArray, QList<QPair<qint64, int>>> m_used;   // address -> (when, msg_id), the last 3 s
 };

@@ -132,7 +132,7 @@ public:
     void recheckReachability();
     // 9.2 "Address moved": a local address change, the end of offline or a resume from sleep (10.2) opens a
     // 10 min window in which 3 new sites agreeing move the adopted endpoint at once
-    void localSignal();
+    void localSignal(bool v4 = true);   // a local network signal in that family (9.2); either ends the 9.5 marks
     qint64 signalAtForTests() const { return m_signalAt; }
     void addReport(const Endpoint &site, const Endpoint &seen);   // what a peer of that site sees as our address
     // 4.6: an accepted connection from `from` beyond 64 open with one host or 256 with one site is closed
@@ -150,6 +150,7 @@ public:
     int punchesForTests() const { return m_punchesAsked; }      // Punches asked of it as a relay
     int probeDialsForTests() const { return m_probeDials; }     // PROBE sources dialled (9.5 step 4)
     bool unreachableForTests(const QByteArray &id) const { return m_unreachable.value(id, 0) > now(); }
+    void markUnreachableForTests(const QByteArray &id) { m_unreachable.insert(id, now() + 30 * 60000); }
     int handshakesForTests() const;                             // connections whose handshake still runs
     QList<quint64> punchNoncesForTests(const QByteArray &id) const;   // of the dial to that peer, oldest first
     void unaskedForTests(const QByteArray &site) { m_unasked.insert(site, now()); }   // a connection we did not ask for

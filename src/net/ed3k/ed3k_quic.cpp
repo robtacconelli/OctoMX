@@ -600,7 +600,7 @@ void QuicEndpoint::send(QuicPath *p, QByteArrayView q)
     const int type = quint8(q[0]) >> 4 & 3;
     const bool split = p->longSent[type]++ < 2;       // an unanswered handshake goes unsplit from the third on
     const int id = split ? m_msgIds.pick(p->remote.wire(), m_clock.elapsed()) : -1;
-    for (const QByteArray &d : maskHandshake(m_netId, p->obfId, p->out, q, split, id)) writeWire(d, p->remote);
+    for (const QByteArray &d : maskHandshake(m_netId, p->obfId, p->out, q, id >= 0, id)) writeWire(d, p->remote);
 }
 
 void QuicEndpoint::readSocket()

@@ -236,8 +236,10 @@ ParsedLink parseMagnet(const QString &uri)
     // [ed3k-1] an ed3k:file link in xs names the file itself (the form written before) unless the magnet is a
     // torrent's: with xt=urn:btih it is the link of the torrent's manifest (torrent.md 7), another file, so it stays
     // an opaque exact source and never gives the file's root, size, eD2k hash or name (third audit, M2)
+    // So with xt=urn:btmh, a v2 torrent's (review of 0862668, Low 4)
+    const bool torrent = !l.hashes.btih.isEmpty() || l.extras.contains(QStringLiteral("btmh"));
     for (const QString &v : std::as_const(xs)) {
-        const ParsedLink e = l.hashes.btih.isEmpty() && startsWithCi(v, "ed3k:") ? parseEd3kLink(v) : ParsedLink();
+        const ParsedLink e = !torrent && startsWithCi(v, "ed3k:") ? parseEd3kLink(v) : ParsedLink();
         if (e.isValid() && (l.hashes.blake3.isEmpty() || l.hashes.blake3 == e.hashes.blake3)) {
             l.hashes.blake3 = e.hashes.blake3;
             if (l.size < 0) l.size = e.size;

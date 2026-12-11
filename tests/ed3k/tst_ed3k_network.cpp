@@ -1078,6 +1078,14 @@ private slots:
             QVERIFY(l.name != QString("m"));
             QCOMPARE(l.exactSources, QStringList({"ed3k:file?b3=" + b3 + "&sz=0&dn=m"}));
         }
+        // review of 0862668, Low 4: so for a v2 torrent's magnet, xt=urn:btmh only
+        const QString btmh = "1220" + QString(64, 'a');
+        for (const QString &u : {"magnet:?xt=urn:btmh:" + btmh + "&xl=5000&xs=" + manifest, "magnet:?xs=" + manifest + "&xt=urn:btmh:" + btmh}) {
+            l = parseLink(u);
+            QVERIFY2(l.hashes.blake3.isEmpty(), qPrintable(u));
+            QVERIFY(l.size != 0);
+            QVERIFY(l.name != QString("m"));
+        }
         // third audit: sz up to 2^64 - 1 is valid (13.2); 2^63 and more is no file this client can hold, and says so
         for (const QString &sz : {QString("9223372036854775808"), QString("18446744073709551615")}) {
             l = parseLink("ed3k:file?b3=" + b3 + "&sz=" + sz);

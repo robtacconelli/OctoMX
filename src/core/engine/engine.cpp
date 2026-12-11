@@ -343,7 +343,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
     struct Disposal {
         QStringList trashed, deleted, failed, errors;
     };
-    void restart(Download *old)
+    // [ed3k-1] once, with another size (Download::considerOtherSize): nothing is held, so the empty part file goes
+    // for good; only the root is kept (the other hashes named a file of the old size)
+    void restartWithSize(Download *old, qint64 size, const QString &why) override
+    {
+        if (!byId.contains(old->id()) || byId.value(old->id()) != old || old->isFinished() || size <= 0) return;
+        restart(old, size, why);
+    }
+    void restart(Download *old, qint64 newSize = -1, const QString &why = QString())
     {
         const QString id = old->id();
         const int idx = int(list.indexOf(old));
@@ -357,7 +364,13 @@ struct DownloadEngine::Private : public engine::EngineHost {
         if (inBackend) removingTorrents.insert(tid);
         old->stopForRestart(false);
         DownloadRecord r = old->restartRecord();
-        r.engineState = old->restartBlob(false);
+        r.engineState = old->restartBlob(false, newSize > 0);
+        if (newSize > 0) {
+            r.size = newSize;
+            FileHashes root;
+            root.blake3 = r.hashes.blake3;
+            r.hashes = root;
+        }
         auto *n = new Download(this, r, q);
         n->restoreState(r.engineState);
         list[idx] = n;
@@ -371,7 +384,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         n->addSources(srcs, nullptr, true);
         old->deleteLater();
         qCInfo(lcEngine) << "restart" << id << r.name << ": disposing of" << di.paths << (inBackend ? "(once the torrent left the session)" : "");
-        const bool forGood = !di.trash;   // the question said "deleted for good" where there is no trash
+        const bool forGood = !di.trash || newSize > 0;   // the question said "deleted for good" where there is no trash
         if (inBackend) {
             n->setRestartPending(true);
             pendingDeletes << PendingDelete{id, r.name, tid, di.paths, prune, forGood, true};
@@ -382,7 +395,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
             for (const QString &dir : prune)
                 if (QFileInfo(dir).isDir() && !QFileInfo(dir).isSymLink()) QDir().rmdir(dir);
             if (ctx.library && (!res.trashed.isEmpty() || !res.deleted.isEmpty())) ctx.library->forgetPaths(res.trashed + res.deleted);
-            restartNotice(n, Disposal{res.trashed, res.deleted, res.failed, res.errors});
+            if (newSize > 0) {
+                const QString text = QStringLiteral("'%1': %2. It starts again with %3 bytes, once; what it gets is checked against the file's hash under that size.")
+                                         .arg(r.name, why).arg(newSize);
+                qCInfo(lcEngine).noquote() << id << text;
+                notice(n, text);
+            } else {
+                restartNotice(n, Disposal{res.trashed, res.deleted, res.failed, res.errors});
+            }
         }
         emitNow(n, true);
         updatePartials();

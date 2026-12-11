@@ -148,8 +148,10 @@ bool RecordStore::overShare(const QByteArray &site, int bytes) const
 }
 
 // third audit, N2: a record kept only so that its file counts for its key and site (10.8) keeps what that needs, its
-// key, site and store time (and its root, the entry's place), and no longer counts in the node's records, bytes,
-// hosts and sites
+// key, site and store time (and its root, the entry's place). Review of 0862668, H-1: it still counts as a record of
+// its host and site and of the node (maxPerHost, maxPerSite, maxRecords) until it goes, half the kind's lifetime
+// after its store, and in the bytes at its reduced size; so short `expires` or new keys never get a host or site
+// past its bounds, and a renewal of it replaces a record that counted
 void RecordStore::toQuota(Entry &e)
 {
     count(e.host, e.site, e.bytes, -1);
@@ -163,15 +165,25 @@ void RecordStore::toQuota(Entry &e)
     e.ext.clear();
     e.codec.clear();
     e.page.clear();
-    e.bytes = 0;
+    e.bytes = entryBytes(e);
     e.quotaOnly = true;
+    count(e.host, e.site, e.bytes, 1);
+}
+
+int RecordStore::quotaHeld() const
+{
+    int n = 0;
+    for (const Keyword &k : m_files)
+        for (const QList<Entry> &l : k.byRoot)
+            for (const Entry &e : l) n += e.quotaOnly;
+    return n + m_kinds->quotaHeldForTests();
 }
 
 void RecordStore::account(Keyword &k, const QList<Entry> &held, int d)
 {
     QSet<QByteArray> keys, sites;
     for (const Entry &e : held) {
-        if (!e.quotaOnly) count(e.host, e.site, e.bytes, d);
+        count(e.host, e.site, e.bytes, d);
         keys.insert(e.key);
         sites.insert(e.site);
     }
@@ -516,7 +528,8 @@ Kad::Kad(Node *n) : QObject(n), m_node(n)
             const qint64 t = Node::now();
             const QByteArray mine = "v" + host, site = "V" + siteOf(host), light = "W" + siteOf(host);
             const qint64 all = m_rate.count(QByteArrayLiteral("v"), t);
-            if (m_rate.count(mine, t) >= verifiesPerHost() || m_rate.count(site, t) >= verifiesPerSite() || all >= maxVerifies)
+            const qint64 share = m_badHosts.value(host, 0) > t ? qMax(3, verifiesPerHost() / 16) : verifiesPerHost();
+            if (m_rate.count(mine, t) >= share || m_rate.count(site, t) >= verifiesPerSite() || all >= maxVerifies)
                 return false;
             const bool reserve = all >= maxVerifies - maxVerifies / kReserve;
             if (reserve && (m_rate.count(mine, t) >= qMax(1, maxVerifies / kLight)
@@ -529,9 +542,15 @@ Kad::Kad(Node *n) : QObject(n), m_node(n)
             return true;
         };
         // third audit, N6: the block is for the host and the node that sent the bad signatures, not for the whole
-        // address (a carrier NAT holds many users); what one address can cost stays bounded by its share above
+        // address (a carrier NAT holds many users). Review of 0862668, Low 3: and the host, whatever node IDs it
+        // uses, keeps a 16th of its share of the checks for 10 min after 3 bad signatures in a minute (the spec
+        // says nothing about bad signatures: local policy, 10.3)
         m_store->badSignature = [this](const QByteArray &host) {
             const qint64 t = Node::now();
+            if (m_rate.add("X" + host, t) >= 3) {
+                if (m_badHosts.size() > 10000) m_badHosts.removeIf([t](const auto &it) { return it.value() <= t; });
+                m_badHosts.insert(host, t + 10 * kMin);
+            }
             const QByteArray who = host + m_asker;
             if (m_rate.add("x" + who, t) < 3) return;
             if (m_blocked.size() > 10000) m_blocked.removeIf([t](const auto &it) { return it.value() <= t; });
@@ -831,10 +850,26 @@ void Kad::checkLocalAddresses(qint64 t)
     if (m_addrCheckedAt && t - m_addrCheckedAt < 30 * Node::second()) return;
     const bool first = !m_addrCheckedAt;
     m_addrCheckedAt = t;
-    const QList<QHostAddress> all = localAddresses ? localAddresses() : QNetworkInterface::allAddresses();
+    // review of 0862668, Low 2: not counted are loopback, unspecified and link-local addresses (127.0.0.0/8, ::1,
+    // 169.254.0.0/16, fe80::/10), IPv6 temporary (privacy) addresses, which the host replaces daily with no network
+    // change, and every address of an interface that is down, not running, loopback or virtual (Qt's type Virtual:
+    // tunnels, bridges)
+    QList<QHostAddress> all;
+    if (localAddresses) {
+        all = localAddresses();
+    } else {
+        for (const QNetworkInterface &i : QNetworkInterface::allInterfaces()) {
+            const auto f = i.flags();
+            if (!(f & QNetworkInterface::IsUp) || !(f & QNetworkInterface::IsRunning) || (f & QNetworkInterface::IsLoopBack)
+                || i.type() == QNetworkInterface::Virtual || i.type() == QNetworkInterface::Loopback)
+                continue;
+            for (const QNetworkAddressEntry &e : i.addressEntries())
+                if (!e.isTemporary()) all << e.ip();
+        }
+    }
     QSet<QHostAddress> v4, v6;
     for (const QHostAddress &a : all) {
-        if (a.isLoopback() || a.isNull()) continue;
+        if (a.isLoopback() || a.isNull() || a.isLinkLocal()) continue;
         (a.protocol() == QAbstractSocket::IPv4Protocol ? v4 : v6).insert(a);
     }
     const auto added = [](const QSet<QHostAddress> &before, const QSet<QHostAddress> &now) {
@@ -843,16 +878,18 @@ void Kad::checkLocalAddresses(qint64 t)
             if (!before.contains(a)) return true;
         return false;
     };
-    const bool moved = !first && (added(m_local4, v4) || added(m_local6, v6));
+    // per family (9.2, 10.2): the table and Address moved are IPv4 only here, so a new IPv6 address ends the 9.5
+    // marks and nothing else
+    const bool moved4 = !first && added(m_local4, v4), moved6 = !first && added(m_local6, v6);
     m_local4 = v4;
     m_local6 = v6;
-    if (!moved) return;
-    refreshSoon();
-    m_node->localSignal();
+    if (moved4) refreshSoon();
+    if (moved4 || moved6) m_node->localSignal(moved4);
 }
 
 void Kad::refreshSoon()
 {
+    ++m_refreshSoon;
     const qint64 t = Node::now();
     const qint64 n = qMax<qint64>(1, m_table.size());
     for (int i = 0; i < m_table.size(); ++i) {
@@ -1291,14 +1328,22 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     // host and node whose records failed the signature check lately, and a search over the requests per kind
     if (m.store && (kind == int(Kind::Keyword) || KindStore::isSigned(kind)))
         if (const qint64 ms = storesBlockedFor(host, c->peerId()); ms > 0) return x->error(Err::Busy, quint32(ms / 1000 + 1));
-    // requests per source host and kind: beyond, a store gets BUSY for every record, a search Error{BUSY}
-    bool over = m_rate.add("k" + QByteArray::number(kind) + host, now) > maxPerKind;
+    // requests per source host and kind: beyond, a store gets BUSY for every record, a search Error{BUSY}. Counted
+    // once admit() let the request in (review of 0862668, Low 5)
+    const QByteArray perKind = "k" + QByteArray::number(kind) + host;
+    bool over = m_rate.count(perKind, now) >= maxPerKind;
     if (over && m.search) return x->error(Err::Busy, 60);
-    // third audit, N3: a keyword search looks at every record of its target; what a host and all hosts may have
-    // looked at in a minute is bounded, a search that matches nothing paying as much as one that matches all
-    if (m.search && kind == int(Kind::Keyword)
-        && (m_rate.count("c" + host, now) >= scanPerHost() || m_rate.count(QByteArrayLiteral("c"), now) >= scanPerHost() * kHostShare))
-        return x->error(Err::Busy, 60);
+    // third audit, N3: a keyword search looks at every record of its target; what a host, a site and all hosts may
+    // have looked at in a minute is bounded, a search that matches nothing paying as much as one that matches all.
+    // Review of 0862668, M-2: with a site share and the light-host reserve of N1
+    bool scanReserve = false;
+    if (m.search && kind == int(Kind::Keyword)) {
+        const qint64 all = scanAll(), used = m_rate.count(QByteArrayLiteral("c"), now), mine = m_rate.count("c" + host, now);
+        if (mine >= scanPerHost() || m_rate.count("C" + site, now) >= scanPerSite() || used >= all) return x->error(Err::Busy, 60);
+        scanReserve = used >= all - all / kReserve;
+        if (scanReserve && (mine >= all / kLight || m_rate.count("Q" + site, now) >= all / kReserve / kSiteShare))
+            return x->error(Err::Busy, 60);
+    }
     // the node as a whole out of room: Error{BUSY}; a sender over its share (host or site): a Store BUSY for every
     // record, with the contacts, `load` and `spill` of a responsible answer (10.3, 10.8), a search Error{BUSY}
     // (third fix round, L1)
@@ -1306,6 +1351,7 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
         if (in == Admit::SenderBusy && m.store && m.store->records) return busyPerRecord(a, 30);
         return x->error(Err::Busy, 30);
     }
+    m_rate.add(perKind, now);
     // records, not requests: 256 in one Store count 256; the ones after the 256th are REJECTED unread (10.3)
     if (m.store) {
         const qint64 offered = qBound(1, m.store->records, kStoreRecords);
@@ -1338,7 +1384,9 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
             qint64 examined = 0;
             m_store->findFiles(m.target, *m.search, &a, t, &examined);
             m_rate.add("c" + host, now, examined);
+            m_rate.add("C" + site, now, examined);
             m_rate.add(QByteArrayLiteral("c"), now, examined);
+            if (scanReserve) m_rate.add("Q" + site, now, examined);
         }
     } else if (kind == int(Kind::Source)) {
         const StoreMsg &s = *m.store;
