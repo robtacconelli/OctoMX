@@ -8,6 +8,7 @@
 #include "ed2k_opcodes.h"
 #include "ed2k_tags.h"
 #include "ed2k_upload.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QTimer>
 
@@ -162,7 +163,7 @@ void PeerConnection::startIncoming()
 void PeerConnection::send(quint8 proto, quint8 opcode, const QByteArray &payload, bool allowPacked)
 {
     if (m_closed || !m_conn) return;
-    qCDebug(lcEd2k).noquote() << describe() << ">>" << QString::number(proto, 16) << QString::number(opcode, 16) << payload.size();
+    qCDebug(lcEd2k).noquote() << userText(describe()) << ">>" << QString::number(proto, 16) << QString::number(opcode, 16) << payload.size();
     m_conn->sendPacket(proto, opcode, payload, allowPacked && m_info.dataCompVersion > 0);
 }
 
@@ -175,7 +176,7 @@ void PeerConnection::close(const QString &reason)
 void PeerConnection::onConnClosed(const QString &reason)
 {
     if (m_closed) return;
-    qCDebug(lcEd2k).noquote() << describe() << "closed:" << reason;
+    qCDebug(lcEd2k).noquote() << userText(describe()) << "closed:" << reason;
     m_closed = true;
     m_handshakeTimeout.stop();
     if (m_sinkOwner && m_sink) m_sink->peerClosed(this, reason);
@@ -406,7 +407,7 @@ bool PeerConnection::handleMisc(const Packet &p)
 void PeerConnection::onPacket(const Packet &p)
 {
     if (m_closed) return;
-    qCDebug(lcEd2k).noquote() << describe() << "<<" << QString::number(p.proto, 16) << QString::number(p.opcode, 16) << p.payload.size();
+    qCDebug(lcEd2k).noquote() << userText(describe()) << "<<" << QString::number(p.proto, 16) << QString::number(p.opcode, 16) << p.payload.size();
     if (!m_handshakeDone) {
         if (p.proto == PROT_EDONKEY && p.opcode == OP_HELLO) {
             PeerInfo i;

@@ -14,6 +14,7 @@
 #include <QtNetwork/QNetworkInterface>
 #include <QtNetwork/QUdpSocket>
 
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 
@@ -95,10 +96,11 @@ bool isNameLiteral(const QString &host, QHostAddress *out)
 } // namespace
 
 // ------------------------------------------------------------------------------------ values
-QString Proxy::describe() const
+QString Proxy::describe(bool forLog) const
 {
     const QString k = kind == Http ? QStringLiteral("HTTP") : QStringLiteral("SOCKS5");
-    return QStringLiteral("%1 proxy %2:%3").arg(k, host.contains(QLatin1Char(':')) ? QStringLiteral("[%1]").arg(host) : host).arg(port);
+    const QString h = host.contains(QLatin1Char(':')) ? QStringLiteral("[%1]:%2").arg(host).arg(port) : QStringLiteral("%1:%2").arg(host).arg(port);
+    return QStringLiteral("%1 proxy %2").arg(k, forLog ? userText(h) : h);   // [iss-10] the address marked for the log
 }
 
 QHostAddress Adapter::v4() const
@@ -223,38 +225,39 @@ QHostAddress localAddressTowards(const QHostAddress &target)
 Verdict verdictFor(Net n, const Policy &p, const Adapter &a, const Routes &r)
 {
     Verdict v;
-    auto no = [&v](const QString &why) {
+    auto no = [&v](const Sentence &why) {   // [iss-10] the adapter's name marked in logReason only
         v.allowed = false;
-        v.reason = why;
+        v.reason = why.shown();
+        v.logReason = why.logged();
         return v;
     };
     if (p.proxy.active() && (p.proxy.host.isEmpty() || p.proxy.port == 0))
-        return no(QStringLiteral("Off: a proxy is chosen but its address is empty (Internet Connection, Outgoing)"));
+        return no(Sentence(QStringLiteral("Off: a proxy is chosen but its address is empty (Internet Connection, Outgoing)")));
     if (p.bindWanted()) {
         if (!a.present)
-            return no(QStringLiteral("Waiting for the network adapter \"%1\": OctoMX uses no other one").arg(p.bind));
+            return no(Sentence(QStringLiteral("Waiting for the network adapter \"%1\": OctoMX uses no other one")).user(p.bind));
         const bool v4only = n == Net::ED2K || n == Net::Kad || n == Net::Gnutella
                             || n == Net::Soulseek;   // [slsk-1]
         if (v4only && a.v4().isNull())
-            return no(QStringLiteral("Off: the network adapter \"%1\" has no IPv4 address (this network is IPv4 only)").arg(p.bind));
+            return no(Sentence(QStringLiteral("Off: the network adapter \"%1\" has no IPv4 address (this network is IPv4 only)")).user(p.bind));
         if (p.proxy.active() && !r.proxyViaAdapter)
-            return no(QStringLiteral("Off: the proxy is not reached through the adapter \"%1\" (%2)").arg(p.bind, r.proxyProblem));
+            return no(Sentence(QStringLiteral("Off: the proxy is not reached through the adapter \"%1\" (%2)")).user(p.bind).arg(r.proxyProblem));
     }
     if (p.proxy.active()) {
         switch (n) {
         case Net::Kad:
-            return no(QStringLiteral("Off while a proxy is set: Kad works over UDP only, which cannot go through the proxy"));
+            return no(Sentence(QStringLiteral("Off while a proxy is set: Kad works over UDP only, which cannot go through the proxy")));
         case Net::Overlay:
-            return no(QStringLiteral("Off while a proxy is set: the OctoMX network cannot run through a proxy"));
+            return no(Sentence(QStringLiteral("Off while a proxy is set: the OctoMX network cannot run through a proxy")));
         case Net::Rats:
-            return no(QStringLiteral("Off while a proxy is set: the Rats network cannot run through a proxy"));
+            return no(Sentence(QStringLiteral("Off while a proxy is set: the Rats network cannot run through a proxy")));
         default:
             break;
         }
     } else if (p.bindWanted() && !r.internetViaAdapter && (n == Net::Overlay || n == Net::Rats)) {
         // librats binds its listeners and UDP to the adapter but not its outgoing links: those
         // follow the system's route, so the network runs only while that route is the adapter's
-        return no(QStringLiteral("Off: the %1 runs with a chosen adapter only while the internet route goes through it")
+        return no(Sentence(QStringLiteral("Off: the %1 runs with a chosen adapter only while the internet route goes through it"))
                       .arg(n == Net::Overlay ? QStringLiteral("OctoMX network") : QStringLiteral("Rats network")));
     }
     return v;
@@ -333,7 +336,8 @@ bool udpAllowed(const Settings *s, QString *why)
         return false;
     }
     if (p.bindWanted() && resolveAdapter(p.bind).v4().isNull()) {
-        if (why) *why = QStringLiteral("the network adapter \"%1\" is not there").arg(p.bind);
+        const Sentence w = Sentence(QStringLiteral("the network adapter \"%1\" is not there")).user(p.bind);
+        if (why) *why = w.shown();
         return false;
     }
     return true;
@@ -367,7 +371,8 @@ QHostAddress listenAddress(const Settings *s, bool *ok, QString *why)
     const QHostAddress a = resolveAdapter(p.bind).v4();
     if (a.isNull()) {
         if (ok) *ok = false;
-        if (why) *why = QStringLiteral("the network adapter \"%1\" is not there").arg(p.bind);
+        const Sentence w = Sentence(QStringLiteral("the network adapter \"%1\" is not there")).user(p.bind);
+        if (why) *why = w.shown();
     }
     return a;
 }
@@ -394,7 +399,13 @@ QNetworkProxy adapterRelayProxy(const QString &bind, bool ipv6)
     return relay::proxyFor(bind, ipv6);
 }
 
-QString bindAddressFor(const Settings *s, bool *ok, QString *why)
+QString forLog(const Settings *s, const QString &text)
+{
+    const Policy p = fromSettings(s);
+    return userValuesIn(text, {p.bind, p.proxy.host});
+}
+
+QString bindAddressFor(const Settings *s, bool *ok, QString *why, QString *logWhy)
 {
     const Policy p = fromSettings(s);
     if (ok) *ok = true;
@@ -404,7 +415,9 @@ QString bindAddressFor(const Settings *s, bool *ok, QString *why)
     if (h.isNull() && p.ipv6) h = a.v6();
     if (h.isNull()) {
         if (ok) *ok = false;
-        if (why) *why = QStringLiteral("the network adapter \"%1\" is not there").arg(p.bind);
+        const Sentence w = Sentence(QStringLiteral("the network adapter \"%1\" is not there")).user(p.bind);
+        if (why) *why = w.shown();
+        if (logWhy) *logWhy = w.logged();
         return QString();
     }
     return h.toString();
@@ -521,12 +534,12 @@ QString Monitor::summary() const
 {
     QStringList parts;
     const Verdict all = verdict(Net::Unknown);
-    if (!all.allowed) return all.reason;
+    if (!all.allowed) return all.logReason;
     if (m_policy.proxy.active())
         parts << QStringLiteral("Everything goes through the %1; Kad, the OctoMX network, Rats and the UDP parts of eD2k and Gnutella are off")
-                     .arg(m_policy.proxy.describe());
+                     .arg(m_policy.proxy.describe(true));
     if (m_policy.bindWanted())
-        parts << QStringLiteral("Every connection uses the adapter \"%1\" (%2)").arg(m_policy.bind, m_adapter.v4().isNull() ? m_adapter.v6().toString() : m_adapter.v4().toString());
+        parts << QStringLiteral("Every connection uses the adapter \"%1\" (%2)").arg(userText(m_policy.bind), userText(m_adapter.v4().isNull() ? m_adapter.v6().toString() : m_adapter.v4().toString()));
     return parts.join(QStringLiteral(". "));
 }
 

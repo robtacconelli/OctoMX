@@ -4,6 +4,7 @@
 #include "gnut_plugin_impl.h"
 #include "gnut_huge.h"
 
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 
 #include <QtCore/QCryptographicHash>
@@ -138,7 +139,7 @@ void GnutellaPlugin::startConnection(const HostPort &h, bool manual)
                 if (code == 0 && reason.contains(QLatin1String("not an ultrapeer"))) m_hosts.markUseless(c->address());
                 else if (code == 0 && reason.contains(QLatin1String("not a Gnutella"))) m_hosts.markUseless(c->address());
                 else m_hosts.markFailure(c->address(), code == 503 ? qMax(retry, 600) : retry);
-                qCDebug(lcGnut).noquote() << "handshake with" << c->id() << "failed:" << code << reason << "(+" << added << "hosts)";
+                qCDebug(lcGnut).noquote() << "handshake with" << userText(c->id()) << "failed:" << code << userText(reason) << "(+" << added << "hosts)";
             });
     connect(c, &UltrapeerConnection::messageReceived, this, [this, c](const Message &m) { onMessage(c, m); });
     connect(c, &UltrapeerConnection::closed, this, [this, c](const QString &reason) { onConnectionClosed(c, reason); });
@@ -155,7 +156,7 @@ void GnutellaPlugin::learnExternalIp(UltrapeerConnection *c)
     if (!isRoutableIp(ip) && isRoutableIp(c->address().ip)) return;
     if (m_externalIp != ip) {
         m_externalIp = ip;
-        log(QStringLiteral("external address %1 (reported by %2)").arg(ipToString(ip), c->id()));
+        log(QStringLiteral("external address %1 (reported by %2)").arg(userText(ipToString(ip)), userText(c->id())));
     }
 }
 
@@ -179,7 +180,7 @@ void GnutellaPlugin::onHandshakeDone(UltrapeerConnection *c)
     if (c->encrypted()) tlsNote = QStringLiteral(", TLS (%1)").arg(c->tlsInfo());
     else if (c->tlsFellBack()) tlsNote = QStringLiteral(", plain (TLS failed: %1)").arg(c->tlsInfo().left(80));
     else tlsNote = c->remoteOffersTls() ? QStringLiteral(", plain (offers TLS)") : QStringLiteral(", plain");
-    log(QStringLiteral("connected to ultrapeer %1 (%2) in %3 ms%4%5").arg(c->id(), c->vendor()).arg(c->handshakeMs())
+    log(QStringLiteral("connected to ultrapeer %1 (%2) in %3 ms%4%5").arg(userText(c->id()), userText(c->vendor())).arg(c->handshakeMs())
             .arg(c->compressedIn() ? QStringLiteral(", deflate") : QString(), tlsNote));
     {
         int tls = 0;
@@ -216,7 +217,7 @@ void GnutellaPlugin::onConnectionClosed(UltrapeerConnection *c, const QString &r
     const bool wasConnected = c->connectedMs() > 0;
     m_conns.removeAll(c);
     if (wasConnected) {
-        log(QStringLiteral("ultrapeer %1 closed: %2 (after %3 s)").arg(c->id(), reason).arg(c->connectedMs() / 1000));
+        log(QStringLiteral("ultrapeer %1 closed: %2 (after %3 s)").arg(userText(c->id()), userText(reason)).arg(c->connectedMs() / 1000));
         // a connection that dropped quickly counts as a soft failure
         if (c->connectedMs() < 60000 && reason != QLatin1String("enough ultrapeers") &&
             reason != QLatin1String("encryption setting changed")) m_hosts.markFailure(c->address(), 300);
@@ -239,7 +240,7 @@ void GnutellaPlugin::sendQrp(UltrapeerConnection *c, bool force)
     c->qrpSentDigest = m_qrpDigest;
     c->qrpAcked = true;
     ++m_stats.qrpSent;
-    log(QStringLiteral("QRP table sent to %1: %2 slots, %3 filled, %4 messages").arg(c->id()).arg(m_qrp.nslots()).arg(m_qrp.filled()).arg(msgs.size()));
+    log(QStringLiteral("QRP table sent to %1: %2 slots, %3 filled, %4 messages").arg(userText(c->id())).arg(m_qrp.nslots()).arg(m_qrp.filled()).arg(msgs.size()));
 }
 
 void GnutellaPlugin::onMessage(UltrapeerConnection *c, const Message &m)
@@ -275,7 +276,7 @@ void GnutellaPlugin::onMessage(UltrapeerConnection *c, const Message &m)
         quint16 code = 0;
         QString reason;
         parseBye(m.payload, &code, &reason);
-        log(QStringLiteral("BYE from %1: %2 %3").arg(c->id()).arg(code).arg(reason.left(100)));
+        log(QStringLiteral("BYE from %1: %2 %3").arg(userText(c->id())).arg(code).arg(userText(reason.left(100))));
         c->close(QStringLiteral("BYE %1 %2").arg(code).arg(reason.left(60)));
         return;
     }
@@ -321,7 +322,7 @@ void GnutellaPlugin::onVendor(UltrapeerConnection *c, const Message &m)
         if (r.ok() && pp.isValid()) {
             c->pushProxyAddr = pp;
             ++m_stats.pushProxyAcks;
-            log(QStringLiteral("push proxy acknowledged by %1 (%2)").arg(c->id(), pp.toString()));
+            log(QStringLiteral("push proxy acknowledged by %1 (%2)").arg(userText(c->id()), userText(pp.toString())));
             m_browseCache.clear();
         }
         return;
@@ -411,7 +412,7 @@ void GnutellaPlugin::onGwcReply(QNetworkReply *r, const QString &url)
     }
     m_hosts.touch();
     if (ok) ++m_stats.gwcOk; else ++m_stats.gwcFail;
-    log(QStringLiteral("GWebCache %1: %2 (%3 new hosts, %4 caches)").arg(url, ok ? QStringLiteral("ok") : r->errorString().left(60))
+    log(QStringLiteral("GWebCache %1: %2 (%3 new hosts, %4 caches)").arg(userText(url), ok ? QStringLiteral("ok") : r->errorString().left(60))
             .arg(hosts).arg(caches));
     if (hosts > 0) QTimer::singleShot(0, this, &GnutellaPlugin::maintain);
 }
@@ -437,7 +438,7 @@ void GnutellaPlugin::pingUhc(const QString &hostPort)
             const QByteArray dg = m.encode();
             if (self->m_udp->writeDatagram(dg, QHostAddress(ip), port) == dg.size() && self->m_ctx.limiter)   // [glue-3]
                 self->m_ctx.limiter->accountExempt(mx::RateLimiter::Up, mx::Net::Gnutella, dg.size(), 0);   // [bw-2] UDP: search
-            qCDebug(lcGnut).noquote() << "UHC ping to" << hostPort << a.toString();
+            qCDebug(lcGnut).noquote() << "UHC ping to" << userText(hostPort) << userText(a.toString());
             return;
         }
         for (CacheEntry &c : self->m_hosts.uhcs()) if (c.url == hostPort) c.failures++;
@@ -596,13 +597,14 @@ void GnutellaPlugin::onUdpReadyRead()
                 ++m_stats.uhcReplies;
                 for (CacheEntry &c : m_hosts.uhcs())
                     if (c.url == uhc) { c.successes++; c.failures = 0; c.lastSuccess = nowSecs(); }
-                log(QStringLiteral("UDP host cache %1: %2 hosts (%3 new)").arg(uhc).arg(p.ipp.size()).arg(added));
+                log(QStringLiteral("UDP host cache %1: %2 hosts (%3 new)").arg(userText(uhc)).arg(p.ipp.size()).arg(added));
                 if (added) QTimer::singleShot(0, this, &GnutellaPlugin::maintain);
             }
         } else if (m.type == MsgPing) {
             if (m_udpCbGuids.contains(m.guid)) {
                 m_udpCbGuids.remove(m.guid);
-                if (!m_udpReachable) log(QStringLiteral("UDP connect-back received from %1: UDP is reachable").arg(from.toString()));
+                if (!m_udpReachable) log(QStringLiteral("UDP connect-back received from %1: UDP is reachable").arg(userText(from.toString()))
+);
                 m_udpReachable = true;
             }
         }

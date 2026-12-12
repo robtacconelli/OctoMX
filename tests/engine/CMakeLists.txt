@@ -36,6 +36,7 @@ add_test(NAME engine_engine_remove_finishing_copy COMMAND tst_engine_remove_fini
 set_tests_properties(engine_engine_remove_finishing_copy PROPERTIES
     ENVIRONMENT "MX_TEST_COPY_MOVE=1;MX_PORT_MAPPING=0;TMPDIR=${MX_ENGINE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root"
     TIMEOUT 600)
+mx_engine_test(tst_engine_netcol)    # [iss-10] issue #41: the Network column of every kind of download row
 mx_engine_test(tst_engine_serve)     # [up-1] serving files still downloading, hash-set rules, close reasons
 mx_engine_test(tst_set1_engine)      # [set-1] the File Transfers settings, each with its effect
 mx_engine_test(tst_engine_seedlinks)  # [iss-9] a library seeded as torrents is linked with one lookup per file
@@ -102,6 +103,12 @@ foreach(tool mxcli join_probe)
         endif()
     endforeach()
 endforeach()
+
+# [iss-10] what mxcli prints holds no log mark
+add_test(NAME engine_mxcli_no_marks COMMAND ${CMAKE_COMMAND} -DMXCLI=$<TARGET_FILE:mxcli> -DDIR=${CMAKE_BINARY_DIR}/tmp/mxcli-marks
+         -P ${CMAKE_CURRENT_SOURCE_DIR}/mxcli_marks.cmake)
+set_tests_properties(engine_mxcli_no_marks PROPERTIES TIMEOUT 120
+    ENVIRONMENT "MX_PORT_MAPPING=0;MX_OVERLAY_DISCOVERY=0;LC_ALL=C.UTF-8;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root")
 
 # [eng-1] join_shots: pictures of the BitTorrent line of the Transfers row, fake swarm (not a ctest)
 if(TARGET mxui)

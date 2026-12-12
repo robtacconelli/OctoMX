@@ -50,6 +50,9 @@ public:
     void completedFile(Download *d) override { m_real->completedFile(d); }
     void notice(Download *d, const QString &text) override { m_real->notice(d, text); }
     void sharingChanged() override { m_real->sharingChanged(); }
+    // [iss-10] issue #41: a hidden download has no library (its file is offered over I2P only)
+    bool librarySeeds(const QStringList &paths) const override { return !hidden && m_real->librarySeeds(paths); }
+    bool i2pReady() const override { return m_real->i2pReady(); }
 
 private:
     // ---- TorrentBackend

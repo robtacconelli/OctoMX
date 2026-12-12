@@ -6,6 +6,7 @@
 #include "core/network_manager.h"
 #include "core/user_manager.h"
 
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 
 #include <QtCore/QDateTime>
@@ -356,6 +357,7 @@ UserRef ChatManager::resolveUser(const QString &name, const QString &roomId) con
 
 void ChatManager::sendMessage(const QString &roomId, const QString &text)
 {
+    shownText(text, "chat sent");   // [iss-10]
     const ChatCommand c = parseChatCommand(text);
     switch (c.type) {
     case ChatCommand::Empty:
@@ -476,6 +478,7 @@ void ChatManager::sendMessage(const QString &roomId, const QString &text)
 
 void ChatManager::sendPrivateMessage(const UserRef &to, const QString &text)
 {
+    shownText(text, "private message sent");   // [iss-10]
     if (text.trimmed().isEmpty() || !to.isValid()) return;
     ChatMessage m;
     m.from = self();

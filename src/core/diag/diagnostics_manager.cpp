@@ -9,6 +9,7 @@
 
 #include "mx/bandwidth_limits.h"
 #include "mx/i2p.h"
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -166,9 +167,19 @@ void DiagnosticsManager::onProbeResult(quint32 token, const QList<PortProbe> &re
     if (!m_probeTokens.remove(token)) return;
     m_probes = res;
     m_probeWhen = QDateTime::currentDateTime();
-    for (const PortProbe &x : res)
+    // [iss-10] the helper's user name marked, and what the helper sent; the program's own words stay readable
+    const QString user = QStringLiteral("OctoMX user ");
+    auto helperLog = [&user](const QString &h) { return h.startsWith(user) ? user + userText(h.mid(user.size())) : userText(h); };
+    static const QRegularExpression ownError(QStringLiteral("^(?:no answer from the other OctoMX users|the test datagrams did not arrive|port \\d+ busy, using \\d+)$"));
+    for (const PortProbe &x : res) {
+        QString error;
+        if (x.error.startsWith(x.helper + QStringLiteral(": ")))
+            error = helperLog(x.helper) + x.error.mid(x.helper.size());
+        else if (!x.error.isEmpty())
+            error = ownError.match(x.error).hasMatch() ? x.error : userText(x.error);
         qCInfo(lcDiag).noquote() << QStringLiteral("overlay port probe: %1 %2 %3 (%4%5)").arg(x.proto).arg(x.port)
-                                        .arg(reachText(x.reach), x.helper, x.error.isEmpty() ? QString() : QStringLiteral(", ") + x.error);
+                                        .arg(reachText(x.reach), helperLog(x.helper), error.isEmpty() ? QString() : QStringLiteral(", ") + error);
+    }
     if (m_testRunning && m_testStep == 5) m_pending = 0;
     scheduleReportChanged();
 }
@@ -279,7 +290,7 @@ void DiagnosticsManager::updateVerdicts()
         if (qEnvironmentVariableIsSet("MX_DIAG_DEBUG"))
             qCInfo(lcDiag).noquote() << QStringLiteral("verdict %1: active=%2 paused=%3 activeSec=%4 tvalid=%5 tpaused=%6 tqueued=%7 tactive=%8 trackers=%9 dht=%10 -> %11 %12")
                                            .arg(f.id).arg(f.active).arg(f.paused).arg(f.activeSec).arg(t.valid).arg(t.paused).arg(t.queued).arg(t.activeSec)
-                                           .arg(t.trackers.size()).arg(t.dhtEnabled).arg(int(v.level)).arg(v.sentence);
+                                           .arg(t.trackers.size()).arg(t.dhtEnabled).arg(int(v.level)).arg(userValuesIn(v.sentence, {f.indexName}));   // [iss-10]
         m_verdicts.insert(f.id, v);
         m_engine->setDiagnosis(f.id, v.sentence, int(v.level));
     }
@@ -306,22 +317,22 @@ void DiagnosticsManager::logTorrentSummaries()
         m_lastSummaryLog.insert(f.id, now);
         QStringList tr;
         for (const TrackerDiag &x : t.trackers.mid(0, 8)) {
-            QString s = x.host + QLatin1Char(' ');
+            QString s = userText(x.host) + QLatin1Char(' ');
             if (x.dnsFailed) s += QStringLiteral("DNS failed");
             else if (x.working) s += QStringLiteral("working, %1 peers").arg(qMax(0, x.peersReturned));
             else if (x.updating) s += QStringLiteral("announcing");
-            else if (!x.error.isEmpty()) s += QStringLiteral("error \"%1\"").arg(x.error.left(50));
+            else if (!x.error.isEmpty()) s += QStringLiteral("error \"%1\"").arg(userText(x.error.left(50)));
             else s += x.contacted ? QStringLiteral("no answer") : QStringLiteral("not contacted");
             tr << s;
         }
         qCInfo(lcDiag).noquote() << QStringLiteral("torrent %1 (%2): connected %3 (%4 seeds), known %5, tried %6 (timed out %7, refused %8, handshake %9, banned %10, other %11), choking us %12, DHT %13 nodes / %14 lookups / %15 peers, metadata %16, trackers: %17; %18")
-                                        .arg(f.name.left(60), f.torrentId.left(8)).arg(t.connectedNow).arg(t.seedsConnected)
+                                        .arg(userText(f.name.left(60)), f.torrentId.left(8)).arg(t.connectedNow).arg(t.seedsConnected)
                                         .arg(t.knownPeers).arg(t.connectAttempts).arg(t.failedTimeout).arg(t.failedRefused)
                                         .arg(t.failedHandshake).arg(t.failedBanned).arg(t.failedOther).arg(t.chokingUs)
                                         .arg(t.dhtNodes).arg(t.dhtLookups).arg(t.dhtPeers)
                                         .arg(t.hasMetadata ? QStringLiteral("yes") : QStringLiteral("no"))
                                         .arg(tr.isEmpty() ? QStringLiteral("none") : tr.join(QStringLiteral(", ")),
-                                             m_verdicts.value(f.id).sentence.isEmpty() ? QStringLiteral("no diagnosis yet") : m_verdicts.value(f.id).sentence);
+                                             m_verdicts.value(f.id).sentence.isEmpty() ? QStringLiteral("no diagnosis yet") : userValuesIn(m_verdicts.value(f.id).sentence, {f.indexName}));   // [iss-10] the program's sentence, the index's name marked
     }
 }
 
@@ -1027,7 +1038,7 @@ QStringList DiagnosticsManager::recentProblems(int max) const
     static const QRegularExpression re(QStringLiteral("^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\.\\d+ [WCF] "));
     for (const QByteArray &l : lines) {
         const QString s = QString::fromUtf8(l).trimmed();
-        if (re.match(s).hasMatch()) out << s.left(400);
+        if (re.match(s).hasMatch()) out << withoutUserTextMarks(s).left(400);   // [iss-10] the marks are for the problem report
     }
     if (out.size() > max) out = out.mid(out.size() - max);
     return out;
@@ -1067,12 +1078,12 @@ QString DiagnosticsManager::startupBlock() const
     QStringList l;
     QStringList ad;
     for (const diag::AdapterInfo &a : m_env.adapters)
-        ad << QStringLiteral("%1 %2%3%4").arg(a.humanName, (a.ipv4 + a.ipv6.mid(0, 1)).join(QLatin1Char('/')),
+        ad << QStringLiteral("%1 %2%3%4").arg(userText(a.humanName), userText((a.ipv4 + a.ipv6.mid(0, 1)).join(QLatin1Char('/'))),
                                               a.isDefault ? QStringLiteral(" (default route)") : QString(),
                                               a.kindNote.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(a.kindNote));
     l << QStringLiteral("connection at start: adapters %1; gateway %2; proxy %3; bind %4")
-             .arg(ad.join(QStringLiteral(", ")), m_env.gateway.isNull() ? QStringLiteral("unknown") : m_env.gateway.toString(),
-                  m_settings->s(keys::connection::ProxyType), m_settings->s(keys::connection::BindInterface).isEmpty() ? QStringLiteral("all") : m_settings->s(keys::connection::BindInterface));
+             .arg(ad.join(QStringLiteral(", ")), m_env.gateway.isNull() ? QStringLiteral("unknown") : userText(m_env.gateway.toString()),
+                  m_settings->s(keys::connection::ProxyType), m_settings->s(keys::connection::BindInterface).isEmpty() ? QStringLiteral("all") : userText(m_settings->s(keys::connection::BindInterface)));
     QStringList ls;
     for (const NetFacts &n : gatherNets()) {
         if (!n.running) continue;
@@ -1096,8 +1107,8 @@ QString DiagnosticsManager::startupBlock() const
     }
     l << QStringLiteral("connection at start: router %1%2, internet address %3; mappings %4")
              .arg(r.method().isEmpty() ? QStringLiteral("not found") : r.method(),
-                  r.friendlyName.isEmpty() ? QString() : QStringLiteral(" \"%1\"").arg(r.friendlyName),
-                  r.wan().isEmpty() ? QStringLiteral("unknown") : r.wan(), mp.isEmpty() ? QStringLiteral("none") : mp.join(QStringLiteral(", ")));
+                  r.friendlyName.isEmpty() ? QString() : QStringLiteral(" \"%1\"").arg(userText(r.friendlyName)),
+                  r.wan().isEmpty() ? QStringLiteral("unknown") : userText(r.wan()), mp.isEmpty() ? QStringLiteral("none") : mp.join(QStringLiteral(", ")));
     return l.join(QLatin1Char('\n'));
 }
 
@@ -1193,7 +1204,7 @@ void DiagnosticsManager::checkPortsOnline()
         QTimer::singleShot(delay, this, [this, tmpl, port, service, left] {
             diag::publicPortCheck(this, m_nam, tmpl, port, 15000, [this, port, service, left](const CheckResult &r) {
                 m_portChecks.insert(port, Timed{r, QDateTime::currentDateTime(), service});
-                qCInfo(lcDiag).noquote() << QStringLiteral("port check by %1: TCP %2 %3").arg(service).arg(port)
+                qCInfo(lcDiag).noquote() << QStringLiteral("port check by %1: TCP %2 %3").arg(userText(service)).arg(port)
                                                 .arg(r.answered ? (r.ok ? QStringLiteral("open") : QStringLiteral("closed")) : QStringLiteral("no verdict (%1)").arg(r.error));
                 if (--*left == 0) m_portCheckRunning = false;
                 scheduleReportChanged();
@@ -1236,7 +1247,7 @@ void DiagnosticsManager::finishTest(bool cancelled)
     m_testRunning = false;
     m_lastTest = QDateTime::currentDateTime();
     progress(cancelled ? m_testPercent : 100, cancelled ? QStringLiteral("Cancelled") : QStringLiteral("Done"));
-    qCInfo(lcDiag).noquote() << QStringLiteral("connection test %1; summary: %2").arg(cancelled ? QStringLiteral("cancelled") : QStringLiteral("finished"), report().summary);
+    qCInfo(lcDiag).noquote() << QStringLiteral("connection test %1; summary: %2").arg(cancelled ? QStringLiteral("cancelled") : QStringLiteral("finished"), report().summary);   // [iss-10] the program's sentence
     emit testFinished(cancelled);
     emit reportChanged();
 }
@@ -1273,7 +1284,7 @@ void DiagnosticsManager::testStep()
             for (const QString &h : hosts)
                 diag::dnsLookup(this, h, 6000, [this, h](const CheckResult &r) {
                     m_dns.insert(h, Timed{r, QDateTime::currentDateTime(), h});
-                    if (!r.ok) qCInfo(lcDiag).noquote() << QStringLiteral("DNS: %1 does not resolve (%2)").arg(h, r.error);
+                    if (!r.ok) qCInfo(lcDiag).noquote() << QStringLiteral("DNS: %1 does not resolve (%2)").arg(userText(h), r.error);
                     --m_pending;
                 });
             enter(2, 30, QStringLiteral("Looking up %1...").arg(countNoun(hosts.size(), QStringLiteral("host name"))));

@@ -20,6 +20,7 @@
 
 #include "mx/app_paths.h"
 #include "mx/legacy_names.h"
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 #include "mx/upload_slots.h"
 
@@ -127,6 +128,7 @@ RealCore::RealCore(const QString &profileDir, const QList<NetworkPlugin *> &plug
     ctx.plugins = m_network->plugins();
     ctx.profileDir = m_profile;
     ctx.search = m_search;   // [engine-4] downloads follow their search hit; background size+name searches
+    ctx.i2p = m_network->i2p();   // [iss-10]
     for (NetworkPlugin *p : ctx.plugins) {
         if (auto *tb = dynamic_cast<TorrentBackend *>(p)) {
             ctx.torrents = tb;
@@ -222,7 +224,7 @@ void RealCore::start()
     m_started = true;
     QElapsedTimer t;
     t.start();
-    qCInfo(lcCore) << "OctoMX" << MX_VERSION_STRING << "starting, profile" << m_profile << "database" << QFileInfo(m_dbFile).fileName() << "with"
+    qCInfo(lcCore) << "OctoMX" << MX_VERSION_STRING << "starting, profile" << userText(m_profile) << "database" << QFileInfo(m_dbFile).fileName() << "with"
                    << m_network->plugins().size() << "network plugins";
     m_engine->beginSession();   // [ui-k] first: a crash while the networks start is an unclean stop too
     if (!m_db->isOpen()) m_db->open(m_dbFile);

@@ -50,6 +50,7 @@
 #include <QtWidgets/QRadioButton>
 #include <QtWidgets/QStyle>
 
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "ui/kit/list_view.h"
 #include "ui/kit/scale.h"
@@ -324,8 +325,8 @@ bool uieVerbs(MainWindow *mw, const QString &verb, const QString &rest, const QS
             for (const TransferInfo &x : mw->core()->transfers()->downloads())
                 if (x.name.contains(want, Qt::CaseInsensitive) &&
                     (x.state == TransferState::Completed || x.state == TransferState::Seeding)) {
-                    qInfo("wait-download: %s complete after %lld s (%s)", qPrintable(x.name), clock->elapsed() / 1000,
-                          qPrintable(x.savePath));
+                    qInfo("wait-download: %s complete after %lld s (%s)", qPrintable(userText(x.name)), clock->elapsed() / 1000,
+                          qPrintable(userText(x.savePath)));
                     return true;
                 }
             return false;

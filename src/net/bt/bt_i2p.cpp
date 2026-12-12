@@ -30,6 +30,11 @@ void applyI2pSettings(lt::settings_pack &p, const Config &c)
     p.set_str(sp::i2p_hostname, c.i2pHost.toStdString());
     p.set_int(sp::i2p_port, c.i2pPort);
     p.set_bool(sp::allow_i2p_mixed, false);
+    // [iss-10] issue #38: Settings, I2P; libtorrent's defaults (3 and 3) were what every session had until 5.15
+    p.set_int(sp::i2p_inbound_length, c.i2pTunnels.inLength);
+    p.set_int(sp::i2p_outbound_length, c.i2pTunnels.outLength);
+    p.set_int(sp::i2p_inbound_quantity, c.i2pTunnels.inQuantity);
+    p.set_int(sp::i2p_outbound_quantity, c.i2pTunnels.outQuantity);
     if (!c.i2pOnly) return;
     p.set_str(sp::listen_interfaces, std::string());
     p.set_str(sp::outgoing_interfaces, std::string());
@@ -244,6 +249,7 @@ void BtPlugin::applyI2pConfig()
     m_cfg.i2pHost.clear();
     m_cfg.i2pPort = 0;
     m_cfg.i2pTrackers = m_ctx.settings ? m_ctx.settings->sl(keys::i2p::Trackers) : QStringList();
+    m_cfg.i2pTunnels = m_ctx.i2p ? m_ctx.i2p->tunnels() : I2pTunnels::fromSettings(m_ctx.settings);   // [iss-10]
     if (m_isHidden) {
         m_cfg.extraTrackers.clear();
         m_cfg.autoTrackers.clear();   // [iss-4] never for a torrent only over I2P (they would be asked over I2P)

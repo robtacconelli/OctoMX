@@ -10,6 +10,7 @@
 #include <QtCore/QSaveFile>
 
 #include "mx/durable_file.h"
+#include "mx/log_text.h"
 
 namespace mx {
 
@@ -36,7 +37,7 @@ bool JsonSettings::load(QString *error)
     }
     if (!f.open(QIODevice::ReadOnly)) {
         if (error) *error = f.errorString();
-        qCWarning(lcCore) << "cannot read" << m_path << f.errorString();
+        qCWarning(lcCore) << "cannot read" << userText(m_path) << f.errorString();
         return false;
     }
     const QByteArray raw = f.readAll();
@@ -61,7 +62,7 @@ bool JsonSettings::load(QString *error)
         QFile::remove(bad);
         QFile::rename(m_path, bad);
         if (error) *error = pe.errorString();
-        qCWarning(lcCore) << "settings file damaged, moved to" << bad << pe.errorString() << ":" << salvaged
+        qCWarning(lcCore) << "settings file damaged, moved to" << userText(bad) << pe.errorString() << ":" << salvaged
                           << "entries read from it," << values.size() - salvaged << "from the backup";
         loadValues(values);
         m_dirty = true;   // write the recovered settings back
@@ -123,13 +124,15 @@ void JsonSettings::sync()
     QDir().mkpath(QFileInfo(m_path).absolutePath());
     QSaveFile f(m_path);
     if (!f.open(QIODevice::WriteOnly)) {
-        qCWarning(lcCore) << "cannot write" << m_path << f.errorString();
+        qCWarning(lcCore) << "cannot write" << userText(m_path) << f.errorString();
         return;
     }
-    f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+    const QByteArray data = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+    shownText(QString::fromUtf8(data), "settings file");   // [iss-10] no log mark in a file we write
+    f.write(data);
     durable::syncFile(f);   // [safe-1] on the disk before it replaces the old file (a power cut)
     if (!f.commit()) {
-        qCWarning(lcCore) << "cannot commit" << m_path << f.errorString();
+        qCWarning(lcCore) << "cannot commit" << userText(m_path) << f.errorString();
         return;
     }
     m_dirty = false;

@@ -270,7 +270,7 @@ report() {   # <label> <log...>
     fi
 }
 dl() {   # <label> <name> <log>
-    if grep -q "wait-download: $2.* complete" "$3"; then echo "PASS  $1"; else echo "FAIL  $1  (download of $2 not complete)"; FAILS=$((FAILS + 1)); fi
+    if grep -q "wait-download: .\?$2.* complete" "$3"   # [iss-10] the name is marked «name»; then echo "PASS  $1"; else echo "FAIL  $1  (download of $2 not complete)"; FAILS=$((FAILS + 1)); fi
 }
 L1="$W/A1.log"; L2="$W/A2.log"
 for c in D-own-name D-browse-self D-presence-online D-pm-refused-hotlist D-browse-refused-hotlist D-pm-delivered D-browse D-whois; do report $c "$L1"; done

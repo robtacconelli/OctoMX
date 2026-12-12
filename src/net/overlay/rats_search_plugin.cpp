@@ -8,6 +8,7 @@
 #include <QtCore/QFile>
 #include <QtCore/QJsonArray>
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -111,14 +112,14 @@ void RatsSearchPlugin::start()
     {   // [net-2] no Rats through a proxy; with a chosen adapter every socket is bound to it
         const mx::netpolicy::Verdict v = mx::netpolicy::verdict(Net::Rats, m_ctx.settings);
         bool ok = true;
-        QString why;
-        cfg.bindAddress = mx::netpolicy::bindAddressFor(m_ctx.settings, &ok, &why);
+        QString why, logWhy;
+        cfg.bindAddress = mx::netpolicy::bindAddressFor(m_ctx.settings, &ok, &why, &logWhy);
         if (!v.allowed || !ok) {
             m_lastError = v.allowed ? why : v.reason;
             m_lastStatus.state = ConnState::Error;
             m_lastStatus.statusText = m_lastError;
             Q_EMIT statusChanged(m_lastStatus);
-            Q_EMIT logMessage(QStringLiteral("Rats: %1").arg(m_lastError));
+            Q_EMIT logMessage(QStringLiteral("Rats: %1").arg(v.allowed ? logWhy : v.logReason));   // [iss-10] the adapter marked
             return;
         }
         if (!mx::netpolicy::fromSettings(m_ctx.settings).bind.isEmpty()) cfg.mdns = false;   // no LAN multicast elsewhere
@@ -477,7 +478,7 @@ void RatsSearchPlugin::search(const SearchQuery &q)
         it->queriesSent.insert(q.id);
         sendQuery(it.key(), m_searches[q.id]);
     }
-    qCInfo(lcRats) << "search" << q.id << text << "sent to" << m_peers.size() << "peers";
+    qCInfo(lcRats) << "search" << q.id << userText(text) << "sent to" << m_peers.size() << "peers";
 }
 
 void RatsSearchPlugin::cancelSearch(quint32 queryId)

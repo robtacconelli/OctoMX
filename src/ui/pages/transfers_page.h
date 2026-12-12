@@ -56,6 +56,7 @@ public:
     static std::function<void(const QString &why)> s_messageHook;
     static std::function<bool(LoadIncompleteDialog *)> s_loadIncompleteHook;
     static std::function<bool(AddLinkDialog *)> s_addLinkHook;   // [dl-1] tests: fill + accept the Add Link dialog
+    static std::function<QStringList()> s_torrentFilesHook;      // [iss-10] tests: the files the .torrent chooser picks
 
 protected:
     bool eventFilter(QObject *o, QEvent *e) override;
@@ -71,6 +72,9 @@ private:
     bool fileRowSelected() const;
     QList<mx::TransferInfo> menuDownloads(const QModelIndex &viewIndex) const;   // what a menu entry acts on
     void showSourceMenu(QMenu *menu, const QModelIndex &viewIndex, bool clickedSelected);
+    // [iss-10] Paste Link... / Open Torrent File... / Open Torrent File To: the entries of the buttons Add Link...
+    // and Add Torrent..., in every download menu (the empty area, a file row, a source row)
+    void addNewDownloadEntries(QMenu *menu);
     QList<mx::TransferInfo> selectedUploads() const;
     // [iss-5] the selected rows the filter shows (source model indexes): what the buttons and the menus act on
     static QModelIndexList shownSelection(const MxListView *list);
@@ -122,6 +126,7 @@ private:
     QWidget *m_downHalf;
     QWidget *m_upHalf;
     QList<PushButton *> m_rowC, m_rowD, m_upRow;
+    PushButton *m_addTorrent = nullptr, *m_addLink = nullptr;   // [iss-10] issue #36: first in row C
     MenuButton *m_afs;
     MenuButton *m_aeq;
     PushButton *m_retry;

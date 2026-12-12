@@ -19,6 +19,7 @@
 #include "core/engine/download.h"
 #include "core/engine/engine.h"
 #include "core/log.h"
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 #include "mx/trash.h"
 #include "mxhash/encoding.h"
@@ -47,6 +48,7 @@ void json(HttpResponse &r, int status, const QJsonObject &o)
     r.setHeader("Cache-Control", "no-store");
     r.setHeader("X-Content-Type-Options", "nosniff");
     r.body = QJsonDocument(o).toJson(QJsonDocument::Indented);
+    shownText(QString::fromUtf8(r.body), "local API");   // [iss-10] no log mark in an answer
 }
 
 void error(HttpResponse &r, int status, const QString &code, const QString &message, const QJsonObject &extra = {})
@@ -836,7 +838,7 @@ void StreamService::startDownload(HttpResponse &resp, const QJsonObject &body)
     const QString warning = downloadWarning(name.isEmpty() ? t.name : name, suspect);
     if (!warning.isEmpty()) o.insert(QStringLiteral("warning"), warning);
     if (existed) o.insert(QStringLiteral("message"), QStringLiteral("This file is in the list already: nothing was changed (POST /api/v1/downloads/%1 changes it).").arg(id));
-    qCInfo(lcCore).noquote() << "streaming API: download" << id << t.name << (existed ? "(in the list already)" : "started");
+    qCInfo(lcCore).noquote() << "streaming API: download" << id << userText(t.name) << (existed ? "(in the list already)" : "started");
     json(resp, existed ? 200 : 201, o);
     emit stateChanged();
 }
@@ -932,7 +934,7 @@ void StreamService::removeDownloadCall(HttpResponse &resp, const QString &id, co
             r->streamEnded = s->id;
             endStream(s, QStringLiteral("its download was removed through the API"), false);
         }
-        qCInfo(lcCore).noquote() << "streaming API: download" << id << t.name << "removed from the list, files:" << files;
+        qCInfo(lcCore).noquote() << "streaming API: download" << id << userText(t.name) << "removed from the list, files:" << files;
         // what is kept, deleted or trashed comes from the engine (downloadRemoved, downloadFilesDeleted):
         // a download that is finishing may finish in this moment, or leave the list only when its move ends
         m_engine->removeDownload(id, mode);

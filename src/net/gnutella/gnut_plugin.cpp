@@ -12,6 +12,7 @@
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QUdpSocket>
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 
 namespace mx {
@@ -179,7 +180,7 @@ void GnutellaPlugin::start()
     // [net-2] on the chosen adapter only; no listener and no UDP while a proxy is set
     const QHostAddress on = mx::netpolicy::listenAddress(m_ctx.settings, &mayListen, &why);
     if (!mayListen) {
-        log(QStringLiteral("not listening: %1").arg(why));
+        log(QStringLiteral("not listening: %1").arg(mx::netpolicy::forLog(m_ctx.settings, why)));
     } else if (port <= 0) {
         bound = m_server->listen(on, 0);
     } else {
@@ -191,7 +192,7 @@ void GnutellaPlugin::start()
     if (m_port && mx::netpolicy::udpAllowed(m_ctx.settings, &why)) {
         m_udp = new QUdpSocket(this);
         if (!mx::netpolicy::bindUdp(m_udp, m_ctx.settings, m_port, &why)) {
-            log(QStringLiteral("UDP bind on %1 failed: %2").arg(m_port).arg(why));
+            log(QStringLiteral("UDP bind on %1 failed: %2").arg(m_port).arg(mx::netpolicy::forLog(m_ctx.settings, why)));
             delete m_udp;
             m_udp = nullptr;
         } else {
@@ -443,10 +444,10 @@ void GnutellaPlugin::addServer(const QString &address, const QString &name)
     // host name: resolve asynchronously
     const QString host = a.section(QLatin1Char(':'), 0, 0);
     const quint16 port = quint16(a.contains(QLatin1Char(':')) ? a.section(QLatin1Char(':'), 1).toUInt() : 6346);
-    if (host.isEmpty() || port == 0) { log(QStringLiteral("cannot add server \"%1\"").arg(address)); return; }
+    if (host.isEmpty() || port == 0) { log(QStringLiteral("cannot add server \"%1\"").arg(userText(address))); return; }
     if (mx::netpolicy::proxyResolvesNames(m_ctx.settings)) {
         // [net-2] the proxy resolves names: no lookup from this computer (Gnutella dials addresses)
-        log(QStringLiteral("not looking up %1: the proxy resolves host names, give an address").arg(host));
+        log(QStringLiteral("not looking up %1: the proxy resolves host names, give an address").arg(userText(host)));
         return;
     }
     QPointer<GnutellaPlugin> self(this);
@@ -463,7 +464,8 @@ void GnutellaPlugin::addServer(const QString &address, const QString &name)
             emit self->serversChanged();
             return;
         }
-        self->log(QStringLiteral("cannot resolve %1").arg(host));
+        self->log(QStringLiteral("cannot resolve %1").arg(userText(host))
+);
     });
 }
 

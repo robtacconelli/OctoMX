@@ -868,7 +868,7 @@ Sections are only drawn when non-empty (Online/Offline only with permanent OpenN
 web/transfers_uploads_header_354b4.png, menus, help pages]
 
 ```
-     [Clear Complete][Load Incomplete][Purge Users][Queuing...][Options...][  Open Incoming Files Folder  ]   row C (centred)
+[Add Torrent...][Add Link...] [Clear Complete][Load Incomplete][Purge Users][Queuing...][Options...][  Open Incoming Files Folder  ]   row C (centred)
      [Cancel][Clear][Retry][ Find Sources Now ][Auto Find Sources - 10m][Auto Enter Queue - 100]            row D (centred)
 +-----------------------------------------------------------------------------------------------------------+
 |File                               | User  -  AFS  -  AEQ | Speed |  Bytes            | Status       | K/s | Time Left |
@@ -889,6 +889,16 @@ web/transfers_uploads_header_354b4.png, menus, help pages]
 * Button rows are **centred** groups of classic push buttons, 19 px high, 3 px apart vertically,
   gaps 0-7 px. Widths at 690 px window [measured]: row C 96, 93, 93, 60, 60, 169; row D 60, 60, 60,
   121, 135, 135. Upload row: 96, 96, 130, 130, 60, 60.
+* **Add Torrent... / Add Link...** [iss-10] (#36): row C starts with two joined buttons `Add Torrent...` (81)
+  and `Add Link...` (66), then a 6-px gap and the classic row. They run the very actions of the list's menu
+  entries `Open Torrent File...` (the .torrent chooser, title `Open Torrent File`) and `Paste Link...` (the
+  Add Link dialog, filled with a link on the clipboard); every menu of the download list has those two entries
+  and `Open Torrent File To ▸`: the empty area (first), a file row and a source row (last, after a separator).
+* **Rows that do not fit** [iss-10] (#36): a row keeps the classic widths while they fit (3 px left on each
+  side); otherwise every button shrinks towards the width its text needs (the menu buttons: their longest
+  text), and when even that does not fit the row breaks into more lines, 22 px apart, between groups where it
+  can; the next row and the list move down. No text is cut at the smallest window (400 px at 100 %, 682
+  design px above), also with the Hotlist beside the page: at 400 px row C and row D take two lines each.
 * Labels verbatim (3.53 = 3.54): row C `Clear Complete`, `Load Incomplete` (becomes
   `Clear Incomplete` when there are incompletes with AFS = Never and AEQ = Never), `Purge Users`,
   `Queuing...`, `Options...`, `Open Incoming Files Folder`; row D `Cancel`, `Clear`, `Retry`
@@ -920,6 +930,16 @@ web/transfers_uploads_header_354b4.png, menus, help pages]
   All selects the shown rows, a hidden row is never acted on); the buttons and entries for all rows
   (`Clear Complete`, `Clear Incomplete`, `Purge Users`, `Pause All`, `Resume All`) still act on every row,
   hidden or not, and their tool tips say so.
+* **Network column** [iss-10] (#41; `Speed` only while Settings shows exact sizes) of a file row is never
+  empty and names only what is true now, as `BT+eD2k`: a download, the networks its sources are on (or were
+  found on when none is usable any more), `None yet` before any is found; a finished download, the networks
+  that offer the file now: BitTorrent while its torrent seeds (or while the library seeds the file as a
+  torrent, `bt/seedLibrary`), every other network that serves files while it is on and connected and has the
+  file from Shared Files (eD2k and Kad only with its eD2k hash; OctoMX not while it is only there over I2P),
+  `Not shared` when none does. A torrent over I2P names it: `BT+I2P` (also over I2P, while I2P is ready), `I2P`
+  (only over I2P). The tool tip spells it out (`Offered now on: BitTorrent, eD2k`, `Sources found on: ...`).
+  `None yet` and `Not shared` sort after the networks both ways; the filter finds them. An upload row names
+  the peer's network, else the upload's own (a seed of the library: `BT`), else its line, else `Unknown`.
 * Upload list columns [measured]: `File` (~230) · `User` (~90) · `Speed` (~46) · `Bytes` (~104,
   `583,408 of 6,110,...`) · `Status` (~80, progress bar or text) · `K/s` (~50) · `Time Left` (~65).
 * Download file-row menu [obs: web/menu_transfers_download_file*.png]:
@@ -2030,7 +2050,16 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
     15 to 60 minutes; each identity has rooms of its own (favourites, rooms open at exit: joined when it is connected, also
     after a change while running; the one that goes keeps those open at the change);
     I2P Router: `Pass on traffic of other I2P users` (`i2p/passTraffic`, on), `At most [32] KB/s` (`i2p/passKBps`),
-    `Your own router` (`i2p/ownRouter`, its SAM bridge).
+    `Your own router` (`i2p/ownRouter`, its SAM bridge); under it a line that points to the sub page below.
+  * [iss-10] (#38) Settings, `I2P Tunnels` (a sub page of `I2P`, which has no room left): group `Tunnels of Your I2P
+    Addresses`, a text of what hops and tunnels do and that the default is 3 and 3, as OctoMX always used; `Inbound length [3] hops (0 to 7)`
+    (`i2p/inboundLength`), `Outbound length [3] hops (0 to 7)` (`i2p/outboundLength`), each with a line under it that,
+    while 0 is chosen, says that this direction is not hidden (`0 hops: what comes to you is not hidden...` / `0 hops:
+    what you send is not hidden...`); `Inbound tunnels [3] (1 to 16)` (`i2p/inboundQuantity`), `Outbound tunnels [3]
+    (1 to 16)` (`i2p/outboundQuantity`); a text that a change takes effect a moment later (1.5 s after the last
+    change): the I2P sessions of the torrents and of the OctoMX network open again with the new tunnels, their I2P
+    connections drop for a minute or two (the router and its transit settings stay, not said on the page). They reach libtorrent's SAM session
+    (`i2p_inbound_length` ...) and the `SESSION CREATE` of the OctoMX network (`inbound.length=` ...).
   * Transfers, download menu of a torrent: `I2P >` with the same three; a change to or from "only" is quiet (no tracker
     is told that it stopped), the torrent shows `Starts at HH:mm...` and runs 10 to 30 minutes later. `Only Over I2P` is
     disabled, with a tip that says why (start it again as I2P only), for a torrent that ran on the normal network or found

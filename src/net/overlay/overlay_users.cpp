@@ -6,6 +6,7 @@
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 
 namespace mx::ovl {
@@ -134,7 +135,7 @@ bool OverlayPlugin::pmRelay(OutPm &p)
     b[QStringLiteral("id")] = p.id;
     b[QStringLiteral("to")] = p.uid;
     b[QStringLiteral("box")] = QString::fromLatin1(box.toBase64());
-    qCInfo(lcOverlay) << "pm" << p.id.left(8) << "to" << ui->name << "relayed (end-to-end encrypted)";
+    qCInfo(lcOverlay) << "pm" << p.id.left(8) << "to" << userText(ui->name) << "relayed (end-to-end encrypted)";
     // the outer envelope id must be fresh per copy (pub-sub dedup); the inner pm id stays the same
     publishSigned(QString::fromLatin1(kTopicRelay), b);
     return true;
@@ -159,7 +160,7 @@ void OverlayPlugin::pmTry(OutPm &p)
     const bool acks = u->has("pm_ack");
     if (m_peers.contains(u->nodeId) && m_peers.value(u->nodeId).hello) {
         sendRaw(u->nodeId, p.msg);
-        qCDebug(lcOverlay) << "pm" << p.id.left(8) << "to" << u->name << "sent direct";
+        qCDebug(lcOverlay) << "pm" << p.id.left(8) << "to" << userText(u->name) << "sent direct";
         if (!acks) {   // an older node: no receipt will come
             pmStatus(p, PmDelivery::Sent);
             m_outPms.remove(p.id);
@@ -321,7 +322,7 @@ void OverlayPlugin::onRelayEnvelope(const QString &fromUser, const QJsonObject &
     if (t == QLatin1String("pong")) {
         auto it = m_users.find(fromUser);
         if (it != m_users.end() && it->pingSentMs > 0 && jStr(b, "pid", 64) == it->pingId) {
-            qCDebug(lcOverlay) << it->name << "answered through the mesh: still online";
+            qCDebug(lcOverlay) << userText(it->name) << "answered through the mesh: still online";
             it->pingSentMs = 0;
             it->lastSeenMs = nowMs();
         }
@@ -383,7 +384,7 @@ void OverlayPlugin::onPm(const QString &fromUser, const QJsonObject &o, bool rel
         m_pmInFlightRefusal.clear();
     }
     remember(id, refusal);
-    if (!refusal.isEmpty()) qCInfo(lcOverlay) << "pm from" << userRefFor(fromUser).name << "refused:" << refusal;
+    if (!refusal.isEmpty()) qCInfo(lcOverlay) << "pm from" << userText(userRefFor(fromUser).name) << "refused:" << refusal;
     // every node answers a refusal (older senders show it as an Error line); receipts only go to
     // senders that asked for them by announcing "pm_ack"
     const UserInfo *u = user(fromUser);
@@ -486,7 +487,7 @@ void OverlayPlugin::onBrowseRequest(const QString &nodeId, const QJsonObject &o)
         // [ovl-2] "hotlist": only users on their Hotlist may browse (older nodes send "refused")
         const bool hot = setting(QString(keys::messages::AllowBrowse), QString()).toString() == QLatin1String("hotlist");
         e[QStringLiteral("reason")] = hot ? QStringLiteral("hotlist") : QStringLiteral("refused");
-        qCInfo(lcOverlay) << "browse by" << userRefFor(uid).name << "refused:" << e.value(QStringLiteral("reason")).toString();
+        qCInfo(lcOverlay) << "browse by" << userText(userRefFor(uid).name) << "refused:" << e.value(QStringLiteral("reason")).toString();
         sendRaw(nodeId, e);
         return;
     }

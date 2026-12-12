@@ -78,6 +78,10 @@ inline const Proof kProofs[] = {
     {"i2p/overlayTrackers", "test", "tests/i2p/tst_i2p_overlay.cpp", "onlyOverI2p", ""},
     {"i2p/overlayMode", "test", "tests/i2p/tst_i2p_overlay.cpp", "changingTheMode", ""},
     {"i2p/hiddenName", "test", "tests/i2p/tst_i2p_overlay.cpp", "onlyOverI2p", ""},
+    {"i2p/inboundLength", "test", "tests/i2p/tst_i2p_overlay.cpp", "tunnelOptions", ""},   // [iss-10] also tst_i2p_bt tunnelOptions
+    {"i2p/outboundLength", "test", "tests/i2p/tst_i2p_overlay.cpp", "tunnelOptions", ""},
+    {"i2p/inboundQuantity", "test", "tests/i2p/tst_i2p_overlay.cpp", "tunnelOptions", ""},
+    {"i2p/outboundQuantity", "test", "tests/i2p/tst_i2p_overlay.cpp", "tunnelOptions", ""},
     {"ed2k/enabled", "test", "tests/core/tst_network.cpp", "lifecycle", ""},
     {"ed2k/tcpPort", "test", "tests/netpolicy/tst_netsettings.cpp", "ed2kPortsAndServerChoices", ""},   // [net-2]
     {"ed2k/udpPort", "test", "tests/netpolicy/tst_netsettings.cpp", "ed2kPortsAndServerChoices", ""},   // [net-2]

@@ -4,6 +4,7 @@
 #include "ed2k_io.h"
 #include "ed2k_opcodes.h"
 #include "ed2k_server.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QtEndian>
 #include <zlib.h>
@@ -393,7 +394,7 @@ void Ed2kRangeSource::peerPacket(PeerConnection *pc, const Packet &p)
             if (verifyHashset(m_hashes.ed2k, m_size, parts)) {
                 m_core->learnHashset(m_hashes.ed2k, parts);
             } else {
-                m_core->log(QStringLiteral("bad hashset from %1 (%2 hashes), ignored").arg(pc->describe()).arg(n));
+                m_core->log(QStringLiteral("bad hashset from %1 (%2 hashes), ignored").arg(userText(pc->describe())).arg(n));
             }
             if (m_phase == PHashset) sendStartUpload();
             return;
@@ -413,7 +414,7 @@ void Ed2kRangeSource::peerPacket(PeerConnection *pc, const Packet &p)
             m_lastDataMs = m_idleSinceMs = m_clock.elapsed();
             pc->setIdleTimeoutMs(kDownloadTimeoutMs + 20000);
             setPhase(PDownloading);
-            m_core->log(QStringLiteral("upload slot from %1").arg(pc->describe()));
+            m_core->log(QStringLiteral("upload slot from %1").arg(userText(pc->describe())));
             return;
         }
         case OP_OUTOFPARTREQS: {
@@ -597,7 +598,7 @@ void Ed2kRangeSource::sendBlockRequests()
 void Ed2kRangeSource::onData(qint64 start, qint64 end, const QByteArray &data)
 {
     if (!m_reqActive) return;
-    if (end <= start || end - start != data.size()) { m_core->log(QStringLiteral("corrupt data block from %1").arg(m_pc ? m_pc->describe() : QString())); return; }
+    if (end <= start || end - start != data.size()) { m_core->log(QStringLiteral("corrupt data block from %1").arg(m_pc ? userText(m_pc->describe()) : QString())); return; }
     m_lastDataMs = m_clock.elapsed();
     for (Block &b : m_blocks) {
         if (start < b.start || start >= b.end || b.done || b.z) continue;
@@ -657,7 +658,7 @@ void Ed2kRangeSource::onCompressed(qint64 blockStart, quint32 total, const QByte
             if (rc == Z_STREAM_END || produced == 0) break;
         }
         if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
-            m_core->log(QStringLiteral("zlib error %1 in block %2 from %3").arg(rc).arg(b.start).arg(m_pc ? m_pc->describe() : QString()));
+            m_core->log(QStringLiteral("zlib error %1 in block %2 from %3").arg(rc).arg(b.start).arg(m_pc ? userText(m_pc->describe()) : QString()));
             freeZ(b); b.buf.clear(); b.got = 0; b.emitted = 0; b.requested = false;
             return;
         }
@@ -799,7 +800,8 @@ void Ed2kRangeSource::udpAnswer(quint8 opcode, const QByteArray &payload)
 void Ed2kRangeSource::fail(const QString &why)
 {
     if (m_reqActive) finishRequest(false, why);
-    m_core->log(QStringLiteral("source %1: %2").arg(m_peer.key(), why));
+    m_core->log(QStringLiteral("source %1: %2").arg(userText(m_peer.key()), why)
+);
     releaseConnection(why);
     setPhase(PFailed, why);
 }

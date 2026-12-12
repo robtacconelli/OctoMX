@@ -5,6 +5,8 @@
 #include <QtNetwork/QNetworkReply>
 #include <chrono>
 
+#include "mx/log_text.h"
+
 namespace mx {
 
 ProbeJob::ProbeJob(QNetworkAccessManager *nam, const HttpConfig &cfg, const HttpCredentials &cred, QObject *parent)
@@ -147,7 +149,8 @@ void ProbeJob::onHeadFinished()
     if (st > 0 && handleErrorStatus(st, r)) return;
     if (r->error() == QNetworkReply::SslHandshakeFailedError) { finish(false, describeError(r), true); return; }
     // HEAD refused (405/501/403/400, connection closed ...) → try a tiny ranged GET instead.
-    qCDebug(lcHttp) << "HEAD refused" << st << r->error() << "→ GET fallback" << m_url;
+    qCDebug(lcHttp) << "HEAD refused" << st << r->error() << "→ GET fallback" << userText(m_url);
+
     sendGet(m_url);
 }
 

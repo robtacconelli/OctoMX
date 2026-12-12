@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "http_index_provider.h"
+#include "mx/log_text.h"
 
 #include <QtConcurrent/QtConcurrentRun>
 #include <QtCore/QFutureWatcher>
@@ -291,7 +292,7 @@ void HttpIndexProvider::startPage(Job *j)
     const quint64 serial = j->serial;
     auto timer = std::make_shared<QElapsedTimer>();
     timer->start();
-    qCDebug(lcWeb) << m_def.id << "GET" << req.url().toString(QUrl::RemoveUserInfo);
+    qCDebug(lcWeb) << m_def.id << "GET" << userText(req.url().toString(QUrl::RemoveUserInfo));
     j->reply = send(req, j->def.method, body, j->def.maxBytes, [this, serial, timer](QNetworkReply *r, bool tooLarge) {
         pageFinished(serial, r, tooLarge, timer->elapsed());
     });

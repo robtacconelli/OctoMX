@@ -5,6 +5,7 @@
 #include "bt_pacing.h"
 #include "mx/download_order.h"   // [dl-1]
 #include "mx/durable_file.h"     // [safe-1]
+#include "mx/log_text.h"
 
 #include <QtCore/QDir>
 #include <climits>
@@ -22,6 +23,8 @@
 #include <QtCore/QUrl>
 
 #include <libtorrent/alert_types.hpp>
+#include <libtorrent/operations.hpp>
+#include <libtorrent/socket_type.hpp>
 #include <libtorrent/announce_entry.hpp>
 #include <libtorrent/bencode.hpp>
 #include <libtorrent/hasher.hpp>
@@ -354,7 +357,7 @@ void Worker::loadPersisted()
     m_addedInInit = loaded;
     for (auto it = m_seedUploads.begin(); it != m_seedUploads.end();)   // [lt-1] removed since ([iss-9] or still to come)
         it = m_t.count(it.key()) || m_droppedSeeds.contains(it.key()) || m_libPendingIds.contains(it.key()) ? std::next(it) : m_seedUploads.erase(it);
-    qCInfo(lcBt) << "restored" << loaded << "torrents from" << torrentsDir(m_dataDir) << "in" << clock.elapsed() << "ms ("
+    qCInfo(lcBt) << "restored" << loaded << "torrents from" << userText(torrentsDir(m_dataDir)) << "in" << clock.elapsed() << "ms ("
                  << recs.size() << "records read in" << readMs << "ms)";
     // [iss-9] the library seeds still to come: what their records say (the uploads of all sessions are in
     // m_seedUploads), so torrents() and what they uploaded are complete when init() returns
@@ -858,7 +861,7 @@ void Worker::goOnline(const Config &cfg)
     applySettingsNow();
     applyPeerClassFilter();
     m_ses->resume();
-    qCInfo(lcBt) << "session online, listen" << qs(currentPack().get_str(lt::settings_pack::listen_interfaces));
+    qCInfo(lcBt) << "session online, listen" << userText(qs(currentPack().get_str(lt::settings_pack::listen_interfaces)));
     updateStatus();
 }
 
@@ -944,6 +947,15 @@ void Worker::applyConfig(const Config &cfg)
     m_cfg = cfg;
     if (portChanged)
         m_port = listenPortFor(cfg);
+    // [iss-10] issue #38: libtorrent reads the tunnel settings only when it opens its SAM session, which it does when
+    // the bridge's address changes: no address for a moment, then the same one, and the session opens with the new
+    // tunnels (the I2P peers of this session are dropped and found again)
+    if (m_ses && !old.i2pHost.isEmpty() && old.i2pHost == cfg.i2pHost && old.i2pPort == cfg.i2pPort && old.i2pTunnels != cfg.i2pTunnels) {
+        qCInfo(lcBt).noquote() << "I2P tunnels changed, the SAM session opens again:" << QString::fromLatin1(cfg.i2pTunnels.samOptions());
+        lt::settings_pack none;
+        none.set_str(lt::settings_pack::i2p_hostname, std::string());
+        m_ses->apply_settings(none);
+    }
     applySettingsNow();
     if (lanChanged)
         applyPeerClassFilter();
@@ -1256,7 +1268,7 @@ void Worker::checkSharing(Torrent &t)
     if (!gone.isEmpty() && !t.rec.notShared) {
         t.rec.notShared = true;
         dirty = true;
-        qCInfo(lcBt) << "not seeding" << t.id << "any more:" << QFileInfo(gone).fileName() << "is no longer shared";
+        qCInfo(lcBt) << "not seeding" << t.id << "any more:" << userText(QFileInfo(gone).fileName()) << "is no longer shared";
         endUploads(t.id, QStringLiteral("Stopped: the file is no longer shared"));
         t.h.unset_flags(lt::torrent_flags::auto_managed);
         t.h.pause();
@@ -2007,7 +2019,7 @@ void Worker::drainAlerts()
     // every file (this alert is the last of its batch, so it is looked for first)
     for (const lt::alert *a : alerts)
         if (a->type() == lt::alerts_dropped_alert::alert_type) {
-            qCWarning(lcBt).noquote() << qs(a->message());
+            qCWarning(lcBt).noquote() << userText(qs(a->message()));
             for (auto &kv : m_t) {
                 Torrent &t = kv.second;
                 t.syncAll = true;
@@ -2488,7 +2500,7 @@ void Worker::handleAlert(lt::alert *a)
             // would be completed from other people, over the user's file. It goes, the library seeds the
             // file as it is now
             if (librarySeed(*t) && !t->removing && !t->st.is_seeding && !t->st.is_finished && !isChecking(t->st.state)) {
-                qCInfo(lcBt) << "not seeding" << t->rec.seededPath << "any more: the file changed";
+                qCInfo(lcBt) << "not seeding" << userText(t->rec.seededPath) << "any more: the file changed";
                 removeTorrent(t->id, false);
                 break;
             }
@@ -2600,12 +2612,12 @@ void Worker::handleAlert(lt::alert *a)
         break;
     }
     case lt::performance_alert::alert_type:
-        qCDebug(lcBt).noquote() << qs(a->message());
+        qCDebug(lcBt).noquote() << userText(qs(a->message()));
         break;
     case lt::metadata_failed_alert::alert_type:
     case lt::fastresume_rejected_alert::alert_type:
     case lt::dht_bootstrap_alert::alert_type:
-        qCInfo(lcBt).noquote() << qs(a->message());
+        qCInfo(lcBt).noquote() << userText(qs(a->message()));
         break;
     case lt::listen_succeeded_alert::alert_type: {
         auto *la = static_cast<lt::listen_succeeded_alert *>(a);
@@ -2613,18 +2625,21 @@ void Worker::handleAlert(lt::alert *a)
             m_listen.insert(QStringLiteral("%1:%2").arg(qs(la->address.to_string())).arg(la->port));
             m_listenPort = la->port;
         }
-        qCInfo(lcBt).noquote() << qs(a->message());
+        // [iss-10] libtorrent's sentence names our address: the same words, the address marked
+        qCInfo(lcBt).noquote() << "successfully listening on" << QString::fromLatin1(lt::socket_type_name(la->socket_type))
+                               << userText(QStringLiteral("%1:%2").arg(qs(la->address.to_string())).arg(la->port));
         updateStatus();
         break;
     }
     case lt::listen_failed_alert::alert_type: {
-        const QString msg = qs(a->message());
-        {
-            auto *lf = static_cast<lt::listen_failed_alert *>(a);
-            m_listenFailed = true;   // [lt-1]
-            m_listenError = qs(lf->error.message());
-            m_listenErrorPort = lf->port;
-        }
+        auto *lf = static_cast<lt::listen_failed_alert *>(a);
+        m_listenFailed = true;   // [lt-1]
+        m_listenError = qs(lf->error.message());
+        m_listenErrorPort = lf->port;
+        const QString msg = QStringLiteral("listening on %1 (%2 %3) failed: [%4] %5")
+                                .arg(userText(QString::fromUtf8(lf->listen_interface())), QString::fromLatin1(lt::socket_type_name(lf->socket_type)),
+                                     userText(QStringLiteral("%1:%2").arg(qs(lf->address.to_string())).arg(lf->port)),
+                                     QString::fromLatin1(lt::operation_name(lf->op)), m_listenError);
         qCWarning(lcBt).noquote() << msg;
         post([sink = m_sink, msg] { sink->wLog(QStringLiteral("BitTorrent: ") + msg); });
         break;
@@ -2636,7 +2651,19 @@ void Worker::handleAlert(lt::alert *a)
     }
     case lt::portmap_alert::alert_type:
     case lt::portmap_error_alert::alert_type: {
-        const QString msg = qs(a->message());
+        // [iss-10] libtorrent's sentence names our local address: the same facts, the address marked
+        QString msg;
+        if (auto *pm = lt::alert_cast<lt::portmap_alert>(a)) {
+            msg = QStringLiteral("successfully mapped port using %1 on %2: external port %3/%4")
+                      .arg(pm->map_transport == lt::portmap_transport::natpmp ? QStringLiteral("NAT-PMP") : QStringLiteral("UPnP"),
+                           userText(qs(pm->local_address.to_string())),
+                           pm->map_protocol == lt::portmap_protocol::udp ? QStringLiteral("UDP") : QStringLiteral("TCP"))
+                      .arg(pm->external_port);
+        } else if (auto *pe = lt::alert_cast<lt::portmap_error_alert>(a)) {
+            msg = QStringLiteral("could not map port using %1 on %2: %3")
+                      .arg(pe->map_transport == lt::portmap_transport::natpmp ? QStringLiteral("NAT-PMP") : QStringLiteral("UPnP"),
+                           userText(qs(pe->local_address.to_string())), qs(pe->error.message()));
+        }
         diagAlert(a);
         qCInfo(lcBt).noquote() << msg;
         post([sink = m_sink, msg] { sink->wLog(QStringLiteral("BitTorrent: ") + msg); });
@@ -2644,12 +2671,24 @@ void Worker::handleAlert(lt::alert *a)
     }
     case lt::tracker_error_alert::alert_type:
     case lt::tracker_warning_alert::alert_type:
-    case lt::scrape_failed_alert::alert_type:
-        qCDebug(lcBt).noquote() << qs(a->message());
+    case lt::scrape_failed_alert::alert_type: {
+        // [iss-10] the torrent's id, the tracker's link and what the tracker said marked, libtorrent's error words not
+        auto *ta = static_cast<lt::tracker_alert *>(a);
+        QString what;
+        if (auto *e = lt::alert_cast<lt::tracker_error_alert>(a))
+            what = QStringLiteral("tracker error (%1 in a row): %2%3").arg(e->times_in_row).arg(qs(e->error.message()),
+                       std::strlen(e->failure_reason()) ? QStringLiteral(", the tracker says ") + userText(QString::fromUtf8(e->failure_reason())) : QString());
+        else if (auto *w = lt::alert_cast<lt::tracker_warning_alert>(a))
+            what = QStringLiteral("tracker warning: ") + userText(QString::fromUtf8(w->warning_message()));
+        else if (auto *f = lt::alert_cast<lt::scrape_failed_alert>(a))
+            what = QStringLiteral("scrape failed: %1 %2").arg(qs(f->error.message()), userText(QString::fromUtf8(f->error_message())));
+        const Torrent *t = find(ta->handle);
+        qCDebug(lcBt).noquote() << "torrent" << (t ? t->id.left(8) : QStringLiteral("?")) << userText(QString::fromUtf8(ta->tracker_url())) << what;
         diagAlert(a);
         break;
+    }
     case lt::tracker_reply_alert::alert_type:
-        qCDebug(lcBt).noquote() << qs(a->message());
+        qCDebug(lcBt).noquote() << userText(qs(a->message()));
         diagAlert(a);
         break;
     case lt::peer_connect_alert::alert_type:        // [diag-1]

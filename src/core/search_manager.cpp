@@ -10,6 +10,7 @@
 #include "mxhash/encoding.h"
 #include "mxhash/links.h"
 
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 
 #include <QtCore/QFileInfo>
@@ -168,7 +169,7 @@ quint32 SearchManager::startSearch(SearchQuery q)
         for (NetworkPlugin *p : m_network->activePlugins(NetworkPlugin::CanSearch))
             if (q.networks.isEmpty() || q.networks.contains(p->net())) targets << p;
     }
-    qCInfo(lcSearch) << "search" << id << q.text << q.text2 << "on" << targets.size() << "networks";
+    qCInfo(lcSearch) << "search" << id << userText(q.text) << userText(q.text2) << "on" << targets.size() << "networks";
     for (NetworkPlugin *p : std::as_const(targets)) {
         s->pending.insert(p);
         s->plugins << p;
@@ -446,7 +447,7 @@ void SearchManager::finish(quint32 id)
     int examples = 0;
     for (const SearchHit &h : s->merger->hits()) {
         if (h.suspect.isEmpty() || ++examples > 8) continue;
-        qCInfo(lcSearch).noquote() << "  suspect:" << h.fileName << "(" << h.size << "bytes ) -" << h.suspect;
+        qCInfo(lcSearch).noquote() << "  suspect:" << userText(h.fileName) << "(" << h.size << "bytes ) -" << h.suspect;   // [iss-10] the name marked; the reasons are the program's words (sizes, extensions)
     }
     if (!s->cuts.isEmpty()) {   // [iss-2]
         QStringList cut;

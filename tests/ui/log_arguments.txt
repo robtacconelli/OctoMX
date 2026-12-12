@@ -1,0 +1,690 @@
+# [iss-10] The log arguments that are not the user's text, file by file (tests/ui/tst_log_privacy.cpp).
+# Every argument of a log line in src/ is a literal, a number the test can see, marked with userText()
+# (mx/log_text.h), or listed here with the reason it is no user text: an id or a hash prefix, a number,
+# an error text of the system or a library, a text of the program itself, or a value marked where it is
+# built. A new log line with an argument that is none of these fails the test: mark it, or list it here.
+# Format: [file] then one argument per line, exactly as written in the code, "  # " and the reason.
+
+[src/api/i2p_router.cpp]
+t.samOptions()  # program: the numbers of the tunnel settings
+text  # program: a status text without values (I2p::setStatus logs logText when it has values)
+logText  # marked where built: a Sentence (mx/log_text.h) of I2p::update, I2p::readRouter, the values marked
+
+[src/api/net_policy.cpp]
+summary()  # marked where built: Monitor::summary marks the adapter, the proxy address (logReason)
+
+[src/api/update_check.cpp]
+why  # program (what is wrong in the update server's answer)
+
+[src/api/update_download.cpp]
+m_release.tag  # version
+m_keyId  # id
+m_asset->name  # program (name of the release package)
+have  # number
+userPathsIn(r.error)  # program: an update error, the home and program folders in it marked
+
+[src/api/update_install.cpp]
+keyIdOf(raw32)  # id
+names.join(QLatin1Char(' '))  # program (starter files of the program folder)
+
+[src/app/main.cpp]
+qRound(mx::ui::uiScale() * 100)  # number
+core->settings()->value(mx::keys::ui::Scale).toString()  # setting value, a choice or a number
+scr->geometry().width()  # number
+scr->geometry().height()  # number
+scr->logicalDotsPerInch()  # number
+scr->physicalSize().width()  # number
+scr->physicalSize().height()  # number
+dpiAwarenessText()  # program
+mx::ui::uiScale()  # number
+mx::ui::normalFont().family()  # program (font family)
+mx::ui::normalFont().pixelSize()  # number
+fm.height()  # number
+fm.ascent()  # number
+fm.descent()  # number
+fm.leading()  # number
+fm.lineSpacing()  # number
+fm.horizontalAdvance(QStringLiteral("Ignored"))  # number
+os->backendName()  # program
+why  # program (name of the signal or system event)
+text  # program
+err  # marked: built in ScriptDriver::loadFile
+
+[src/core/dao.cpp]
+q.lastError().text()  # error
+
+[src/core/database.cpp]
+why  # error
+why2  # error
+db.lastError().text()  # error
+schemaVersion()  # number
+v.lastError().text()  # error
+have  # number
+v  # number
+q.lastError().text()  # error
+sql  # program: a migration statement of the schema
+d.lastError().text()  # error
+
+[src/core/diag/diagnostics_manager.cpp]
+x.proto  # program
+x.port  # number
+reachText(x.reach)  # program
+l  # marked: built in DiagnosticsManager::startupBlock
+f.id  # id
+f.active  # number
+f.paused  # number
+f.activeSec  # number
+t.valid  # number
+t.paused  # number
+t.queued  # number
+t.activeSec  # number
+t.dhtEnabled  # number
+f.torrentId.left(8)  # id
+t.connectedNow  # number
+t.seedsConnected  # number
+t.knownPeers  # number
+t.connectAttempts  # number
+t.failedTimeout  # number
+t.failedRefused  # number
+t.failedHandshake  # number
+t.failedBanned  # number
+t.failedOther  # number
+t.chokingUs  # number
+t.dhtNodes  # number
+t.dhtLookups  # number
+t.dhtPeers  # number
+tr.join(QStringLiteral(", "))  # marked: built in DiagnosticsManager::logTorrentSummaries
+m_firewall.error  # error
+m_firewall.profiles  # program (firewall profile names)
+m_firewall.allowRules  # number
+m_firewall.blockRules  # number
+port  # number
+r.error  # error
+helperLog(x.helper)  # program: "OctoMX user" and the user name, the name marked
+error  # program: the probe's own words, or the helper's answer marked (DiagnosticsManager::onProbe)
+userValuesIn(v.sentence, {f.indexName})  # program: a verdict sentence (diag_rules.cpp, numbers), the index name marked
+userValuesIn(m_verdicts.value(f.id).sentence, {f.indexName})  # program: a verdict sentence, the index name marked
+report().summary  # program: the general verdict sentence (diag_rules.cpp, names of the checks)
+
+[src/core/diag/port_mapper.cpp]
+s.sock->errorString()  # error
+m_router.notifyError  # error
+joined  # count
+sent  # count
+so.sock->errorString()  # error
+st  # program (UPnP search target we sent, echoed by the router)
+best.manufacturer  # router make
+best.model  # router model
+m_router.foundBy  # program (how the router was found)
+countNoun(n, QStringLiteral("port"))  # count
+where.join(QStringLiteral(", "))  # marked: built in PortMapper::discoveryFinished
+sec  # number
+m_router.winResult  # error (of the Windows UPnP service)
+self->m_router.winResult  # error (of the Windows UPnP service)
+e.m.proto  # program
+e.m.internalPort  # number
+error  # error
+e.m.method  # program
+e.m.externalPort  # number
+who  # network names
+e.m.expires.toString(QStringLiteral("HH:mm:ss"))  # time
+ext  # number
+e.tryExternal  # number
+removed  # count
+failures.join(QStringLiteral(", "))  # protocols, ports and errors
+userValuesIn(why, routerValues())  # program: the port mapping verdict, the routers' names, addresses and links marked
+
+[src/core/engine/download.cpp]
+m_rec.id  # id
+err  # error
+pt.left(8)  # id
+m_torrentId.left(8)  # id
+why  # program
+m_hinted.toVariant().keys()  # program: names of hash kinds
+fresh.toVariant().keys()  # program: names of hash kinds
+full  # number
+unit  # number
+self->m_rec.id  # id
+s  # number
+badBytes  # number
+total  # number
+m_rec.size  # number
+s->strikes  # number
+size  # number
+r  # number
+fastRate  # number
+e  # number
+m_provisionalFailures  # number
+m_completionNote  # program: disagreementNote(), names of hash kinds
+mismatch  # program: names of hash kinds
+mismatch.join(QLatin1Char(','))  # program: names of hash kinds
+m_wholeFileFailures  # number
+m_torrent->injectedCount()  # number
+m_torrent->injectedBytes()  # number
+id.left(8)  # id
+got.left(8)  # id
+idx  # number
+swapped  # number
+checkPiece  # number
+error  # error
+m_retryAttempts  # number
+m_rec.errorText  # error
+(now - m_activatedMs) / 1000  # number
+sn0.peers  # number
+sn0.seeds  # number
+sec  # number
+banned  # number
+dead  # number
+m_moveError  # error
+parts.join(QStringLiteral(", "))  # program: bytes per network name
+judgeText()  # program
+cn.failed  # number
+left  # number
+cn.fetched  # number
+hexId(next).left(8)  # id
+hexId(btih).left(8)  # id
+hexId(hint).left(8)  # id
+mins  # number
+m_promoteTorrent.left(8)  # id
+ran / 1000  # number
+claims.first().second  # number
+m_provisionalClaim.toVariant().keys().join(QLatin1Char('+'))  # program: names of hash kinds
+m_curSubject.size  # number
+m_curSubject.file  # number
+n  # number
+m_verify.unitWord  # program
+w.mismatch  # program: names of hash kinds
+id  # id
+tthUnit  # number
+data  # number
+bad.total()  # number
+sn.have.count(true)  # number
+sn.numPieces  # number
+sn.totalDone  # number
+lost  # number
+lostBytes  # number
+valuesMarked(m_rec, m_partPath, text)  # program: a store, torrent or Verify File text, the name, folders and paths marked
+valuesMarked(m_rec, m_partPath, notice)  # program: a Verify File notice, the name and paths marked
+
+[src/core/engine/download_order.cpp]
+m_rec.id  # id
+
+[src/core/engine/download_stream.cpp]
+m_rec.id  # id
+
+[src/core/engine/engine.cpp]
+id.left(8)  # id
+f.hashes.ed2k.toHex().left(8)  # id
+f.hashes.sha1.toHex().left(8)  # id
+id  # id
+n->id()  # id
+kept.at(i).rec.id  # id
+r.id  # id
+k.held  # number
+d->id()  # id
+p.id  # id
+r.errors  # error
+si.bytesAvailable() / (1 << 20)  # number
+err  # error
+x->id()  # id
+r.size  # number
+req.size  # number
+held  # number
+text.logged()  # marked where built: a Sentence (mx/log_text.h), the name and the path marked
+
+[src/core/engine/part_store.cpp]
+lost.total()  # number
+
+[src/core/engine/torrent_store.cpp]
+m_id.left(8)  # id
+p  # number
+missing  # number
+n  # number
+
+[src/core/json_settings.cpp]
+f.errorString()  # error
+pe.errorString()  # error
+salvaged  # number
+values.size() - salvaged  # number
+
+[src/core/library.cpp]
+cachedCount  # number
+r.error  # error
+
+[src/core/network_manager.cpp]
+t  # marked: a plugin message, marked by the plugin (log(), logMessage)
+prefix  # program: the network name
+p->net()  # program: the network (the signal to the window)
+v.reason  # program
+err  # error
+r  # number
+shown  # the window's copy of a log line: the marks taken off (withoutUserTextMarks)
+v.logReason  # marked where built: netpolicy::verdictFor, the adapter's name marked
+
+[src/core/real_core.cpp]
+renamed  # program: setting names
+err  # error
+MX_VERSION_STRING  # version
+QFileInfo(m_dbFile).fileName()  # program: the database file name (the current or the legacy name)
+
+[src/core/search_manager.cpp]
+id  # id
+c.source  # program: a network or search index name
+c.total  # number
+c.delivered  # number
+c.limit  # number
+s->merger->size()  # number
+hs.droppedBridges  # number
+hs.flagged  # number
+hs.hiddenSuspects  # number
+perNet.join(QLatin1Char(' '))  # program: network names and counts
+h.size  # number
+cut.join(QLatin1Char(' '))  # program: network or search index names and counts
+hashDisplayName(b.hashes)  # id
+h.suspect  # program: the hygiene reasons (sizes, extensions, counts; search_hygiene.cpp)
+
+[src/core/stream/download_api.cpp]
+s->id  # id
+s->downloadId  # id
+id  # id
+files  # program: keep, trash or delete
+
+[src/core/stream/http_server.cpp]
+L.writeStallMs / 1000  # number
+
+[src/core/stream/stream_service.cpp]
+s->id  # id
+s->error  # program: built in the stream reader from numbers
+tid.left(8)  # id
+fi.fileName()  # id: a stream cache is named by its download id
+m_error  # error
+m_http.port()  # number
+lost.total()  # number
+s->file  # number
+span.second - span.first  # number
+s->size  # number
+s->endReason  # program
+s->served  # number
+se->api  # id
+id  # id
+
+[src/net/bt/bt_i2p.cpp]
+id.left(8)  # id
+
+[src/net/bt/bt_plugin.cpp]
+want  # number
+m.internalPort  # number
+m.externalPort  # number
+why  # program
+err  # error
+id.left(8)  # id
+error  # error
+id  # id
+text  # marked: built at the wLog calls in bt_worker.cpp (Worker::handleAlert, Worker::checkListening)
+
+[src/net/bt/bt_trackers.cpp]
+id.left(8)  # id
+t.id.left(8)  # id
+added  # number
+
+[src/net/bt/bt_worker.cpp]
+cfg.i2pTunnels.samOptions()  # program: the numbers of the tunnel settings
+qs(ec.message())  # error
+e.what()  # error
+rec.id.left(8)  # id
+loaded  # number
+readMs  # number
+m_libTotal  # number
+kLibraryBatch  # number
+rec.id  # id
+id  # id
+m_libDone  # number
+m_clock.elapsed() - m_libStartMs  # number
+t.id  # id
+err  # error
+m_resumePending  # number
+timeoutMs  # number
+n  # number
+endLimitMs  # number
+t->id  # id
+id.left(8)  # id
+piece  # number
+msg  # marked: built in Worker::handleAlert (libtorrent alert texts); otherwise an error or program text with port numbers
+t->id.left(8)  # id
+p  # number
+it->second.tries  # number
+t->onDiskLate  # number
+ra->error.message()  # error
+qs(ra->error.message())  # error
+qs(da->error.message())  # error
+lt::socket_type_name(la->socket_type)  # library: the kind of socket ("TCP", "uTP")
+what  # program: libtorrent's error words, what the tracker said marked
+
+[src/net/ed2k/ed2k_core.cpp]
+want  # number
+m_tcpPort  # number
+m_listener->errorString()  # error
+m_udpPort  # number
+toHex(m_userHash)  # id
+text  # marked: built by the callers of Ed2kCore::log()
+d.port  # number
+port  # number
+toHex(fileHash)  # id
+origin  # program (server, udp server, Kad, source exchange)
+mx::netpolicy::forLog(m_cfg.s, why)  # program: why it does not listen, the adapter's name and the proxy marked
+
+[src/net/ed2k/ed2k_peer.cpp]
+reason  # program or a socket error
+
+[src/net/ed2k/ed2k_plugin.cpp]
+t  # marked: built by the callers of Ed2kCore::log()
+
+[src/net/ed2k/ed2k_server.cpp]
+err  # program (server.met and search expression parser)
+m_servers.size() - before  # number
+reply->errorString()  # error
+reason  # program or a socket error
+
+[src/net/ed2k/ed2k_source.cpp]
+n  # number
+rc  # number
+b.start  # number
+why  # program, with a socket error
+
+[src/net/ed2k/ed2k_upload.cpp]
+why  # program
+formatBytes(c.sessionBytes)  # number
+
+[src/net/ed2k/kad/kad_node.cpp]
+m_id.toHex()  # id
+contacts()  # number
+n  # number
+nd.version  # number
+opcode  # number
+c.port  # number
+added  # number
+r.tcpPort  # number
+port  # number
+m_host->kadUdpPort()  # number
+m.port  # number
+k.tcpPort  # number
+udpPort  # number
+l->answers()  # number
+it->hits  # number
+toHex(d.hash)  # id
+l->responses()  # number
+
+[src/net/ed2k/kad/kad_plugin.cpp]
+t  # marked: built by the callers of Ed2kCore::log()
+r->errorString()  # error
+err  # program (Kad search)
+tcp  # number
+v.logReason  # marked where built: netpolicy::verdictFor, the adapter's name marked
+
+[src/net/ed2k/kad/kad_plugin.h]
+text  # marked: built by the callers of kadLog() in KadNode
+
+[src/net/gnutella/gnut_net.cpp]
+m_answeredSinceLog  # number
+m_hitsSinceLog  # number
+qMax<qint64>(1, nowSecs() - m_answeredLogSecs)  # number
+code  # number
+added  # number
+c->handshakeMs()  # number
+tlsNote  # TLS cipher or TLS library error
+tls  # number
+tlsModeName(tlsMode())  # program
+c->connectedMs() / 1000  # number
+m_qrp.nslots()  # number
+m_qrp.filled()  # number
+r->errorString().left(60)  # error
+hosts  # number
+caches  # number
+
+[src/net/gnutella/gnut_plugin.cpp]
+s  # marked: built by the callers of log()
+line  # marked: built by the callers of sourceLog()
+guidHex(m_guid)  # id
+why  # program text of net_policy (proxy, adapter) or a socket error
+m_port  # number
+m_tlsError  # error (OpenSSL)
+m_tls->certificateInfo()  # program (certificate kind and date)
+tlsModeName(m)  # program
+countNoun(closed, QStringLiteral("ultrapeer link"))  # number
+mx::netpolicy::forLog(m_ctx.settings, why)  # program: why it does not listen, the adapter's name and the proxy marked
+
+[src/net/gnutella/gnut_search.cpp]
+q.id  # id
+err  # program (query hit parser)
+it.key()  # id
+s.hits  # number
+sha1Urn(h.sha1)  # id
+f.queries  # number
+sha1Urn(f.hashes.sha1)  # id
+guidHex(d.guid)  # id
+qMin(3, int(d.proxies.size()))  # number
+
+[src/net/gnutella/gnut_serve.cpp]
+how  # program
+t->cipherName()  # TLS cipher name
+t->tlsError()  # error
+m.hops  # number
+sha1Urn(q.sha1s.first())  # id
+sent  # number
+p.index  # number
+sha1Urn(sha1)  # id
+
+[src/net/gnutella/gnut_source.cpp]
+t->tlsError()  # error
+t.depth  # number
+t.unitSize  # number
+err  # program (THEX parser)
+userValuesIn(why, {m_desc.addr.toString()})  # program: why the source failed, its address marked
+
+[src/net/http/http_jobs.cpp]
+st  # number
+r->error()  # error
+
+[src/net/http/http_plugin_impl.h]
+text  # marked: built by the callers of log()
+
+[src/net/http/http_source.cpp]
+m_remoteSize  # number
+m_supportsRanges  # program (true or false)
+st  # number
+q->attempts  # number
+delay  # number
+q->offset  # number
+q->delivered  # number
+transferring  # number
+m_adaptiveLimit  # number
+userValuesIn(why, {m_finalUrl.toString(), m_origUrl.toString(), m_finalUrl.host(), m_origUrl.host()})  # program or a network error, the links and hosts in it marked
+
+[src/net/overlay/i2p_node.cpp]
+value(line, "RESULT")  # program: the SAM bridge result code
+why  # program
+n / 32  # number
+
+[src/net/overlay/overlay_plugin.cpp]
+m_corruptStart  # number
+m_corruptEnd  # number
+id.left(8)  # id
+m_node->nodeId().left(8)  # id
+m_node->listenPort()  # number
+p.id.left(8)  # id
+p.transport  # program: tcp, udp, relay or i2p
+nodeId.left(8)  # id
+reason  # program: a link close reason
+jStr(msg, "t", 16)  # program: the kind of our own message
+it.key().left(8)  # id
+t  # program: a message kind we speak (checked)
+topic  # program
+m_t.linkDeadMs / 1000  # number
+dialled  # number
+m_startedAt.elapsed() / 1000  # number
+m_node->dhtPort()  # number
+m_node->dhtNodes()  # number
+logWhy  # marked where built: netpolicy::bindAddressFor, the adapter's name marked
+v.logReason  # marked where built: netpolicy::verdictFor, the adapter's name marked
+
+[src/net/overlay/overlay_transfer.cpp]
+reason  # marked: built in onGetClose (the peer's code and why); program words otherwise
+s->bytesSent  # number
+
+[src/net/overlay/overlay_users.cpp]
+p.id.left(8)  # id
+id.left(8)  # id
+fromUser.left(8)  # id
+refusal  # program: a refusal code
+e.value(QStringLiteral("reason")).toString()  # program: hotlist or refused
+
+[src/net/overlay/rats_search_plugin.cpp]
+err  # error
+m_node->nodeId().left(8)  # id
+cfg.protocol  # program: the protocol name
+m_node->listenPort()  # number
+q.id  # id
+qid  # id
+it->emitted  # number
+it->peersAnswered  # number
+it->replies  # number
+minutes  # number
+m_node->dhtPort()  # number
+m_node->dhtNodes()  # number
+m_shortLinks  # number
+m_lastDropReason  # program: a link close reason
+sec  # number
+nodes  # number
+oldId  # id
+logWhy  # marked where built: netpolicy::bindAddressFor, the adapter's name marked
+v.logReason  # marked where built: netpolicy::verdictFor, the adapter's name marked
+
+[src/net/soulseek/slsk_plugin.cpp]
+t  # marked: built by the callers of log()
+why  # program or a socket error
+(ms + 999) / 1000  # number
+
+[src/net/soulseek/slsk_server.cpp]
+why  # program
+m_port  # number
+m_level  # number
+
+[src/net/web/http_index_provider.cpp]
+m_def.id  # program: the search index id
+j->searchId  # id
+j->total  # number
+j->delivered  # number
+j->pagesDone  # number
+err  # error
+res.error  # error
+res.skipped  # number
+res.rawItems  # number
+
+[src/net/web/web_plugin.cpp]
+id  # id
+b->id()  # program: the search index id
+searchId  # id
+s->dropped.value(b)  # number
+error  # error
+s->perBackend.value(b->id())  # number
+userPathsIn(m)  # program: a provider file message, the home and program folders marked
+
+[src/ui/dialogs/closing_window.cpp]
+capMs / 1000  # number
+core->shutdownBytesLeft()  # size
+
+[src/ui/dialogs/problem_report_dialog.cpp]
+url.toString(QUrl::FullyEncoded)  # program (OctoMX's own issue link with fixed text)
+
+[src/ui/dialogs/settings_binding.cpp]
+c->metaObject()->className()  # program
+key  # setting name
+
+[src/ui/kit/colors.cpp]
+themeId(to)  # program (theme id)
+replaced  # count
+kept  # count
+
+[src/ui/kit/list_view.cpp]
+objectName()  # program (widget name)
+avail  # number
+qPrintable(l.join(QLatin1Char(',')))  # numbers (column widths)
+
+[src/ui/kit/scale.cpp]
+designPx  # number
+g_scale  # number
+c  # number
+width(c, smoothFonts())  # number
+target  # number
+qRound(g_requested * 100)  # number
+QGuiApplication::primaryScreen()->availableGeometry().width()  # number
+QGuiApplication::primaryScreen()->availableGeometry().height()  # number
+qRound(fit * 100)  # number
+w->objectName()  # program (widget name)
+f.x()  # number
+f.y()  # number
+f.width()  # number
+f.height()  # number
+to.x()  # number
+to.y()  # number
+
+[src/ui/kit/theme.cpp]
+key  # setting name
+v  # setting value, a font choice
+
+[src/ui/main_window_b.cpp]
+label  # program (name of a script check)
+clock->elapsed()  # time
+failText  # marked: built in the expect script command
+
+[src/ui/main_window_c.cpp]
+settingsPage  # program (settings page id)
+
+[src/ui/main_window_e.cpp]
+clock->elapsed() / 1000  # time
+w->objectName()  # program (widget name)
+w->metaObject()->className()  # program
+f.x()  # number
+f.y()  # number
+f.width()  # number
+f.height()  # number
+w->width()  # number
+w->height()  # number
+avail.width()  # number
+avail.height()  # number
+top->objectName()  # program (widget name)
+name  # program (widget name or class)
+what  # marked: built in the report-clipped script command
+n  # count
+mw->notice()  # script driver (a test tool): the notice line a script waits for
+
+[src/ui/os_integration.cpp]
+url  # program (system settings page)
+m  # program (registrations moved to the current names)
+assocName(a)  # program
+
+[src/ui/script_driver.cpp]
+msg  # marked: built in ScriptDriver::step
+rest  # script driver (a test tool): the echo line of the script itself
+
+[src/ui/update_ui.cpp]
+pid  # number
+mode()  # setting value, a choice
+r.release.tag  # version
+currentVersion()  # version
+r.error  # error
+r.httpStatus  # number
+r.tag  # version
+r.version  # version
+g_pending.version  # version
+url  # program (OctoMX release page)
+text  # program
+g_waited  # program (pid and time)
+rec.to  # version
+rec.from  # version
+p.version  # version
+p.plan.fromVersion  # version
+userPathsIn(why)  # program: why no automatic install, the folders marked
+userPathsIn(error)  # program: an update error, the folders marked
+userPathsIn(rec.error)  # program: the update journal's error, the folders marked
+userPathsIn(err)  # program: an install error, the folders marked

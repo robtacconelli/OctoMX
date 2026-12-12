@@ -96,3 +96,4 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/iss1_tests.cmake OPTIONAL)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/iss3_tests.cmake OPTIONAL)   # [iss-3]
 include(${CMAKE_CURRENT_SOURCE_DIR}/iss5_tests.cmake OPTIONAL)   # [iss-5]
+include(${CMAKE_CURRENT_SOURCE_DIR}/iss10_tests.cmake OPTIONAL)   # [iss-10]

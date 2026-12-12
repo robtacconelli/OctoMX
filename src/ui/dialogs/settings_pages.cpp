@@ -612,6 +612,32 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.spin(i2p::PassKBps, QObject::tr("At most"), QObject::tr("KB/s"), 90);
         f.editRow(i2p::OwnRouter, QObject::tr("Your own router"), 90);
         f.endGroup();
+        f.text(QObject::tr("How long and how many the tunnels of your I2P addresses are: the page I2P Tunnels."), 1);   // [iss-10]
+    }
+    // [iss-10] issue #38: the tunnels of OctoMX's own I2P addresses (mx::I2pTunnels), a page of its own: the I2P page is full
+    {
+        PageKit k(d, d->addPage(QStringLiteral("i2p/tunnels"), QObject::tr("I2P Tunnels"), QStringLiteral("i2p")));
+        Form f(k);
+        f.group(QObject::tr("Tunnels of Your I2P Addresses"));
+        f.text(QObject::tr("More hops hide you better and are slower; more tunnels carry more and cost a little more traffic. "
+                           "Default: 3 hops and 3 tunnels each way, as OctoMX always used."), 3);
+        // 0 hops: said here, beside the box, while it is chosen
+        auto zeroNote = [&f](QSpinBox *sb, const QString &note) {
+            WrapLabel *l = f.text(QString(), 2);
+            l->setObjectName(sb->objectName() + QStringLiteral("_zero"));
+            auto show = [l, note](int v) { l->setText(v == 0 ? note : QString()); };
+            QObject::connect(sb, &QSpinBox::valueChanged, l, show);
+            show(sb->value());
+        };
+        zeroNote(f.spin(i2p::InboundLength, QObject::tr("Inbound length"), QObject::tr("hops (0 to 7)"), 110),
+                 QObject::tr("0 hops: what comes to you is not hidden. Those who send to you see your internet address."));
+        zeroNote(f.spin(i2p::OutboundLength, QObject::tr("Outbound length"), QObject::tr("hops (0 to 7)"), 110),
+                 QObject::tr("0 hops: what you send is not hidden. The first router sees your internet address."));
+        f.spin(i2p::InboundQuantity, QObject::tr("Inbound tunnels"), QObject::tr("(1 to 16)"), 110);
+        f.spin(i2p::OutboundQuantity, QObject::tr("Outbound tunnels"), QObject::tr("(1 to 16)"), 110);
+        f.text(QObject::tr("A change takes effect a moment later: the I2P sessions of the torrents and the OctoMX network open "
+                           "again, so their I2P connections drop for a minute or two."), 3);
+        f.endGroup();
     }
     {
         PageKit k(d, d->addPage(QStringLiteral("i2p/overlay"), QObject::tr("OctoMX over I2P"), QStringLiteral("i2p")));

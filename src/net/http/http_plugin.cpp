@@ -4,6 +4,7 @@
 #include <QtNetwork/QNetworkAccessManager>
 
 #include "http_source.h"
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 
@@ -127,7 +128,8 @@ void HttpPlugin::reportHints(const QString &downloadId, const QUrl &self, const 
         out << s;
     }
     if (!out.isEmpty()) {
-        emit logMessage(QStringLiteral("%1 mirror(s) announced by %2").arg(out.size()).arg(self.host()));
+        emit logMessage(QStringLiteral("%1 mirror(s) announced by %2").arg(out.size()).arg(userText(self.host()))
+);
         emit sourcesFound(downloadId, out);
     }
     if (!hashes.isEmpty()) emit hashesLearned(downloadId, hashes);

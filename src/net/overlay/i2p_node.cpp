@@ -175,7 +175,10 @@ QTcpSocket *I2pNode::sam(const Step &onLine, const std::function<void()> &onLost
 void I2pNode::update()
 {
     if (!m_running) return;
-    const QString at = m_i2p && m_i2p->ready() ? QStringLiteral("%1:%2").arg(m_i2p->samHost()).arg(m_i2p->samPort()) : QString();
+    // [iss-10] issue #38: other tunnel settings open the session again with them
+    const QString at = m_i2p && m_i2p->ready()
+                           ? QStringLiteral("%1:%2 %3").arg(m_i2p->samHost()).arg(m_i2p->samPort()).arg(QString::fromLatin1(m_i2p->tunnels().samOptions()))
+                           : QString();
     if (at == m_at) return;
     m_at = at;
     sessionLost(QString());
@@ -187,9 +190,10 @@ void I2pNode::openSession()
     m_sessionAtMs = nowMs();
     m_session.clear();
     const QByteArray id = "octomx" + QByteArray::number(QRandomGenerator::global()->generate64(), 16);
-    auto create = [this, id] {
-        m_control->write("SESSION CREATE STYLE=STREAM ID=" + id + " DESTINATION=" + m_keys
-                         + " inbound.quantity=3 outbound.quantity=3\n");
+    // [iss-10] the tunnels of Settings, I2P (until 5.15 always inbound.quantity=3 outbound.quantity=3 and i2pd's 3 hops)
+    const QByteArray tunnels = (m_i2p ? m_i2p->tunnels() : mx::I2pTunnels()).samOptions();
+    auto create = [this, id, tunnels] {
+        m_control->write("SESSION CREATE STYLE=STREAM ID=" + id + " DESTINATION=" + m_keys + " " + tunnels + "\n");
     };
     QTcpSocket *s = sam([this, id, create](const QByteArray &line) {
         if (line.startsWith("HELLO")) {

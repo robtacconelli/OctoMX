@@ -56,6 +56,40 @@ class TstI2pBt : public QObject {
 private slots:
     void initTestCase() { qputenv("MX_PORT_MAPPING", "0"); }
 
+    // [iss-10] issue #38: the tunnels of Settings, I2P reach libtorrent's SAM session (the options of its SESSION
+    // CREATE). By default the values every session had (libtorrent's 3 and 3); a change opens the session again
+    void tunnelOptions()
+    {
+        FakeSam sam;
+        const QString dir = freshDir(QStringLiteral("i2p-tunnels"));
+        const QString file = dir + QStringLiteral("/seed/big_buck_bunny.bin");
+        makeFile(file, 300000, 3);
+        const QByteArray torrent = makeTorrent(file, 32768);
+        I2pNode a(dir + QStringLiteral("/a"), sam.address());
+        a.i2p->setTunnelDelay(10);
+        a.up({sam.tracker()});
+        QTRY_VERIFY(a.i2p->ready());
+        QString err;
+        QVERIFY(!a.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.creates().isEmpty(), 20000);
+        using Opts = QMap<QByteArray, QByteArray>;
+        const Opts first = FakeSam::tunnelOptions(sam.creates().first());
+        QVERIFY2(first.value("inbound.length") == "3" && first.value("outbound.length") == "3" && first.value("inbound.quantity") == "3"
+                     && first.value("outbound.quantity") == "3",
+                 sam.creates().first().constData());
+
+        a.settings.setValue(QString(mx::keys::i2p::InboundLength), 2);
+        a.settings.setValue(QString(mx::keys::i2p::OutboundLength), 4);
+        a.settings.setValue(QString(mx::keys::i2p::InboundQuantity), 6);
+        a.settings.setValue(QString(mx::keys::i2p::OutboundQuantity), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(sam.creates().size() >= 2, 30000);
+        const Opts now = FakeSam::tunnelOptions(sam.creates().last());
+        QVERIFY2(now.value("inbound.length") == "2" && now.value("outbound.length") == "4" && now.value("inbound.quantity") == "6"
+                     && now.value("outbound.quantity") == "1",
+                 sam.creates().last().constData());
+        QTRY_COMPARE_WITH_TIMEOUT(sam.sessionCount(), 1, 10000);   // the old session is closed
+    }
+
     // off: nothing is started, listened on or connected to
     void offDoesNothing()
     {

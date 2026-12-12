@@ -8,6 +8,7 @@
 #include "core/search_merge.h"
 #include "mx/settings_keys.h"
 #include "mx/trash.h"
+#include "mx/log_text.h"
 #include "mxhash/ed2k.h"
 #include "mxhash/encoding.h"
 #include "mxhash/links.h"
@@ -31,6 +32,15 @@ namespace mx::engine {
 
 namespace {
 constexpr qint64 kHugeLen = qint64(1) << 50;
+
+// [iss-10] a text of the program (a notice, a store or torrent error) about this download, for its log line: its
+// name, its folders and paths marked, the rest kept readable
+QString valuesMarked(const DownloadRecord &r, const QString &partPath, const QString &text)
+{
+    QStringList v{r.name, r.uri};
+    for (const QString &p : {r.savePath, r.saveDir, partPath}) v << p << QDir::toNativeSeparators(p);
+    return userPathsIn(userValuesIn(text, v));
+}
 
 QString hexId(const QByteArray &btih) { return QString::fromLatin1(btih.toHex()); }
 
@@ -577,7 +587,7 @@ bool Download::startTorrent(QString *error)
         if (id.isEmpty()) {
             if (err.isEmpty() && uri.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
                 m_pendingTorrentUrl = uri;   // the backend fetches it → urlTorrentAdded
-                qCInfo(lcEngine) << m_rec.id << "fetching .torrent" << uri;
+                qCInfo(lcEngine) << m_rec.id << "fetching .torrent" << userText(uri);
                 markDirty(true);
                 return false;
             }
@@ -720,6 +730,52 @@ int Download::sharing() const
     if (!isFinished() || !torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) return -1;
     if (m_sharePaused) return 0;
     return canPauseSharing(nullptr) ? 1 : -1;
+}
+
+QList<Net> Download::offeredNetworks() const
+{
+    QSet<int> nets;
+    if (!isFinished() || TransferState(m_rec.state) == TransferState::Cancelled) return {};
+    // BitTorrent switched on (Settings): a hidden download sees no plugin at all, so the setting is asked
+    Settings *st = m_host->settings();
+    const QVariant btOn = st ? st->value(keys::enabledKey(Net::BitTorrent)) : QVariant();
+    const bool btUsable = !btOn.isValid() || btOn.toBool();
+    // its torrent seeds; one only over I2P while I2P is there to reach it
+    if (sharing() == 1 && btUsable && (!hidden() || m_host->i2pReady())) nets.insert(int(Net::BitTorrent));
+    QStringList paths;
+    if (!m_rec.savePath.isEmpty() && !m_rec.isBundle) paths << QFileInfo(m_rec.savePath).absoluteFilePath();
+    if (m_torrent && m_torrent->hasMetadata()) {
+        const TorrentSnapshot &sn = m_torrent->snap();
+        for (int i = 0; i < sn.files.size(); ++i)
+            if (!m_torrent->isPadFile(i)) paths << QFileInfo(QDir(sn.savePath).filePath(sn.files.at(i).path)).absoluteFilePath();
+    }
+    paths.removeDuplicates();
+    if (!nets.contains(int(Net::BitTorrent)) && btUsable && m_host->librarySeeds(paths)) nets.insert(int(Net::BitTorrent));
+    QList<SharedFile> shared;   // what Shared Files gives the networks: hashed files
+    if (Library *lib = m_host->library())
+        for (const QString &p : std::as_const(paths)) {
+            SharedFile f;
+            if (lib->sharedFileAt(p, &f) && f.hashed && f.size > 0) shared << f;
+        }
+    if (!shared.isEmpty()) {
+        const bool overlayHidden = st && st->s(keys::i2p::OverlayMode) == QLatin1String("only");
+        for (NetworkPlugin *p : m_host->plugins()) {
+            const Net n = p->net();
+            if (n == Net::BitTorrent || n == Net::Unknown || !(p->capabilities() & NetworkPlugin::CanServe) || !m_host->pluginUsable(p)
+                || p->status().state != ConnState::Connected)
+                continue;
+            if (n == Net::Overlay && overlayHidden) continue;   // shares nothing there (OverlayPlugin::applyShared)
+            for (const SharedFile &f : std::as_const(shared))
+                if ((n != Net::ED2K && n != Net::Kad) || f.hashes.ed2k.size() == 16) {
+                    nets.insert(int(n));
+                    break;
+                }
+        }
+    }
+    QList<Net> out;
+    for (int n : std::as_const(nets)) out << Net(n);
+    std::sort(out.begin(), out.end(), [](Net a, Net b) { return int(a) < int(b); });
+    return out;
 }
 
 void Download::setSharePaused(bool paused)
@@ -1166,7 +1222,7 @@ void Download::resolveInterruptedMove()
         // the file reached the target folder (renamed, or copied, synced and renamed) before the stop;
         // only the record did not know yet
         if (partThere) QFile::remove(part);
-        qCInfo(lcEngine) << m_rec.id << "the move to the target folder was interrupted after the file arrived: complete at" << target;
+        qCInfo(lcEngine) << m_rec.id << "the move to the target folder was interrupted after the file arrived: complete at" << userText(target);
         completeAt(target, m_rec.hashes, {}, {}, false);
     } else if (!isFinished()) {
         qCInfo(lcEngine) << m_rec.id << "the move to the target folder was interrupted before the file arrived: it runs again";
@@ -1347,9 +1403,9 @@ bool Download::adoptEd2kSet(const QList<QByteArray> &data, const QString &provid
     if (!providerKey.isEmpty() || !trusted) m_ed2kSetProvider = providerKey;
     if (trusted)
         qCInfo(lcEngine).noquote() << m_rec.id << (wasProvisional ? "provisional ed2k hash set confirmed:" : "trusted ed2k hash set:") << data.size()
-                                   << (providerKey.isEmpty() ? QStringLiteral("parts") : QStringLiteral("parts from ") + providerKey);
+                                   << (providerKey.isEmpty() ? QStringLiteral("parts") : QStringLiteral("parts from ") + userText(providerKey));
     else
-        qCInfo(lcEngine) << m_rec.id << "provisional ed2k hash set:" << data.size() << "parts from" << providerKey
+        qCInfo(lcEngine) << m_rec.id << "provisional ed2k hash set:" << data.size() << "parts from" << userText(providerKey)
                          << "(reduces to no trusted hash; checked by the whole-file hashes at the end)";
     return true;
 }
@@ -1360,7 +1416,7 @@ void Download::banKey(const QString &key, const QString &why)
     if (SourceSlot *s = slotFor(key)) { ban(s, why); return; }
     if (m_banned.contains(key)) return;
     m_banned.insert(key);
-    qCInfo(lcEngine) << m_rec.id << "banned source" << key << ":" << why;
+    qCInfo(lcEngine) << m_rec.id << "banned source" << userText(key) << ":" << why;
     m_dirtyBlob = true;
 }
 
@@ -1374,14 +1430,14 @@ void Download::rejectHashSetOf(const QString &key, const QString &why)
     if (key.isEmpty()) return;
     m_badSetFrom.insert(key);
     if (SourceSlot *s = slotFor(key)) s->ignoreHashSets = true;
-    qCInfo(lcEngine).noquote() << m_rec.id << "hash sets of" << key << "are not used any more:" << why << "(the source itself is still used, its data is checked)";
+    qCInfo(lcEngine).noquote() << m_rec.id << "hash sets of" << userText(key) << "are not used any more:" << why << "(the source itself is still used, its data is checked)";
     m_dirtyBlob = true;
 }
 
 void Download::dropProvisionalSet(const QString &why)
 {
     if (!m_ed2kProvisional) return;
-    qCWarning(lcEngine) << m_rec.id << "dropping the provisional ed2k hash set from" << m_ed2kSetProvider << ":" << why;
+    qCWarning(lcEngine) << m_rec.id << "dropping the provisional ed2k hash set from" << userText(m_ed2kSetProvider) << ":" << why;
     rejectHashSetOf(m_ed2kSetProvider, why);
     m_provisionalFailures = 0;
     m_provisionalCorroborated = false;
@@ -1414,7 +1470,7 @@ void Download::onSourceHashSet(SourceSlot *s, const QString &kind, qint64 unit, 
     // [up-1] a torrent download is judged by its piece hashes: an eD2k part set adds nothing, and an
     // unconfirmed one could only do harm later (5.2 banned the sender when it was refuted)
     if (m_torrent && !m_part) {
-        qCDebug(lcEngine) << m_rec.id << "ed2k part hash set from" << s->key << "not needed: BitTorrent piece hashes judge this download";
+        qCDebug(lcEngine) << m_rec.id << "ed2k part hash set from" << userText(s->key) << "not needed: BitTorrent piece hashes judge this download";
         return;
     }
     for (const QByteArray &h : hashes)
@@ -1436,7 +1492,7 @@ void Download::onSourceHashSet(SourceSlot *s, const QString &kind, qint64 unit, 
             if (!r.ed2k.isEmpty() && r.ed2k == root) { rejectHashSetOf(s->key, QStringLiteral("it sent a part hash set proven wrong before")); return; }
         if (!m_ed2kParts.isEmpty()) {
             if (data != m_ed2kParts)
-                qCWarning(lcEngine) << m_rec.id << s->key << "sent a part hash set that differs from the provisional one of" << m_ed2kSetProvider;
+                qCWarning(lcEngine) << m_rec.id << userText(s->key) << "sent a part hash set that differs from the provisional one of" << userText(m_ed2kSetProvider);
             return;
         }
         if (!adoptEd2kSet(data, s->key, false)) return;
@@ -1447,7 +1503,7 @@ void Download::onSourceHashSet(SourceSlot *s, const QString &kind, qint64 unit, 
     if (m_repairWhole && m_part && m_part->scheme() != PartStore::NoUnits) {   // [ver-1]
         m_awaitSetsUntil = 0;
         m_repairWhole = false;
-        qCInfo(lcEngine) << m_rec.id << "block hashes arrived from" << s->key << ": the damaged parts are found and fetched again";
+        qCInfo(lcEngine) << m_rec.id << "block hashes arrived from" << userText(s->key) << ": the damaged parts are found and fetched again";
         setVerifyNote(QStringLiteral("block hashes arrived: only the damaged parts are downloaded again"), false);
     }
     persist(false);
@@ -1504,12 +1560,12 @@ void Download::checkBlackBox(qint64 s, const QSet<QString> &struck)
             if (done.contains(be.key) && badBytes == 0) continue;   // judged (and forgiven) already
             done.insert(be.key);
             if (badBytes > 0) {
-                qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ":" << be.key << "had sent" << badBytes << "bad bytes";
+                qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ":" << userText(be.key) << "had sent" << badBytes << "bad bytes";
                 self->banKey(be.key, QStringLiteral("File Mismatch: proven to have sent corrupt data"));
             } else if (src && struck.contains(be.key) && src->strikes > 0 && !src->banned) {
                 --src->strikes;   // its bytes were right: forgive
                 self->m_strikes.insert(src->key, src->strikes);
-                qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ":" << be.key << "was innocent";
+                qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ":" << userText(be.key) << "was innocent";
             }
         }
         self->m_dirtyBlob = true;
@@ -1919,7 +1975,7 @@ void Download::closeSlot(SourceSlot *s, bool failed, const QString &why)
         s->lastError = why.trimmed().isEmpty() ? QStringLiteral("File/User Unavailable") : why.left(80);
         s->retryAtMs = nowMs() + qMin<qint64>(30LL * 60 * 1000, qint64(m_host->tuning().sourceRetryBaseMs) << qMin(s->failures, 6));
         if (recordDao()) recordDao()->markSourceFailed(m_rec.id, s->desc.net, s->desc.uri, s->desc.user.id);   // [str-1]
-        qCDebug(lcEngine) << m_rec.id << "source" << s->key << "closed:" << why;
+        qCDebug(lcEngine) << m_rec.id << "source" << userText(s->key) << "closed:" << why;
     }
     emit needsSchedule();
     QTimer::singleShot(0, this, [this] { openMoreSources(); });
@@ -1969,7 +2025,7 @@ void Download::onSourceState(SourceSlot *s)
             if (d.extra.value(QStringLiteral("isTorrentFile")).toBool()) {
                 QString url = d.extra.value(QStringLiteral("finalUrl")).toString();
                 if (url.isEmpty()) url = d.uri;
-                qCInfo(lcEngine) << m_rec.id << "source is a .torrent file, handing" << url << "to BitTorrent";
+                qCInfo(lcEngine) << m_rec.id << "source is a .torrent file, handing" << userText(url) << "to BitTorrent";
                 closeSlot(s, false, QStringLiteral("torrent file"));
                 s->banned = true;
                 if (m_host->backend() && m_part->heldBytes() == 0) {
@@ -1995,7 +2051,7 @@ void Download::onSourceState(SourceSlot *s)
                 applyHashSets();
                 persist(true);
             } else if (m_rec.size > 0 && total > 0 && total != m_rec.size && s->desc.net == Net::Http) {
-                qCWarning(lcEngine) << m_rec.id << "source" << s->key << "has size" << total << "expected" << m_rec.size;
+                qCWarning(lcEngine) << m_rec.id << "source" << userText(s->key) << "has size" << total << "expected" << m_rec.size;
                 ban(s, QStringLiteral("File Mismatch (size)"));
                 return;
             }
@@ -2022,7 +2078,7 @@ void Download::cancelSlotRequests(SourceSlot *s, const QString &why)
     s->reqs.clear();
     s->cancelGraceUntilMs = nowMs() + 15000;
     if (s->rs) s->rs->cancelRequests();
-    qCDebug(lcEngine) << m_rec.id << "cancelled requests of" << s->key << ":" << why;
+    qCDebug(lcEngine) << m_rec.id << "cancelled requests of" << userText(s->key) << ":" << why;
     emit needsSchedule();
 }
 
@@ -2030,7 +2086,7 @@ void Download::strike(SourceSlot *s, const QString &why)
 {
     ++s->strikes;
     m_strikes.insert(s->key, s->strikes);
-    qCInfo(lcEngine) << m_rec.id << "strike" << s->strikes << "for" << s->key << ":" << why;
+    qCInfo(lcEngine) << m_rec.id << "strike" << s->strikes << "for" << userText(s->key) << ":" << why;
     if (s->strikes >= m_host->tuning().strikesToBan) ban(s, why);
     m_dirtyBlob = true;
 }
@@ -2041,7 +2097,7 @@ void Download::ban(SourceSlot *s, const QString &why)
     s->banned = true;
     s->lastError = why.left(80);
     m_banned.insert(s->key);
-    qCInfo(lcEngine) << m_rec.id << "banned source" << s->key << ":" << why;
+    qCInfo(lcEngine) << m_rec.id << "banned source" << userText(s->key) << ":" << why;
     closeSlot(s, false, why);
     m_dirtyBlob = true;
 }
@@ -2126,13 +2182,13 @@ void Download::onSourceFinished(SourceSlot *s, qint64 fileOff, qint64 len, bool 
     } else if (err == RangeSource::rangeNotAvailableError()) {
         // [up-1] a partial source does not hold that range (any more): not its fault; its
         // available() map no longer offers it, the scheduler asks elsewhere
-        qCDebug(lcEngine) << m_rec.id << "range not available on" << s->key;
+        qCDebug(lcEngine) << m_rec.id << "range not available on" << userText(s->key);
     } else if (err.startsWith(QLatin1String("HTTP server does not support byte ranges"))) {
         // mx::kHttpErrorNoRanges: not a failure, this source only serves from offset 0
         s->desc.extra.insert(QStringLiteral("supportsRanges"), false);
     } else {
         ++s->failures;
-        qCDebug(lcEngine) << m_rec.id << "request failed on" << s->key << ":" << err;
+        qCDebug(lcEngine) << m_rec.id << "request failed on" << userText(s->key) << ":" << err;
         if (s->failures >= 3) {
             closeSlot(s, true, err);
             return;
@@ -2680,7 +2736,7 @@ void Download::replaceSlowSources(qint64 now)
         if (now - s->slowSinceMs < t.slowForMs) continue;
         if (!fastStarved || fastRate < qMax(20 * 1024, 8 * qMax(r, 1))) continue;
         if (s->lastReplacedMs && now - s->lastReplacedMs < 3LL * t.slowForMs) continue;
-        qCInfo(lcEngine) << m_rec.id << "replacing slow source" << s->key << "(" << r << "B/s vs" << fastRate << "B/s)";
+        qCInfo(lcEngine) << m_rec.id << "replacing slow source" << userText(s->key) << "(" << r << "B/s vs" << fastRate << "B/s)";
         cancelSlotRequests(s, QStringLiteral("slow"));
         s->holdUntilMs = now + t.slowHoldMs;
         s->lastReplacedMs = now;
@@ -2832,7 +2888,7 @@ void Download::onUnitAbandoned(qint64 s, qint64 e)
 
 void Download::onStoreError(const QString &text, bool diskFull)
 {
-    qCWarning(lcEngine) << m_rec.id << "store error:" << text;
+    qCWarning(lcEngine).noquote() << m_rec.id << "store error:" << valuesMarked(m_rec, m_partPath, text);
     setError(diskFull ? QStringLiteral("Disk full") : text, true);
 }
 
@@ -3185,7 +3241,7 @@ void Download::completeAt(const QString &path, const FileHashes &all, const QLis
     m_active = false;
     setState(TransferState::Completed, m_completionNote.isEmpty() ? transferStateText(TransferState::Completed)
                                                                   : QStringLiteral("%1, but %2").arg(transferStateText(TransferState::Completed), m_completionNote));
-    qCInfo(lcEngine) << m_rec.id << "complete:" << path;
+    qCInfo(lcEngine) << m_rec.id << "complete:" << userText(path);
     logShares();
     if (haveAll) publishLinks(m_rec.hashes);
     if (Library *lib = m_host->library()) {
@@ -3197,7 +3253,7 @@ void Download::completeAt(const QString &path, const FileHashes &all, const QLis
     m_completing = false;
     m_suspect.clear();   // [safe-1] the whole file is proven now
     if (!m_repairPath.isEmpty()) {   // [ver-1] a repaired file: where it was, with its name
-        qCInfo(lcEngine) << m_rec.id << "repaired in place:" << path;
+        qCInfo(lcEngine) << m_rec.id << "repaired in place:" << userText(path);
         m_repairPath.clear();
         m_repairWhole = false;
         m_damaged = false;
@@ -3270,7 +3326,7 @@ void Download::completeTorrentSynced()
     m_rec.completed = QDateTime::currentDateTime();
     m_active = false;
     setState(TransferState::Completed, transferStateText(TransferState::Completed));
-    qCInfo(lcEngine) << m_rec.id << "torrent complete:" << m_rec.savePath << "injected" << m_torrent->injectedCount()
+    qCInfo(lcEngine) << m_rec.id << "torrent complete:" << userText(m_rec.savePath) << "injected" << m_torrent->injectedCount()
                      << "pieces /" << m_torrent->injectedBytes() << "bytes from other networks";
     logShares();
     if (hidden()) {
@@ -3560,7 +3616,7 @@ void Download::considerPromotion()
             m_promoteUrl = url;
             m_promoteExpect = btih;
             m_promoteTrusted = trusted;
-            qCInfo(lcEngine) << m_rec.id << "promotion: fetching the .torrent of" << id.left(8) << url;
+            qCInfo(lcEngine) << m_rec.id << "promotion: fetching the .torrent of" << id.left(8) << userText(url);
             return;
         }
         m_btTorrentUrls.remove(btih);
@@ -3585,7 +3641,7 @@ void Download::considerPromotion()
     m_promoteFile = -1;
     const int sw = m_btSwarm.value(btih, -1);
     qCInfo(lcEngine) << m_rec.id << "promotion: fetching metadata of" << got.left(8) << (trusted ? "(trusted)" : "(hint)")
-                     << "(" << btLabel(btih) << ", swarm" << (sw < 0 ? QStringLiteral("unknown") : QString::number(sw)) << "by the index,"
+                     << "(" << userText(btLabel(btih)) << ", swarm" << (sw < 0 ? QStringLiteral("unknown") : QString::number(sw)) << "by the index,"
                      << m_trackers.size() << "trackers," << m_btCandidates.size() << "other candidate torrents)";
     markDirty(true);
     if (be->snapshot(got).hasMetadata) tryPromote();
@@ -3672,7 +3728,7 @@ void Download::tryPromote()
                 return;
             }
             const QString id = m_promoteTorrent;
-            qCInfo(lcEngine) << m_rec.id << "promoted to torrent" << id.left(8) << "file" << idx << "→" << target;
+            qCInfo(lcEngine) << m_rec.id << "promoted to torrent" << id.left(8) << "file" << idx << "→" << userText(target);
             if (!m_promoteTrusted && !roleSwap) {   // [merge-1] a torrent matched by name and size: its pieces matched our data
                 CandNet &cn = m_candNets[int(Net::BitTorrent)];
                 cn.confirmed = true;
@@ -3779,7 +3835,7 @@ void Download::onTorrentMetadata()
         const QString base = QFileInfo(only.path).fileName();
         if (!base.isEmpty() && QFileInfo(m_rec.name).suffix().toLower() != QFileInfo(base).suffix().toLower()) m_rec.name = base;
         if (only.size > 0) m_rec.size = only.size;
-        qCInfo(lcEngine) << m_rec.id << "the torrent holds one file:" << m_rec.name << m_rec.size << "bytes";
+        qCInfo(lcEngine) << m_rec.id << "the torrent holds one file:" << userText(m_rec.name) << m_rec.size << "bytes";
         changedRec = true;
     }
     if (m_rec.isBundle && m_rec.files.size() != files.size()) { m_rec.files = files; changedRec = true; }
@@ -3837,7 +3893,7 @@ void Download::onTorrentFinished()
 
 void Download::onTorrentError(const QString &text)
 {
-    qCWarning(lcEngine) << m_rec.id << "torrent error:" << text;
+    qCWarning(lcEngine).noquote() << m_rec.id << "torrent error:" << valuesMarked(m_rec, m_partPath, text);
     m_rec.errorText = text.left(300);
     markDirty(true);
 }
@@ -3889,7 +3945,7 @@ void Download::onUrlTorrentAdded(const QString &url, const QString &id)
     }
     m_pendingTorrentUrl.clear();
     if (!m_rec.hashes.btih.isEmpty() && id != hexId(m_rec.hashes.btih)) {
-        qCWarning(lcEngine) << m_rec.id << ".torrent from" << url << "is a different torrent (" << id.left(8) << "), using the magnet";
+        qCWarning(lcEngine) << m_rec.id << ".torrent from" << userText(url) << "is a different torrent (" << id.left(8) << "), using the magnet";
         if (m_host->backend()) m_host->backend()->removeTorrent(id, false);
         QString err;
         if (!startTorrent(&err) && !err.isEmpty()) setError(err, false);
@@ -3972,7 +4028,7 @@ void Download::tick(qint64 now)
                                  << sn0.peers + sn0.seeds << "peer(s): the web source starts now";
             if (betterKnown)
                 qCInfo(lcEngine) << m_rec.id << "torrent" << m_torrentId.left(8) << "has no peers after" << (now - m_activatedMs) / 1000
-                                 << "s; the search knows" << btLabel(better) << "with a larger swarm";
+                                 << "s; the search knows" << userText(btLabel(better)) << "with a larger swarm";
             m_metaStalled = true;
             if (canFallBackToPart()) {
                 fallBackToPart();
@@ -4339,6 +4395,7 @@ TransferInfo Download::info() const
     t.sequential = m_seq;                // [dl-1]
     t.i2pMode = canSetI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
     t.i2pOnlyClosed = t.i2pMode >= 0 && !onlyAllowed();
+    t.i2pNow = t.i2pMode > 0 && m_host->i2pReady();   // [iss-10] issue #41
     t.firstLastFirst = m_firstLast;
     t.orderFollowedBy = orderFollowers();
     // [core-5] the Network column of the parent row: the networks feeding the download now plus
@@ -4348,10 +4405,30 @@ TransferInfo Download::info() const
             if (!s->banned && !s->removedByUser && s->desc.net != Net::Unknown) nets.insert(int(s->desc.net));
         if (m_torrent || !m_pendingTorrentUrl.isEmpty()) nets.insert(int(Net::BitTorrent));
         if (m_part && btCandidateKnown()) nets.insert(int(Net::BitTorrent));   // [eng-1] a candidate already
+        // [iss-10] issue #41: sources were found, none is usable now (banned, removed): where they were found
+        if (nets.isEmpty())
+            for (const auto &s : m_slots)
+                if (s->desc.net != Net::Unknown) nets.insert(int(s->desc.net));
+    } else {
+        nets.clear();   // [iss-10] issue #41: a finished file: where it is offered now, not where it came from
+        for (Net n : offeredNetworks()) nets.insert(int(n));
     }
     nets.remove(int(Net::Unknown));
     for (int n : nets) t.networks << Net(n);
-    std::sort(t.networks.begin(), t.networks.end(), [](Net a, Net b) { return int(a) < int(b); });
+    // [iss-10] the networks the file really came over first, most bytes first (verified bytes of every session,
+    // this session's bytes of the sources, the torrent's own), then the others in the usual order: a list too long
+    // for the cell ends in "...", the networks that matter stay in view
+    QHash<int, qint64> got = m_verifiedByNet;
+    QHash<int, qint64> session;
+    for (const auto &s : m_slots)
+        if (s->desc.net != Net::Unknown) session[int(s->desc.net)] += s->bytes;
+    for (auto it = session.constBegin(); it != session.constEnd(); ++it) got[it.key()] = qMax(got.value(it.key()), it.value());
+    if (m_torrent)
+        got[int(Net::BitTorrent)] += qMax<qint64>(0, m_torrent->snap().totalDone - m_torrent->injectedBytes());
+    std::sort(t.networks.begin(), t.networks.end(), [&got](Net a, Net b) {
+        const qint64 ga = got.value(int(a)), gb = got.value(int(b));
+        return ga != gb ? ga > gb : int(a) < int(b);
+    });
     t.rateDownBps = (m_active && !isFinished()) ? int(m_rateEma) : 0;
     if (t.rateDownBps > 0 && t.size > t.done) t.etaSec = int(qMin<qint64>((t.size - t.done) / qMax(1, t.rateDownBps), 99 * 3600));
     if (!isFinished()) pieceMapOf(&t.pieceMap, &t.pieceFill);   // [ui-i]
@@ -4500,6 +4577,7 @@ TransferInfo Download::briefInfo() const
     t.sequential = m_seq;                // [dl-1]
     t.i2pMode = canSetI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
     t.i2pOnlyClosed = t.i2pMode >= 0 && !onlyAllowed();
+    t.i2pNow = t.i2pMode > 0 && m_host->i2pReady();   // [iss-10] issue #41
     t.firstLastFirst = m_firstLast;
     if (m_verify.running) {              // [ver-1]
         t.state = TransferState::Verifying;
@@ -4719,7 +4797,7 @@ bool Download::removeSource(const QString &key)
     if (!s || s->removedByUser) return false;
     s->removedByUser = true;
     m_userRemoved.insert(key);
-    qCInfo(lcEngine) << m_rec.id << "source removed by the user:" << key;
+    qCInfo(lcEngine) << m_rec.id << "source removed by the user:" << userText(key);
     ban(s, QStringLiteral("removed by the user"));
     m_dirtyBlob = true;
     markDirty(true);
@@ -4753,10 +4831,10 @@ void Download::onTorrentStorageMoved(const QString &path, bool ok, const QString
     if (ok) {
         m_rec.saveDir = QDir::cleanPath(path.isEmpty() ? wanted : path);
         m_moveError.clear();
-        qCInfo(lcEngine) << m_rec.id << "torrent storage moved to" << m_rec.saveDir;
+        qCInfo(lcEngine) << m_rec.id << "torrent storage moved to" << userText(m_rec.saveDir);
     } else {
         m_moveError = error.isEmpty() ? QStringLiteral("move failed") : error;
-        qCWarning(lcEngine) << m_rec.id << "moving the torrent to" << wanted << "failed:" << m_moveError;
+        qCWarning(lcEngine) << m_rec.id << "moving the torrent to" << userText(wanted) << "failed:" << m_moveError;
     }
     persist(true);
     if (m_torrent) onTorrentChanged();
@@ -4782,7 +4860,7 @@ bool Download::setTarget(const QString &dir, const QString &name)
         m_movingTo = d;
         if (hidden()) unshareHidden();   // [i2p-1] also in the new place, before the library sees it there
         m_moveError.clear();
-        qCInfo(lcEngine) << m_rec.id << "moving torrent storage to" << d;
+        qCInfo(lcEngine) << m_rec.id << "moving torrent storage to" << userText(d);
         setState(TransferState(m_rec.state), QStringLiteral("Moving..."));
         markDirty(true);
         return true;
@@ -4791,7 +4869,7 @@ bool Download::setTarget(const QString &dir, const QString &name)
     if (dir.trimmed().isEmpty() && n.isEmpty()) return false;
     if (!dir.trimmed().isEmpty()) m_rec.saveDir = QDir::cleanPath(dir.trimmed());
     if (!n.isEmpty()) m_rec.name = n;
-    qCInfo(lcEngine) << m_rec.id << "new target:" << m_rec.saveDir << m_rec.name;
+    qCInfo(lcEngine) << m_rec.id << "new target:" << userText(m_rec.saveDir) << userText(m_rec.name);
     persist(true);
     markDirty(true);
     return true;
@@ -4951,7 +5029,7 @@ void Download::enforceQueueLimit(SourceSlot *s)
     const int afs = effectiveAfs();
     const QString why = aeq > 0 ? QStringLiteral("Remote queue too long (%1 > %2)").arg(rank).arg(aeq)
                                 : QStringLiteral("Not entering remote queues (Auto Enter Queue: Never)");
-    qCInfo(lcEngine) << m_rec.id << "leaving the remote queue of" << s->key << ":" << why;
+    qCInfo(lcEngine) << m_rec.id << "leaving the remote queue of" << userText(s->key) << ":" << why;
     closeSlot(s, false, why);
     s->aeqParked = true;
     s->lastError = why;
@@ -4963,7 +5041,7 @@ void Download::enforceQueueLimit(SourceSlot *s)
 void Download::candidateConfirmed(SourceSlot *src)
 {
     const int fam = netFamily(src->desc.net);
-    qCInfo(lcEngine) << m_rec.id << "candidate/hinted source" << src->key << "confirmed by a verified unit";
+    qCInfo(lcEngine) << m_rec.id << "candidate/hinted source" << userText(src->key) << "confirmed by a verified unit";
     src->trusted = true;
     CandNet &cn = m_candNets[fam];
     if (src->wasCandidate && !cn.confirmed) {
@@ -5002,7 +5080,7 @@ void Download::candidateFailed(SourceSlot *c, const QString &why)
     int left = 0;
     for (const auto &sp : m_slots)
         if (!sp->banned && !sp->trusted && sp->wasCandidate && netFamily(sp->desc.net) == fam) ++left;
-    qCInfo(lcEngine) << m_rec.id << netName(Net(fam)) << "candidate" << c->key << "failed the check (" << cn.failed
+    qCInfo(lcEngine) << m_rec.id << netName(Net(fam)) << "candidate" << userText(c->key) << "failed the check (" << cn.failed
                      << "of that network," << left << "left)";
     if (cn.failed >= qMax(1, m_host->tuning().candidateNetFailures) || left == 0)
         dropNetwork(fam, QStringLiteral("%1 failed the check").arg(countNoun(cn.failed, QStringLiteral("source"))));
@@ -5127,7 +5205,7 @@ void Download::nextTorrentCandidate()
     if (btCandidateReady(now, &next)) {
         m_btCandidates.removeAll(next);
         qCInfo(lcEngine) << m_rec.id << "trying the next torrent that may hold this file:" << hexId(next).left(8)
-                         << "(" << btLabel(next) << ")";
+                         << "(" << userText(btLabel(next)) << ")";
         m_hinted.btih = next;
         markDirty(true);
         considerPromotion();
@@ -5151,8 +5229,8 @@ void Download::addBtCandidate(const QByteArray &btih)
         m_hinted.btih = btih;
         m_btCandidates.removeAll(btih);
         if (!m_btCandidates.contains(hint)) m_btCandidates.prepend(hint);
-        qCInfo(lcEngine) << m_rec.id << "torrent" << hexId(btih).left(8) << "(" << btLabel(btih) << ") is tried before"
-                         << hexId(hint).left(8) << "(" << btLabel(hint) << "): larger swarm";
+        qCInfo(lcEngine) << m_rec.id << "torrent" << hexId(btih).left(8) << "(" << userText(btLabel(btih)) << ") is tried before"
+                         << hexId(hint).left(8) << "(" << userText(btLabel(hint)) << "): larger swarm";
         markDirty();
         return;
     }
@@ -5333,7 +5411,7 @@ void Download::creditWholeFile()
         m_verifiedByNet[int(s->desc.net)] += n;
         s->contributed.clear();
         if (!s->trusted) {
-            qCInfo(lcEngine) << m_rec.id << "candidate source" << s->key << "confirmed by the whole-file check";
+            qCInfo(lcEngine) << m_rec.id << "candidate source" << userText(s->key) << "confirmed by the whole-file check";
             s->trusted = true;
             s->claimed = FileHashes();
             if (s->wasCandidate) {   // [merge-1]
@@ -5490,7 +5568,7 @@ void Download::nameSearchStarted(qint64 now, const QList<Net> &nets)
             st.skipped = QStringLiteral("not needed, only torrents there");
         }
     }
-    qCInfo(lcEngine).noquote() << m_rec.id << "searching by size+name:" << nameSearchQuery().text << "size" << m_curSubject.size
+    qCInfo(lcEngine).noquote() << m_rec.id << "searching by size+name:" << userText(nameSearchQuery().text) << "size" << m_curSubject.size
                                << (m_curSubject.file >= 0 ? QStringLiteral("(file %1 of the torrent)").arg(m_curSubject.file) : QString())
                                << "on" << nets.size() << "network(s)";
     markDirty(true);
@@ -6272,7 +6350,7 @@ bool Download::startVerify()
         m_checkFirstRun = false;
         if (firstRun) {
             setCheckFirst(false);
-            qCInfo(lcEngine).noquote() << m_rec.id << "check after an unclean stop:" << notice;
+            qCInfo(lcEngine).noquote() << m_rec.id << "check after an unclean stop:" << valuesMarked(m_rec, m_partPath, notice);
             persist(true);
             m_host->finished(this);
             markDirty(true);
@@ -6312,7 +6390,7 @@ bool Download::startVerify()
                           QStringLiteral("%1, but the file was changed: Restart Download fetches it again").arg(transferStateText(TransferState::Completed)));
         m_verify.running = true;
         m_verify.finishedFile = true;
-        qCInfo(lcEngine) << m_rec.id << "Verify File: the finished file" << path;
+        qCInfo(lcEngine) << m_rec.id << "Verify File: the finished file" << userText(path);
         beginFileCheck();
         markDirty(true);
         return true;
@@ -6594,7 +6672,7 @@ void Download::endVerify(const QString &text, const QString &status)
         if (!status.isEmpty()) setVerifyNote(status, m_userPaused);
         updateStatus();
     }
-    qCInfo(lcEngine).noquote() << m_rec.id << (firstRun ? "check after an unclean stop:" : "Verify File:") << text;
+    qCInfo(lcEngine).noquote() << m_rec.id << (firstRun ? "check after an unclean stop:" : "Verify File:") << valuesMarked(m_rec, m_partPath, text);   // [iss-10]
     persist(true);
     if (!firstRun) m_host->notice(this, text);
     m_host->sharingChanged();
@@ -6626,12 +6704,12 @@ bool Download::startReaddedVerify()
     const QString id = be->addTorrent(file, QByteArray(), saveDir, true, m_rec.wantedFiles, &err);
     if (id != m_torrentId) {
         if (!id.isEmpty()) be->removeTorrent(id, false);   // another torrent: not ours to keep
-        qCWarning(lcEngine) << m_rec.id << "Verify File: the .torrent file" << file << "did not give the torrent back:" << (id.isEmpty() ? err : id);
+        qCWarning(lcEngine) << m_rec.id << "Verify File: the .torrent file" << userText(file) << "did not give the torrent back:" << (id.isEmpty() ? err : id);
         m_host->notice(this, QStringLiteral("Cannot verify %1: the torrent is no longer in the BitTorrent session and its .torrent file (%2) "
                                             "does not give it back. Nothing was changed.").arg(n, QDir::toNativeSeparators(file)));
         return true;
     }
-    qCInfo(lcEngine) << m_rec.id << "Verify File: the torrent is no longer in the BitTorrent session; taken back paused from" << file;
+    qCInfo(lcEngine) << m_rec.id << "Verify File: the torrent is no longer in the BitTorrent session; taken back paused from" << userText(file);
     m_verify.running = true;
     m_verify.readded = true;
     m_verify.finishedFile = true;
@@ -6767,7 +6845,7 @@ void Download::enterRepair(const RangeSet &bad, const RangeSet &good, bool pause
         setVerifyNote(QStringLiteral("%1 damaged, %2").arg(countNoun(m_verify.badUnits, m_verify.unitWord.isEmpty() ? QStringLiteral("part") : m_verify.unitWord),
                                                            paused ? QStringLiteral("downloaded again on resume") : QStringLiteral("downloading again")),
                       paused);
-    qCInfo(lcEngine) << m_rec.id << "repair in place:" << m_repairPath << "missing" << bad.total() << "bytes," << (awaitSets ? "waiting for block hashes" : "");
+    qCInfo(lcEngine) << m_rec.id << "repair in place:" << userText(m_repairPath) << "missing" << bad.total() << "bytes," << (awaitSets ? "waiting for block hashes" : "");
     persist(true);
 }
 

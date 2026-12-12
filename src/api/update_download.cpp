@@ -11,6 +11,7 @@
 #include <QtNetwork/QNetworkReply>
 #include <QtNetwork/QNetworkRequest>
 
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 #include "mx/update_install.h"
@@ -115,7 +116,7 @@ void UpdateDownloader::finish(Result r)
     }
     m_running = false;
     if (!r.ok)
-        qInfo("octomx: update download: %s", qPrintable(r.error));
+        qInfo("octomx: update download: %s", qPrintable(userPathsIn(r.error)));   // [iss-10] the folders marked
     emit finished(r);
 }
 

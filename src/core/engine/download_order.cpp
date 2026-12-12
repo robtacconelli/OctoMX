@@ -11,6 +11,7 @@
 
 #include "core/log.h"
 #include "mx/download_order.h"
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 
 #include <QtCore/QDir>
@@ -303,14 +304,14 @@ QString Download::preparePreview(int fileIndex, QString *error)
     }
     if (makeHardLink(path, target)) {
         m_previewPath = target;
-        qCInfo(lcEngine) << m_rec.id << "preview: hard link" << target;
+        qCInfo(lcEngine) << m_rec.id << "preview: hard link" << userText(target);
         return target;
     }
     QString err;
     if (!copyForPreview(path, target, pf.size, pf.headBytes, qMin<qint64>(pf.tailBytes, 256LL << 20), &err))
         return fail(QStringLiteral("Cannot prepare the preview: %1").arg(err));
     m_previewPath = target;
-    qCInfo(lcEngine) << m_rec.id << "preview: temporary copy (no hard link possible)" << target;
+    qCInfo(lcEngine) << m_rec.id << "preview: temporary copy (no hard link possible)" << userText(target);
     return target;
 }
 

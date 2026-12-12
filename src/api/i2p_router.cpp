@@ -2,6 +2,7 @@
 // [i2p-1] OctoMX: see mx/i2p.h
 #include "mx/i2p.h"
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
@@ -48,12 +49,40 @@ I2pMode i2pModeFrom(const QString &text)
     return I2pMode::Off;
 }
 
+I2pTunnels I2pTunnels::fromSettings(const Settings *s)
+{
+    I2pTunnels t;
+    if (!s) return t;
+    t.inLength = qBound(0, s->i(keys::i2p::InboundLength), MaxLength);
+    t.outLength = qBound(0, s->i(keys::i2p::OutboundLength), MaxLength);
+    t.inQuantity = qBound(int(MinQuantity), s->i(keys::i2p::InboundQuantity), int(MaxQuantity));
+    t.outQuantity = qBound(int(MinQuantity), s->i(keys::i2p::OutboundQuantity), int(MaxQuantity));
+    return t;
+}
+
+QByteArray I2pTunnels::samOptions() const
+{
+    return "inbound.length=" + QByteArray::number(inLength) + " outbound.length=" + QByteArray::number(outLength)
+           + " inbound.quantity=" + QByteArray::number(inQuantity) + " outbound.quantity=" + QByteArray::number(outQuantity);
+}
+
 I2p::I2p(Settings *settings, const QString &profileDir, QObject *parent)
     : QObject(parent), m_settings(settings), m_profile(profileDir), m_program(programPath())
 {
     m_soon.setSingleShot(true);
     m_soon.setInterval(200);
     connect(&m_soon, &QTimer::timeout, this, &I2p::update);
+    // [iss-10] issue #38: the sessions (BitTorrent, the OctoMX network) open again with other tunnels
+    m_tunnelsSoon.setSingleShot(true);
+    m_tunnelsSoon.setInterval(1500);
+    connect(&m_tunnelsSoon, &QTimer::timeout, this, [this] {
+        const I2pTunnels t = I2pTunnels::fromSettings(m_settings);
+        if (t == m_tunnels) return;
+        m_tunnels = t;
+        qCInfo(lcI2p).noquote() << "tunnels of our destinations now:" << QString::fromLatin1(t.samOptions());
+        emit changed();
+    });
+    m_tunnels = I2pTunnels::fromSettings(settings);
     m_retry.setSingleShot(true);
     connect(&m_retry, &QTimer::timeout, this, [this] {
         m_running.clear();
@@ -62,6 +91,10 @@ I2p::I2p(Settings *settings, const QString &profileDir, QObject *parent)
     if (settings) {
         connect(settings, &Settings::changed, this, [this](const QString &key, const QVariant &) {
             if (key == keys::i2p::PassTraffic || key == keys::i2p::PassKBps) sendPassLimits();
+            else if (key == keys::i2p::InboundLength || key == keys::i2p::OutboundLength || key == keys::i2p::InboundQuantity
+                     || key == keys::i2p::OutboundQuantity) {
+                m_tunnelsSoon.start();   // [iss-10] one change for the steps of a spin box
+            }
             else if (key == keys::i2p::Enabled || key == keys::i2p::OwnRouter || key.startsWith(QLatin1String("connection/"))) m_soon.start();
         });
     }
@@ -103,12 +136,14 @@ QString I2p::waitingText() const
     return QStringLiteral("Waiting for I2P");
 }
 
-void I2p::setStatus(I2pStatus::State s, const QString &text)
+void I2p::setStatus(I2pStatus::State s, const QString &text, const QString &logText)
 {
+    // [iss-10] text is shown as it is; logText (the values in it marked) is what the log gets, when there are values
     if (m_status.state == s && m_status.text == text) return;
-    if (m_status.state != s) qCInfo(lcI2p).noquote() << text;
+    if (m_status.state != s) qCInfo(lcI2p).noquote() << (logText.isEmpty() ? text : logText);
     m_status.state = s;
     m_status.text = text;
+    shownText(text, "i2p status");
     emit changed();
 }
 
@@ -145,11 +180,12 @@ void I2p::update()
     if (!v.allowed) {
         m_running.clear();
         m_retry.start(5000);
-        setStatus(I2pStatus::Error, v.reason);
+        setStatus(I2pStatus::Error, v.reason, v.logReason);
         return;
     }
     if (policy.bindWanted() && adapter.v4().isNull()) {
-        setStatus(I2pStatus::Error, QStringLiteral("The network adapter \"%1\" has no IPv4 address").arg(policy.bind));
+        const Sentence t = Sentence(QStringLiteral("The network adapter \"%1\" has no IPv4 address")).user(policy.bind);
+        setStatus(I2pStatus::Error, t.shown(), t.logged());
         return;
     }
     if (policy.proxy.kind == netpolicy::Proxy::Socks5 && !policy.proxy.user.isEmpty()) {
@@ -270,7 +306,9 @@ void I2p::readRouter()
             m_port = line.mid(4).toUShort();
             setStatus(I2pStatus::Starting, QStringLiteral("Connecting to the I2P network"));
         } else if (line.startsWith(QLatin1String("error "))) {
-            setStatus(I2pStatus::Error, QStringLiteral("I2P: %1").arg(line.mid(6)));
+            // the router's own words; an exception of i2pd can name a path of the profile: marked in the log
+            const Sentence t = Sentence(QStringLiteral("I2P: %1")).user(line.mid(6));
+            setStatus(I2pStatus::Error, t.shown(), t.logged());
         } else if (line.startsWith(QLatin1String("state ")) && m_port) {
             QHash<QString, QString> v;
             for (const QString &f : line.mid(6).split(QLatin1Char(' '))) v.insert(f.section(QLatin1Char('='), 0, 0), f.section(QLatin1Char('='), 1));

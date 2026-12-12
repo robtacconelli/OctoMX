@@ -74,6 +74,11 @@ const QHash<QString, const char *> &tipTable()
         {"i2p/overlayTrackers", QT_TR_NOOP("On: the trackers inside I2P learn that an OctoMX user is at your I2P address and when, and tell you of others, so you find people without knowing an address. Off: nobody is asked; you meet only users whose I2P address you add and those you met before.")},
         {"i2p/overlayMode", QT_TR_NOOP("Only over I2P hides your address from the other OctoMX users, under another identity; it has no contact with the open network and only chat works there. Also over I2P connects to them too and hides nothing. A change to or from \"only\" waits 15 to 60 minutes.")},
         {"i2p/hiddenName", QT_TR_NOOP("The name others see while you are only there over I2P. Do not use your usual one. Empty: Guest.")},
+        // [iss-10] issue #38
+        {"i2p/inboundLength", QT_TR_NOOP("How many routers the tunnels that bring data to your I2P addresses pass. More hide you better and are slower. 0 shows your internet address to those who send to you. Takes effect a moment later: the I2P sessions open again.")},
+        {"i2p/outboundLength", QT_TR_NOOP("How many routers the tunnels that carry your data out pass. More hide you better and are slower. 0 shows your internet address to the first router your data reaches. Takes effect a moment later: the I2P sessions open again.")},
+        {"i2p/inboundQuantity", QT_TR_NOOP("How many tunnels bring data to your I2P addresses at once. More carry more and stand a lost tunnel better, at a little more traffic. Takes effect a moment later: the I2P sessions open again.")},
+        {"i2p/outboundQuantity", QT_TR_NOOP("How many tunnels carry your data out at once. More carry more and stand a lost tunnel better, at a little more traffic. Takes effect a moment later: the I2P sessions open again.")},
         // ---- eD2k / Kad
         {"ed2k/enabled", QT_TR_NOOP("Search and download on eD2k servers (the eDonkey / eMule network).")},
         {"ed2k/tcpPort", QT_TR_NOOP("The eD2k TCP port other clients connect to. Forward it in the router for a high ID. After a restart.")},

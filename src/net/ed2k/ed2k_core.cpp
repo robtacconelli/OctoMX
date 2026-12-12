@@ -20,6 +20,7 @@
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QUdpSocket>
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 
 namespace mx::ed2k {
@@ -150,7 +151,7 @@ bool Ed2kCore::bindListener()
     QString why;
     const QHostAddress on = mx::netpolicy::listenAddress(m_cfg.s, &may, &why);
     if (!may) {
-        log(QStringLiteral("not listening for TCP: %1").arg(why));
+        log(QStringLiteral("not listening for TCP: %1").arg(mx::netpolicy::forLog(m_cfg.s, why)));
         m_tcpError = why;
         m_tcpPort = want ? want : 4662;
         return false;
@@ -215,11 +216,11 @@ void Ed2kCore::startBase()
         QString why;
         if (!mx::netpolicy::udpAllowed(m_cfg.s, &why)) {
             m_udpError = why;
-            log(QStringLiteral("no UDP: %1").arg(why));
+            log(QStringLiteral("no UDP: %1").arg(mx::netpolicy::forLog(m_cfg.s, why)));
         } else if (!mx::netpolicy::bindUdp(m_udp, m_cfg.s, up, &why)) {
             m_udpError = QStringLiteral("port %1: %2").arg(up).arg(why);
             if (!mx::netpolicy::bindUdp(m_udp, m_cfg.s, 0, &why))
-                log(QStringLiteral("cannot bind UDP: %1").arg(why));
+                log(QStringLiteral("cannot bind UDP: %1").arg(mx::netpolicy::forLog(m_cfg.s, why)));
         }
         m_udpPort = m_udp->localPort();
     }
@@ -354,7 +355,7 @@ void Ed2kCore::handleClientUdp(quint32 ip, quint16 port, const QByteArray &plain
         d.userHash = r.hash16();
         d.cryptOptions = r.u8() & 0x07;
         if (!r.ok() || !d.port || !acceptableSourceIp(ip)) return;
-        log(QStringLiteral("direct callback request from %1:%2").arg(ipToString(ip)).arg(d.port));
+        log(QStringLiteral("direct callback request from %1:%2").arg(userText(ipToString(ip))).arg(d.port));
         connectPeer(d);
         return;
     }
@@ -497,7 +498,7 @@ void Ed2kCore::onCallbackRequested(quint32 ip, quint16 port, quint8 crypt, const
     d.port = port;
     d.cryptOptions = crypt;
     if (uh.size() == 16) d.userHash = uh;
-    log(QStringLiteral("server callback request: connecting to %1:%2").arg(ipToString(ip)).arg(port));
+    log(QStringLiteral("server callback request: connecting to %1:%2").arg(userText(ipToString(ip))).arg(port));
     connectPeer(d);
 }
 
@@ -682,7 +683,7 @@ void Ed2kCore::learnHashset(const QByteArray &fileHash, const QList<QByteArray> 
         if (d->partHashes.isEmpty()) d->partHashes = parts;
         if (d->hashsetKnown) continue;
         d->hashsetKnown = true;
-        log(QStringLiteral("hashset for %1 verified (%2 part hashes)").arg(d->name.isEmpty() ? toHex(fileHash) : d->name).arg(parts.size()));
+        log(QStringLiteral("hashset for %1 verified (%2 part hashes)").arg(d->name.isEmpty() ? toHex(fileHash) : userText(d->name)).arg(parts.size()));
         emit hashSetLearned(d->id, QStringLiteral("ed2k-parts"), PARTSIZE, parts);
     }
 }
@@ -739,7 +740,7 @@ void Ed2kCore::addSources(const QByteArray &fileHash, const QList<PeerDescriptor
             out.append(s);
         }
         if (!out.isEmpty()) {
-            log(QStringLiteral("%1 new source(s) via %2 for %3").arg(out.size()).arg(origin, d->name.isEmpty() ? toHex(fileHash) : d->name));
+            log(QStringLiteral("%1 new source(s) via %2 for %3").arg(out.size()).arg(origin, d->name.isEmpty() ? toHex(fileHash) : userText(d->name)));
             emit sourcesFound(d->id, out);
         }
     }

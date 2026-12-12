@@ -24,6 +24,7 @@
 #include <shobjidl.h>
 #endif
 
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 
@@ -1183,7 +1184,7 @@ void OsIntegration::attach(mx::Settings *s)
     for (Assoc a : kAllAssoc) {
         const HandlerState st = handlerState(a);
         qInfo("octomx: OS integration: %s opens with %s%s", qPrintable(assocName(a)),
-              st.ours ? "OctoMX" : st.holder.isEmpty() ? "no program" : qPrintable(st.holder),
+              st.ours ? "OctoMX" : st.holder.isEmpty() ? "no program" : qPrintable(userText(st.holder)),
               st.userOnly ? " (a choice of the user in the system settings: only the user can change it)" : "");
     }
 }

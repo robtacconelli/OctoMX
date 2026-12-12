@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // OctoMX: settings catalogue (see mx/settings_keys.h). Owner: core task.
 #include "mx/settings_keys.h"
+#include "mx/i2p.h"   // [iss-10] the tunnel defaults
 
 #include <QtCore/QHash>
 #include <QtCore/QRegularExpression>
@@ -292,6 +293,11 @@ QList<SettingDef> buildSchema()
     B.s(i2p::OwnRouter, QString(), "Address of your own I2P router (SAM bridge, host:port; empty = built in)");
     B.b(i2p::PassTraffic, true, "Pass on traffic of other I2P users");
     B.i(i2p::PassKBps, 32, 12, 4096, "At most (KB/s)");
+    // [iss-10] issue #38: the tunnels of our own destinations; the defaults are what OctoMX always asked for (mx::I2pTunnels)
+    B.i(i2p::InboundLength, I2pTunnels::DefaultLength, 0, I2pTunnels::MaxLength, "Inbound tunnel length (hops)");
+    B.i(i2p::OutboundLength, I2pTunnels::DefaultLength, 0, I2pTunnels::MaxLength, "Outbound tunnel length (hops)");
+    B.i(i2p::InboundQuantity, I2pTunnels::DefaultQuantity, I2pTunnels::MinQuantity, I2pTunnels::MaxQuantity, "Inbound tunnels");
+    B.i(i2p::OutboundQuantity, I2pTunnels::DefaultQuantity, I2pTunnels::MinQuantity, I2pTunnels::MaxQuantity, "Outbound tunnels");
     B.e(i2p::TorrentMode, QStringLiteral("normal"), L({"normal", "also", "only"}), "New torrents",
         L({"Normal (no I2P)", "Also over I2P (hides nothing)", "Only over I2P"}));
     // [iss-1] issue 26: the HTTP trackers of ngosang's trackers_all_i2p.txt that answered an announce through our router

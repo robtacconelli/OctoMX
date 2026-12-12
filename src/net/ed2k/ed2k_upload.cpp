@@ -7,6 +7,7 @@
 #include "ed2k_io.h"
 #include "ed2k_opcodes.h"
 #include "ed2k_peer.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QFileInfo>
 
@@ -303,7 +304,7 @@ void UploadManager::onStartUpload(PeerConnection *pc, const QByteArray &hash)
         // upload slot per client, as in eMule)
         const bool gone = !c->pc || !c->pc->isOpen();
         if (gone && c->fileHash == hash) {
-            m_core->log(QStringLiteral("upload to %1 moves to its new connection").arg(pc->describe()));
+            m_core->log(QStringLiteral("upload to %1 moves to its new connection").arg(userText(pc->describe())));
             c->pc = pc;
             c->pc->uploadRole = true;
             countSentOn(*c);
@@ -328,7 +329,7 @@ void UploadManager::onStartUpload(PeerConnection *pc, const QByteArray &hash)
             auto it = m_clients.find(key);
             if (it == m_clients.end() || !it->uploading || !old || it->pc != old) return;
             if (!it->askedOn || !it->askedOn->isOpen() || it->sessionBytes != sent) return;
-            m_core->log(QStringLiteral("upload to %1: nothing left on this connection since the client asked on a new one, closing it").arg(old->describe()));
+            m_core->log(QStringLiteral("upload to %1: nothing left on this connection since the client asked on a new one, closing it").arg(userText(old->describe())));
             old->close(QStringLiteral("the client asked on a new connection"));
         });
         return;
@@ -387,7 +388,7 @@ void UploadManager::sharedFilesChanged()
             c.endText = QStringLiteral("Stopped: the file is no longer shared");
             endSession(c, QStringLiteral("file no longer shared"), false);
         } else {
-            m_core->log(QStringLiteral("queued client %1 dropped: %2 is no longer shared").arg(c.key, c.file.name));
+            m_core->log(QStringLiteral("queued client %1 dropped: %2 is no longer shared").arg(userText(c.key), userText(c.file.name)));
             dropClient(k);
         }
     }
@@ -461,7 +462,7 @@ void UploadManager::peerConnected(PeerConnection *pc)
     it->pc = pc;
     if (it->connectingBack || it->addNextConnect) {
         it->connectingBack = false;
-        m_core->log(QStringLiteral("queued client %1 is back").arg(pc->describe()));
+        m_core->log(QStringLiteral("queued client %1 is back").arg(userText(pc->describe())));
         if (it->forced || slotFree()) startSession(*it);
     }
 }
@@ -529,7 +530,7 @@ void UploadManager::startSession(Client &c)
     c.pc->setIdleTimeoutMs(120000);
     countSentOn(c);
     c.pc->send(PROT_EDONKEY, OP_ACCEPTUPLOADREQ);
-    m_core->log(QStringLiteral("upload slot to %1 for \"%2\"").arg(c.pc->describe(), c.file.name));
+    m_core->log(QStringLiteral("upload slot to %1 for \"%2\"").arg(userText(c.pc->describe()), userText(c.file.name)));
     report(c);
 }
 
@@ -570,7 +571,7 @@ void UploadManager::endSession(Client &c, const QString &why, bool requeue)
             if (requeue && c.pc->isOpen()) c.pc->send(PROT_EDONKEY, OP_OUTOFPARTREQS);
             c.pc->uploadRole = false;
         }
-        m_core->log(QStringLiteral("upload to %1 ended (%2, %3 sent)").arg(c.pc ? c.pc->describe() : c.key, why, formatBytes(c.sessionBytes)));
+        m_core->log(QStringLiteral("upload to %1 ended (%2, %3 sent)").arg(c.pc ? userText(c.pc->describe()) : userText(c.key), why, formatBytes(c.sessionBytes)));
         report(c, true);
         c.uploadId.clear();   // [glue-3] a re-queued client gets a new (Queued) row
         c.sessionBytes = 0;
@@ -849,7 +850,8 @@ bool UploadManager::startUploadNow(const QString &uploadId)
     c->forced = true;
     c->priority = qMax(c->priority, 1);
     sortWaiting();
-    m_core->log(QStringLiteral("upload slot forced for %1").arg(c->name.isEmpty() ? c->key : c->name));
+    m_core->log(QStringLiteral("upload slot forced for %1").arg(c->name.isEmpty() ? userText(c->key) : userText(c->name))
+);
     process();   // starts it now when connected, else connects back (LowID: when it re-asks)
     reportQueue();
     return true;

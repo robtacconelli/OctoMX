@@ -5,6 +5,7 @@
 #include "mxhash/multi_hasher.h"
 #include "mxhash/tiger_tree.h"
 #include "mx/durable_file.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QCryptographicHash>
@@ -155,7 +156,7 @@ void PartStore::open()
 
 void PartStore::onShortFile(const RangeSet &lost)
 {
-    qWarning("octomx: part file %s holds less than its record claims: %lld bytes are downloaded again", qPrintable(m_path),
+    qWarning("octomx: part file %s holds less than its record claims: %lld bytes are downloaded again", qPrintable(userText(m_path)),
              lost.total());
     m_have.remove(lost);
     m_durable.remove(lost);

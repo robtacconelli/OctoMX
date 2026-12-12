@@ -15,6 +15,7 @@
 #include <libtorrent/settings_pack.hpp>
 #include <libtorrent/sha1_hash.hpp>
 
+#include "mx/i2p.h"   // [iss-10] I2pTunnels
 #include "mx/trackers.h"
 #include "mx/types.h"
 
@@ -69,6 +70,7 @@ struct Config {
     bool i2pOnly = false;           // this is the session of the "Only over I2P" torrents
     QString i2pHost;                // the SAM bridge (empty: none now)
     int i2pPort = 0;
+    mx::I2pTunnels i2pTunnels;      // [iss-10] issue #38: the tunnels of this session's I2P destination
     QStringList i2pTrackers;
     // identity
     QString clientName = QStringLiteral("OctoMX");

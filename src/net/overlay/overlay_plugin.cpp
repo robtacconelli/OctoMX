@@ -17,6 +17,7 @@
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QNetworkInterface>
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -163,8 +164,8 @@ void OverlayPlugin::takeIdentity()
     m_id = Identity();
     QString err;
     if (!m_dataDir.isEmpty() && !m_id.loadOrCreate(m_dataDir, &err)) {
-        qCWarning(lcOverlay) << "identity:" << err;
-        Q_EMIT logMessage(QStringLiteral("OctoMX overlay: cannot create identity: %1").arg(err));
+        qCWarning(lcOverlay) << "identity:" << userText(err);
+        Q_EMIT logMessage(QStringLiteral("OctoMX overlay: cannot create identity: %1").arg(userText(err)));
     }
     m_userId = m_id.userId();
     if (hiddenMode()) takeCoarseShift();   // [i2p-2]
@@ -398,13 +399,13 @@ void OverlayPlugin::start()
         // (librats takes an address, not an interface name; IPv6 off: IPv4 only)
         const mx::netpolicy::Verdict v = mx::netpolicy::verdict(Net::Overlay, m_ctx.settings);
         bool ok = true;
-        QString why;
-        cfg.bindAddress = mx::netpolicy::bindAddressFor(m_ctx.settings, &ok, &why);
+        QString why, logWhy;
+        cfg.bindAddress = mx::netpolicy::bindAddressFor(m_ctx.settings, &ok, &why, &logWhy);
         if (!v.allowed || !ok) {
             m_status.state = ConnState::Error;
             m_status.statusText = v.allowed ? why : v.reason;
             Q_EMIT statusChanged(m_status);
-            Q_EMIT logMessage(QStringLiteral("OctoMX overlay: %1").arg(m_status.statusText));
+            Q_EMIT logMessage(QStringLiteral("OctoMX overlay: %1").arg(v.allowed ? logWhy : v.logReason));   // [iss-10] the adapter marked
             return;
         }
     }
@@ -520,9 +521,9 @@ void OverlayPlugin::start()
     m_relayTopics.clear();
     relayRoomTopics();   // [ovl-2] the default rooms at once, announced ones as they come
     dialBootstrap();
-    qCInfo(lcOverlay) << "overlay node" << m_node->nodeId().left(8) << "user" << m_displayName << "port"
+    qCInfo(lcOverlay) << "overlay node" << m_node->nodeId().left(8) << "user" << userText(m_displayName) << "port"
                       << m_node->listenPort();
-    Q_EMIT logMessage(QStringLiteral("OctoMX overlay: %1 listening on port %2").arg(m_displayName).arg(m_node->listenPort()));
+    Q_EMIT logMessage(QStringLiteral("OctoMX overlay: %1 listening on port %2").arg(userText(m_displayName)).arg(m_node->listenPort()));
     updateStatus(true);
 }
 
@@ -585,7 +586,7 @@ void OverlayPlugin::stop()
 // ------------------------------------------------------------------------------------- peers
 void OverlayPlugin::onPeerConnected(const RatsPeer &p)
 {
-    qCDebug(lcOverlay) << "peer up" << p.id.left(8) << p.address << (p.inbound ? "in" : "out") << p.transport;
+    qCDebug(lcOverlay) << "peer up" << p.id.left(8) << userText(p.address) << (p.inbound ? "in" : "out") << p.transport;
     if (m_testOpts.firewalled && p.inbound && p.transport != QLatin1String("relay")) {
         // [ovl-2] tests: behave like a node behind a NAT without a forwarded port
         qCDebug(lcOverlay) << "firewalled (test): refusing direct inbound link from" << p.id.left(8);
@@ -810,7 +811,7 @@ bool OverlayPlugin::sendToNode(const QString &nodeId, const QJsonObject &msg, co
         if (done) done(false);
         return false;
     }
-    qCDebug(lcOverlay) << "not connected to" << nodeId.left(8) << ": queueing" << jStr(msg, "t", 16) << "and dialling" << addrs;
+    qCDebug(lcOverlay) << "not connected to" << nodeId.left(8) << ": queueing" << jStr(msg, "t", 16) << "and dialling" << userText(addrs);
     q.append(Pending{encodeControl(msg), nowMs() + m_t.dialWaitMs, std::move(done)});
     if (q.size() == 1) {
         for (const QString &a : addrs) m_node->connectTo(a);
@@ -1299,7 +1300,7 @@ void OverlayPlugin::startPing(const QString &userId)
     if (it == m_users.end()) return;
     it->pingSentMs = nowMs();
     it->pingId = randomId();
-    qCDebug(lcOverlay) << "direct link to" << it->name << "lost: pinging through the mesh";
+    qCDebug(lcOverlay) << "direct link to" << userText(it->name) << "lost: pinging through the mesh";
     QJsonObject x;
     x[QStringLiteral("pid")] = it->pingId;
     publishRelay("ping", userId, x);
@@ -1407,7 +1408,7 @@ void OverlayPlugin::onReachRequest(const QString &fromUser, const QJsonObject &b
         ++dialled;
     }
     // no relayed circuit from this side: the requester opens one itself, two would race and swap routes
-    qCDebug(lcOverlay) << "connect-back for" << u.name << ":" << dialled << "address(es)";
+    qCDebug(lcOverlay) << "connect-back for" << userText(u.name) << ":" << dialled << "address(es)";
 }
 
 UserRef OverlayPlugin::localUser() const

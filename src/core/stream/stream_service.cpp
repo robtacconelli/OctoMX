@@ -8,6 +8,7 @@
 #include "core/log.h"
 #include "core/network_manager.h"
 #include "mx/download_order.h"
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 
 #include <QtCore/QCryptographicHash>
@@ -78,6 +79,7 @@ void json(HttpResponse &r, int status, const QJsonObject &o)
     r.setHeader("Cache-Control", "no-store");
     r.setHeader("X-Content-Type-Options", "nosniff");
     r.body = QJsonDocument(o).toJson(QJsonDocument::Indented);
+    shownText(QString::fromUtf8(r.body), "local API");   // [iss-10] no log mark in an answer
 }
 
 void error(HttpResponse &r, int status, const QString &code, const QString &message, const QJsonObject &extra = {})
@@ -430,7 +432,7 @@ void StreamService::listenNow()
         shown << a.toString();
     }
     m_allowedHosts << QStringLiteral("localhost:%1").arg(m_http.port());
-    qCInfo(lcCore).noquote() << "streaming API listening on" << shown.join(QStringLiteral(", ")) << "port" << m_http.port();
+    qCInfo(lcCore).noquote() << "streaming API listening on" << userText(shown.join(QStringLiteral(", "))) << "port" << m_http.port();
     emit stateChanged();
 }
 
@@ -559,7 +561,7 @@ void StreamService::housekeeping()
             if (d->streamFileName() != s->name || span.second - span.first != s->size)
                 qCWarning(lcCore).noquote() << QStringLiteral("stream %1: file %2 of the torrent is '%3' (%4 bytes); the search result "
                                                               "listed '%5' (%6 bytes) there").arg(s->id).arg(s->file)
-                                                   .arg(d->streamFileName()).arg(span.second - span.first).arg(s->name).arg(s->size);
+                                                   .arg(userText(d->streamFileName())).arg(span.second - span.first).arg(userText(s->name)).arg(s->size);
         }
         for (StreamReader *r : std::as_const(s->readers)) {
             if (r->m_waitSinceMs >= 0) { waiting = true; waitAt = r->m_pos; }
@@ -656,7 +658,7 @@ void StreamService::endStream(Stream *s, const QString &reason, bool allowKeep)
     s->endedMs = m_clock.elapsed();
     s->state = QStringLiteral("ended");
     s->endReason = keep ? reason + QStringLiteral("; it is a normal download now") : reason;
-    qCInfo(lcCore).noquote() << "stream" << s->id << s->name << "ended:" << s->endReason << "; served" << s->served << "bytes";
+    qCInfo(lcCore).noquote() << "stream" << s->id << userText(s->name) << "ended:" << s->endReason << "; served" << s->served << "bytes";
     emit stateChanged();
 }
 
@@ -673,7 +675,7 @@ void StreamService::deleteCacheLater(const QString &dir, const QString &torrentI
     QTimer::singleShot(attempt == 0 ? 50 : 1000, this, [this, d, torrentId, attempt] {
         if (!QFileInfo::exists(d)) return;
         if (QDir(d).removeRecursively() || attempt >= 60) {
-            if (QFileInfo::exists(d)) qCWarning(lcCore) << "streaming: cannot delete the cache" << d << "(it goes at the next start)";
+            if (QFileInfo::exists(d)) qCWarning(lcCore) << "streaming: cannot delete the cache" << userText(d) << "(it goes at the next start)";
             return;
         }
         deleteCacheLater(d, QString(), attempt + 1);   // a file still open (Windows): again in a moment
@@ -1016,7 +1018,7 @@ void StreamService::apiCall(const HttpRequest &req, HttpResponse &resp)
             se->api = m_nextSearch++;
             se->createdMs = m_clock.elapsed();
             m_searches.insert(se->api, se);
-            qCInfo(lcCore).noquote() << "streaming API: search" << se->api << "for" << QLatin1Char('"') + se->query.text + QLatin1Char('"');
+            qCInfo(lcCore).noquote() << "streaming API: search" << se->api << "for" << QLatin1Char('"') + userText(se->query.text) + QLatin1Char('"');
             QJsonObject ans{{QStringLiteral("id"), int(se->api)},
                             {QStringLiteral("url"), QStringLiteral("/api/v1/searches/%1").arg(se->api)},
                             {QStringLiteral("running"), true}};
@@ -1278,7 +1280,7 @@ void StreamService::selectResult(const HttpRequest &req, HttpResponse &resp, con
     if (h.durationSec > 0 && !h.isBundle && size > 0) s->bitrate = size / h.durationSec;
     s->createdMs = s->lastPlayerMs = m_clock.elapsed();
     m_streams << s;
-    qCInfo(lcCore).noquote() << "streaming API: stream" << s->id << name << (s->owned ? "(its own cache)" : "(of a download in the list)")
+    qCInfo(lcCore).noquote() << "streaming API: stream" << s->id << userText(name) << (s->owned ? "(its own cache)" : "(of a download in the list)")
                              << "download" << id;
     QJsonObject o = streamJson(s);
     o.insert(QStringLiteral("url"), linkFor(s, hostFor(req)));

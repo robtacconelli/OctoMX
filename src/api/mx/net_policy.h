@@ -48,7 +48,7 @@ struct Proxy {
     QString user, password;   // empty user: no authentication
     bool remoteDns = true;    // SOCKS5: host names are resolved by the proxy
     bool active() const { return kind != None; }
-    QString describe() const; // "SOCKS5 proxy 10.0.0.1:1080"
+    QString describe(bool forLog = false) const; // "SOCKS5 proxy 10.0.0.1:1080" ([iss-10] forLog: the address marked)
 };
 
 struct Adapter {
@@ -85,7 +85,8 @@ QHostAddress localAddressTowards(const QHostAddress &target);
 
 struct Verdict {
     bool allowed = true;
-    QString reason;   // user text when not allowed
+    QString reason;      // user text when not allowed (shown)
+    QString logReason;   // [iss-10] the same with the adapter's name marked, for the log (mx/log_text.h)
 };
 
 // Route facts the Monitor collects (true when the rule does not apply)
@@ -121,7 +122,9 @@ void applyTo(QNetworkAccessManager *nam, const Settings *s);
 QNetworkProxy adapterRelayProxy(const QString &bind, bool ipv6);
 // Networks with their own sockets (librats): the address to bind every socket to: "" (all,
 // both families), "0.0.0.0" (IPv6 off) or the adapter's address. *ok false: do not start.
-QString bindAddressFor(const Settings *s, bool *ok, QString *why = nullptr);
+// [iss-10] a text of the program about the policy, for its log line: the adapter's name and the proxy's address marked
+QString forLog(const Settings *s, const QString &text);
+QString bindAddressFor(const Settings *s, bool *ok, QString *why = nullptr, QString *logWhy = nullptr);   // [iss-10] logWhy: for the log
 // Host names: true when a SOCKS5 proxy resolves them (do not look them up here then).
 bool proxyResolvesNames(const Settings *s);
 

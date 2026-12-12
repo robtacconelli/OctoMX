@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [diag-1] report helpers: levels, address classification and masking, the plain-text report.
 #include "mx/diagnostics.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QMutex>
 #include <QtCore/QRegularExpression>
@@ -176,7 +177,9 @@ QString diagReportText(const DiagReport &r, bool hideAddresses)
                  .arg(r.logLines.size()).arg(r.logFile.isEmpty() ? QStringLiteral("the log") : QStringLiteral("octomx.log"));
     for (const QString &l : r.logLines) lines << m(l);
     lines << QString();
-    return lines.join(QLatin1Char('\n'));
+    const QString text = lines.join(QLatin1Char('\n'));
+    shownText(text, "connection test report");   // [iss-10] the window, Copy Report, Save Report, mxcli diag
+    return text;
 }
 
 } // namespace mx

@@ -16,6 +16,7 @@
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QHostInfo>
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
@@ -92,7 +93,7 @@ void KadPlugin::start()
     {   // [net-2] Kad is UDP only: off while a proxy is set, and without the chosen adapter
         const mx::netpolicy::Verdict v = mx::netpolicy::verdict(mx::Net::Kad, m_core->ctx().settings);
         if (!v.allowed) {
-            emit logMessage(v.reason);
+            emit logMessage(v.logReason);   // [iss-10] the adapter marked
             return;
         }
     }
@@ -247,7 +248,7 @@ void KadPlugin::fetchNext()
             const QByteArray data = r->readAll();
             n = m_node->loadNodesDat(data, url);
         } else {
-            emit logMessage(QStringLiteral("nodes.dat download from %1 failed: %2").arg(url, r->errorString()));
+            emit logMessage(QStringLiteral("nodes.dat download from %1 failed: %2").arg(userText(url), r->errorString()));
         }
         ++m_nodesFetches;
         if (n > 0) { m_fetching = false; m_fetchQueue.clear(); return; }
@@ -468,7 +469,7 @@ void KadPlugin::search(const mx::SearchQuery &q)
 {
     QString err;
     if (!m_started || !m_node || !m_node->search(q, &err)) {
-        if (m_started && !err.isEmpty()) emit logMessage(QStringLiteral("search \"%1\" not started: %2").arg(q.text, err));
+        if (m_started && !err.isEmpty()) emit logMessage(QStringLiteral("search \"%1\" not started: %2").arg(userText(q.text), err));
         QMetaObject::invokeMethod(this, [this, id = q.id] { emit searchDone(id); }, Qt::QueuedConnection);
     }
 }
@@ -639,7 +640,7 @@ void KadPlugin::onPeerHandshake(PeerConnection *pc)
         m_servedBuddyPc = pc;
         m_expectBuddyHash.clear();
         pc->setIdleTimeoutMs(30 * 60 * 1000);
-        emit logMessage(QStringLiteral("we are now the Kad buddy of %1").arg(pc->describe()));
+        emit logMessage(QStringLiteral("we are now the Kad buddy of %1").arg(userText(pc->describe())));
     }
     if (i.kadPort && i.kadVersion > 1) m_node->bootstrapFromPeer(pc->ip(), i.kadPort, i.kadVersion);
 }
@@ -668,7 +669,8 @@ void KadPlugin::onKadTcp(PeerConnection *pc, quint8 opcode, const QByteArray &pa
         if (!r.ok() || !m_node->checkCallback(check, file)) return;
         const quint32 ed2kIp = kadIpToEd2k(ip);
         if (!m_core->acceptableSourceIp(ed2kIp) || !tcp) return;
-        emit logMessage(QStringLiteral("Kad callback via buddy: connecting to %1:%2").arg(ipToString(ed2kIp)).arg(tcp));
+        emit logMessage(QStringLiteral("Kad callback via buddy: connecting to %1:%2").arg(userText(ipToString(ed2kIp)))
+.arg(tcp));
         m_core->connectPeer(descriptor(ed2kIp, tcp, QByteArray(), 0));
         return;
     }

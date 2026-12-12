@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include "log_words.h"
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 
@@ -37,10 +38,10 @@ bool ownWord(const QString &token)
         const QStringList l = QString::fromLatin1(kLogWords).split(QLatin1Char(' '), Qt::SkipEmptyParts);
         QSet<QString> s(l.begin(), l.end());
         for (int n = 0; n <= int(LastNet); ++n) s.insert(netName(Net(n)));
-        for (const char *w : {"eD2k", "ed2k", "Ed2k", "IPv4", "IPv6", "TLSv1", "MX", "I", "a"}) s.insert(QLatin1String(w));
+        for (const char *w : {"eD2k", "ed2k", "Ed2k", "IPv4", "IPv6", "TLSv1", "MX", "I", "a", "s"}) s.insert(QLatin1String(w));   // [iss-10] "s": "network(s)"
         return s;
     }();
-    static const QRegularExpression number = re("^\\d{1,6}(ms|s|KB|MB|GB|x|px|th)?$");
+    static const QRegularExpression number = re("^\\d{1,7}(ms|s|KB|MB|GB|x|px|th)?$");
     if (token.isEmpty()) return true;
     for (const QString &part : token.split(QLatin1Char('-')))
         if (!part.isEmpty() && !words.contains(part) && !number.match(part).hasMatch()) return false;
@@ -100,9 +101,15 @@ QString Scrubber::placeholder(const QString &kind, const QString &original)
 
 QString Scrubber::message(const QString &input)
 {
-    struct Piece { QString text; QString kind; };     // kind empty = kept as it is
+    struct Piece { QString text; QString kind; bool marked = false; };   // kind empty = kept as it is; marked: «...»
     QList<Piece> pieces;
-    const QString t = input.left(kMaxLineLength);
+    QString t = input.left(kMaxLineLength);
+    const bool cut = input.size() > t.size();
+    // [iss-10] a line of 5.15 or older, before user text was marked, whose words of a file name went into a report
+    // in clear: the words between "searching by size+name:" and its size are marked here
+    static const QRegularExpression legacyNameSearch = re("(searching by size\\+name: )(?!\xAB)(.*?)( size \\d|$)");
+    if (const QRegularExpressionMatch lm = legacyNameSearch.match(t); lm.hasMatch() && lm.capturedLength(2) > 0)
+        t.replace(lm.capturedStart(2), lm.capturedLength(2), userText(lm.captured(2)));
 
     // 1. names OctoMX knows: their places, so that the rest of the line is still read as a whole
     QString marked = t;                               // a known name = the same number of private-use characters
@@ -119,14 +126,17 @@ QString Scrubber::message(const QString &input)
     // 2. what has a form of its own; everything else is read word by word (the last group)
     static const QRegularExpression parts = re(
         "(?<name>\\x{E000}+)"
-        "|(?<text>\"(?:[^\"\\\\]|\\\\.)*(?:\"|$)|(?<![\\w])'[^']+'(?!\\w)|\xAB[^\xBB]*\xBB)"
+        // [iss-10] «...»: user text marked where the line was written (mx/log_text.h), « and » of the value doubled,
+        // also when the line is cut in it
+        "|(?<text>\xAB(?:[^\xAB\xBB]|\xAB\xAB|\xBB\xBB)*(?:\xBB|$)|\"(?:[^\"\\\\]|\\\\.)*(?:\"|$)|(?<![\\w])'[^']+'(?!\\w))"
         "|(?<link>ed2k://\\|.*\\|/?|\\b[A-Za-z][A-Za-z0-9+.-]*://\\S+|\\b(?:magnet|urn|mailto):\\S+|\\bwww\\.\\S+)"
         "|(?<mail>[\\w.+-]+@[\\w.-]+)"
         "|(?<path>\\b[A-Za-z]:[\\\\/]\\S*|\\\\\\\\\\S+|(?<![\\w.%)])~?/[^\\s/]\\S*|\\b[\\w.-]+(?:[\\\\/][\\w.-]+){2,})"
         "|(?<address>\\[?(?<![\\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%\\w+)?(?:\\]:\\d+|\\])?(?![\\w:])"
         "|\\b\\d{1,3}(?:\\.\\d{1,3}){3}(?::\\d+)?\\b|\\b[\\w-]+(?:\\.[\\w-]+)+:\\d+\\b)"
-        "|(?<number>\\b\\d{1,3}(?:[.,' ]\\d{3}){2,}\\b)"          // an exact size says which file it is
-        "|(?<small>(?<![\\w.])\\d{1,6}(?:[.,]\\d{1,3})?(?![\\w.]|,\\d))"
+        "|(?<number>\\b\\d{1,3}(?:[.,' ]\\d{3}){2,}\\b|\\b\\d{8,}\\b)"   // an exact size says which file it is
+        // [iss-10] kept: a count, a time, a port, a block size (up to 7 digits), and a download's id (random)
+        "|(?<small>(?<![\\w.])\\d{1,7}(?:[.,]\\d{1,3})?(?![\\w.]|,\\d)|\\bd[0-9a-f]{16}\\b)"
         "|(?<word>[\\w\\x{80}-\\x{10FFFF}][\\w\\x{80}-\\x{10FFFF}.@'\x60-]*)");
     static const QStringList kinds = {QStringLiteral("name"), QStringLiteral("text"), QStringLiteral("link"), QStringLiteral("mail"),
                                       QStringLiteral("path"), QStringLiteral("address"), QStringLiteral("number")};
@@ -156,18 +166,27 @@ QString Scrubber::message(const QString &input)
             at = m.capturedStart() + word.size();
             continue;
         }
+        if (kind == QLatin1String("text") && (original == QString::fromUtf8("\u00AB\u00BB") || original == QString::fromUtf8("\"\u00AB\u00BB\"")
+                                                  || original == QLatin1String("\"\""))) {
+            keep(original);   // [iss-10] an empty value
+            continue;
+        }
         // "BitTorrent": a name of a network or one word of the program in quotation marks
         if (kind == QLatin1String("text") && original.size() > 2 && original.startsWith(QLatin1Char('"'))) {
             const QString inner = original.mid(1, original.size() - 2);
             if (!inner.contains(QLatin1Char(' ')) && ownWord(inner) && netName(netFromName(inner)) == inner) { keep(original); continue; }
         }
-        pieces << Piece{original, kind};
+        // [iss-10] a marked value, also in quotation marks ("«...»", '«...»')
+        const bool markedValue = kind == QLatin1String("text") && (original.startsWith(QChar(0xAB))
+                                     || (original.size() > 3 && original.at(1) == QChar(0xAB) && original.at(original.size() - 2) == QChar(0xBB)));
+        pieces << Piece{original, kind, markedValue};
     }
     keep(t.mid(at));
 
-    // 3. own words between two replaced ones belong to the same name ("<..> the file of the <..>")
+    // 3. own words between two replaced ones belong to the same name ("<..> the file of the <..>"); [iss-10] not a
+    // piece marked where the line was written: it holds its whole value, the words beside it are the program's
     const QString text = QStringLiteral("text"), path = QStringLiteral("path"), name = QStringLiteral("name");
-    auto joins = [&](const Piece &p) { return p.kind == text || p.kind == path || p.kind == name; };
+    auto joins = [&](const Piece &p) { return !p.marked && (p.kind == text || p.kind == path || p.kind == name); };
     for (qsizetype i = 0; i + 1 < pieces.size();) {
         const bool direct = joins(pieces[i]) && joins(pieces[i + 1]);
         bool through = false;
@@ -181,7 +200,7 @@ QString Scrubber::message(const QString &input)
 
     QString out;
     for (const Piece &p : std::as_const(pieces)) out += p.kind.isEmpty() ? p.text : placeholder(p.kind, p.text);
-    if (input.size() > t.size()) out += QStringLiteral(" ...");
+    if (cut) out += QStringLiteral(" ...");
     return out;
 }
 

@@ -16,6 +16,7 @@
 #include <QtNetwork/QNetworkProxy>
 #include <QtNetwork/QNetworkReply>
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 #include "transforms.h"
@@ -116,7 +117,7 @@ void WebSearchPlugin::reloadProviders()
     }
     const ProviderSet set = loadProviders(files, m_builtinOverride);
     for (const QString &m : set.messages)
-        qCWarning(lcWeb) << m;   // [iss-6] once: logMessage would put it in the log a second time (NetworkManager)
+        qCWarning(lcWeb).noquote() << userPathsIn(m);   // [iss-10] the program's sentence, the folders marked; [iss-6] once: logMessage would put it in the log a second time (NetworkManager)
     QList<SearchBackend *> keep;
     QSet<QString> ids;
     for (const ProviderDef &def : set.providers) {
@@ -419,8 +420,8 @@ void WebSearchPlugin::addServer(const QString &addressIn, const QString &name)
 {
     const QString address = addressIn.trimmed();
     auto report = [this](bool ok, const QString &what) {
-        emit logMessage(ok ? QStringLiteral("Web search: installed provider definition %1").arg(what)
-                           : QStringLiteral("Web search: cannot add provider: %1").arg(what));
+        emit logMessage(ok ? QStringLiteral("Web search: installed provider definition %1").arg(userText(what))
+                           : QStringLiteral("Web search: cannot add provider: %1").arg(userText(what)));
     };
     if (address.startsWith(QLatin1String("http://")) || address.startsWith(QLatin1String("https://"))) {
         QNetworkRequest req{QUrl(address)};
@@ -528,7 +529,7 @@ void WebSearchPlugin::search(const SearchQuery &q)
         finishSearch(id);
     });
     s->deadline.start();
-    qCInfo(lcWeb) << "search" << id << bq.text << "on" << s->pending.size() << "indexes";
+    qCInfo(lcWeb) << "search" << id << userText(bq.text) << "on" << s->pending.size() << "indexes";
     const QSet<SearchBackend *> targets = s->pending;
     s->backendCount = targets.size();
     for (SearchBackend *b : targets) b->search(bq);

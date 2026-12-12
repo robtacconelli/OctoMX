@@ -310,6 +310,9 @@ struct TransferInfo {
     // [i2p-1] torrents: int(mx::I2pMode), 0 = normal; -1 = not a torrent (it cannot use I2P)
     int       i2pMode = -1;
     bool      i2pOnlyClosed = false;   // [i2p-1] it ran openly, or its files were on the disk before it: it cannot become "only"
+    // [iss-10] issue #41: the torrent is there over I2P now (also / only over I2P, and I2P is ready): the Network
+    // column then names I2P beside, or instead of, the open BitTorrent network
+    bool      i2pNow = false;
     // [iss-5] downloads: a finished file that a network shares again by itself (a torrent that seeds):
     // 1 = shared now (Pause stops that), 0 = paused by the user (Resume shares it again), -1 = nothing to
     // pause (not finished, not a torrent, or it does not seed for another reason, said in statusText)

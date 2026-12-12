@@ -2,6 +2,7 @@
 #include "core/database.h"
 #include "core/log.h"
 #include "mx/durable_file.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -128,7 +129,7 @@ bool Database::open(const QString &path, QString *error)
     // file's .bak); a copy that fails too gives way to a new database
     closeConnection(false);
     const QString bad = path + QStringLiteral(".bad"), bak = path + QStringLiteral(".bak");
-    qCCritical(lcDb) << "the database" << path << "is damaged (" << why << "): kept as" << bad;
+    qCCritical(lcDb) << "the database" << userText(path) << "is damaged (" << why << "): kept as" << userText(bad);
     for (const QString &x : {QString(), QStringLiteral("-wal"), QStringLiteral("-shm")}) {
         QFile::remove(bad + x);
         QFile::rename(path + x, bad + x);
@@ -137,7 +138,7 @@ bool Database::open(const QString &path, QString *error)
         QString why2;
         if (openOnce(path, &why2) && healthy(&why2)) {
             m_recovered = FromBackup;
-            qCWarning(lcDb) << "the database was restored from its last good copy" << bak;
+            qCWarning(lcDb) << "the database was restored from its last good copy" << userText(bak);
             return true;
         }
         closeConnection(false);
@@ -146,7 +147,7 @@ bool Database::open(const QString &path, QString *error)
     }
     m_recovered = Fresh;
     const bool ok = openOnce(path, error);
-    if (ok) qCWarning(lcDb) << "started a new database" << path;
+    if (ok) qCWarning(lcDb) << "started a new database" << userText(path);
     return ok;
 }
 
@@ -174,7 +175,7 @@ bool Database::openOnce(const QString &path, QString *error)
     db.setDatabaseName(path);
     if (!db.open()) {
         if (error) *error = db.lastError().text();
-        qCWarning(lcDb) << "cannot open" << path << db.lastError().text();
+        qCWarning(lcDb) << "cannot open" << userText(path) << db.lastError().text();
         db = QSqlDatabase();
         QSqlDatabase::removeDatabase(m_conn);
         m_conn.clear();
@@ -185,7 +186,7 @@ bool Database::openOnce(const QString &path, QString *error)
         closeConnection(false);
         return false;
     }
-    qCInfo(lcDb) << "opened" << path << "schema version" << schemaVersion();
+    qCInfo(lcDb) << "opened" << userText(path) << "schema version" << schemaVersion();
     emit opened();
     return true;
 }
@@ -220,7 +221,7 @@ void Database::closeConnection(bool backup)
                     QFile::rename(tmp, bak);
                     durable::syncDir(QFileInfo(bak).absolutePath());
                 } else {
-                    qCWarning(lcDb) << "cannot write the database copy" << tmp << v.lastError().text();
+                    qCWarning(lcDb) << "cannot write the database copy" << userText(tmp) << v.lastError().text();
                     QFile::remove(tmp);
                 }
             }

@@ -22,6 +22,7 @@
 #include <libtorrent/torrent_info.hpp>
 
 #include "mx/background.h"
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -105,7 +106,7 @@ void BtPlugin::init(const PluginContext &ctx)
     m_cfg = Config::fromSettings(ctx.settings);
     applyCtxToConfig();
     const QString ca = setupCaBundle();
-    qCInfo(lcBt) << "HTTPS tracker CA source:" << (ca.isEmpty() ? QStringLiteral("(none found)") : ca);
+    qCInfo(lcBt) << "HTTPS tracker CA source:" << (ca.isEmpty() ? QStringLiteral("(none found)") : userText(ca));
     loadNodes();
 
     m_thread = new QThread;
@@ -428,7 +429,7 @@ void BtPlugin::setSharedFiles(const QList<SharedFile> &files)
     const QString why = seedLibrary ? QStringLiteral("Stopped: the file is no longer shared")
                                     : QStringLiteral("Stopped: shared files are not offered on BitTorrent any more");
     for (const auto &d : std::as_const(drop)) {
-        qCInfo(lcBt) << "not seeding" << d.first << "any more:" << why;
+        qCInfo(lcBt) << "not seeding" << userText(d.first) << "any more:" << why;
         Worker *w = m_worker;
         const QString id = d.second;
         toWorker([w, id, why] { w->endUploads(id, why); });
@@ -655,7 +656,7 @@ void BtPlugin::fetchUrl(const QString &url, const QString &saveDir, bool paused,
             if (err.isEmpty())
                 err = QStringLiteral("not a .torrent file");
         }
-        qCInfo(lcBt) << "fetching" << url << "failed:" << err;
+        qCInfo(lcBt) << "fetching" << userText(url) << "failed:" << err;
         emit m_events->urlTorrentFailed(url, err);
         emit m_events->torrentError(url, err);
     });
@@ -787,7 +788,7 @@ void BtPlugin::wStorageMoved(const QString &id, const QString &path, bool ok, co
     auto it = m_snap.find(id);
     if (ok && it != m_snap.end())
         it->savePath = path;
-    qCInfo(lcBt).noquote() << "move storage" << id.left(8) << (ok ? "done:" : "failed:") << (ok ? path : error);
+    qCInfo(lcBt).noquote() << "move storage" << id.left(8) << (ok ? "done:" : "failed:") << (ok ? userText(path) : error);
     emit m_events->torrentStorageMoved(id, path, ok, error);
 }
 
@@ -1081,7 +1082,7 @@ void BtPlugin::onSeedHashed(const QString &path, const QByteArray &torrent, cons
 {
     m_hashing.remove(path);
     if (m_haveShared && !m_seedWanted.contains(path)) {   // [net-3] unshared while it was hashed
-        qCInfo(lcBt) << "not seeding" << path << ": no longer shared";
+        qCInfo(lcBt) << "not seeding" << userText(path) << ": no longer shared";
         emit m_events->seedFailed(path, QStringLiteral("no longer shared"));
         return;
     }
@@ -1111,13 +1112,13 @@ void BtPlugin::onSeedHashed(const QString &path, const QByteArray &torrent, cons
             const QString id = addParams(atp, rec, torrent, {}, &err);
             if (!id.isEmpty()) {
                 m_seeds.note(path, id);
-                qCInfo(lcBt) << "seeding" << path << "as" << id;
+                qCInfo(lcBt) << "seeding" << userText(path) << "as" << id;
                 emit m_events->seedReady(path, id);
                 return;
             }
         }
     }
-    qCInfo(lcBt) << "seedLocalFile" << path << "failed:" << err;
+    qCInfo(lcBt) << "seedLocalFile" << userText(path) << "failed:" << err;
     emit m_events->seedFailed(path, err);
 }
 

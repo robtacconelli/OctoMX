@@ -52,6 +52,7 @@ struct EngineContext {
     // [engine-4] the search service: a download started from a search hit keeps every source the
     // hit carries (and gets the ones merged into it later); background size+name searches.
     SearchManager  *search = nullptr;
+    I2p            *i2p = nullptr;         // [iss-10] whether I2P is ready (the Network column of torrents over I2P)
 };
 
 class DownloadEngine : public TransferServiceBase {

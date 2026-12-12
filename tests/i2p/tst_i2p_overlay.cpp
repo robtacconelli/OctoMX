@@ -56,6 +56,40 @@ class TstI2pOverlay : public QObject {
 private slots:
     void initTestCase() { mx::registerMetaTypes(); }
 
+    // [iss-10] issue #38: the tunnels of Settings, I2P reach the SAM session of the OctoMX network. By default what it
+    // always asked for (3 tunnels each way, and 3 hops: i2pd's default, now said); a change opens the session again
+    // with the new values; what is out of range is taken as the nearest value i2pd and libtorrent accept
+    void tunnelOptions()
+    {
+        FakeSam sam;
+        I2pUser a(QStringLiteral("Alice"), &sam, QStringLiteral("only"));
+        a.i2p->setTunnelDelay(10);
+        a.p()->start();
+        QVERIFY2(waitFor([&] { return !sam.creates().isEmpty(); }, 20000), "no session");
+        using Opts = QMap<QByteArray, QByteArray>;
+        const Opts defaults{{"inbound.length", "3"}, {"outbound.length", "3"}, {"inbound.quantity", "3"}, {"outbound.quantity", "3"}};
+        QCOMPARE(FakeSam::tunnelOptions(sam.creates().first()), defaults);
+        QVERIFY(waitFor([&] { return sam.sessionCount() == 1; }, 10000));
+
+        a->settings.setValue(QString(mx::keys::i2p::InboundLength), 1);
+        a->settings.setValue(QString(mx::keys::i2p::OutboundLength), 0);
+        a->settings.setValue(QString(mx::keys::i2p::InboundQuantity), 5);
+        a->settings.setValue(QString(mx::keys::i2p::OutboundQuantity), 16);
+        QVERIFY2(waitFor([&] { return sam.creates().size() == 2; }, 20000), "the session did not open again");
+        QCOMPARE(FakeSam::tunnelOptions(sam.creates().at(1)),
+                 Opts({{"inbound.length", "1"}, {"outbound.length", "0"}, {"inbound.quantity", "5"}, {"outbound.quantity", "16"}}));
+        QVERIFY(waitFor([&] { return sam.sessionCount() == 1; }, 10000));   // the old one is closed
+        QTest::qWait(300);
+        QCOMPARE(sam.creates().size(), 2);   // the four changes: one new session
+
+        a->settings.setValue(QString(mx::keys::i2p::InboundLength), 12);
+        a->settings.setValue(QString(mx::keys::i2p::OutboundQuantity), 0);
+        QVERIFY(waitFor([&] { return sam.creates().size() == 3; }, 20000));
+        const Opts clamped = FakeSam::tunnelOptions(sam.creates().at(2));
+        QCOMPARE(clamped.value("inbound.length"), QByteArray("7"));
+        QCOMPARE(clamped.value("outbound.quantity"), QByteArray("1"));
+    }
+
     // two users who are only there over I2P find each other through a tracker inside it, talk in a room
     // and privately, search and browse; the process talks to the bridge and to nothing else
     void onlyOverI2p()

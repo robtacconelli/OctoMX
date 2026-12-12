@@ -23,6 +23,25 @@ class Settings;
 enum class I2pMode : int { Off = 0, Also = 1, Only = 2 };
 I2pMode i2pModeFrom(const QString &text);   // "off" / "normal", "also", "only"
 
+// [iss-10] issue #38: the tunnels of OctoMX's own I2P destinations (the torrents, the OctoMX network): how many routers
+// each tunnel passes (hops) and how many tunnels there are, each way. The defaults are what OctoMX always asked for:
+// 3 hops and 3 tunnels each way. Lengths 0 to 7 (libtorrent and the I2P routers take no more), quantities 1 to 16
+// (the most i2pd and libtorrent take). 0 hops: that direction hides nothing.
+struct I2pTunnels {
+    static constexpr int DefaultLength = 3, DefaultQuantity = 3;
+    static constexpr int MaxLength = 7, MinQuantity = 1, MaxQuantity = 16;
+    int inLength = DefaultLength, outLength = DefaultLength;
+    int inQuantity = DefaultQuantity, outQuantity = DefaultQuantity;
+    static I2pTunnels fromSettings(const Settings *s);
+    // the options of a SAM SESSION CREATE: "inbound.length=3 outbound.length=3 inbound.quantity=3 outbound.quantity=3"
+    QByteArray samOptions() const;
+    bool operator==(const I2pTunnels &o) const
+    {
+        return inLength == o.inLength && outLength == o.outLength && inQuantity == o.inQuantity && outQuantity == o.outQuantity;
+    }
+    bool operator!=(const I2pTunnels &o) const { return !(*this == o); }
+};
+
 struct I2pStatus {
     enum State { Off = 0, Starting, Ready, Error };
     State state = Off;
@@ -50,9 +69,13 @@ public:
     void setProgram(const QString &path, const QStringList &args = {}) { m_program = path; m_args = args; }   // tests
     qint64 routerPid() const;          // 0: none runs
     QStringList routerOptions() const; // what the router is started with (i2pd's options)
+    // [iss-10] the tunnels our destinations ask for (Settings, I2P), 1.5 s after the last change; then changed() is
+    // emitted and the sessions open again
+    I2pTunnels tunnels() const { return m_tunnels; }
+    void setTunnelDelay(int ms) { m_tunnelsSoon.setInterval(ms); }   // tests
 
 signals:
-    void changed();                    // the state or the address of the bridge
+    void changed();                    // the state or the address of the bridge, or the tunnels (tunnels())
 
 private:
     void update();                     // start / stop / restart what the settings and the policy ask for
@@ -62,7 +85,7 @@ private:
     void readRouter();
     void fetchRouterList(QStringList servers);
     void probeOwnRouter();
-    void setStatus(I2pStatus::State s, const QString &text);
+    void setStatus(I2pStatus::State s, const QString &text, const QString &logText = QString());
     void sendPassLimits();
     QString dataDir() const { return m_profile + QStringLiteral("/i2p"); }
 
@@ -78,6 +101,8 @@ private:
     QTcpSocket *m_probe = nullptr;
     QNetworkAccessManager *m_nam = nullptr;
     QTimer m_soon, m_retry;
+    QTimer m_tunnelsSoon;              // [iss-10]
+    I2pTunnels m_tunnels;              // what the sessions were last told
     QElapsedTimer m_noTunnels;
     int m_failures = 0;
 };

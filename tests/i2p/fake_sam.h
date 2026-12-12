@@ -12,6 +12,7 @@
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QHash>
+#include <QtCore/QMap>
 #include <QtCore/QPointer>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSemaphore>
@@ -79,6 +80,7 @@ public:
     int pexMessages = 0;                 // i2p_pex messages, also those with no peer
     QList<QUrl> announces;               // what reached the tracker
     QHash<QByteArray, QSet<QByteArray>> swarm;   // info-hash -> destination hashes
+    QList<QByteArray> creates;           // [iss-10] every SESSION CREATE line, in order (the tunnel options)
     QList<QByteArray> sessions() const { return m_sessions.keys(); }
     QByteArray destinationOf(const QByteArray &session) const { return m_sessions.value(session).dest; }
     int sessionCount() const { return int(m_sessions.size()); }
@@ -183,6 +185,7 @@ private:
             const QByteArray d = newDestination();
             s->write("DEST REPLY PUB=" + d + " PRIV=" + d + "\n");
         } else if (line.startsWith("SESSION CREATE")) {
+            creates << line.trimmed();
             const QByteArray id = field(line, "ID");
             QByteArray d = field(line, "DESTINATION");
             if (d == "TRANSIENT") d = newDestination();
@@ -296,6 +299,16 @@ public:
     int pexMessages() const { int v = 0; call([&] { v = m_core->pexMessages; }); return v; }
     void clearAnnounces() { call([this] { m_core->announces.clear(); }); }
     QList<QByteArray> sessions() const { QList<QByteArray> v; call([&] { v = m_core->sessions(); }); return v; }
+    QList<QByteArray> creates() const { QList<QByteArray> v; call([&] { v = m_core->creates; }); return v; }   // [iss-10]
+    // [iss-10] the tunnel options of a SESSION CREATE line: "inbound.length" -> "3" ...
+    static QMap<QByteArray, QByteArray> tunnelOptions(const QByteArray &line)
+    {
+        QMap<QByteArray, QByteArray> m;
+        for (const QByteArray &f : line.split(' '))
+            if ((f.startsWith("inbound.") || f.startsWith("outbound.")) && f.contains('='))
+                m.insert(f.left(f.indexOf('=')), f.mid(f.indexOf('=') + 1));
+        return m;
+    }
     QByteArray destinationOf(const QByteArray &session) const { QByteArray v; call([&] { v = m_core->destinationOf(session); }); return v; }
     int sessionCount() const { int v = 0; call([&] { v = m_core->sessionCount(); }); return v; }
     QStringList connects() const { QStringList v; call([&] { v = m_core->connects; }); return v; }   // [i2p-4] destinations dialled (b32)

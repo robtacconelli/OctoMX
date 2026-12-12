@@ -11,6 +11,7 @@
 #include <QtCore/QtEndian>
 #include <QtNetwork/QHostAddress>
 
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 
 namespace mx::ovl {
@@ -888,8 +889,8 @@ void OverlayPlugin::onGetClose(const QString &nodeId, const QJsonObject &o, bool
         st = TransferState::Cancelled;
         text = tr("Cancelled by remote");
     }
-    closeUpload(s, code.isEmpty() ? QStringLiteral("closed by peer") : QStringLiteral("closed by peer: ") + code
-                       + (why.isEmpty() ? QString() : QStringLiteral(" (") + why + QLatin1Char(')')),
+    closeUpload(s, code.isEmpty() ? QStringLiteral("closed by peer") : QStringLiteral("closed by peer: ") + userText(code)
+                       + (why.isEmpty() ? QString() : QStringLiteral(" (") + userText(why) + QLatin1Char(')')),
                 false, st, text);
 }
 
@@ -1107,7 +1108,7 @@ void OverlayPlugin::closeUpload(UploadSession *s, const QString &reason, bool no
     giveBackSlot(s);   // [net-3]
     reportWaiting();
     if (notifyPeer) sendSlot(this, s->nodeId, s->sid, QStringLiteral("closed"), 0, reason);
-    qCInfo(lcOverlay) << "upload" << s->name << "to" << s->userName << "closed:" << reason << s->bytesSent << "bytes";
+    qCInfo(lcOverlay) << "upload" << userText(s->name) << "to" << userText(s->userName) << "closed:" << reason << s->bytesSent << "bytes";
     // [up-1] the row's last word: how it ended, no rate any more, the bytes really handed to the link
     // (the core's tracker says "Complete" only when that is the whole file)
     if (s->active || s->bytesSent > 0) {

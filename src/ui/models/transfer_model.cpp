@@ -72,15 +72,26 @@ QString classicSourceStatus(const QString &raw)
 }
 
 // [ui-e] the Network column: "BT+eD2k" for a file row, "eD2k", "OctoMX, DSL", "Kad network" ... for a source
-QString networksText(const QList<Net> &nets)
+// [iss-10] issue #41: the networks of a download row. A torrent over I2P names I2P: "BT+I2P" on the open network and
+// over I2P, "I2P" only over I2P (the cell of a torrent client's Networks column: Public, I2P). spelled = the full
+// names for the tool tip
+QStringList downloadNetworks(const TransferInfo &t, bool spelled)
 {
     QStringList parts;
-    for (Net n : nets) {
-        const QString l = search::netLabel(n);
-        if (!l.isEmpty() && !parts.contains(l))
-            parts << l;
+    auto add = [&parts](const QString &s) {
+        if (!s.isEmpty() && !parts.contains(s))
+            parts << s;
+    };
+    for (Net n : t.networks) {
+        if (n == Net::BitTorrent && t.i2pMode == 2) {
+            add(spelled ? QObject::tr("BitTorrent over I2P") : QStringLiteral("I2P"));
+            continue;
+        }
+        add(spelled ? netName(n) : search::netLabel(n));
+        if (n == Net::BitTorrent && t.i2pMode == 1 && t.i2pNow)
+            add(spelled ? QObject::tr("BitTorrent over I2P") : QStringLiteral("I2P"));
     }
-    return parts.join(QLatin1Char('+'));
+    return parts;
 }
 
 QString sourceNetworkText(const TransferSource &s)
@@ -301,13 +312,25 @@ int TransferModel::userCount(const TransferInfo &t) const
     return listed;
 }
 
+// [iss-10] issue #41: the Network cell of a download row is never empty. A download: the networks its sources are or
+// were found on (the engine), "None yet" before any is found; a finished one: the networks that offer it now (the
+// engine: Download::offeredNetworks), "Not shared" when none does. Both sort after the networks.
 QString TransferModel::networkText(const TransferInfo &t) const
 {
-    if (!m_uploads)
-        return fmt::exactSizes() ? QString() : networksText(t.networks);
+    if (!m_uploads) {
+        if (fmt::exactSizes())
+            return QString();   // the column is "Speed" then: the speed of the users (source rows)
+        const QString nets = downloadNetworks(t, false).join(QLatin1Char('+'));
+        if (!nets.isEmpty())
+            return nets;
+        return transfers::isFinished(t) ? tr("Not shared") : tr("None yet");
+    }
     const TransferSource s = t.sources.value(0);
     if (!fmt::exactSizes()) {
-        const QString net = search::netLabel(t.peer.net != Net::Unknown ? t.peer.net : s.net);
+        Net n = t.peer.net != Net::Unknown ? t.peer.net : s.net;
+        if (n == Net::Unknown && !t.networks.isEmpty())
+            n = t.networks.first();   // [iss-10] the network of the upload (a seed of the library: BT)
+        const QString net = search::netLabel(n);
         if (isConnectionType(s.connection) && s.connection != QLatin1String("Unknown"))
             return net.isEmpty() ? s.connection : net + QStringLiteral(", ") + s.connection;
         if (!net.isEmpty())
@@ -337,6 +360,8 @@ SortValue TransferModel::sortValue(const TransferInfo &t, int column) const
         const QString s = networkText(t);
         if (m_uploads && fmt::exactSizes())   // "Speed": slow lines first
             return number(search::connectionRank(s) >= 0, search::connectionRank(s));
+        if (!m_uploads && t.networks.isEmpty())   // [iss-10] "None yet" / "Not shared": after the networks
+            return SortValue{false, s, 0, 0};
         return text(s);
     }
     case DBytes:
@@ -648,8 +673,8 @@ QVariant TransferModel::data(const QModelIndex &i, int role) const
         return t.id;
     if (role == KindRole)
         return isSourceRow(i) ? 1 : 0;
-    if (role == ClipRole)
-        return i.column() == 2;
+    if (role == ClipRole)   // [iss-10] the Speed column clips as the original WinMX did; the Network column elides with "..."
+        return i.column() == 2 && fmt::exactSizes();
     if (role == OverflowRole)
         return i.column() == 4;
     if (m_uploads && i.column() == DFileUp && (role == Qt::DisplayRole || role == Qt::ToolTipRole))   // [iss-1]
@@ -782,6 +807,14 @@ QVariant TransferModel::fileData(const TransferInfo &t, int col, int role) const
         }
         if (col == DBytes)
             return t.size > 0 ? tr("%1 of %2").arg(fmt::exactBytes(t.done), fmt::exactBytes(t.size)) : fmt::exactBytes(t.done);
+        if (col == DSpeed && !fmt::exactSizes()) {   // [iss-10] issue #41: the networks spelled out, and what they mean
+            const QString nets = downloadNetworks(t, true).join(QStringLiteral(", "));
+            if (transfers::isFinished(t))
+                return nets.isEmpty() ? tr("Not shared: no network offers this file now (it is not in Shared Files, or the networks "
+                                           "that share it are off; a torrent that does not seed)")
+                                      : tr("Offered now on: %1").arg(nets);
+            return nets.isEmpty() ? tr("No source found yet") : tr("Sources found on: %1").arg(nets);
+        }
         if (col == DStatus) {
             QString tip = t.errorText.isEmpty() ? displayStatus(t) : displayStatus(t) + QLatin1Char('\n') + t.errorText;
             // [ui-i] what the bar shows, in numbers: "412 MB of 1.09 GB (38 %), 6 parts downloading"

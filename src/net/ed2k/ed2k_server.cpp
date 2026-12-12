@@ -4,6 +4,7 @@
 #include "ed2k_io.h"
 #include "ed2k_opcodes.h"
 #include "ed2k_tags.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
@@ -495,13 +496,13 @@ void ServerManager::fetchServerList(const QString &urls)
                 const int before = int(m_servers.size());
                 const bool trusted = url.contains(QLatin1String("emule-security.org"));
                 mergeServers(list, trusted);
-                emit log(QStringLiteral("server list %1: %2 servers (%3 new)").arg(url).arg(list.size()).arg(m_servers.size() - before));
+                emit log(QStringLiteral("server list %1: %2 servers (%3 new)").arg(userText(url)).arg(list.size()).arg(m_servers.size() - before));
                 save();
                 emit changed();
                 m_fetching = false;
                 return;
             }
-            emit log(QStringLiteral("server list %1 failed: %2").arg(url, reply->error() != QNetworkReply::NoError ? reply->errorString() : err));
+            emit log(QStringLiteral("server list %1 failed: %2").arg(userText(url), reply->error() != QNetworkReply::NoError ? reply->errorString() : err));
             (*tryNext)(remaining);
         });
     };
@@ -562,7 +563,7 @@ void ServerManager::reconnectCurrent()
 {
     if (!m_current) return;
     const QString id = m_current->id();
-    log(QStringLiteral("reconnecting to %1 for a new client ID").arg(m_current->info().name.isEmpty() ? id : m_current->info().name));
+    log(QStringLiteral("reconnecting to %1 for a new client ID").arg(m_current->info().name.isEmpty() ? userText(id) : userText(m_current->info().name)));
     disconnectServer(id);
     connectServer(id);
 }
@@ -629,7 +630,7 @@ void ServerManager::tryConnect(int i, bool manual)
     connect(c, &ServerConnection::loggedIn, this, [this, c] { onLoggedIn(c); });
     connect(c, &ServerConnection::closed, this, [this, c](const QString &why) { onClosed(c, why); });
     connect(c, &ServerConnection::serverMessage, this, [this, c](const QString &m) {
-        emit log(QStringLiteral("[%1] %2").arg(c->info().name.isEmpty() ? c->id() : c->info().name, m));
+        emit log(QStringLiteral("[%1] %2").arg(c->info().name.isEmpty() ? userText(c->id()) : userText(c->info().name), userText(m)));
         emit serverMessage(c->id(), m);   // [glue-2] NetworkPlugin::serverMessage
     });
     connect(c, &ServerConnection::statusUpdated, this, [this, c](quint32 users, quint32 files) {
@@ -658,7 +659,7 @@ void ServerManager::tryConnect(int i, bool manual)
         mergeServers(l, false);
         if (m_servers.size() != before) { emit log(QStringLiteral("%1 server(s) added from server list").arg(m_servers.size() - before)); emit changed(); }
     });
-    emit log(QStringLiteral("connecting to %1 (%2)%3%4").arg(s.name.isEmpty() ? s.id() : s.name, s.id(),
+    emit log(QStringLiteral("connecting to %1 (%2)%3%4").arg(s.name.isEmpty() ? userText(s.id()) : userText(s.name), userText(s.id()),
               obf ? QStringLiteral(" obfuscated") : QString(), manual ? QStringLiteral(" [manual]") : QString()));
     c->start();
     emit changed();
@@ -691,8 +692,8 @@ void ServerManager::onLoggedIn(ServerConnection *c)
     if (fresh) {
         m_offered.clear();
         m_lastOfferMs = 0;
-        emit log(QStringLiteral("connected to %1, %2 (ID %3)%4").arg(c->info().name.isEmpty() ? c->id() : c->info().name,
-                  c->lowId() ? QStringLiteral("LowID") : QStringLiteral("HighID")).arg(c->clientId())
+        emit log(QStringLiteral("connected to %1, %2 (ID %3)%4").arg(c->info().name.isEmpty() ? userText(c->id()) : userText(c->info().name),
+                  c->lowId() ? QStringLiteral("LowID") : QStringLiteral("HighID")).arg(userText(QString::number(c->clientId())))
                   .arg(c->obfuscated() ? QStringLiteral(", obfuscated") : QString()));
     }
     emit connectedChanged();
@@ -709,7 +710,7 @@ void ServerManager::onClosed(ServerConnection *c, const QString &reason)
     if (wasCurrent) {
         m_current = nullptr;
         m_offered.clear();
-        emit log(QStringLiteral("disconnected from %1: %2").arg(c->info().name.isEmpty() ? c->id() : c->info().name, reason));
+        emit log(QStringLiteral("disconnected from %1: %2").arg(c->info().name.isEmpty() ? userText(c->id()) : userText(c->info().name), reason));
         if (m_tcpActive) finishTcpSearch(m_tcpActive);
         m_nextAutoConnectMs = m_clock.elapsed() + 10000;
         if (!m_core->cfg().b(QStringLiteral("ed2k/reconnect"), true)) m_manualDisconnect = true;
@@ -725,7 +726,7 @@ void ServerManager::onClosed(ServerConnection *c, const QString &reason)
             s.nextRetryMs = m_clock.elapsed() + backoff;
         }
         m_dirty = true;
-        emit log(QStringLiteral("server %1 failed: %2").arg(s.name.isEmpty() ? s.id() : s.name, reason));
+        emit log(QStringLiteral("server %1 failed: %2").arg(s.name.isEmpty() ? userText(s.id()) : userText(s.name), reason));
         if (m_attempts.isEmpty() && !m_current) {
             ++m_consecutiveFailures;
             m_nextAutoConnectMs = m_clock.elapsed() + (m_consecutiveFailures < 6 ? 1000 : 30000);
@@ -777,7 +778,7 @@ void ServerManager::search(const mx::SearchQuery &q)
     s.maxResults = q.maxResults > 0 ? q.maxResults : 2000;
     s.createdMs = m_clock.elapsed();
     if (s.payload.isEmpty()) {
-        emit log(QStringLiteral("search \"%1\": %2").arg(q.text, err));
+        emit log(QStringLiteral("search \"%1\": %2").arg(userText(q.text), err));
         QMetaObject::invokeMethod(this, [this, id = q.id] { emit searchDone(id); }, Qt::QueuedConnection);
         return;
     }
@@ -1042,7 +1043,8 @@ void ServerManager::pumpOffers()
     for (const mx::SharedFile &f : batch) m_offered.insert(f.hashes.ed2k);
     m_lastOfferMs = now;
     emit log(QStringLiteral("offered %1 file(s) to %2 (%3 total)").arg(batch.size())
-             .arg(c->info().name.isEmpty() ? c->id() : c->info().name).arg(m_offered.size()));
+             .arg(c->info().name.isEmpty() ? userText(c->id()) : userText(c->info().name)).arg(m_offered.size())
+);
 }
 
 // ---------------------------------------------------------------- UDP

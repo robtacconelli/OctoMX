@@ -3,6 +3,7 @@
 #include "gnut_plugin_impl.h"
 #include "gnut_huge.h"
 
+#include "mx/log_text.h"
 #include "mxhash/encoding.h"
 
 #include <QtCore/QFileInfo>
@@ -58,7 +59,7 @@ void GnutellaPlugin::search(const mx::SearchQuery &q)
     rememberGuid(m_queryGuids, m_queryGuidOrder, guid, q.id);
     auto it = m_searches.insert(q.id, s);
     sendSearch(*it);
-    log(QStringLiteral("search #%1 \"%2\" sent to %3 ultrapeers").arg(q.id).arg(s.words.join(QLatin1Char(' '))).arg(it->sentTo.size()));
+    log(QStringLiteral("search #%1 \"%2\" sent to %3 ultrapeers").arg(q.id).arg(userText(s.words.join(QLatin1Char(' ')))).arg(it->sentTo.size()));
 }
 
 void GnutellaPlugin::sendSearch(SearchState &s, UltrapeerConnection *only)
@@ -141,7 +142,7 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
     QueryHit qh;
     QString err;
     if (!parseQueryHit(m.payload, &qh, &err)) {
-        qCDebug(lcGnut).noquote() << "bad query hit from" << c->id() << err;
+        qCDebug(lcGnut).noquote() << "bad query hit from" << userText(c->id()) << err;
         return;
     }
     SourceDesc base;
@@ -313,7 +314,7 @@ void GnutellaPlugin::findSources(const QString &downloadId, const mx::FileHashes
     f.hashes.mergeFrom(h);
     f.size = size;
     f.name = name;
-    if (fresh) log(QStringLiteral("looking for sources of %1 (%2)").arg(name, sha1Urn(h.sha1)));
+    if (fresh) log(QStringLiteral("looking for sources of %1 (%2)").arg(userText(name), sha1Urn(h.sha1)));
 }
 
 void GnutellaPlugin::stopFindSources(const QString &downloadId)
@@ -344,7 +345,7 @@ void GnutellaPlugin::sendFinderQuery(Finder &f)
     f.lastQuery = nowSecs();
     ++f.queries;
     m_lastFinderQuery = f.lastQuery;
-    log(QStringLiteral("source query #%1 for %2 (\"%3\" + %4)").arg(f.queries).arg(f.name, qm.text, sha1Urn(f.hashes.sha1)));
+    log(QStringLiteral("source query #%1 for %2 (\"%3\" + %4)").arg(f.queries).arg(userText(f.name), userText(qm.text), sha1Urn(f.hashes.sha1)));
 }
 
 mx::RangeSource *GnutellaPlugin::openSource(const QString &downloadId, const mx::FileHashes &h, qint64 size,
@@ -391,7 +392,7 @@ bool GnutellaPlugin::requestPush(GnutSource *s, const SourceDesc &d)
     const QByteArray payload = buildPushPayload(p);
     for (UltrapeerConnection *c : ups) c->send(Message::make(MsgPush, payload, 6));
     for (const HostPort &pp : d.proxies.mid(0, 3)) sendPushProxyRequest(pp, d.guid, d.index);
-    log(QStringLiteral("PUSH request for %1 (%2) via %3 ultrapeers + %4 push proxies").arg(guidHex(d.guid), d.name.left(60))
+    log(QStringLiteral("PUSH request for %1 (%2) via %3 ultrapeers + %4 push proxies").arg(guidHex(d.guid), userText(d.name.left(60)))
             .arg(ups.size()).arg(qMin(3, int(d.proxies.size()))));
     return true;
 }
@@ -417,7 +418,8 @@ void GnutellaPlugin::sendPushProxyRequest(const HostPort &proxy, const QByteArra
     connect(sock, &QTcpSocket::connected, sock, [sock, req] { sock->write(req); });
     connect(sock, &QTcpSocket::readyRead, sock, [this, sock, proxy] {
         const QByteArray line = sock->readLine(256).trimmed();
-        qCDebug(lcGnut).noquote() << "push-proxy" << proxy.toString() << "replied" << line;
+        qCDebug(lcGnut).noquote() << "push-proxy" << userText(proxy.toString()) << "replied" << userText(line);
+
         Q_UNUSED(this)
         sock->deleteLater();
     });

@@ -186,6 +186,11 @@ inline constexpr K Trackers{"i2p/trackers"};                // open trackers ins
 inline constexpr K OverlayTrackers{"i2p/overlayTrackers"};  // the OctoMX network announces itself at those trackers (first contact)
 inline constexpr K OverlayMode{"i2p/overlayMode"};          // Enum: off | also | only
 inline constexpr K HiddenName{"i2p/hiddenName"};            // the name in the OctoMX network while overlayMode is "only"
+// [iss-10] issue #38: the tunnels of our own destinations (mx::I2pTunnels), hops and number, each way
+inline constexpr K InboundLength{"i2p/inboundLength"};
+inline constexpr K OutboundLength{"i2p/outboundLength"};
+inline constexpr K InboundQuantity{"i2p/inboundQuantity"};
+inline constexpr K OutboundQuantity{"i2p/outboundQuantity"};
 }
 
 namespace ed2k {

@@ -3,6 +3,7 @@
 #include "gnut_plugin_impl.h"
 #include "gnut_huge.h"
 
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 #include "mxhash/encoding.h"
 #include "mxhash/tiger_tree.h"
@@ -51,7 +52,7 @@ void GnutellaPlugin::noteReachable(quint32 peerIp, const QString &how)
     m_reachable = true;
     m_reachableHow = how;
     m_browseCache.clear();
-    log(QStringLiteral("incoming connection (%1) from %2: not firewalled").arg(how, ipToString(peerIp)));
+    log(QStringLiteral("incoming connection (%1) from %2: not firewalled").arg(how, userText(ipToString(peerIp))));
     emitStatus();
 }
 
@@ -102,13 +103,13 @@ void GnutellaPlugin::onTlsIncoming(QTcpSocket *s, const QByteArray &first)
     connect(t, &TlsSocket::encrypted, this, [this, t] {
         if (!m_tlsHandshaking.remove(t)) return;
         t->disconnect(this);
-        qCDebug(lcGnut).noquote() << "incoming TLS from" << t->peerAddress().toString() << t->cipherName();
+        qCDebug(lcGnut).noquote() << "incoming TLS from" << userText(t->peerAddress().toString()) << t->cipherName();
         beginSniff(t);
         if (t->bytesAvailable() > 0) onSniffReadyRead(t);
     });
     connect(t, &QTcpSocket::errorOccurred, this, [this, t](QAbstractSocket::SocketError) {
         if (!m_tlsHandshaking.remove(t)) return;
-        qCDebug(lcGnut).noquote() << "incoming TLS from" << t->peerAddress().toString() << "failed:" << t->tlsError();
+        qCDebug(lcGnut).noquote() << "incoming TLS from" << userText(t->peerAddress().toString()) << "failed:" << t->tlsError();
         t->disconnect(this);
         t->deleteLater();
     });
@@ -199,7 +200,7 @@ void GnutellaPlugin::answerIncomingHandshake(QTcpSocket *s, const HeaderBlock &h
     for (const HostPort &g : m_hosts.goodHosts(10)) if (!ups.contains(g.toString()) && ups.size() < 10) ups << g.toString();
     if (!ups.isEmpty()) r.add(QStringLiteral("X-Try-Ultrapeers"), ups.join(QLatin1Char(',')));
     s->write(r.serialize());
-    log(QStringLiteral("answered incoming handshake from %1 (%2) with 503 + %3 ultrapeers").arg(s->peerAddress().toString(), agent).arg(ups.size()));
+    log(QStringLiteral("answered incoming handshake from %1 (%2) with 503 + %3 ultrapeers").arg(userText(s->peerAddress().toString()), userText(agent)).arg(ups.size()));
     connect(s, &QTcpSocket::bytesWritten, s, [s] { if (s->bytesToWrite() == 0) s->disconnectFromHost(); });
     connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
     QTimer::singleShot(5000, s, [s] { s->abort(); s->deleteLater(); });
@@ -223,7 +224,7 @@ void GnutellaPlugin::handleGiv(QTcpSocket *s, const QByteArray &lineIn)
         if (w.src) { w.src->acceptPushedSocket(s); return; }
         if (w.browse) { w.browse->startWithSocket(s); return; }
     }
-    qCDebug(lcGnut).noquote() << "unexpected GIV from" << s->peerAddress().toString();
+    qCDebug(lcGnut).noquote() << "unexpected GIV from" << userText(s->peerAddress().toString());
     s->abort();
     s->deleteLater();
 }
@@ -257,7 +258,7 @@ void GnutellaPlugin::dropUnshared()
         // a session whose last request was the file (sending, or between requests on a kept connection)
         if (s->file().path.isEmpty() && s->file().hashes.sha1.isEmpty()) continue;
         if (!stillShared(s->file().hashes.sha1, s->file().path)) {
-            log(QStringLiteral("upload of %1 stopped: no longer shared").arg(s->file().name));
+            log(QStringLiteral("upload of %1 stopped: no longer shared").arg(userText(s->file().name)));
             s->stopNotShared();
         }
     }
@@ -392,7 +393,7 @@ void GnutellaPlugin::onQuery(UltrapeerConnection *c, const Message &m)
     QueryMsg q;
     if (!parseQuery(m.payload, &q)) return;
     if (m_stats.queriesSeen <= 30)
-        log(QStringLiteral("query routed to us by %1 (hops %2): \"%3\"%4").arg(c->id()).arg(m.hops).arg(q.effectiveText().left(60))
+        log(QStringLiteral("query routed to us by %1 (hops %2): \"%3\"%4").arg(userText(c->id())).arg(m.hops).arg(userText(q.effectiveText().left(60)))
                 .arg(q.sha1s.isEmpty() ? QString() : QStringLiteral(" + ") + sha1Urn(q.sha1s.first())));
     if (q.firewalled() && firewalled()) return;          // neither side could connect
     QList<int> matches;
@@ -458,7 +459,7 @@ void GnutellaPlugin::onQuery(UltrapeerConnection *c, const Message &m)
     // [iss-6] one line a minute in the log (logAnsweredSummary), not one line per query (several a second)
     ++m_answeredSinceLog;
     m_hitsSinceLog += sent;
-    qCDebug(lcGnut).noquote() << "answered query" << q.effectiveText().left(60) << "with" << sent << "results via" << c->id();
+    qCDebug(lcGnut).noquote() << "answered query" << userText(q.effectiveText().left(60)) << "with" << sent << "results via" << userText(c->id());
 }
 
 // ---------------------------------------------------------------- PUSH (we are the target)
@@ -477,7 +478,7 @@ void GnutellaPlugin::onPush(UltrapeerConnection *c, const Message &m)
     mx::SharedFile f;
     QString name = QStringLiteral("browse");
     if (sharedByIndex(p.index, &f)) name = f.name;
-    log(QStringLiteral("PUSH from %1 for index %2: connecting back%3").arg(target.toString()).arg(p.index)
+    log(QStringLiteral("PUSH from %1 for index %2: connecting back%3").arg(userText(target.toString())).arg(p.index)
             .arg(p.tls && tlsMode() != TlsMode::Off ? QStringLiteral(" with TLS") : QString()));
     QTcpSocket *s = newSocket(p.tls, this);   // [enc-1]
     ++m_pushConnecting;
@@ -680,7 +681,8 @@ void GnutellaPlugin::reportUploadFinished(const QString &id)
 void GnutellaPlugin::noteIncomingHttp(const HostPort &peer, const QString &what)
 {
     ++m_stats.incomingHttp;
-    qCInfo(lcGnut).noquote() << "HTTP from" << peer.toString() << what;
+    qCInfo(lcGnut).noquote() << "HTTP from" << userText(peer.toString()) << userText(what);
+
 }
 
 void GnutellaPlugin::reportUpload(const mx::TransferInfo &t)

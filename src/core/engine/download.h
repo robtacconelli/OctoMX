@@ -54,6 +54,10 @@ public:
     virtual void completedFile(class Download *d) = 0;             // downloadCompleted
     virtual void notice(class Download *d, const QString &text) = 0;   // [ver-1] → downloadNotice
     virtual void sharingChanged() = 0;                             // [ver-1] busy paths / partial sharing: now
+    // [iss-10] issue #41: one of these files is seeded as a torrent of the library now (bt/seedLibrary, or seeded
+    // from Shared Files), not by a download
+    virtual bool librarySeeds(const QStringList &paths) const { Q_UNUSED(paths) return false; }
+    virtual bool i2pReady() const { return false; }   // [iss-10] I2P is ready: torrents over I2P are reachable
 };
 
 class HostView;
@@ -104,6 +108,11 @@ public:
     bool canPauseSharing(QString *why) const;
     bool sharePaused() const { return m_sharePaused; }
     int sharing() const;
+    // [iss-10] issue #41: the networks that offer the file(s) of a finished download now (its Network column):
+    // BitTorrent while its torrent seeds or the library seeds the file as a torrent; every other network that
+    // serves files while it is on and connected, the file is in Shared Files and that network takes it (eD2k and
+    // Kad: with its eD2k hash; the OctoMX network: not while it is only there over I2P). Empty: offered nowhere.
+    QList<Net> offeredNetworks() const;
     void retry();
     void cancel(bool deleteData);
     // [ui-j] what the download has on disk (what deleting it would remove, what always stays)

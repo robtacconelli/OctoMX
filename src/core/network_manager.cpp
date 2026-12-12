@@ -5,6 +5,7 @@
 #include "core/server_list.h"
 
 #include "mx/i2p.h"
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 
@@ -32,7 +33,9 @@ NetworkManager::NetworkManager(Settings *settings, const QList<NetworkPlugin *> 
             // [iss-6] the one line of the log for a plugin message ("eD2k: eD2k: ..." named the network twice)
             const QString prefix = netName(p->net()) + QLatin1String(": ");
             qCInfo(lcNet).noquote() << (t.startsWith(prefix) ? t : prefix + t);
-            emit logMessage(p->net(), t);
+            const QString shown = withoutUserTextMarks(t);   // [iss-10] the marks are for the log file, not for the window
+            shownText(shown, "network log window");
+            emit logMessage(p->net(), shown);
         });
         // [glue-2] server messages + incoming search counter
         connect(p, &NetworkPlugin::serverMessage, this, [this, p](const QString &serverId, const QString &text) {
@@ -146,7 +149,7 @@ void NetworkManager::initPlugins(const QString &profileDir, LibraryAccess *libra
     // key-derived one; from now on both are the same
     const QString c = canonicalScreenName(screenName());
     if (!c.isEmpty() && c != screenName()) {
-        qCInfo(lcNet) << "screen name" << screenName() << "is now" << c << "(the name the OctoMX network announces)";
+        qCInfo(lcNet) << "screen name" << userText(screenName()) << "is now" << userText(c) << "(the name the OctoMX network announces)";
         m_settings->setValue(keys::identity::ScreenName, c);
     }
 }
@@ -234,7 +237,7 @@ void NetworkManager::startPlugin(NetworkPlugin *p)
     if (!v.allowed) {
         if (m_blocked.value(p) != v.reason) {
             m_blocked.insert(p, v.reason);
-            qCInfo(lcNet).noquote() << netName(p->net()) << "not started:" << v.reason;
+            qCInfo(lcNet).noquote() << netName(p->net()) << "not started:" << v.logReason;   // [iss-10] the adapter marked
             emit logMessage(p->net(), v.reason);
         }
         emit networkChanged(status(p->net()));
@@ -276,7 +279,7 @@ void NetworkManager::applyPolicy()
             const bool news = m_blocked.value(p) != v.reason;
             if (was || m_online || m_blocked.contains(p)) m_blocked.insert(p, v.reason);
             if (news && (was || m_online)) {
-                qCInfo(lcNet).noquote() << netName(p->net()) << (was ? "stopped:" : "not started:") << v.reason;
+                qCInfo(lcNet).noquote() << netName(p->net()) << (was ? "stopped:" : "not started:") << v.logReason;   // [iss-10]
                 emit logMessage(p->net(), v.reason);
             }
             emit networkChanged(status(p->net()));
@@ -341,6 +344,7 @@ NetworkStatus NetworkManager::status(Net n) const
         if (st.statusText.isEmpty() || st.statusText.startsWith(QLatin1String("Connect")))
             st.statusText = QStringLiteral("Not connected");
     }
+    shownText(st.statusText, "network status");   // [iss-10] the Networks page, the status bar, the API
     return st;
 }
 
@@ -621,7 +625,7 @@ int NetworkManager::importServerList(Net n, const QString &filePath)
     if (!f.open(QIODevice::ReadOnly)) return -1;
     const QByteArray data = f.read(32 << 20);
     const int r = importServerData(n, data);
-    qCInfo(lcNet) << "imported" << r << "servers for" << netName(n) << "from" << filePath;
+    qCInfo(lcNet) << "imported" << r << "servers for" << netName(n) << "from" << userText(filePath);
     return r;
 }
 

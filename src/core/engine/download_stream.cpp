@@ -19,6 +19,7 @@
 #include "core/dao.h"
 #include "core/log.h"
 #include "mx/download_order.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
@@ -403,7 +404,7 @@ void Download::endStream(bool keep, const QString &dir)
         // a normal download from now on: it fetches the rest and completes into the incoming folder
         m_streamRestrict = false;
         if (!dir.isEmpty()) setTarget(dir, QString());
-        qCInfo(lcEngine) << m_rec.id << "the stream is kept as a download into" << dir;
+        qCInfo(lcEngine) << m_rec.id << "the stream is kept as a download into" << userText(dir);
         persist(true);
         if (DownloadsDao *dao = m_host->dao()) {   // its sources from now on too
             QList<SearchSource> srcs;

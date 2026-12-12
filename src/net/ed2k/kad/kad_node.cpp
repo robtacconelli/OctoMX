@@ -7,6 +7,7 @@
 #include "../ed2k_opcodes.h"
 #include "../ed2k_search.h"
 #include "../ed2k_util.h"
+#include "mx/log_text.h"
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -282,7 +283,7 @@ int KadNode::loadNodesDat(const QByteArray &data, const QString &origin)
 {
     NodesDat nd;
     if (!parseNodesDat(data, &nd)) {
-        emit logMessage(QStringLiteral("%1 is not a valid nodes.dat (%2 bytes)").arg(origin).arg(data.size()));
+        emit logMessage(QStringLiteral("%1 is not a valid nodes.dat (%2 bytes)").arg(userText(origin)).arg(data.size()));
         return 0;
     }
     const qint64 now = m_host->kadNowSecs();
@@ -296,7 +297,7 @@ int KadNode::loadNodesDat(const QByteArray &data, const QString &origin)
             if (best.size() > 50) best.erase(std::prev(best.end()));
         }
         for (const auto &kv : best) { m_bootstrap.append(kv.second); ++n; }
-        emit logMessage(QStringLiteral("%1 (bootstrap edition): %2 bootstrap contacts").arg(origin).arg(n));
+        emit logMessage(QStringLiteral("%1 (bootstrap edition): %2 bootstrap contacts").arg(userText(origin)).arg(n));
         return n;
     }
     bool anyVerified = false;
@@ -309,7 +310,7 @@ int KadNode::loadNodesDat(const QByteArray &data, const QString &origin)
         if (e.verified) anyVerified = true;
     }
     if (!anyVerified) m_routing->setAllVerified();   // old files: trust them once to bootstrap faster
-    emit logMessage(QStringLiteral("%1 (v%2): %3 of %4 contacts added").arg(origin).arg(nd.version).arg(n).arg(nd.entries.size()));
+    emit logMessage(QStringLiteral("%1 (v%2): %3 of %4 contacts added").arg(userText(origin)).arg(nd.version).arg(n).arg(nd.entries.size()));
     emit statusChanged();
     return n;
 }
@@ -500,7 +501,7 @@ bool KadNode::inFloodAllowed(quint32 ip, quint8 opcode)
     ++t.count;
     if (t.count > perMinute * 5) {
         m_banned.insert(ip, now + 3600 * 1000);
-        emit logMessage(QStringLiteral("banned %1 for an hour (flooding opcode 0x%2)").arg(kadIpToString(ip)).arg(opcode, 2, 16, QLatin1Char('0')));
+        emit logMessage(QStringLiteral("banned %1 for an hour (flooding opcode 0x%2)").arg(userText(kadIpToString(ip))).arg(opcode, 2, 16, QLatin1Char('0')));
         return false;
     }
     return t.count <= perMinute;
@@ -617,7 +618,7 @@ void KadNode::onBootstrapRes(const Ctx &c, const QByteArray &p)
         bool v = assumeVerified;
         if (m_routing->add(k, 0, 0, v, false, false, now, ourEd2kIp())) ++added;
     }
-    emit logMessage(QStringLiteral("bootstrap answer from %1:%2, %3 contacts (%4 new)").arg(kadIpToString(c.ip)).arg(c.port)
+    emit logMessage(QStringLiteral("bootstrap answer from %1:%2, %3 contacts (%4 new)").arg(userText(kadIpToString(c.ip))).arg(c.port)
                         .arg(r.contacts.size()).arg(added));
     if (added) m_nextSelfLookup = qMin(m_nextSelfLookup, now + 1);
     // announce ourselves to the node that answered (eMule waits for the zone timers; in a sparse
@@ -860,7 +861,7 @@ void KadNode::onFirewalledRes(const Ctx &c, const QByteArray &p)
     const quint32 ip = r.u32();
     if (ip && ip != m_kadIp) {
         m_kadIp = ip;
-        emit logMessage(QStringLiteral("our public IP is %1 (from %2)").arg(kadIpToString(ip), kadIpToString(c.ip)));
+        emit logMessage(QStringLiteral("our public IP is %1 (from %2)").arg(userText(kadIpToString(ip)), userText(kadIpToString(c.ip))));
         emit statusChanged();
     }
     ++m_recheckIp;
@@ -902,7 +903,7 @@ void KadNode::onFindBuddyRes(const Ctx &c, const QByteArray &p)
     if (!decodeFindBuddyRes(p, &r)) { ++m_ctr.droppedMalformed; return; }
     if ((r.check ^ KadId::allOnes()) != m_id || hasBuddy()) return;
     ++m_ctr.buddyOffers;
-    emit logMessage(QStringLiteral("buddy offer from %1:%2").arg(kadIpToString(c.ip)).arg(r.tcpPort));
+    emit logMessage(QStringLiteral("buddy offer from %1:%2").arg(userText(kadIpToString(c.ip))).arg(r.tcpPort));
     m_host->kadRequestBuddy(kadIpToEd2k(c.ip), r.tcpPort, c.port, r.userHash.toHash(), r.connectOptions);
 }
 
@@ -1011,7 +1012,7 @@ void KadNode::udpFwQueryNext()
                                         verifyKeyFor(kadIpToEd2k(k.ip)))) {
             m_udpTesters.insert(k.ip, false);
             ++m_udpChecksRunning;
-            emit logMessage(QStringLiteral("UDP firewall test requested from %1:%2").arg(kadIpToString(k.ip)).arg(k.tcpPort));
+            emit logMessage(QStringLiteral("UDP firewall test requested from %1:%2").arg(userText(kadIpToString(k.ip))).arg(k.tcpPort));
             break;
         }
     }
@@ -1021,7 +1022,7 @@ void KadNode::buddyConnected(quint32 ed2kIp, quint16 udpPort)
 {
     m_buddyIp = ed2kIp;
     m_buddyPort = udpPort;
-    emit logMessage(QStringLiteral("buddy %1 (UDP %2), we can be reached through it").arg(ipToString(ed2kIp)).arg(udpPort));
+    emit logMessage(QStringLiteral("buddy %1 (UDP %2), we can be reached through it").arg(userText(ipToString(ed2kIp))).arg(udpPort));
     for (auto it = m_nextSrcPublish.begin(); it != m_nextSrcPublish.end(); ++it) it.value() = 0;   // republish sources
     emit statusChanged();
 }
@@ -1190,7 +1191,7 @@ void KadNode::lookupFinished(Lookup *l)
             if (it->lookups.isEmpty() && !pending && !it->done) {
                 it->done = true;
                 const quint32 qid = it.key();
-                emit logMessage(QStringLiteral("search \"%1\" done, %2 result(s)").arg(it->q.text).arg(it->hits));
+                emit logMessage(QStringLiteral("search \"%1\" done, %2 result(s)").arg(userText(it->q.text)).arg(it->hits));
                 m_queries.erase(it);
                 emit searchDone(qid);
             }
@@ -1203,7 +1204,7 @@ void KadNode::lookupFinished(Lookup *l)
             d.lookupId = 0;
             d.nextSearch = now + (l->answers() > 0 ? KADEMLIAREASKTIME : 600);
             emit logMessage(QStringLiteral("source lookup for %1 done, %2 source(s), %3 nodes answered")
-                                .arg(d.name.isEmpty() ? toHex(d.hash) : d.name).arg(l->answers()).arg(l->responses()));
+                                .arg(d.name.isEmpty() ? toHex(d.hash) : userText(d.name)).arg(l->answers()).arg(l->responses()));
         }
         break;
     }
@@ -1390,8 +1391,8 @@ bool KadNode::search(const mx::SearchQuery &q, QString *error)
     }
     QStringList kws;
     for (const KadLookupPlan &lp : std::as_const(plan.lookups)) kws << lp.keyword;
-    emit logMessage(QStringLiteral("searching \"%1\" (keyword lookup%2 %3)").arg(q.text, plan.lookups.size() > 1 ? QStringLiteral("s") : QString(),
-                                                                                       kws.join(QStringLiteral(", "))));
+    emit logMessage(QStringLiteral("searching \"%1\" (keyword lookup%2 %3)").arg(userText(q.text), plan.lookups.size() > 1 ? QStringLiteral("s") : QString(),
+                                                                                       userText(kws.join(QStringLiteral(", ")))));
     if (!started && m_pendingKeywordLookups.isEmpty()) { m_queries.remove(q.id); if (error) *error = QStringLiteral("no contacts"); return false; }
     return true;
 }
@@ -1525,7 +1526,8 @@ void KadNode::sourceSearchTick(qint64 now)
         d.lookupId = l->id();
         d.nextSearch = now + KADEMLIAREASKTIME;
         m_nextSourceSearch = now + 1;
-        emit logMessage(QStringLiteral("looking for sources of %1").arg(d.name.isEmpty() ? toHex(d.hash) : d.name));
+        emit logMessage(QStringLiteral("looking for sources of %1").arg(d.name.isEmpty() ? toHex(d.hash) : userText(d.name))
+);
         break;
     }
 }

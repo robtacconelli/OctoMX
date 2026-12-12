@@ -40,6 +40,9 @@ add_library(mxapi STATIC
     mx/problem_report.h
     problem_report.cpp
     log_words.h
+    # [iss-10] user text in log lines, marked for the problem report
+    mx/log_text.h
+    log_text.cpp
     # [ren-1] copies installed before 5.0: legacy profile folder, database, download folder, settings
     mx/legacy_names.h
     legacy_names.cpp

@@ -133,20 +133,102 @@ void sortLikeOtherLists(MxListView *view, TransferModel *model)
     });
 }
 
-// lay out push buttons centred with the original WinMX's gaps (0 between "joined" buttons, 6 between groups)
-void centreRow(const QList<PushButton *> &btns, const QList<int> &widths, const QList<int> &gapsBefore, int width, int y, int h)
+// lay out push buttons centred with the original WinMX's gaps (0 between "joined" buttons, 6 between groups).
+// [iss-10] issue #36: where the classic widths do not fit (a narrow window, the Hotlist beside the page, a
+// larger scale) the buttons first shrink towards the width their text needs, then the row breaks into
+// more lines, between groups where it can; no text is cut. Returns the number of lines used, each `step`
+// design pixels below the one before.
+int buttonTextWidth(const PushButton *b)
 {
-    // widths / gaps / y / h in design pixels, `width` in device pixels
+    const QFontMetrics fm(b->font());
+    int w = 0;
+    auto take = [&](QString t) {
+        t.remove(QLatin1Char('&'));
+        w = qMax(w, fm.horizontalAdvance(t));
+    };
+    take(b->text());
+    if (const auto *m = qobject_cast<const MenuButton *>(b))   // every text the button can show
+        for (const QAction *a : m->menu()->actions())
+            take(a->property("buttonText").toString());
+    return w + 2 * uiLine() + S(8);
+}
+
+int centreRow(const QList<PushButton *> &btns, const QList<int> &widths, const QList<int> &gapsBefore, int width, int y, int h,
+              int step = 22)
+{
+    // widths / gaps / y / h / step in design pixels, `width` in device pixels
     int total = 0;
     for (int i = 0; i < widths.size(); ++i)
         total += widths[i] + gapsBefore.value(i);
-    const int x0 = (width - S(total)) / 2;
-    int x = 0;
-    for (int i = 0; i < btns.size(); ++i) {
-        x += gapsBefore.value(i);
-        btns[i]->setGeometry(SR(x, y, widths[i], h).translated(x0, 0));
-        x += widths[i];
+    const int room = width - 2 * S(3);
+    if (S(total) <= room) {   // the classic row, as it always was
+        const int x0 = (width - S(total)) / 2;
+        int x = 0;
+        for (int i = 0; i < btns.size(); ++i) {
+            x += gapsBefore.value(i);
+            btns[i]->setGeometry(SR(x, y, widths[i], h).translated(x0, 0));
+            x += widths[i];
+        }
+        return 1;
     }
+    const int n = int(btns.size());
+    QList<int> classic, least, gap;
+    for (int i = 0; i < n; ++i) {
+        classic << S(widths[i]);
+        least << qMin(classic[i], buttonTextWidth(btns[i]));
+        gap << S(gapsBefore.value(i));
+    }
+    // lines of whole groups (a group: buttons joined without a gap), filled at the least widths
+    QList<QList<int>> lines{{}};
+    int used = 0;
+    for (int i = 0; i < n;) {
+        int j = i + 1;
+        while (j < n && gapsBefore.value(j) == 0)
+            ++j;
+        int need = 0;
+        for (int k = i; k < j; ++k)
+            need += least[k];
+        if (!lines.last().isEmpty() && used + gap[i] + need > room) {
+            lines << QList<int>();
+            used = 0;
+        }
+        for (int k = i; k < j; ++k) {   // a group wider than the room breaks between its buttons
+            if (!lines.last().isEmpty() && used + (k == i ? gap[k] : 0) + least[k] > room) {
+                lines << QList<int>();
+                used = 0;
+            }
+            used += (lines.last().isEmpty() ? 0 : (k == i ? gap[k] : 0)) + least[k];
+            lines.last() << k;
+        }
+        i = j;
+    }
+    int lineY = y;
+    for (const QList<int> &line : std::as_const(lines)) {
+        int sumLeast = 0, sumClassic = 0, gaps = 0;
+        for (int p = 0; p < line.size(); ++p) {
+            sumLeast += least[line[p]];
+            sumClassic += classic[line[p]];
+            if (p > 0)
+                gaps += gap[line[p]];
+        }
+        // the room left is shared out towards the classic widths
+        const double grow = sumClassic > sumLeast ? qBound(0.0, double(room - gaps - sumLeast) / (sumClassic - sumLeast), 1.0) : 0.0;
+        QList<int> w;
+        int lineW = gaps;
+        for (int k : line) {
+            w << least[k] + int((classic[k] - least[k]) * grow);
+            lineW += w.last();
+        }
+        int x = (width - lineW) / 2;
+        for (int p = 0; p < line.size(); ++p) {
+            if (p > 0)
+                x += gap[line[p]];
+            btns[line[p]]->setGeometry(x, S(lineY), w[p], S(h));
+            x += w[p];
+        }
+        lineY += step;
+    }
+    return int(lines.size());
 }
 } // namespace
 
@@ -264,6 +346,10 @@ QWidget *TransfersPage::buildDownloadHalf()
     m_rowC << mk(tr("Clear Complete"), "dlClearComplete") << mk(tr("Load Incomplete"), "dlLoadIncomplete")
            << mk(tr("Purge Users"), "dlPurgeUsers") << mk(tr("Queuing..."), "dlQueuing") << mk(tr("Options..."), "dlOptions")
            << mk(tr("Open Incoming Files Folder"), "dlOpenIncoming");
+    // [iss-10] issue #36: the two ways to add a download, as buttons; the same actions as the menu entries
+    // Open Torrent File... and Paste Link...
+    m_addTorrent = mk(tr("Add Torrent..."), "dlAddTorrent");
+    m_addLink = mk(tr("Add Link..."), "dlAddLink");
     m_rowD << mk(tr("Cancel"), "dlCancel") << mk(tr("Clear"), "dlClear");
     m_retry = mk(tr("Retry"), "dlRetry");
     m_rowD << m_retry << mk(tr("Find Sources Now"), "dlFindSources");
@@ -302,6 +388,10 @@ QWidget *TransfersPage::buildDownloadHalf()
     });
 
     // [ui-g] what each button does
+    m_addTorrent->setToolTip(tr("Choose a .torrent file on this computer and download what it describes (as Open Torrent File... in "
+                                "the menu of the list)"));
+    m_addLink->setToolTip(tr("Download from magnet, ed2k or http links: paste or type them, one per line; a link copied to the "
+                             "clipboard is filled in (as Paste Link... in the menu of the list, or Ctrl+V on it)"));
     m_rowC[0]->setToolTip(tr("Remove the finished downloads from the list, also those the filter hides; their files stay on your "
                              "disk (nothing is deleted, no question)"));
     m_rowC[1]->setToolTip(tr("Continue a download from an earlier session: pick a partial file from the incomplete folder "
@@ -324,6 +414,8 @@ QWidget *TransfersPage::buildDownloadHalf()
     m_aeq->setToolTip(tr("Wait in a user's upload queue only when your place is at most this number; a longer queue is left "
                          "when the download has other sources. Applies to the selected downloads and new ones. Click to change it."));
     TransferService *ts = core()->transfers();
+    connect(m_addTorrent, &QPushButton::clicked, this, &TransfersPage::openTorrentFile);
+    connect(m_addLink, &QPushButton::clicked, this, &TransfersPage::pasteLinks);
     connect(m_rowC[0], &QPushButton::clicked, ts, &TransferService::clearCompleted);
     connect(m_rowC[1], &QPushButton::clicked, this, &TransfersPage::loadIncomplete);
     connect(m_rowC[2], &QPushButton::clicked, this, [this] {
@@ -355,7 +447,9 @@ QWidget *TransfersPage::buildDownloadHalf()
     // [qa-1] Bytes / Status / K/s / Time Left and the File:User growth (5:1) as measured on
     // transfers_downloads_header_354b4.png at 1024 px (438 / 200 / 46 / 136 / 79 / 51 / 64)
     // [ui-e] Network (was Speed) and Size / Rate in KB / MB: the network and the status get room
-    m_down->setDefaultColumnWidths({300, 170, 96, 110, 130, 62, 60, 80, 68, 116, 100, 46});
+    // [iss-10] Network shows any three networks at 100 % ("Soulseek+Gnutella+OctoMX"), the room from File, User and
+    // Size (the same total); a layout the user saved keeps its widths (MxListView::restoreState)
+    m_down->setDefaultColumnWidths({252, 160, 164, 100, 130, 62, 60, 80, 68, 116, 100, 46});
     m_down->setDefaultHiddenColumns(transfers::trafficColumns());   // [ui-l] until chosen from the header menu
     m_down->setFillWeights({5, 1, 2});
     m_down->setStateKey(st, QStringLiteral("downloads"));
@@ -499,11 +593,14 @@ void TransfersPage::showNotice(const QString &text)
 void TransfersPage::layoutDownloadHalf()
 {
     const int w = m_downHalf->width();
-    centreRow(m_rowC, {96, 93, 93, 60, 60, 169}, {0, 0, 0, 6, 6, 6}, w, 5, 19);
+    // [iss-10] Add Torrent... / Add Link... first; rows that do not fit take more lines and push the list down
+    const QList<PushButton *> c = QList<PushButton *>{m_addTorrent, m_addLink} + m_rowC;
+    const int linesC = centreRow(c, {81, 66, 96, 93, 93, 60, 60, 169}, {0, 0, 6, 0, 0, 6, 6, 6}, w, 5, 19);
     QList<PushButton *> d = m_rowD;
     d << m_afs << m_aeq;
-    centreRow(d, {60, 60, 60, 121, 135, 135}, {0, 0, 6, 6, 6, 0}, w, 27, 19);
-    const int listTop = S(48);
+    const int yD = 5 + 22 * linesC;
+    const int linesD = centreRow(d, {60, 60, 60, 121, 135, 135}, {0, 0, 6, 6, 6, 0}, w, yD, 19);
+    const int listTop = S(yD + 22 * (linesD - 1) + 21);
     const int summaryH = S(20);
     m_down->setGeometry(0, listTop, w, qMax(S(40), m_downHalf->height() - listTop - summaryH));
     // [iss-5] the filter at the right end of the summary line (it never moves the buttons)
@@ -516,8 +613,9 @@ void TransfersPage::layoutDownloadHalf()
 void TransfersPage::layoutUploadHalf()
 {
     const int w = m_upHalf->width();
-    centreRow(m_upRow, {96, 96, 130, 130, 60, 60}, {0, 0, 6, 0, 6, 6}, w, 3, 19);
-    m_up->setGeometry(0, S(26), w, qMax(S(30), m_upHalf->height() - S(26)));
+    const int lines = centreRow(m_upRow, {96, 96, 130, 130, 60, 60}, {0, 0, 6, 0, 6, 6}, w, 3, 19);
+    const int listTop = S(26 + 22 * (lines - 1));
+    m_up->setGeometry(0, listTop, w, qMax(S(30), m_upHalf->height() - listTop));
 }
 
 QString TransfersPage::filterNote(const MxListView *list, bool uploads) const
@@ -924,6 +1022,24 @@ void TransfersPage::addLinksTo(const QStringList &links, const QString &folder, 
 }
 
 std::function<bool(AddLinkDialog *)> TransfersPage::s_addLinkHook;
+std::function<QStringList()> TransfersPage::s_torrentFilesHook;
+
+void TransfersPage::addNewDownloadEntries(QMenu *menu)
+{
+    QAction *paste = menu->addAction(tr("Paste Link..."), this, &TransfersPage::pasteLinks);
+    paste->setObjectName(QStringLiteral("actPasteLink"));
+    selmenu::notRows(paste);
+    QAction *open = menu->addAction(tr("Open Torrent File..."), this, &TransfersPage::openTorrentFile);
+    open->setObjectName(QStringLiteral("actOpenTorrentFile"));
+    selmenu::notRows(open);
+    QMenu *to = savefolder::addMenu(menu, tr("Open Torrent File To"), tr("Choose the folder first, then the .torrent file: what it describes is saved there"),
+                                    this, core()->settings(), [this](const QString &folder) { openTorrentFileTo(folder); });   // [ui-l]
+    if (to) {
+        for (QAction *a : to->actions())
+            selmenu::notRows(a);
+        selmenu::notRows(to->menuAction());
+    }
+}
 
 void TransfersPage::openTorrentFile()
 {
@@ -932,8 +1048,9 @@ void TransfersPage::openTorrentFile()
 
 void TransfersPage::openTorrentFileTo(const QString &folder)
 {
-    const QStringList files = QFileDialog::getOpenFileNames(this, tr("Load Incomplete"), QString(),
-                                                            tr("Torrent files (*.torrent);;All files (*)"));
+    const QStringList files = s_torrentFilesHook ? s_torrentFilesHook()
+                                                 : QFileDialog::getOpenFileNames(this, tr("Open Torrent File"), QString(),
+                                                                                 tr("Torrent files (*.torrent);;All files (*)"));
     if (!files.isEmpty())
         savefolder::startChecked(this, core()->settings(), folder, 0, [=] { mainWindow()->addLinks(files, folder); });
 }
@@ -1171,15 +1288,7 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     menu->setAttribute(Qt::WA_DeleteOnClose);
     TransferService *ts = core()->transfers();
     if (!viewIndex.isValid()) {
-        selmenu::notRows(menu->addAction(tr("Paste Link..."), this, &TransfersPage::pasteLinks));
-        selmenu::notRows(menu->addAction(tr("Open Torrent File..."), this, &TransfersPage::openTorrentFile));
-        QMenu *to = savefolder::addMenu(menu, tr("Open Torrent File To"), tr("Choose the folder first, then the .torrent file: what it describes is saved there"),
-                                        this, core()->settings(), [this](const QString &folder) { openTorrentFileTo(folder); });   // [ui-l]
-        if (to)
-            for (QAction *a : to->actions())
-                selmenu::notRows(a);
-        if (to)
-            selmenu::notRows(to->menuAction());
+        addNewDownloadEntries(menu);
         menu->addSeparator();
         // [iss-5] as in qBittorrent: every download, and the seeding of every finished torrent (the filter does not limit them)
         QAction *pa = menu->addAction(tr("Pause All"), ts, &TransferService::pauseAll);
@@ -1202,6 +1311,8 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     // with expanded downloads the downloads count, whichever row the right click was on
     if (m_downModel->isSourceRow(i) && !(clickedSelected && fileRowSelected())) {
         showSourceMenu(menu, viewIndex, clickedSelected);
+        menu->addSeparator();
+        addNewDownloadEntries(menu);   // [iss-10]
         tips::explainMenu(menu);
         menu->popup(globalPos);
         return;
@@ -1410,6 +1521,8 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
             menu->insertAction(afterTop, withPlayer);   // after Open Containing Folder
         }
     }
+    menu->addSeparator();
+    addNewDownloadEntries(menu);   // [iss-10] issue #36: also from a row
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);
 }

@@ -30,6 +30,7 @@
 #include <QtWidgets/QSystemTrayIcon>
 #include <QtWidgets/QVBoxLayout>
 
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 #include "ui/dialogs/about_dialog.h"
@@ -582,6 +583,7 @@ bool MainWindow::event(QEvent *e)
 
 void MainWindow::showNotice(const QString &text)
 {
+    shownText(text, "status bar notice");   // [iss-10]
     m_notice = text;
     updateStatus();
     QTimer::singleShot(8000, this, [this, text] {
@@ -832,13 +834,14 @@ void MainWindow::startSearch(const QString &text, const QString &text2)
 void MainWindow::notifyDownloadDone(const TransferInfo &t)
 {
     showNotice(tr("Download complete: %1").arg(t.name));
-    qInfo("octomx: download complete, said once: %s", qPrintable(t.name));   // [ui-k] tst_safe_app counts these
+    qInfo("octomx: download complete, said once: %s", qPrintable(userText(t.name)));   // [ui-k] tst_safe_app counts these
     // [ui-h] Settings > Interface and Logs: "Play a sound when a download completes", "Flash the
     // taskbar button on events"; Appearance > Interface "Notify me ...", "Show notifications in the tray"
     sound::alert(m_core->settings(), sound::Event::DownloadDone);
     flashTaskbar();
     if (!m_core->settings()->b(keys::ui::NotifyDownloadDone) || !m_core->settings()->b(keys::misc::TrayBalloons))
         return;
+    shownText(t.name, "tray message");   // [iss-10]
     if (s_notifyHook) {
         s_notifyHook(t.name);
         return;
@@ -884,6 +887,7 @@ void MainWindow::notifyHotlistOnline(const QString &name)
     flashTaskbar();
     if (!m_core->settings()->b(keys::misc::TrayBalloons))
         return;
+    shownText(name, "tray message");   // [iss-10]
     if (s_notifyHook) {
         s_notifyHook(tr("%1 is online").arg(name));
         return;

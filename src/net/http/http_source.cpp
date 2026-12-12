@@ -8,6 +8,7 @@
 #include <algorithm>
 
 #include "http_plugin_impl.h"
+#include "mx/log_text.h"
 
 namespace mx {
 
@@ -207,8 +208,8 @@ void HttpRangeSource::onProbeDone(const ProbeOutcome &o)
     }
     if (m_plugin && (!r.mirrors.isEmpty() || !r.hashes.isEmpty()))
         m_plugin->reportHints(m_downloadId, m_finalUrl, r.mirrors, r.hashes);
-    qCInfo(lcHttp) << "source ready" << m_finalUrl.toString() << "size" << m_remoteSize << "ranges" << m_supportsRanges
-                   << "etag" << m_etag;
+    qCInfo(lcHttp) << "source ready" << userText(m_finalUrl.toString()) << "size" << m_remoteSize << "ranges" << m_supportsRanges
+                   << "etag" << userText(m_etag);
     m_phase = PReady;
     m_connectNote.clear();
     updateState();
@@ -404,7 +405,7 @@ bool HttpRangeSource::validateHeaders(Req *q)
         if (q->ranged) {
             // The server ignored our Range (or If-Range did not match without a usable ETag):
             // from now on this source is a sequential, no-range source.
-            qCInfo(lcHttp) << "server answered 200 to a range request; no range support:" << m_finalUrl.toString();
+            qCInfo(lcHttp) << "server answered 200 to a range request; no range support:" << userText(m_finalUrl.toString());
             markNoRanges();
             if (pos != 0) {
                 failReq(q, QStringLiteral("%1 (server answered a range request with the whole file)")
@@ -435,7 +436,7 @@ bool HttpRangeSource::validateHeaders(Req *q)
     }
     if ((st == 403 || st == 404 || st == 410) && !m_reresolved && m_finalUrl != m_origUrl) {
         // The redirect target may have expired (signed / per-node CDN URLs): resolve again once.
-        qCInfo(lcHttp) << "HTTP" << st << "from" << m_finalUrl.toString() << "→ re-resolving" << m_origUrl.toString();
+        qCInfo(lcHttp) << "HTTP" << st << "from" << userText(m_finalUrl.toString()) << "→ re-resolving" << userText(m_origUrl.toString());
         m_reresolved = true;
         m_finalUrl = m_origUrl;
         retryReq(q, QStringLiteral("HTTP %1, re-resolving").arg(st), false);
@@ -653,7 +654,7 @@ void HttpRangeSource::retryReq(Req *q, const QString &why, bool countAttempt)
     }
     const int delay = countAttempt ? qMin(60000, m_cfg.retryBaseMs << qMin(10, q->attempts - 1)) : 0;
     q->notBeforeMs = now() + delay;
-    qCInfo(lcHttp) << "retry" << q->attempts << "in" << delay << "ms:" << why << m_finalUrl.toString()
+    qCInfo(lcHttp) << "retry" << q->attempts << "in" << delay << "ms:" << userValuesIn(why, {m_finalUrl.toString(), m_origUrl.toString(), m_finalUrl.host(), m_origUrl.host()}) << userText(m_finalUrl.toString())
                    << "at" << (q->offset + q->delivered);
     if (delay == 0) QTimer::singleShot(0, this, &HttpRangeSource::kick);
 }
@@ -682,7 +683,8 @@ void HttpRangeSource::busyReq(Req *q, int retryAfterSec)
 
 void HttpRangeSource::failSource(const QString &why)
 {
-    qCWarning(lcHttp) << "source failed:" << why << m_origUrl.toString();
+    qCWarning(lcHttp) << "source failed:" << userValuesIn(why, {m_finalUrl.toString(), m_origUrl.toString(), m_finalUrl.host(), m_origUrl.host()}) << userText(m_origUrl.toString());
+
     ++m_gen;
     std::vector<std::pair<qint64, qint64>> pending;
     for (auto &q : m_reqs) {

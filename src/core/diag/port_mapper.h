@@ -140,6 +140,7 @@ signals:
     void cacheUpdated();
 
 private:
+    QStringList routerValues() const;   // [iss-10] addresses, names and links of the routers: marked in log lines
     struct Entry {
         Want want;
         PortMapping m;

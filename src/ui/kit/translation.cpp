@@ -6,6 +6,7 @@
 #include <QtCore/QPointer>
 #include <QtCore/QTranslator>
 
+#include "mx/log_text.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 
@@ -44,7 +45,7 @@ bool apply(const QString &qmPath, QString *error)
         if (error)
             *error = QCoreApplication::translate("mx::ui::translation", "%1 is not a Qt translation file (.qm).")
                          .arg(QFileInfo(qmPath).fileName());
-        qWarning("octomx: language file %s could not be loaded, keeping English", qPrintable(qmPath));
+        qWarning("octomx: language file %s could not be loaded, keeping English", qPrintable(userText(qmPath)));
         return false;
     }
     if (g_translator) {

@@ -6,6 +6,7 @@
 #include "core/log.h"
 #include "core/media_info.h"
 
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
 #include "mxhash/multi_hasher.h"
 
@@ -1089,7 +1090,7 @@ void Library::onHashed(const HashResult &r)
     }
     if (r.busy || (r.ok && !priority && isBusy(r.path))) {
         // [up-1] queued before a download started writing it: hashes of a changing file are worthless
-        qCInfo(lcLibrary) << "not sharing" << r.path << ": a download is still writing it";
+        qCInfo(lcLibrary) << "not sharing" << userText(r.path) << ": a download is still writing it";
         // [hash-1] unless nothing has written it yet (a torrent added for a file that is complete): every
         // write from now on changes its time, so these hashes are kept for exactly the file that was read
         if (r.ok && r.read && r.mtimeMs < r.startedMs - 2000) {
@@ -1133,7 +1134,7 @@ void Library::onHashed(const HashResult &r)
             announce(file);
         }
     } else if (!r.ok && !m_cancel) {
-        qCInfo(lcLibrary) << "could not hash" << r.path << r.error;
+        qCInfo(lcLibrary) << "could not hash" << userText(r.path) << r.error;
         if (priority) {
             SharedFile f;
             f.path = r.path;

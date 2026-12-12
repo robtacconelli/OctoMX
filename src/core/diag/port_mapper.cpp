@@ -18,6 +18,7 @@
 #include <QtNetwork/QNetworkRequest>
 #include <QtNetwork/QUdpSocket>
 
+#include "mx/log_text.h"
 #include "mx/net_policy.h"
 
 #include <thread>
@@ -326,7 +327,7 @@ void PortMapper::ensureSearchSockets()
         s.addr = a.addr;
         s.sock = new QUdpSocket(this);
         if (!s.sock->bind(a.addr, 0)) {
-            qCInfo(lcDiag).noquote() << QStringLiteral("UPnP search: cannot use %1 %2: %3").arg(a.name, a.addr.toString(), s.sock->errorString());
+            qCInfo(lcDiag).noquote() << QStringLiteral("UPnP search: cannot use %1 %2: %3").arg(userText(a.name), userText(a.addr.toString()), s.sock->errorString());
             s.sock->deleteLater();
             continue;
         }
@@ -442,7 +443,7 @@ void PortMapper::startDiscovery()
                 m_router.cacheTried = true;
                 first << qMakePair(QUrl(cached.value(QStringLiteral("location")).toString()), QStringLiteral("cache"));
                 qCInfo(lcDiag).noquote() << QStringLiteral("UPnP: trying the router description remembered for %1: %2")
-                                               .arg(m_router.gateway, cached.value(QStringLiteral("location")).toString());
+                                               .arg(userText(m_router.gateway), userText(cached.value(QStringLiteral("location")).toString()));
             }
             for (const auto &f : first) {
                 if (!f.first.isValid() || m_fetched.contains(f.first.toString())) continue;
@@ -494,7 +495,7 @@ void PortMapper::sendSearches(int round)
         }
         if (round == 0)
             qCInfo(lcDiag).noquote() << QStringLiteral("UPnP search on %1 %2: %3 of %4 searches sent%5")
-                                           .arg(so.name, so.addr.toString()).arg(sent).arg(int(std::size(kSearchTargets)))
+                                           .arg(userText(so.name), userText(so.addr.toString())).arg(sent).arg(int(std::size(kSearchTargets)))
                                            .arg(sent ? QString() : QStringLiteral(" (%1)").arg(so.sock->errorString()));
     }
 }
@@ -525,7 +526,7 @@ void PortMapper::onSsdpReady(QUdpSocket *sock)
         if (!m_locIface.contains(key)) {
             const QString on = so ? QStringLiteral("%1 %2").arg(so->name, so->addr.toString()) : QStringLiteral("?");
             m_locIface.insert(key, on);
-            qCInfo(lcDiag).noquote() << QStringLiteral("UPnP answer on %1 from %2: ST %3, LOCATION %4").arg(on, fromIp, QString::fromLatin1(st), key);
+            qCInfo(lcDiag).noquote() << QStringLiteral("UPnP answer on %1 from %2: ST %3, LOCATION %4").arg(userText(on), userText(fromIp), QString::fromLatin1(st), userText(key));
         }
         if (!m_locations.contains(loc)) {
             m_locations << loc;
@@ -552,7 +553,7 @@ void PortMapper::onNotifyReady()
         const QString key = loc.toString();
         if (m_fetched.contains(key) || m_seeds.contains(loc)) continue;
         qCInfo(lcDiag).noquote() << QStringLiteral("UPnP router announcement from %1: NT %2, LOCATION %3")
-                                       .arg(QHostAddress(from.toIPv4Address()).toString(), QString::fromLatin1(h.value("nt")), key);
+                                       .arg(userText(QHostAddress(from.toIPv4Address()).toString()), userText(h.value("nt")), userText(key));
         if (m_router.searching) {
             m_locations << loc;
             m_locSource.insert(key, QStringLiteral("announcement"));
@@ -574,7 +575,7 @@ void PortMapper::checkNetworkChange()
     if ((!m_upnp && !m_natpmp) || m_shuttingDown || !m_testAdapters.isEmpty() || m_order.isEmpty()) return;
     const QString key = adapterKey(onAdapter(searchAdapters(), m_adapter));
     if (m_searchKey.isEmpty() || key == m_searchKey) return;
-    qCInfo(lcDiag).noquote() << QStringLiteral("UPnP: the network adapters changed (%1), searching again").arg(key);
+    qCInfo(lcDiag).noquote() << QStringLiteral("UPnP: the network adapters changed (%1), searching again").arg(userText(key));
     ensureSearchSockets();
     if (m_notify) {   // join the group on the new adapters too
         m_notify->deleteLater();
@@ -774,11 +775,11 @@ void PortMapper::chooseRouter()
                                                                                c.upnpWan.isEmpty() ? QStringLiteral("unknown") : c.upnpWan);
         }
         qCInfo(lcDiag).noquote() << QStringLiteral("UPnP router: %1 (%2 %3) at %4%5, internet address %6, this computer %7, found by %8%9%10")
-                                       .arg(best.friendlyName, best.manufacturer, best.model, best.address,
-                                            best.address == gw ? QStringLiteral(" (default gateway)") : QStringLiteral(" (NOT the default gateway %1)").arg(gw),
-                                            best.upnpWan.isEmpty() ? QStringLiteral("unknown") : best.upnpWan, best.localAddress, m_router.foundBy,
-                                            m_router.answeredOn.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(m_router.answeredOn),
-                                            m_router.others.isEmpty() ? QString() : QStringLiteral("; also answered: ") + m_router.others.join(QStringLiteral("; ")));
+                                       .arg(userText(best.friendlyName), best.manufacturer, best.model, userText(best.address),
+                                            best.address == gw ? QStringLiteral(" (default gateway)") : QStringLiteral(" (NOT the default gateway %1)").arg(userText(gw)),
+                                            best.upnpWan.isEmpty() ? QStringLiteral("unknown") : userText(best.upnpWan), userText(best.localAddress), m_router.foundBy,
+                                            m_router.answeredOn.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(userText(m_router.answeredOn)),
+                                            m_router.others.isEmpty() ? QString() : QStringLiteral("; also answered: ") + userText(m_router.others.join(QStringLiteral("; "))));
         m_pmpDiscovering = false;
         m_pmpTimer.stop();
     }
@@ -832,7 +833,7 @@ void PortMapper::onPmpReady()
                     const QHostAddress l = localAddressTowards(QHostAddress(m_router.gateway), kPmpPort);
                     if (!l.isNull()) m_router.localAddress = l.toString();
                 }
-                qCInfo(lcDiag).noquote() << QStringLiteral("NAT-PMP router %1 answered, internet address %2").arg(m_router.gateway, m_router.natPmpWan);
+                qCInfo(lcDiag).noquote() << QStringLiteral("NAT-PMP router %1 answered, internet address %2").arg(userText(m_router.gateway), userText(m_router.natPmpWan));
             } else {
                 m_router.natPmpError = pmpResultText(result);
             }
@@ -918,9 +919,9 @@ void PortMapper::discoveryFinished()
         }
         QStringList where;
         for (int i = 0; i < m_router.adapters.size(); ++i)
-            where << QStringLiteral("%1 (%2)").arg(m_router.adapters.at(i), countNoun(m_router.adapterAnswers.value(i), QStringLiteral("answer")));
+            where << QStringLiteral("%1 (%2)").arg(userText(m_router.adapters.at(i)), countNoun(m_router.adapterAnswers.value(i), QStringLiteral("answer")));
         qCWarning(lcDiag).noquote() << QStringLiteral("port mapping failed for %1: %2 Searched on: %3. Next search in %4 s.")
-                                          .arg(countNoun(n, QStringLiteral("port")), why,
+                                          .arg(countNoun(n, QStringLiteral("port")), userValuesIn(why, routerValues()),
                                                where.isEmpty() ? QStringLiteral("no adapter") : where.join(QStringLiteral(", ")))
                                           .arg(sec);
     } else {
@@ -1220,7 +1221,7 @@ void PortMapper::checkSpecific(const QString &key, const QString &addError)
                      ++e.conflicts;
                      e.tryExternal = 20000 + int(QRandomGenerator::global()->bounded(40000));
                      qCInfo(lcDiag).noquote() << QStringLiteral("port mapping: external %1 %2 belongs to %3, trying external port %4")
-                                                     .arg(e.m.proto).arg(ext).arg(client).arg(e.tryExternal);
+                                                     .arg(e.m.proto).arg(ext).arg(userText(client)).arg(e.tryExternal);
                      addUpnp(key);
                      return;
                  }
@@ -1393,6 +1394,19 @@ void PortMapper::shutdown(int timeoutMs)
     else
         qCInfo(lcDiag).noquote() << QStringLiteral("port mapping: removed %1 mappings at shutdown in %2 ms").arg(removed).arg(t.elapsed());
     for (Entry &e : m_entries) e.m.result = PortMapping::Removed;
+}
+
+// [iss-10] what a router told about itself and where it is: the values in the program's sentences about it
+QStringList PortMapper::routerValues() const
+{
+    QStringList v;
+    auto add = [&v](const RouterInfo &r) {
+        v << r.friendlyName << r.manufacturer << r.model << r.location << r.controlUrl << r.address << r.localAddress << r.upnpWan
+          << r.natPmpWan << r.gateway << QUrl(r.location).host() << QUrl(r.location).authority();
+    };
+    add(m_router);
+    for (const RouterInfo &c : m_candidates) add(c);
+    return v;
 }
 
 } // namespace mx::diag

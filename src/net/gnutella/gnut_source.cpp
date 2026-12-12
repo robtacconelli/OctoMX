@@ -3,6 +3,7 @@
 #include "gnut_huge.h"
 #include "gnut_tls.h"
 
+#include "mx/log_text.h"
 #include "mxhash/encoding.h"
 
 #include <QtCore/QDateTime>
@@ -164,7 +165,7 @@ void GnutSource::acceptPushedSocket(QTcpSocket *sock)
     });
     connect(sock, &QTcpSocket::disconnected, this, [this, sock] { if (sock == m_sock) onSocketGone(QStringLiteral("closed by peer")); });
     connect(sock, &QTcpSocket::readyRead, this, [this, sock] { if (sock == m_sock) onReadyRead(); });
-    m_host->sourceLog(QStringLiteral("push connection from %1 for %2").arg(sock->peerAddress().toString(), m_desc.name));
+    m_host->sourceLog(QStringLiteral("push connection from %1 for %2").arg(userText(sock->peerAddress().toString()), userText(m_desc.name)));
     attachSocket(sock);
 }
 
@@ -178,7 +179,7 @@ void GnutSource::attachSocket(QTcpSocket *s)
 {
     auto *t = qobject_cast<TlsSocket *>(s);
     m_tls = t && t->isEncrypted();
-    if (t && t->fellBack() && m_desc.tls) m_host->sourceLog(QStringLiteral("TLS to %1 failed (%2), plain connection").arg(m_desc.addr.toString(), t->tlsError()));
+    if (t && t->fellBack() && m_desc.tls) m_host->sourceLog(QStringLiteral("TLS to %1 failed (%2), plain connection").arg(userText(m_desc.addr.toString()), t->tlsError()));
     m_timeout.stop();
     m_phase = PIdle;
     m_hdr.reset();
@@ -519,10 +520,10 @@ void GnutSource::deliverBody()
             if (semi > 0) { bool o = false; const QByteArray r = mx::hash::fromBase32(m_thexUri.mid(semi + 1), &o); if (o && r.size() == 24) expected = r; }
         }
         if (parseThex(m_thexBuf, m_size, expected, &t, &err)) {
-            m_host->sourceLog(QStringLiteral("THEX from %1: depth %2, %3 nodes of %4 bytes").arg(m_desc.addr.toString()).arg(t.depth).arg(t.deepest.size()).arg(t.unitSize));
+            m_host->sourceLog(QStringLiteral("THEX from %1: depth %2, %3 nodes of %4 bytes").arg(userText(m_desc.addr.toString())).arg(t.depth).arg(t.deepest.size()).arg(t.unitSize));
             m_host->thexLearned(m_downloadId, t);
         } else {
-            m_host->sourceLog(QStringLiteral("THEX from %1 rejected: %2").arg(m_desc.addr.toString(), err));
+            m_host->sourceLog(QStringLiteral("THEX from %1 rejected: %2").arg(userText(m_desc.addr.toString()), err));
             m_host->thexLearned(m_downloadId, ThexTree());
         }
         if (!self) return;
@@ -692,7 +693,8 @@ void GnutSource::fail(const QString &why)
 {
     if (m_closed) return;
     m_host->cancelPush(this);
-    m_host->sourceLog(QStringLiteral("source %1 failed: %2").arg(m_desc.addr.toString(), why));
+    m_host->sourceLog(QStringLiteral("source %1 failed: %2").arg(userText(m_desc.addr.toString()), userValuesIn(why, {m_desc.addr.toString()}))   // [iss-10] the program's reason
+);
     dropSocket();
     m_poll.stop();
     m_timeout.stop();

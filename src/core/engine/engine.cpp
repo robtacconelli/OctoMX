@@ -18,6 +18,7 @@
 #include "core/upload_tracker.h"
 #include "mx/settings_keys.h"
 #include "mx/trash.h"
+#include "mx/log_text.h"
 #include "mx/durable_file.h"   // [safe-1]
 #include "mxhash/encoding.h"
 #include "mxhash/links.h"
@@ -64,6 +65,7 @@ quint64 infoSignature(const TransferInfo &t)
     num(t.sequential ? 1 : 0); num(t.firstLastFirst ? 1 : 0); num(t.i2pMode); num(t.i2pOnlyClosed ? 1 : 0);
     for (Net n : t.orderFollowedBy) num(100 + int(n));
     for (Net n : t.networks) num(int(n));
+    num(t.i2pNow ? 1 : 0);   // [iss-10]
     b += t.pieceMap;
     b += t.pieceFill;   // [ui-i]
     b += t.hashes.ed2k + t.hashes.btih + t.hashes.sha1;
@@ -193,6 +195,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
     bool rebalancePending = false;
     QSet<NetworkPlugin *> connectedNets;
     QHash<QString, QString> pendingSeeds;      // seeded local file → btih, waiting for its library hashes
+    QHash<QString, QString> librarySeeded;     // [iss-10] seeded local file → btih (the torrent may have gone since)
+    QHash<QString, QList<Net>> offered;        // [iss-10] finished downloads: the networks their row last showed
+    qint64 lastOfferCheck = 0;
     // [engine-4] downloads started from a search hit follow that hit (sources merged into it later)
     struct HitFollow { quint32 query = 0; QString key; QString downloadId; };
     QList<HitFollow> follows;
@@ -225,7 +230,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         if (linksDao) linksDao->upsert(all, f.size, f.name, QStringLiteral("library"));
         for (NetworkPlugin *p : std::as_const(ctx.plugins))
             if ((p->capabilities() & NetworkPlugin::CanHashLinks) && pluginUsable(p)) p->publishHashLinks(all, f.size, f.name);
-        qCInfo(lcEngine) << "hash link published for seeded file" << f.name << ": btih" << id.left(8) << "↔ ed2k"
+        qCInfo(lcEngine) << "hash link published for seeded file" << userText(f.name) << ": btih" << id.left(8) << "↔ ed2k"
                          << f.hashes.ed2k.toHex().left(8) << "sha1" << f.hashes.sha1.toHex().left(8);
     }
     // partial sharing registry (read from plugin threads)
@@ -257,6 +262,20 @@ struct DownloadEngine::Private : public engine::EngineHost {
     Library *library() const override { return ctx.library; }
     TorrentBackend *backend() const override { return ctx.torrents; }
     QList<NetworkPlugin *> plugins() const override { return ctx.plugins; }
+    bool i2pReady() const override { return ctx.i2p && ctx.i2p->ready(); }   // [iss-10]
+    // [iss-10] issue #41: a file that the library seeds as a torrent now (its torrent is in the session and seeds)
+    bool librarySeeds(const QStringList &paths) const override
+    {
+        TorrentBackend *be = backend();
+        if (!be) return false;
+        for (const QString &p : paths) {
+            const QString id = librarySeeded.value(p);
+            if (id.isEmpty()) continue;
+            const TorrentSnapshot sn = be->snapshot(id);
+            if (!sn.id.isEmpty() && sn.finished && !sn.paused && !sn.seedPaused && sn.notSeeding.isEmpty()) return true;
+        }
+        return false;
+    }
     bool pluginUsable(NetworkPlugin *p) const override
     {
         if (!p) return false;
@@ -337,6 +356,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
     {
         if (!started || stopped) return;
         emitNow(d, true);
+        shownText(text, "download notice");   // [iss-10]
         emit q->downloadNotice(d->id(), text);
     }
     void sharingChanged() override { updatePartials(); }   // [ver-1]
@@ -373,7 +393,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             for (const SourceRecord &s : daoPtr->sources(id)) srcs << s.source;
         n->addSources(srcs, nullptr, true);
         old->deleteLater();
-        qCInfo(lcEngine) << "restart" << id << r.name << ": disposing of" << di.paths << (inBackend ? "(once the torrent left the session)" : "");
+        qCInfo(lcEngine) << "restart" << id << userText(r.name) << ": disposing of" << userText(di.paths) << (inBackend ? "(once the torrent left the session)" : "");
         const bool forGood = !di.trash;   // the question said "deleted for good" where there is no trash
         if (inBackend) {
             n->setRestartPending(true);
@@ -393,15 +413,16 @@ struct DownloadEngine::Private : public engine::EngineHost {
     }
     void restartNotice(Download *n, const Disposal &r)
     {
-        const QString name = QStringLiteral("'%1'").arg(n->record().name);
-        QString text = QStringLiteral("%1 starts again from zero").arg(name);
+        // [iss-10] shown as it is, logged with the name and the path marked
+        Sentence text = Sentence(QStringLiteral("'%1' starts again from zero")).user(n->record().name);
         if (!r.trashed.isEmpty()) text += QStringLiteral(": its old data went to the %1").arg(trash::placeName());
         else if (!r.deleted.isEmpty()) text += QStringLiteral(": its old data was deleted for good");
-        text += QLatin1Char('.');
+        text += QStringLiteral(".");
         if (!r.failed.isEmpty())
-            text += QStringLiteral(" Could not be removed and stays on the disk: %1 (%2).").arg(QDir::toNativeSeparators(r.failed.first()), r.errors.value(0));
-        qCInfo(lcEngine).noquote() << n->id() << text;
-        notice(n, text);
+            text += Sentence(QStringLiteral(" Could not be removed and stays on the disk: %1 (%2).")).user(QDir::toNativeSeparators(r.failed.first()))
+                        .both(r.errors.value(0), userValuesIn(r.errors.value(0), {QDir::toNativeSeparators(r.failed.first()), r.failed.first()}));
+        qCInfo(lcEngine).noquote() << n->id() << text.logged();
+        notice(n, text.shown());
     }
 
     // ---- helpers
@@ -413,6 +434,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         const quint64 sig = infoSignature(t);
         if (!force && lastSig.value(d->id()) == sig) return;   // [engine-4] nothing visible changed
         lastSig.insert(d->id(), sig);
+        shownText(t.statusText + QLatin1Char(' ') + t.errorText + QLatin1Char(' ') + t.name, "transfer row");   // [iss-10]
         emit q->transferChanged(t);
     }
     // [engine-4] hits of searches downloads follow, and the background size+name searches
@@ -613,7 +635,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         QSaveFile f(keptFile());
         if (f.open(QIODevice::WriteOnly)) {
             f.write(QJsonDocument::fromVariant(QVariantMap{{QStringLiteral("v"), 1}, {QStringLiteral("kept"), l}}).toJson(QJsonDocument::Indented));
-            if (!f.commit()) qCWarning(lcEngine) << "cannot write" << keptFile();
+            if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(keptFile());
         }
     }
     // kept data that is gone from the disk (deleted by the user, resumed elsewhere) is forgotten
@@ -624,7 +646,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             bool any = false;
             for (const QString &p : std::as_const(kept.at(i).paths)) any = any || pathOnDisk(p);
             if (!any) {
-                qCInfo(lcEngine) << "kept partial download" << kept.at(i).rec.id << kept.at(i).rec.name << "is gone from the disk";
+                qCInfo(lcEngine) << "kept partial download" << kept.at(i).rec.id << userText(kept.at(i).rec.name) << "is gone from the disk";
                 kept.removeAt(i);
                 changedAny = true;
             }
@@ -704,7 +726,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             x->addSources(req->sources, nullptr, true);
         }
         x->persist(true);
-        qCInfo(lcEngine) << "resumed kept download" << r.id << r.name << "from" << k.paths << "with" << k.held << "bytes";
+        qCInfo(lcEngine) << "resumed kept download" << r.id << userText(r.name) << "from" << userText(k.paths) << "with" << k.held << "bytes";
         emit q->transferAdded(x->info());
         rebalance();
         return x;
@@ -766,7 +788,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 if (kept.at(i).rec.id == k.rec.id) kept.removeAt(i);
             kept << k;
             saveKept();
-            qCInfo(lcEngine) << "removed" << id << name << "from the list, kept its partial data:" << di.paths;
+            qCInfo(lcEngine) << "removed" << id << userText(name) << "from the list, kept its partial data:" << userText(di.paths);
         }
         list.removeAll(d);
         byId.remove(id);
@@ -832,8 +854,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
         for (const QString &dir : p.pruneDirs)
             if (QFileInfo(dir).isDir() && !QFileInfo(dir).isSymLink()) QDir().rmdir(dir);   // only when empty
         if (ctx.library && (!r.trashed.isEmpty() || !r.deleted.isEmpty())) ctx.library->forgetPaths(r.trashed + r.deleted);
-        qCInfo(lcEngine) << "deleted the data of" << p.id << p.name << ": trash" << r.trashed << "for good" << r.deleted
-                         << "failed" << r.failed << r.errors;
+        qCInfo(lcEngine) << "deleted the data of" << p.id << userText(p.name) << ": trash" << userText(r.trashed) << "for good" << userText(r.deleted)
+                         << "failed" << userText(r.failed) << r.errors;
         emit q->downloadFilesDeleted(p.id, p.name, r.trashed, r.deleted, r.failed, r.errors);
     }
     Download *findByTorrent(const QString &id) const
@@ -864,8 +886,28 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 lastDiskCheck = now;
                 checkDiskSpace();
             }
+            if (now - lastOfferCheck > 2500) {   // [iss-10] issue #41: a network went on or off, a file left the shares
+                lastOfferCheck = now;
+                checkOffered();
+            }
         }
         flush();
+    }
+    // [iss-10] issue #41: the Network column of a finished download says where it is offered now: a change of that
+    // is a change of the row, also when nothing else of the download changed
+    void checkOffered()
+    {
+        QSet<QString> seen;
+        for (Download *d : std::as_const(list)) {
+            if (!d->isFinished()) continue;
+            seen.insert(d->id());
+            const QList<Net> now = d->offeredNetworks();
+            const auto it = offered.constFind(d->id());
+            if (it != offered.constEnd() && *it == now) continue;
+            offered.insert(d->id(), now);
+            emitNow(d);   // only when the row shows something else (its signature)
+        }
+        for (auto it = offered.begin(); it != offered.end();) it = seen.contains(it.key()) ? std::next(it) : offered.erase(it);
     }
     void checkDiskSpace()
     {
@@ -1518,12 +1560,12 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         const bool sameUri = req.hashes.isEmpty() && !req.uri.isEmpty() && x->originalUri() == req.uri.trimmed();
         if (!sameHash && !sameUri) continue;
         if (x->isFinished()) {
-            qCInfo(lcEngine) << "download of" << req.name << "already complete:" << x->id();
+            qCInfo(lcEngine) << "download of" << userText(req.name) << "already complete:" << x->id();
             if (!x->hidden()) openAlready(x->id(), x->record().name);
             place(x);
             return x->id();
         }
-        qCInfo(lcEngine) << "joining" << req.name << "into running download" << x->id();
+        qCInfo(lcEngine) << "joining" << userText(req.name) << "into running download" << x->id();
         if (i2p == I2pMode::Only && torrent && !x->hidden()) {   // [i2p-1] nothing of a hidden torrent joins an open download
             openAlready(x->id(), x->record().name);
             return x->id();
@@ -1563,7 +1605,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
             emit transferAdded(x->info());
             place(x);
             openAlready(r.id, r.name);
-            qCInfo(lcEngine) << req.name << "is already in the library:" << f.path;
+            qCInfo(lcEngine) << userText(req.name) << "is already in the library:" << userText(f.path);
             return r.id;
         }
     }
@@ -1593,7 +1635,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         x->setOrder(d->ctx.settings->b(keys::transfers::SequentialDefault), d->ctx.settings->b(keys::transfers::FirstLastDefault), false);
     x->persist(true);
     x->addSources(req.sources, nullptr, true);
-    qCInfo(lcEngine) << "new download" << r.id << r.name << r.size << "bytes," << req.sources.size() << "sources";
+    qCInfo(lcEngine) << "new download" << r.id << userText(r.name) << r.size << "bytes," << req.sources.size() << "sources";
     emit transferAdded(x->info());
     d->rebalance();
     return r.id;
@@ -1831,6 +1873,7 @@ void DownloadEngine::onSeedReady(const QString &path, const QString &id)
 {
     const QString p = QFileInfo(path).absoluteFilePath();
     d->pendingSeeds.insert(p, id);
+    d->librarySeeded.insert(p, id);   // [iss-10]
     d->linkSeed(p);
     if (d->pendingSeeds.contains(p) && d->ctx.library) d->ctx.library->requestHash(p);   // not hashed yet
 }
@@ -1888,7 +1931,7 @@ QString DownloadEngine::resumeDownload(const DownloadRequest &reqIn, const QStri
     }
     const QFileInfo fi(existingFile);
     if (!fi.isFile() || !fi.isReadable() || !fi.isWritable()) {
-        qCWarning(lcEngine) << "resume: cannot use" << existingFile;
+        qCWarning(lcEngine) << "resume: cannot use" << userText(existingFile);
         return QString();
     }
     const QString path = fi.absoluteFilePath();
@@ -1916,14 +1959,14 @@ QString DownloadEngine::resumeDownload(const DownloadRequest &reqIn, const QStri
         const QString target = QDir(dir).filePath(req.name);
         if (QFileInfo(target).absoluteFilePath() != path) {
             if (QFileInfo::exists(target) || !QDir().mkpath(dir) || !QFile::rename(path, target)) {
-                qCWarning(lcEngine) << "resume: cannot place" << path << "at" << target;
+                qCWarning(lcEngine) << "resume: cannot place" << userText(path) << "at" << userText(target);
                 return QString();
             }
         }
         return download(req);
     }
     if (req.size <= 0 || fi.size() > req.size) {
-        qCWarning(lcEngine) << "resume:" << path << "is" << fi.size() << "bytes, the download" << req.size;
+        qCWarning(lcEngine) << "resume:" << userText(path) << "is" << fi.size() << "bytes, the download" << req.size;
         return QString();
     }
     // data = the file up to its last non-zero byte (a preallocated tail is not data); only the
@@ -1966,7 +2009,7 @@ QString DownloadEngine::resumeDownload(const DownloadRequest &reqIn, const QStri
         x->setOrder(d->ctx.settings->b(keys::transfers::SequentialDefault), d->ctx.settings->b(keys::transfers::FirstLastDefault), false);
     x->persist(true);
     x->addSources(req.sources, nullptr, true);
-    qCInfo(lcEngine) << "resumed download" << r.id << r.name << "from" << path << "with" << held << "of" << r.size << "bytes";
+    qCInfo(lcEngine) << "resumed download" << r.id << userText(r.name) << "from" << userText(path) << "with" << held << "of" << r.size << "bytes";
     emit transferAdded(x->info());
     d->rebalance();
     return r.id;
