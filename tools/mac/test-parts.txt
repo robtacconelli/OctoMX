@@ -6,7 +6,8 @@
 #
 # Part lines:  part<TAB><name><TAB><options>
 #   jobs=N          ctest -jN in this part (2: the timing tests need the quiet they have had so far)
-#   setup=loopback  the 1,167 extra loopback addresses of tst_soulseek_review (hK, hM, gF, hJ, hN), only in
+#   setup=loopback  the 1,217 extra loopback addresses of tools/mac/loopback.sh (tst_soulseek_review hK, hM, gF, hJ, hN;
+#                   [ed3k-pkg] tst_ed3k_router and tst_ed3k_network), only in
 #                   this part, and removed after its tests (with them the resolver of the arm64 runners stops
 #                   answering, so nothing that needs a name may run after them in the same job)
 #   run=a,b,c       what the part runs: offscreen (its ctest tests below), cocoa (tools/mac/test-cocoa.sh, every
@@ -27,6 +28,9 @@
 #   gh run download <run id> -p 'octomx-macos-logs-*-part-*' -D <dir>
 #   python3 tools/mac/test-parts.py plan $(ls <dir>/*/tests/ctest-part-*.xml) --write
 #   (an earlier attempt of a part may be there too: it only adds one more measurement of its tests)
+#   [ed3k-pkg] ed3k_router and ed3k_network are pinned to part 1 (the loopback addresses of tools/mac/loopback.sh; elsewhere
+#   their functions with nodes on hosts and sites of their own are skipped). The seconds of the ed3k tests are their Linux
+#   durations (ctest -j2, Release) until a macOS run measures them.
 #   soulseek_review is pinned to part 1 (the loopback addresses); soulseek_engine is pinned to another part, so
 #   that the two longest Soulseek tests do not start together (review's hK, 500 answers in 0.5 s, once got 390
 #   of 500 on x86_64 while both ran, and passed on the second try)
@@ -111,6 +115,8 @@ ui_langfit_fr_100	1	25
 ui_langfit_de_100	1	25
 ui_langfit_pt_BR_100	1	25
 ui_langfit_ru_100	1	25
+ed3k_router	1	153	pin
+ed3k_network	1	107	pin
 
 # ---- part 2: about 24 min
 # [iss-14] ed2k_publish: 610 s measured on Linux at -j2 (no Mac run yet); the planner moves it after a run
@@ -296,3 +302,8 @@ site_check_versions	4	0
 engine_engine_widen	4	548
 ui_tst_bundle1	4	4
 ui_tst_plural	4	0
+ed3k_queue	3	357
+ed3k_core	2	170
+ed3k_transport	4	10
+ed3k_kinds	4	1
+ed3k_vectors	4	1
