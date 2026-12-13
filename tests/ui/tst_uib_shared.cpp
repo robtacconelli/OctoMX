@@ -161,6 +161,19 @@ private slots:
         QVERIFY(m);
         QCOMPARE(m->defaultAction()->text(), QStringLiteral("Open File"));   // [ui-e]
         QVERIFY(uib::menuAction(m, QStringLiteral("Open Containing Folder")));
+        // [ed3k-1] "Copy ed3k Link" only while ed3k is on
+        QVERIFY(uib::menuAction(m, QStringLiteral("Copy Magnet Link")));
+        QVERIFY(!uib::menuAction(m, QStringLiteral("Copy ed3k Link")));
+        uib::closeMenus();
+        m_app.core->settings()->setValue(keys::ed3k::Enabled, true);
+        p->showContextMenu(fileRow, p->list()->viewport()->mapToGlobal(QPoint(40, 40)));
+        m = uib::openMenu();
+        QVERIFY(m && uib::menuAction(m, QStringLiteral("Copy ed3k Link")));
+        uib::closeMenus();
+        m_app.core->settings()->setValue(keys::ed3k::Enabled, false);
+        p->showContextMenu(fileRow, p->list()->viewport()->mapToGlobal(QPoint(40, 40)));
+        m = uib::openMenu();
+        QVERIFY(m);
         QAction *un = uib::menuAction(m, QStringLiteral("Un-share File"));
         QVERIFY(un);
         un->trigger();
