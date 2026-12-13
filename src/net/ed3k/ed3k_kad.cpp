@@ -1000,6 +1000,7 @@ void Kad::firstContact()
         PeerAddr p;
         p.id = l[i].id;
         p.ep = l[i].ep;
+        ++m_seedDials;
         m_node->reach(p, [this, c = l[i]](QuicConn *conn) {
             if (!conn && !m_offline) m_failedSites.insert(groupKey(c.ep, Group::Site));   // an attempt that failed (10.2)
             if (conn || m_kept.contains(c) || m_offline) return;   // offline: it says nothing of the node

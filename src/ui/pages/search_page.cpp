@@ -408,7 +408,7 @@ void SearchTab::buildControls()
     m_networks->addChoice(tr("Gnutella"), netName(Net::Gnutella));
     m_networks->addChoice(tr("Soulseek"), netName(Net::Soulseek));   // [slsk-1]
     if (st->b(keys::ed3k::Enabled))                                   // [ed3k-1] only while it is on
-        m_networks->addChoice(tr("ed3k (experimental)"), netName(Net::Ed3k));
+        m_networks->addChoice(tr("ed3k (preview)"), netName(Net::Ed3k));
     m_networks->addChoice(tr("Web Torrent Indexes"), netName(Net::Web));
     m_networks->setCurrentData(st->s(keys::ui::SearchNetworkFilter));
     m_networks->setToolTip(tr("Which network the next search asks: all networks that are online, or only one of them"));

@@ -394,10 +394,13 @@ QList<SettingDef> buildSchema()
     B.s(soulseek::Server, QStringLiteral("server.slsknet.org:2242"), "Soulseek server (host:port)");
     B.s(soulseek::Confirmed, QString(), "Soulseek account the user logged in with"); B.hide();
 
-    // ---- [ed3k-1] ed3k: experimental, its specification is a draft
-    B.b(ed3k::Enabled, false, "Enable the ed3k network (experimental)");
-    B.port(ed3k::Port, 4680, "ed3k port (UDP)");
+    // ---- [ed3k-1] ed3k: a preview, its specification is a draft. [ed3k-12] on by default from 6.02 (a profile of
+    // 6.00 or 6.01 never stored the key: it gets the default; a value the user set is kept)
+    B.b(ed3k::Enabled, true, "Enable the ed3k network (preview)");
+    B.port(ed3k::Port, 0, "ed3k port (UDP; 0 = the number of the eD2k TCP port)");
     B.sl(ed3k::Nodes, QStringList(), "ed3k first nodes (ed3k:node links)");
+    B.sl(ed3k::NodeSources, QStringList(), "ed3k node list sources (ed3k:nodes links)");
+    B.b(ed3k::SeedFromEd2k, true, "Find ed3k nodes through eD2k users who also run ed3k");
     B.b(ed3k::IndexNode, false, "Keep an ed3k index for other users");
     B.b(ed3k::Router, true, "Act as an ed3k router (only while reachable from outside)");
     B.sl(ed3k::DeclineKinds, QStringList(), "ed3k record kinds a router declines (numbers; operator setting)"); B.hide();

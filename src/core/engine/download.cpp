@@ -7778,6 +7778,7 @@ void Download::noteSize(SourceSlot *s, qint64 size)
                 most = it.value();
                 to = it.key();
             }
+        const TypedText trial = minutesText(m_host->tuning().sizeTrialMs);
         text = Sentence(MX_TR("'%1': the link says %2 bytes, the sources that answered have %3 bytes (%4 of %5). It starts again with that "
                               "size; what it gets is checked against the file's hash. It goes back to the link's size if a source has "
                               "that size or nothing proves the other one within %6."))
@@ -7786,7 +7787,7 @@ void Download::noteSize(SourceSlot *s, qint64 size)
                    .arg(to)
                    .arg(qint64(most))
                    .arg(qint64(m_sizeVotes.size()))
-                   .arg(minutesText(m_host->tuning().sizeTrialMs));
+                   .arg(trial);
     }
     if (to <= 0 || !sizeSwitchRefused(to).isEmpty()) return;
     m_sizeSwitching = true;
@@ -7806,10 +7807,11 @@ void Download::sizeTrialOver()
         return;
     }
     const qint64 to = linkSize();
+    const TypedText trial = minutesText(m_host->tuning().sizeTrialMs);
     const Sentence text = Sentence(MX_TR("'%1': nothing proved %2 bytes within %3. It starts again with the link's size, %4 bytes, and keeps it."))
                               .user(m_rec.name)
-                              .arg(m_rec.size)
-                              .arg(minutesText(m_host->tuning().sizeTrialMs))
+                              .arg(qint64(m_rec.size))
+                              .arg(trial)
                               .arg(to);
     m_sizeSwitching = true;
     QTimer::singleShot(0, this, [this, to, text] {

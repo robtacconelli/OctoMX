@@ -633,6 +633,17 @@ PluginDiagnostics Ed3kPlugin::diagnostics() const
     }
     d.dhtNodes = m_node->kad()->contacts();
     d.incomingConnections = m_node->incomingCount();
+    // [ed3k-12] why the row says "Looking for nodes...": the Connection Test tells, nothing else does (no notice)
+    const int known = m_node->kad()->contacts() + int(m_node->kad()->indexNodes().size());
+    if (known > 0)
+        d.items << DiagItem{QStringLiteral("ed3k.nodes"), MX_TT("Nodes"), DiagLevel::Ok, typedNoun(known, MX_TR("node")),
+                            MX_TT("in touch with the ed3k network"), ShownText()};
+    else
+        d.items << DiagItem{QStringLiteral("ed3k.nodes"), MX_TT("Nodes"), DiagLevel::Limited, MX_TT("None yet"),
+                            MX_TT("%1 tried").arg(typedNoun(m_node->kad()->seedDials(), MX_TR("node"))),
+                            MX_TT("ed3k starts from a list of nodes built into OctoMX, from eD2k users who also run ed3k and from "
+                                  "the node links in Settings > ed3k. None of them has answered yet: the list may be out of date, "
+                                  "or this network may block UDP. ed3k keeps trying; the other networks are not affected.")};
     d.items << DiagItem{QStringLiteral("ed3k.version"), MX_TT("Specification"), DiagLevel::Ok,
                         MX_TT("draft %1, wire version %2").user(QLatin1String(version::draft)).num(version::wire),
                         TypedText::outside(QLatin1String(version::specCommit)),

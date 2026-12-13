@@ -100,7 +100,8 @@ public:
     ~Ed3kSource() override;
     SearchSource descriptor() const override;
     State state() const override { return m_state; }
-    QString stateText() const override { return m_text; }
+    QString stateText() const override { return m_text.english(); }
+    TypedText stateTyped() const override { return m_text; }
     QString clientName() const override;
     QList<QPair<qint64, qint64>> available() const override;
     qint64 preferredRequestSize() const override { return kBlock; }
@@ -135,7 +136,7 @@ signals:
     void badBlock(const QByteArray &nodeId);
 private:
     struct Req { qint64 off = 0, len = 0, done = 0; };
-    void setState(State s, const QString &text);
+    void setState(State s, const TypedText &text);
     void connectNow();
     void startStream(QuicConn *c, Exchange *offer = nullptr);
     void readMore();
@@ -146,10 +147,10 @@ private:
     void verifyHeld();
     void askMore();
     void deliver();
-    void comeBackAfter(qint64 seconds, const QString &text);
-    void giveBack(State st, const QString &text);    // waiting: its requests go back to the engine, no fault of it
+    void comeBackAfter(qint64 seconds, const TypedText &text);
+    void giveBack(State st, const TypedText &text);    // waiting: its requests go back to the engine, no fault of it
     void streamGone();
-    void fail(const QString &text, bool avoid = false);
+    void fail(const TypedText &text, bool avoid = false);
     void endStream();
 
     QPointer<Node> m_node;                           // gone when the network is switched off
@@ -159,7 +160,8 @@ private:
     PeerAddr m_peer;
     SearchSource m_desc;
     State m_state = Idle;
-    QString m_text, m_agent, m_closeCode, m_closeText;
+    TypedText m_text;
+    QString m_agent, m_closeCode, m_closeText;
     QPointer<Exchange> m_x;
     QPointer<QuicConn> m_conn;
     QList<Req> m_reqs;

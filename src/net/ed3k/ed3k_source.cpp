@@ -260,7 +260,7 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
     m_waitReqs.setSingleShot(true);
     connect(&m_waitReqs, &QTimer::timeout, this, [this] {
         if (!m_x && m_waitTurn && m_state == Busy && !m_reqs.isEmpty())
-            giveBack(Ready, QStringLiteral("Ready (another download of this user has the turn)"));
+            giveBack(Ready, MX_TT("Ready (another download of this user has the turn)"));
     });
     connect(&m_again, &QTimer::timeout, this, &Ed3kSource::readMore);
     connect(&m_comeBack, &QTimer::timeout, this, [this] { if (!m_x && m_state == Queued && !m_waitTurn) connectNow(); });
@@ -271,7 +271,7 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
         m_rateBytes = 0;
         // no byte of a block for 60 s, time held back by our own limit not counted (12.5)
         const qint64 quiet = t - m_lastBytes - (m_heldSince ? t - m_heldSince : 0);
-        if (!m_asked.isEmpty() && quiet > 60 * Node::second()) return fail(QStringLiteral("Timed Out"));
+        if (!m_asked.isEmpty() && quiet > 60 * Node::second()) return fail(MX_TT("Timed Out"));
         if (m_waitsForProof) {                                 // the size proven, the fetcher gone, or the wait over
             const QPointer<Ed3kSource> self(this);
             askMore();
@@ -317,13 +317,13 @@ Ed3kSource::Ed3kSource(Node *n, SourceHub *hub, RateLimiter *limiter, std::share
             m_rank = 0;
             m_hub->takeTurn(m_peer.id, this);
             // Ready again once the next one has its slot (SourceHub::slotChanged)
-            giveBack(Connecting, QStringLiteral("Waiting: another download of this user has the turn"));
+            giveBack(Connecting, MX_TT("Waiting: another download of this user has the turn"));
             return;
         }
         const QPointer<Ed3kSource> self(this);
         verifyHeld();                                        // values another source brought
         if (!self) return;
-        if (m_noValuesSince && !m_hashRetryAt && t - m_noValuesSince > 60 * Node::second()) return fail(QStringLiteral("No hash values"));
+        if (m_noValuesSince && !m_hashRetryAt && t - m_noValuesSince > 60 * Node::second()) return fail(MX_TT("No hash values"));
         askMore();
     });
 }
@@ -332,7 +332,7 @@ void Ed3kSource::askValuesAgain(qint64 t)
 {
     const qint64 n = blockCount(m_f->size), last = n - 1;
     if (!m_x || !m_slot || m_hashFirst >= 0 || n <= 1) return;
-    if (m_text.startsWith(QLatin1String("Hash values busy"))) setState(m_state, m_reqs.isEmpty() ? QStringLiteral("Ready") : QStringLiteral("Transferring"));
+    if (m_text.english().startsWith(QLatin1String("Hash values busy"))) setState(m_state, m_reqs.isEmpty() ? MX_TT("Ready") : MX_TT("Transferring"));
     const auto has = [&](qint64 b) {
         const qint64 i = b * kBlock / kPiece;
         return i / 8 >= m_have.size() || (quint8(m_have[i / 8]) >> (i % 8) & 1);
@@ -360,9 +360,9 @@ SearchSource Ed3kSource::descriptor() const
     return d;
 }
 
-void Ed3kSource::setState(State s, const QString &text)
+void Ed3kSource::setState(State s, const TypedText &text)
 {
-    if (s == m_state && text == m_text) return;
+    if (s == m_state && text.english() == m_text.english()) return;
     m_state = s;
     m_text = text;
     emit stateChanged();
@@ -500,28 +500,28 @@ void Ed3kSource::open()
 {
     if (m_state != Idle && m_state != Failed && m_state != Closed) return;
     if (!m_node || !m_hub) {
-        QTimer::singleShot(0, this, [this] { setState(Failed, QStringLiteral("Network is off")); });
+        QTimer::singleShot(0, this, [this] { setState(Failed, MX_TT("Network is off")); });
         return;
     }
     m_hub->allow(m_peer.id, m_f->root);                       // the engine wants this source again
     const bool avoid = m_hub->avoided(m_f->root, m_peer.id) || m_node->banned(m_peer.id);
     const bool sized = m_hub->avoided(sizeKey(*m_f), m_peer.id);
     if (avoid || sized || (m_peer.ep.isValid() && !m_node->mayDial(m_peer.ep, m_f->root) && !m_node->connectionTo(m_peer.id))) {
-        setState(Connecting, QStringLiteral("Connecting..."));
+        setState(Connecting, MX_TT("Connecting..."));
         QTimer::singleShot(0, this, [this, avoid, sized] {
-            setState(Failed, avoid ? QStringLiteral("Not used: it sent wrong data")
-                             : sized ? QStringLiteral("Not used: it has the file at another size")
-                                     : QStringLiteral("Not reachable now"));
+            setState(Failed, avoid ? MX_TT("Not used: it sent wrong data")
+                             : sized ? MX_TT("Not used: it has the file at another size")
+                                     : MX_TT("Not reachable now"));
         });
         return;
     }
     // 12.5: one file stream per uploader. Waiting for the turn is no place in a remote queue: Connecting
     if (!m_hub->takeTurn(m_peer.id, this)) {
         m_waitTurn = true;
-        setState(Connecting, QStringLiteral("Waiting: another download asks this user first"));
+        setState(Connecting, MX_TT("Waiting: another download asks this user first"));
         return;
     }
-    setState(Connecting, QStringLiteral("Connecting..."));
+    setState(Connecting, MX_TT("Connecting..."));
     Exchange *offer = nullptr;
     QuicConn *conn = nullptr;
     if (m_hub->takeParked(m_peer.id, m_f->root, &offer, &conn)) return startStream(conn, offer);   // it was opened for it
@@ -536,7 +536,7 @@ void Ed3kSource::turnCame()
     if ((m_state != Queued && m_state != Connecting && m_state != Ready && m_state != Busy) || m_x) return;
     // what the engine asked while it waited goes back: the uploader may queue it now; Ready with the slot
     const QPointer<Ed3kSource> self(this);
-    giveBack(Connecting, QStringLiteral("Connecting..."));
+    giveBack(Connecting, MX_TT("Connecting..."));
     if (!self || m_state != Connecting || m_x || m_waitTurn) return;
     Exchange *offer = nullptr;
     QuicConn *conn = nullptr;
@@ -546,14 +546,14 @@ void Ed3kSource::turnCame()
 
 void Ed3kSource::connectNow()
 {
-    if (!m_node) return fail(QStringLiteral("Network is off"));
+    if (!m_node) return fail(MX_TT("Network is off"));
     const QPointer<Ed3kSource> self(this);
     m_node->reach(m_peer, [self](QuicConn *c) {
         if (!self || !self->m_node || self->m_x) return;     // a slot offer came meanwhile
         if (self->m_state != Connecting && self->m_state != Queued && self->m_state != Busy) return;   // Busy: asked
         if (!c) {                                                                                     // while it waited
             if (self->m_peer.ep.isValid()) self->m_node->dialFailed(self->m_peer.ep, self->m_f->root);
-            return self->fail(QStringLiteral("Unable to connect"));
+            return self->fail(MX_TT("Unable to connect"));
         }
         self->startStream(c);
     });
@@ -573,7 +573,7 @@ void Ed3kSource::startStream(QuicConn *c, Exchange *offer)
     Exchange *x = offer;
     if (!x) {
         QuicStream *q = c->openStream();
-        if (!q) return fail(QStringLiteral("Connection closed"));
+        if (!q) return fail(MX_TT("Connection closed"));
         x = new Exchange(q, q);
     }
     m_comeBack.stop();
@@ -604,8 +604,8 @@ void Ed3kSource::streamGone()
     if (m_comeBack.isActive()) return endStream();   // sent away until a later time: closing is normal
     // queued: the uploader keeps the place 30 min after a lost connection (12.5); back in a minute
     if (!m_slot && m_state == Queued && m_rank > 0)
-        return comeBackAfter(60, QStringLiteral("Remotely Queued (%1)").arg(m_rank));
-    fail(QStringLiteral("Connection closed"));
+        return comeBackAfter(60, MX_TT("Remotely Queued (%1)").num(m_rank));
+    fail(MX_TT("Connection closed"));
 }
 
 void Ed3kSource::readMore()
@@ -653,13 +653,13 @@ void Ed3kSource::readMore()
             QByteArray body;
             const auto r = m_x->reader.next(&type, &body);
             if (r == FrameReader::NeedMore) break;
-            if (r != FrameReader::Frame) return fail(QStringLiteral("Protocol error"), true);
+            if (r != FrameReader::Frame) return fail(MX_TT("Protocol error"), true);
             if (!onFrame(type, body) || !self || !m_x) return;
         }
         if (!m_x->stream() || m_x->stream()->available() == 0) {
             if (m_x->stream() && m_x->stream()->atEnd()) {
                 if (m_comeBack.isActive()) return endStream();
-                fail(m_slot ? QStringLiteral("Connection closed") : QStringLiteral("Queue is full"));
+                fail(m_slot ? MX_TT("Connection closed") : MX_TT("Queue is full"));
             }
             return;
         }
@@ -671,7 +671,7 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
     switch (Msg(type)) {
     case Msg::FileStatus: {
         FileStatusMsg s;
-        if (!s.parse(body)) { fail(QStringLiteral("Protocol error"), true); return false; }
+        if (!s.parse(body)) { fail(MX_TT("Protocol error"), true); return false; }
         const QPointer<Ed3kSource> self(this);
         onStatus(s);
         return self && m_x;
@@ -683,7 +683,7 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
         const quint64 len = head ? quint64(blockLength(m_f->size, qint64(b.offset) / kBlock)) : 0;
         // 12.3: raw, or one zstd frame whose plain length is the range's
         const bool ok = head && (b.plain ? b.plain == len : b.size == len);
-        if (!ok) { fail(QStringLiteral("Protocol error"), true); return false; }
+        if (!ok) { fail(MX_TT("Protocol error"), true); return false; }
         m_in = b;
         m_inData.clear();
         return true;
@@ -709,7 +709,7 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
         }
         const bool ok = a.parse(body) && a.cvs.size() == qsizetype(m_hashCount) * 32
                         && verifyValues(m_f->root, m_f->size, m_hashFirst, a.cvs, a.proof);
-        if (!ok) { fail(QStringLiteral("Wrong hash values"), true); return false; }
+        if (!ok) { fail(MX_TT("Wrong hash values"), true); return false; }
         for (int i = 0; i < m_hashCount; ++i) m_f->cv.insert(m_hashFirst + i, a.cvs.mid(i * 32, 32));
         m_f->valuesFrom.insert(m_peer.id);
         if (m_hashCount >= m_hashMax) m_hashMax = qMin<qint64>(32000, 2 * m_hashMax);   // M-1: back up after BUSY
@@ -741,7 +741,7 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
                 askMore();                           // gives back the ranges lacking values: available() leaves them out
                 if (!self || !m_x) return false;
                 setState(m_reqs.isEmpty() ? Ready : m_state,
-                         QStringLiteral("Hash values busy at this user, asks again in %1").arg(wait >= 120 ? QStringLiteral("%1 min").arg((wait + 59) / 60) : QStringLiteral("%1 s").arg(wait)));
+                         MX_TT("Hash values busy at this user, asks again in %1").arg(wait >= 120 ? MX_TT("%1 min").num((wait + 59) / 60) : MX_TT("%1 s").num(wait)));
                 return true;
             } else {                                 // L1: not held there; other parts may be (a partial source)
                 m_partsRefused.insert(m_hashFirst / s_partBlocks * s_partBlocks);
@@ -756,12 +756,12 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
         }
         if (e.code == Err::Busy && !m_slot) {
             // a full queue, or back too early (12.5): not sooner than it says, 60 s when it says nothing (5.6)
-            comeBackAfter(e.retryAfter ? qMin<quint32>(e.retryAfter, 24 * 3600) : 60, QStringLiteral("Queue is full, asks again later"));
+            comeBackAfter(e.retryAfter ? qMin<quint32>(e.retryAfter, 24 * 3600) : 60, MX_TT("Queue is full, asks again later"));
             return false;
         }
-        fail(e.code == Err::NotFound ? QStringLiteral("File not shared any more")
-             : e.code == Err::Busy   ? QStringLiteral("Queue is full")
-                                     : QStringLiteral("Refused"));
+        fail(e.code == Err::NotFound ? MX_TT("File not shared any more")
+             : e.code == Err::Busy   ? MX_TT("Queue is full")
+                                     : MX_TT("Refused"));
         return false;
     }
     default:
@@ -779,7 +779,7 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
         if (s.size != quint64(m_f->size)) {
             // not used for this size for 4 h; for another size it may be
             if (m_hub) m_hub->avoid(sizeKey(*m_f), m_peer.id, kAvoid);
-            return fail(QStringLiteral("Different size: this download is %1 bytes, this user has %2").arg(m_f->size).arg(s.size), false);
+            return fail(MX_TT("Different size: this download is %1 bytes, this user has %2").num(m_f->size).num(s.size), false);
         }
         emit stateChanged();                         // the engine reads the size it confirmed
         if (!self) return;
@@ -799,7 +799,7 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
         if (m_slot != had && m_hub) m_hub->slotChanged(m_peer.id);   // the downloads waiting behind may be asked, or not
         if (m_slot) {
             m_rank = 0;
-            setState(m_reqs.isEmpty() ? Ready : Busy, m_reqs.isEmpty() ? QStringLiteral("Ready") : QStringLiteral("Transferring"));
+            setState(m_reqs.isEmpty() ? Ready : Busy, m_reqs.isEmpty() ? MX_TT("Ready") : MX_TT("Transferring"));
         } else {
             m_rank = *s.rank;
             if (m_hub) m_hub->queuedAt(m_peer.id);
@@ -811,13 +811,13 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
                 emit requestFinished(r.off, r.len, false, QStringLiteral("Upload slot taken back"));
                 if (!self) return;
             }
-            setState(Queued, QStringLiteral("Remotely Queued (%1)").arg(m_rank));
+            setState(Queued, MX_TT("Remotely Queued (%1)").num(m_rank));
         }
     }
     if (!self || !m_x) return;
     if (!m_slot && m_rank > 0 && m_recheck > 0) {
         // 12.5: the uploader closes the stream; a new one at the time it said, 1,800 to 14,400 s from now
-        return comeBackAfter(qBound<quint32>(1800, m_recheck, 14400), QStringLiteral("Remotely Queued (%1)").arg(m_rank));
+        return comeBackAfter(qBound<quint32>(1800, m_recheck, 14400), MX_TT("Remotely Queued (%1)").num(m_rank));
     }
     if (s.ping) m_x->send(Msg::FileRequest, FileRequestMsg().encode());
     if (s.have) {                                    // a piece that went away: those blocks are no longer outstanding
@@ -831,7 +831,7 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
     askMore();
 }
 
-void Ed3kSource::giveBack(State st, const QString &text)
+void Ed3kSource::giveBack(State st, const TypedText &text)
 {
     m_waitReqs.stop();
     const auto reqs = m_reqs;
@@ -848,17 +848,17 @@ void Ed3kSource::holderSlot(bool has)
 {
     if (!m_waitTurn || m_x) return;
     if (has) {                                       // knows what the uploader has from its own turn: may be asked
-        if (m_known && m_state == Connecting) setState(Ready, QStringLiteral("Ready (another download of this user has the turn)"));
+        if (m_known && m_state == Connecting) setState(Ready, MX_TT("Ready (another download of this user has the turn)"));
         return;
     }
     if (m_state != Ready && m_state != Busy) return;
     m_yielded = true;                                // the holder lost its slot (queued, sent away): no claim, quiet
     m_askedSince = 0;
-    giveBack(Connecting, QStringLiteral("Waiting: another download of this user has the turn"));
+    giveBack(Connecting, MX_TT("Waiting: another download of this user has the turn"));
 }
 
 // The stream ends now (the uploader closes it too); the source waits in the queue and comes back then.
-void Ed3kSource::comeBackAfter(qint64 seconds, const QString &text)
+void Ed3kSource::comeBackAfter(qint64 seconds, const TypedText &text)
 {
     const auto reqs = m_reqs;
     m_reqs.clear();
@@ -866,7 +866,7 @@ void Ed3kSource::comeBackAfter(qint64 seconds, const QString &text)
     m_comeBack.start(int(qMin<qint64>(seconds * Node::second(), INT_MAX)));
     const QPointer<Ed3kSource> self(this);
     for (const Req &r : reqs) {
-        emit requestFinished(r.off, r.len, false, text);
+        emit requestFinished(r.off, r.len, false, text.english());
         if (!self) return;
     }
     setState(Queued, text);
@@ -883,7 +883,7 @@ void Ed3kSource::request(qint64 off, qint64 len)
         if (m_reqs.isEmpty()) m_waitReqs.start(int(qMin<qint64>(40 * Node::second(), INT_MAX)));
         m_reqs << Req{off, len, 0};
         m_yielded = false;
-        setState(Busy, QStringLiteral("Waiting for its turn at this user"));
+        setState(Busy, MX_TT("Waiting for its turn at this user"));
         return;
     }
     if (!m_slot || !m_x || len <= 0 || off < 0 || off > m_f->size - len) {
@@ -891,7 +891,7 @@ void Ed3kSource::request(qint64 off, qint64 len)
         return;
     }
     m_reqs << Req{off, len, 0};
-    setState(Busy, QStringLiteral("Transferring"));
+    setState(Busy, MX_TT("Transferring"));
     QTimer::singleShot(0, this, [this] {
         const QPointer<Ed3kSource> self(this);
         deliver();                                   // a block that was fetched for the request before
@@ -902,7 +902,7 @@ void Ed3kSource::request(qint64 off, qint64 len)
 void Ed3kSource::askMore()
 {
     if (!m_slot || !m_x || m_reqs.isEmpty() || m_handing) return;
-    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(QStringLiteral("Not used: its hash values were of a false size"));
+    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(MX_TT("Not used: its hash values were of a false size"));
     const qint64 n = blockCount(m_f->size);
     const auto ranges = available();
     // 16 blocks outstanding; 2 while another download of this uploader waits with ranges, so its turn is not
@@ -1055,10 +1055,10 @@ void Ed3kSource::blockComplete()
     m_asked.removeOne(b);
     if (plain) {                                     // undecodable or of another length: a protocol fault (12.3)
         QByteArray out;
-        if (!zstdDecode(d, plain, &out) || out.size() != qsizetype(plain)) return fail(QStringLiteral("Protocol error"), true);
+        if (!zstdDecode(d, plain, &out) || out.size() != qsizetype(plain)) return fail(MX_TT("Protocol error"), true);
         d = out;
     }
-    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(QStringLiteral("Not used: its hash values were of a false size"));
+    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(MX_TT("Not used: its hash values were of a false size"));
     const qint64 n = blockCount(m_f->size);
     if (n > 1 && (!m_f->cv.contains(b) || (b != n - 1 && holdsForProof(Node::now())))) {
         // its values were dropped while it came (a false size, 12.3): checked once there are values again; or held
@@ -1097,7 +1097,7 @@ bool Ed3kSource::takeBlock(qint64 b, const QByteArray &d)
         if (m_x) m_x->send(Msg::BadBlock, bad.encode());
         const QPointer<Ed3kSource> self(this);
         emit badBlock(m_peer.id);
-        if (self) fail(QStringLiteral("Sent wrong data"), true);
+        if (self) fail(MX_TT("Sent wrong data"), true);
         return false;
     }
     // 12.3: before the final block passed, the values may belong to a false size (a file of one block too: its
@@ -1107,7 +1107,7 @@ bool Ed3kSource::takeBlock(qint64 b, const QByteArray &d)
         for (const QByteArray &v : std::as_const(m_f->valuesFrom)) m_hub->avoid(m_f->root, v, kAvoid);
     m_f->cv.clear();
     m_f->valuesFrom.clear();
-    fail(QStringLiteral("Sent wrong data"), true);
+    fail(MX_TT("Sent wrong data"), true);
     return false;
 }
 
@@ -1160,7 +1160,7 @@ void Ed3kSource::deliver()
             needed = needed || (it.key() * kBlock < r.off + r.len && (it.key() + 1) * kBlock > r.off + r.done);
         it = needed ? std::next(it) : m_blocks.erase(it);
     }
-    if (m_reqs.isEmpty() && m_slot && m_state == Busy) setState(Ready, QStringLiteral("Ready"));
+    if (m_reqs.isEmpty() && m_slot && m_state == Busy) setState(Ready, MX_TT("Ready"));
 }
 
 void Ed3kSource::cancelRequests()
@@ -1171,9 +1171,9 @@ void Ed3kSource::cancelRequests()
     if (!m_x && m_waitTurn && m_state == Busy) {               // nothing to ask any more: no claim on the turn
         m_yielded = true;
         m_askedSince = 0;
-        setState(Ready, QStringLiteral("Ready (another download of this user has the turn)"));
+        setState(Ready, MX_TT("Ready (another download of this user has the turn)"));
     }
-    if (m_slot && m_state == Busy) setState(Ready, QStringLiteral("Ready"));
+    if (m_slot && m_state == Busy) setState(Ready, MX_TT("Ready"));
 }
 
 void Ed3kSource::endStream()
@@ -1198,7 +1198,7 @@ void Ed3kSource::endStream()
     m_slot = m_known = m_handing = false;
 }
 
-void Ed3kSource::fail(const QString &text, bool avoid)
+void Ed3kSource::fail(const TypedText &text, bool avoid)
 {
     leaveFinal();
     if (avoid && m_hub) m_hub->avoid(m_f->root, m_peer.id, kAvoid);
@@ -1211,7 +1211,7 @@ void Ed3kSource::fail(const QString &text, bool avoid)
     m_reqs.clear();
     const QPointer<Ed3kSource> self(this);
     for (const Req &r : reqs) {
-        emit requestFinished(r.off, r.len, false, text);
+        emit requestFinished(r.off, r.len, false, text.english());
         if (!self) return;
     }
     setState(Failed, text);

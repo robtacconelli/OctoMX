@@ -131,10 +131,12 @@ const QHash<QString, const char *> &tipTable()
         {"gnutella/uploadQueueSize", QT_TRANSLATE_NOOP("QObject", "How many Gnutella requests wait in your queue when the slots are busy.")},
         {"gnutella/uploadQueuePollSec", QT_TRANSLATE_NOOP("QObject", "How often a queued Gnutella user must ask again to keep his place.")},
         {"gnutella/encryption", nullptr},
-        // ---- [ed3k-1] ed3k (experimental)
-        {"ed3k/enabled", QT_TR_NOOP("Search, download and share on ed3k too. Experimental: its specification is a draft and can still change.")},
-        {"ed3k/port", QT_TR_NOOP("The UDP port other ed3k users connect to. A change reconnects ed3k at once.")},
-        {"ed3k/nodes", QT_TR_NOOP("Where ed3k starts when it knows nobody yet: ed3k:node links of nodes you know. Separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.")},
+        // ---- [ed3k-1] ed3k ([ed3k-12] a preview)
+        {"ed3k/enabled", QT_TR_NOOP("Search, download and share on ed3k too. A preview: its specification is a draft and can still change.")},
+        {"ed3k/port", QT_TR_NOOP("The UDP port other ed3k users connect to. With 0 it is the number of the eD2k TCP port, where eD2k users who also run ed3k look for you. A change reconnects ed3k at once.")},
+        {"ed3k/nodes", QT_TR_NOOP("ed3k starts from a list of nodes built into OctoMX. Add here ed3k:node links of nodes you know; separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.")},
+        {"ed3k/nodeSources", QT_TR_NOOP("Web addresses ed3k fetches signed node lists from when it finds fewer than 10 nodes, at most every 6 hours: the ed3k:nodes links you said yes to. Separate several with ;.")},
+        {"ed3k/seedFromEd2k", QT_TR_NOOP("While ed3k knows few nodes, eD2k users whose user hash shows that they also run ed3k are asked over ed3k for more.")},
         {"ed3k/router", QT_TR_NOOP("Help carry the ed3k network: while other users can reach you from outside (an open port), you keep part of its search index, pass on their connection requests and test their ports. It takes some memory and bandwidth, with limits. Behind a router without an open port it does nothing.")},
         {"ed3k/indexNode", QT_TR_NOOP("Keep the names and addresses other ed3k users publish to you and answer their searches, as an eD2k server does. Never their files.")},
         // ---- HTTP / web / rats

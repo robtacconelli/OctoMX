@@ -141,6 +141,7 @@ public:
     int importNodeList(const QByteArray &data);
 
     int contacts() const;                                      // routers in the table
+    int seedDials() const { return m_seedDials; }              // [ed3k-12] first-contact candidates dialled so far
     QList<Contact> indexNodes() const;                         // connected ones
     bool canStore() const;
 
@@ -295,6 +296,7 @@ private:
     qint64 m_nextSelf = 0, m_nextSeeds = 0, m_nextSave = 0;
     // bootstrap.md 4.1: a table that held contacts and is empty again; the wait of the next rejoin (0: the first)
     bool m_everLinked = false, m_rejoining = false;
+    int m_seedDials = 0;                                       // [ed3k-12] first-contact candidates dialled (Connection Test)
     qint64 m_rejoinWait = 0;
     qint64 m_heard = 0, m_quietFrom = 0, m_lastTick = 0;      // m_lastTick on awakeNow()        // 10.2: last sign of a working network, silence counted from
     QSet<QByteArray> m_failedSites;                            // sites of failed attempts since then

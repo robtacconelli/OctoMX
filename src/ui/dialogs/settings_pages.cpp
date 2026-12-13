@@ -790,16 +790,18 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.check(soulseek::Obfuscation, QObject::tr("Use obfuscated connections when both sides can"));
         f.endGroup();
     }
-    // ---- [ed3k-1] ed3k (experimental)
+    // ---- [ed3k-1] ed3k ([ed3k-12] a preview, on by default)
     {
-        PageKit k(d, d->addPage(QStringLiteral("ed3k"), QObject::tr("ed3k (experimental)"), parent));
+        PageKit k(d, d->addPage(QStringLiteral("ed3k"), QObject::tr("ed3k (preview)"), parent));
         Form f(k);
-        f.group(QObject::tr("ed3k Network (experimental)"));
-        f.text(QObject::tr("A new network by eMule developers. Its rules are a draft and can still change: OctoMX may then "
-                           "need an update to stay in touch."), 3);
-        f.check(ed3k::Enabled, QObject::tr("Enable ed3k (experimental)"));
-        f.spin(ed3k::Port, QObject::tr("UDP port"));
-        f.edit(ed3k::Nodes, QObject::tr("First nodes (ed3k:node links; separated by ;)"));
+        f.group(QObject::tr("ed3k Network (preview)"));
+        f.text(QObject::tr("A new network by eMule developers. This is a preview: its rules are a draft and can still change, "
+                           "and OctoMX may then need an update to stay in touch."), 3);
+        f.check(ed3k::Enabled, QObject::tr("Enable ed3k (preview)"));
+        f.spin(ed3k::Port, QObject::tr("UDP port"), QObject::tr("(0 = the number of the eD2k TCP port)"));
+        f.edit(ed3k::Nodes, QObject::tr("Your own first nodes (ed3k:node links, separated by ;)"));
+        f.edit(ed3k::NodeSources, QObject::tr("Node list sources (ed3k:nodes links, separated by ;)"));
+        f.check(ed3k::SeedFromEd2k, QObject::tr("Find nodes through eD2k users who also run ed3k"));
         f.check(ed3k::Router, QObject::tr("Act as an ed3k router"));
         f.check(ed3k::IndexNode, QObject::tr("Keep an index for other ed3k users"));
         f.endGroup();
