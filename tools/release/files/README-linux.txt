@@ -47,6 +47,7 @@ Ports (defaults; change them in Settings or in the wizard)
   eD2k               TCP 4662, UDP 4672 (Kad shares UDP 4672)
   Gnutella           TCP+UDP 6346
   Soulseek           TCP 2234, 2235
+  ed3k               UDP 4680
   rats-search        port 4444 (+ a random UDP DHT port)
 Downloading works without open ports. To be reachable by others (High ID on eD2k, non-firewalled
 on Kad/Gnutella), open these ports in your firewall (ufw/firewalld) and on your router, or leave

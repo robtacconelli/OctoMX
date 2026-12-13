@@ -124,8 +124,9 @@ cat <<EOF
    Licence: Boost Software License 1.0. licenses/Boost-BSL-1.0.txt.
 
 4. OpenSSL 3.5.9  (The OpenSSL Project Authors)
-   Licence: Apache License 2.0, statically linked (used by libtorrent for SHA/TLS and by the
-   OctoMX network for Ed25519 / X25519 / ChaCha20-Poly1305). licenses/OpenSSL-Apache-2.0.txt.
+   Licence: Apache License 2.0, statically linked (used by libtorrent for SHA/TLS, by the
+   OctoMX network for Ed25519 / X25519 / ChaCha20-Poly1305 and by the ed3k network for QUIC with
+   TLS 1.3 and Ed25519). licenses/OpenSSL-Apache-2.0.txt.
 EOF
 if [ "$PLAT" = linux ]; then cat <<'EOF'
    Qt's TLS backend (plugins/tls/libqopensslbackend.so) loads the system's own libssl.so.3 /
