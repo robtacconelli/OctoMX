@@ -1567,7 +1567,7 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
 * **Transfers**: the "Speed" column is "Network" (`BT+eD2k` on file rows, `eD2k, VDSL` on source rows);
   file rows count users from `sourcesTotal` (network / channel / "+ N more" rows are not users);
   completed downloads have "Open File" (default, = double-click; a bundle opens its folder) and
-  "Open Containing Folder" at the top of the menu; "Copy Link" is "Copy Magnet Link" / "Copy ed2k Link"
+  "Open Containing Folder" at the top of the menu; "Copy Link" is "Copy Magnet Link" / "Copy ed3k Link" / "Copy ed2k Link"
   / "Copy Name" (also in Search and Shared Files).
 * **Every list**: header right-click = column chooser + "Reset Columns"; columns stretch with the
   window (File takes the slack) until a column is resized by hand, then the layout keeps its
@@ -1786,6 +1786,15 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   visit:"); the demo data uses our own names (room `OctoMX Help`, bots `HelpBot` / `NewsBot`, links to the
   project page). Functional endpoints the user can change stay (eD2k server.met / nodes.dat sources,
   GWebCaches, trackers, DHT routers, the port checker named in the Connection Test).
+* **ed3k (experimental)** [ed3k-1] (issue 1; not in 3.53): Settings ▸ `ed3k (experimental)`, one group with a
+  line that says its rules are a draft, `Enable ed3k (experimental)` (ed3k/enabled, off by default), `UDP port`
+  (ed3k/port), `First nodes (ed3k:node links; separated by ;)` (ed3k/nodes), `Act as an ed3k router`
+  (ed3k/router, on; it takes effect only while the node is reachable from outside, and then keeps part of the
+  network's index, relays for users behind routers and probes their ports, within limits on memory and
+  bandwidth) and `Keep an index for other ed3k users` (ed3k/indexNode, off). The network appears as `ed3k` on the Networks page, in the search's network
+  menu (`ed3k (experimental)`), in results and transfers, and as an unticked box in the Setup Wizard;
+  `Recommended settings (everything on)` does not turn it on. Networks ▸ Import .MET also reads an ed3k node list
+  (`.ed3knod`): the first nodes of a user who knows nobody yet.
 * **Gnutella encryption** [enc-1] (owner: "encryption/obfuscation ... must be actived by default ...";
   later narrowed to "just Gnutella could be a good idea to add encryption"): Settings ▸ Gnutella, group
   Gnutella Network, a combo `Encryption` (`Prefer encryption` default / `Require encryption` / `Disable
