@@ -8456,6 +8456,34 @@
 <context>
     <name>QObject</name>
     <message>
+        <source>Search, download and share on ed3k too. A preview: its specification is a draft and can still change.</source>
+        <translation>Искать, скачивать и открывать доступ к файлам также в ed3k. Предварительная версия: спецификация пока черновая и может измениться.</translation>
+    </message>
+    <message>
+        <source>The UDP port other ed3k users connect to. With 0 it is the number of the eD2k TCP port, where eD2k users who also run ed3k look for you. A change reconnects ed3k at once.</source>
+        <translation>UDP-порт, к которому подключаются другие пользователи ed3k. При 0 используется номер TCP-порта eD2k: там вас ищут пользователи eD2k, у которых тоже работает ed3k. После изменения ed3k сразу переподключается.</translation>
+    </message>
+    <message>
+        <source>ed3k starts from a list of nodes built into OctoMX. Add here ed3k:node links of nodes you know; separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.</source>
+        <translation>ed3k начинает работу со списка узлов, встроенного в OctoMX. Добавьте здесь ссылки ed3k:node на известные вам узлы; несколько ссылок разделяйте символом ;. Файл списка узлов (.ed3knod) импортируется на странице «Сети» кнопкой «Импорт .MET».</translation>
+    </message>
+    <message>
+        <source>Web addresses ed3k fetches signed node lists from when it finds fewer than 10 nodes, at most every 6 hours: the ed3k:nodes links you said yes to. Separate several with ;.</source>
+        <translation>Веб-адреса, с которых ed3k получает подписанные списки узлов, когда находит меньше 10 узлов, не чаще раза в 6 часов: ссылки ed3k:nodes, которые вы одобрили. Несколько адресов разделяйте символом ;.</translation>
+    </message>
+    <message>
+        <source>While ed3k knows few nodes, eD2k users whose user hash shows that they also run ed3k are asked over ed3k for more.</source>
+        <translation>Пока ed3k знает мало узлов, у пользователей eD2k, хеш пользователя которых показывает, что у них тоже работает ed3k, через ed3k запрашиваются новые узлы.</translation>
+    </message>
+    <message>
+        <source>Help carry the ed3k network: while other users can reach you from outside (an open port), you keep part of its search index, pass on their connection requests and test their ports. It takes some memory and bandwidth, with limits. Behind a router without an open port it does nothing.</source>
+        <translation>Помогать работе сети ed3k: пока другие пользователи могут связаться с вами извне (открытый порт), вы храните часть ее поискового индекса, передаете их запросы на подключение и проверяете их порты. Это требует немного памяти и трафика, в пределах ограничений. За маршрутизатором без открытого порта этот режим ничего не делает.</translation>
+    </message>
+    <message>
+        <source>Keep the names and addresses other ed3k users publish to you and answer their searches, as an eD2k server does. Never their files.</source>
+        <translation>Хранить имена и адреса, которые публикуют у вас другие пользователи ed3k, и отвечать на их поиски, как это делает сервер eD2k. Сами файлы никогда не хранятся.</translation>
+    </message>
+    <message>
         <source>Preview...</source>
         <translation>Предпросмотр...</translation>
     </message>
@@ -16529,37 +16557,6 @@ Close it and start it again to see the new language.</source>
         <source>Original English texts</source>
         <comment>The state of this translation, for example &quot;Machine translation, awaiting human review&quot; or &quot;Reviewed by &lt;name&gt;, &lt;year&gt;&quot;. Shown in the tool tip of the language list.</comment>
         <translation>Машинный перевод, ожидает проверки человеком</translation>
-    </message>
-</context>
-<context>
-    <name>mx::ui</name>
-    <message>
-        <source>Search, download and share on ed3k too. A preview: its specification is a draft and can still change.</source>
-        <translation>Искать, скачивать и открывать доступ к файлам также в ed3k. Предварительная версия: спецификация пока черновая и может измениться.</translation>
-    </message>
-    <message>
-        <source>The UDP port other ed3k users connect to. With 0 it is the number of the eD2k TCP port, where eD2k users who also run ed3k look for you. A change reconnects ed3k at once.</source>
-        <translation>UDP-порт, к которому подключаются другие пользователи ed3k. При 0 используется номер TCP-порта eD2k: там вас ищут пользователи eD2k, у которых тоже работает ed3k. После изменения ed3k сразу переподключается.</translation>
-    </message>
-    <message>
-        <source>ed3k starts from a list of nodes built into OctoMX. Add here ed3k:node links of nodes you know; separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.</source>
-        <translation>ed3k начинает работу со списка узлов, встроенного в OctoMX. Добавьте здесь ссылки ed3k:node на известные вам узлы; несколько ссылок разделяйте символом ;. Файл списка узлов (.ed3knod) импортируется на странице «Сети» кнопкой «Импорт .MET».</translation>
-    </message>
-    <message>
-        <source>Web addresses ed3k fetches signed node lists from when it finds fewer than 10 nodes, at most every 6 hours: the ed3k:nodes links you said yes to. Separate several with ;.</source>
-        <translation>Веб-адреса, с которых ed3k получает подписанные списки узлов, когда находит меньше 10 узлов, не чаще раза в 6 часов: ссылки ed3k:nodes, которые вы одобрили. Несколько адресов разделяйте символом ;.</translation>
-    </message>
-    <message>
-        <source>While ed3k knows few nodes, eD2k users whose user hash shows that they also run ed3k are asked over ed3k for more.</source>
-        <translation>Пока ed3k знает мало узлов, у пользователей eD2k, хеш пользователя которых показывает, что у них тоже работает ed3k, через ed3k запрашиваются новые узлы.</translation>
-    </message>
-    <message>
-        <source>Help carry the ed3k network: while other users can reach you from outside (an open port), you keep part of its search index, pass on their connection requests and test their ports. It takes some memory and bandwidth, with limits. Behind a router without an open port it does nothing.</source>
-        <translation>Помогать работе сети ed3k: пока другие пользователи могут связаться с вами извне (открытый порт), вы храните часть ее поискового индекса, передаете их запросы на подключение и проверяете их порты. Это требует немного памяти и трафика, в пределах ограничений. За маршрутизатором без открытого порта этот режим ничего не делает.</translation>
-    </message>
-    <message>
-        <source>Keep the names and addresses other ed3k users publish to you and answer their searches, as an eD2k server does. Never their files.</source>
-        <translation>Хранить имена и адреса, которые публикуют у вас другие пользователи ed3k, и отвечать на их поиски, как это делает сервер eD2k. Сами файлы никогда не хранятся.</translation>
     </message>
 </context>
 <context>

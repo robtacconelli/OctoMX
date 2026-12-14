@@ -53,6 +53,7 @@
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QMenu>
+#include <QtWidgets/QMessageBox>
 #include <QtWidgets/QWizard>
 
 #include "mock/mock_core.h"
@@ -684,6 +685,27 @@ void runAll(Core *core, MainWindow *mw)
     dialog(new ServerMessagesWindow(core, Net::ED2K, QString(), mw), QStringLiteral("win-server-messages"));
     dialog(new ConnectionTestDialog(core, mw), QStringLiteral("dlg-connection-test"));
     dialog(new ProblemReportDialog(core, false, QDateTime::currentDateTime(), mw), QStringLiteral("dlg-problem-report"));
+    // [lang-4] the question an ed3k:nodes link asks (a message box the main window exec()s): a timer inspects and
+    // cancels it from inside that loop
+    {
+        bool done = false, seen = false;
+        QTimer::singleShot(80, qApp, [&done, &seen] {
+            if (auto *b = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                seen = true;
+                inspect(b, QStringLiteral("box-ed3k-node-lists"));
+                b->reject();
+            }
+            done = true;
+        });
+        mw->askEd3kNodeSource(QStringLiteral("ed3k:nodes?url=https%3A%2F%2Fnodes.example%2Flist&key=") + QString(51, QLatin1Char('b')) +
+                              QLatin1Char('a'));
+        QElapsedTimer t;
+        t.start();
+        while (!done && t.elapsed() < 2000)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        if (!seen)
+            fprintf(stderr, "box-ed3k-node-lists: the question did not show\n");
+    }
     closeOthers(mw);
 }
 

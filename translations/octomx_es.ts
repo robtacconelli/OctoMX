@@ -8307,6 +8307,34 @@
 <context>
     <name>QObject</name>
     <message>
+        <source>Search, download and share on ed3k too. A preview: its specification is a draft and can still change.</source>
+        <translation>Buscar, descargar y compartir también en ed3k. Versión preliminar: su especificación es un borrador y aún puede cambiar.</translation>
+    </message>
+    <message>
+        <source>The UDP port other ed3k users connect to. With 0 it is the number of the eD2k TCP port, where eD2k users who also run ed3k look for you. A change reconnects ed3k at once.</source>
+        <translation>El puerto UDP al que se conectan otros usuarios de ed3k. Con 0 es el número del puerto TCP de eD2k, donde te buscan los usuarios de eD2k que también usan ed3k. Un cambio vuelve a conectar ed3k al instante.</translation>
+    </message>
+    <message>
+        <source>ed3k starts from a list of nodes built into OctoMX. Add here ed3k:node links of nodes you know; separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.</source>
+        <translation>ed3k empieza con una lista de nodos integrada en OctoMX. Agrega aquí enlaces ed3k:node de nodos que conozcas; separa varios con ;. Un archivo de lista de nodos (.ed3knod) se importa en la página Redes, Importar .MET.</translation>
+    </message>
+    <message>
+        <source>Web addresses ed3k fetches signed node lists from when it finds fewer than 10 nodes, at most every 6 hours: the ed3k:nodes links you said yes to. Separate several with ;.</source>
+        <translation>Direcciones web de las que ed3k obtiene listas de nodos firmadas cuando encuentra menos de 10 nodos, como mucho cada 6 horas: los enlaces ed3k:nodes que aceptaste. Separa varias con ;.</translation>
+    </message>
+    <message>
+        <source>While ed3k knows few nodes, eD2k users whose user hash shows that they also run ed3k are asked over ed3k for more.</source>
+        <translation>Mientras ed3k conoce pocos nodos, se pide más por ed3k a los usuarios de eD2k cuyo hash de usuario muestra que también usan ed3k.</translation>
+    </message>
+    <message>
+        <source>Help carry the ed3k network: while other users can reach you from outside (an open port), you keep part of its search index, pass on their connection requests and test their ports. It takes some memory and bandwidth, with limits. Behind a router without an open port it does nothing.</source>
+        <translation>Ayudar a llevar la red ed3k: mientras otros usuarios pueden llegar a ti desde fuera (un puerto abierto), guardas parte de su índice de búsqueda, retransmites sus solicitudes de conexión y pruebas sus puertos. Usa algo de memoria y de ancho de banda, con límites. Detrás de un router sin un puerto abierto no hace nada.</translation>
+    </message>
+    <message>
+        <source>Keep the names and addresses other ed3k users publish to you and answer their searches, as an eD2k server does. Never their files.</source>
+        <translation>Guardar los nombres y las direcciones que otros usuarios de ed3k te publican y responder a sus búsquedas, como hace un servidor eD2k. Nunca sus archivos.</translation>
+    </message>
+    <message>
         <source>Preview...</source>
         <translation>Vista previa...</translation>
     </message>
@@ -16350,37 +16378,6 @@ Ciérralo e inícialo de nuevo para ver el nuevo idioma.</translation>
         <source>Original English texts</source>
         <comment>The state of this translation, for example &quot;Machine translation, awaiting human review&quot; or &quot;Reviewed by &lt;name&gt;, &lt;year&gt;&quot;. Shown in the tool tip of the language list.</comment>
         <translation>Traducción automática, pendiente de revisión humana</translation>
-    </message>
-</context>
-<context>
-    <name>mx::ui</name>
-    <message>
-        <source>Search, download and share on ed3k too. A preview: its specification is a draft and can still change.</source>
-        <translation>Buscar, descargar y compartir también en ed3k. Versión preliminar: su especificación es un borrador y aún puede cambiar.</translation>
-    </message>
-    <message>
-        <source>The UDP port other ed3k users connect to. With 0 it is the number of the eD2k TCP port, where eD2k users who also run ed3k look for you. A change reconnects ed3k at once.</source>
-        <translation>El puerto UDP al que se conectan otros usuarios de ed3k. Con 0 es el número del puerto TCP de eD2k, donde te buscan los usuarios de eD2k que también usan ed3k. Un cambio vuelve a conectar ed3k al instante.</translation>
-    </message>
-    <message>
-        <source>ed3k starts from a list of nodes built into OctoMX. Add here ed3k:node links of nodes you know; separate several with ;. A node list file (.ed3knod) is imported on the Networks page, Import .MET.</source>
-        <translation>ed3k empieza con una lista de nodos integrada en OctoMX. Agrega aquí enlaces ed3k:node de nodos que conozcas; separa varios con ;. Un archivo de lista de nodos (.ed3knod) se importa en la página Redes, Importar .MET.</translation>
-    </message>
-    <message>
-        <source>Web addresses ed3k fetches signed node lists from when it finds fewer than 10 nodes, at most every 6 hours: the ed3k:nodes links you said yes to. Separate several with ;.</source>
-        <translation>Direcciones web de las que ed3k obtiene listas de nodos firmadas cuando encuentra menos de 10 nodos, como mucho cada 6 horas: los enlaces ed3k:nodes que aceptaste. Separa varias con ;.</translation>
-    </message>
-    <message>
-        <source>While ed3k knows few nodes, eD2k users whose user hash shows that they also run ed3k are asked over ed3k for more.</source>
-        <translation>Mientras ed3k conoce pocos nodos, se pide más por ed3k a los usuarios de eD2k cuyo hash de usuario muestra que también usan ed3k.</translation>
-    </message>
-    <message>
-        <source>Help carry the ed3k network: while other users can reach you from outside (an open port), you keep part of its search index, pass on their connection requests and test their ports. It takes some memory and bandwidth, with limits. Behind a router without an open port it does nothing.</source>
-        <translation>Ayudar a llevar la red ed3k: mientras otros usuarios pueden llegar a ti desde fuera (un puerto abierto), guardas parte de su índice de búsqueda, retransmites sus solicitudes de conexión y pruebas sus puertos. Usa algo de memoria y de ancho de banda, con límites. Detrás de un router sin un puerto abierto no hace nada.</translation>
-    </message>
-    <message>
-        <source>Keep the names and addresses other ed3k users publish to you and answer their searches, as an eD2k server does. Never their files.</source>
-        <translation>Guardar los nombres y las direcciones que otros usuarios de ed3k te publican y responder a sus búsquedas, como hace un servidor eD2k. Nunca sus archivos.</translation>
     </message>
 </context>
 <context>
