@@ -50,7 +50,7 @@ responsibility; the authors are not responsible for the content exchanged with i
 start the program asks you to accept these terms before it connects to any network. See
 [Legal](#legal).
 
-Version 6.01 for Windows 10/11 (64-bit), Linux (x86_64) and macOS 14.4 or newer. Website:
+Version 6.02 for Windows 10/11 (64-bit), Linux (x86_64) and macOS 14.4 or newer. Website:
 https://octomx.com (downloads, also as torrent, magnet and eD2k links). Project page:
 https://github.com/robtacconelli/OctoMX
 
@@ -76,6 +76,7 @@ table says it; everything else that is missing or untested is under [Known limit
 | **Kad** | Yes | Yes: sources for eD2k files | Yes; firewalled only once a buddy is found | No | No |
 | **Gnutella** | Yes | Yes | Yes | No | Yes |
 | **Soulseek** | Yes, with an account of your choice | Yes | Yes | Private messages, no rooms | Yes |
+| **ed3k (preview)** | Yes | Yes | Yes; not partly downloaded files | No | No |
 | **HTTP** | No | Yes: http(s) links and web mirrors | No | No | No |
 | **Web (torrent index sites, Internet Archive)** | Yes | Through BitTorrent and HTTP | No | No | No |
 | **Rats (rats-search network)** | Yes | Through BitTorrent | No | No | No |
@@ -100,7 +101,7 @@ table says it; everything else that is missing or untested is under [Known limit
 | Rename | Downloads, finished files and torrents, also while they seed; a torrent keeps its info-hash. |
 | Links and torrents | magnet:, ed2k:// and http(s):// links and .torrent files; Add Torrent... and Add Link... buttons; Select Files and Edit Trackers for torrents; Other Files Of This Torrent... takes more files of a torrent into the download of one of its files. |
 | Downloads at once | 40 by default (1 to 500); torrents: 5 active by default (1 to 100). |
-| Upload slots | 3 by default for the OctoMX network, eD2k, Gnutella and Soulseek together; BitTorrent has its own, 40 by default. |
+| Upload slots | 3 by default for the OctoMX network, eD2k, Gnutella, Soulseek and ed3k together; BitTorrent has its own, 40 by default. |
 | Bandwidth limits | One download and one upload limit for the whole program, and a weekly schedule with other limits; no limit per network. |
 
 **Sharing**
@@ -108,19 +109,19 @@ table says it; everything else that is missing or untested is under [Known limit
 | | |
 |---|---|
 | What is shared | Nothing until you add shared folders, except completed downloads (shared by default, can be turned off). |
-| Where | The OctoMX network, eD2k, Kad, Gnutella and Soulseek. BitTorrent seeds your torrents. |
+| Where | The OctoMX network, eD2k, Kad, Gnutella, Soulseek and ed3k. BitTorrent seeds your torrents. |
 | Torrents seeding at once | 50 of your finished torrents by default (0 to 500); shared files offered as torrents are not counted and seed for as long as they are shared. |
 | Who may browse your files | Everyone (default), your hotlist, or nobody. On Gnutella the hotlist choice means nobody. |
-| Without an open port | Searching and downloading work. On eD2k and Kad only users with an open port can download from you; Kad publishes your files only once a buddy is found. |
+| Without an open port | Searching and downloading work. On eD2k and Kad only users with an open port can download from you; Kad publishes your files only once a buddy is found. ed3k reaches users without an open port through its routers (hole punching). |
 
 **Privacy and safety**
 
 | | |
 |---|---|
-| I2P | Optional, off by default. Torrents work fully over it; the OctoMX network over I2P is chat only. Tunnel length and number can be set. Slow. |
+| I2P | Optional, off by default. Torrents work fully over it; the OctoMX network over I2P is chat only. Tunnel length and number can be set. Slow. ed3k is off while Only over I2P is chosen for new torrents or for the OctoMX network. |
 | Proxy | SOCKS5 or HTTP for the whole program; what cannot go through it does not run while it is set. No SOCKS4. |
 | Network adapter (VPN) | Every network keeps to the chosen adapter and stops within about two seconds when it goes away. |
-| Encryption | BitTorrent and Gnutella (TLS) when the other side can, eD2k obfuscation (on by default), Kad with known contacts, the OctoMX network always; its private messages end to end. None of it hides your address. |
+| Encryption | BitTorrent and Gnutella (TLS) when the other side can, eD2k obfuscation (on by default), Kad with known contacts, the OctoMX network and ed3k (QUIC with TLS 1.3) always; the OctoMX network's private messages end to end. None of it hides your address. |
 | Text from other users | Names and messages from other users are always shown as plain text. |
 | Problem report | Never sent by the program. You see and change the whole text; log lines only if you tick them, with every user value replaced. |
 | Updates | Installed only when the Ed25519 signature of the checksum list and the SHA-256 of the package match. |
@@ -159,7 +160,7 @@ table says it; everything else that is missing or untested is under [Known limit
 | Licence | GNU General Public License v3.0 or later; the source is on GitHub. |
 | Cost | Free, no ads. |
 | Telemetry | None: no usage statistics, no crash uploads. |
-| What it contacts on its own | GitHub for the update check (at most once a day, can be turned off); for the networks that are on, their server lists, host caches, DHT routers and public STUN servers; the web index sites once at start (can be turned off). |
+| What it contacts on its own | GitHub for the update check (at most once a day, can be turned off); for the networks that are on, their server lists, host caches, DHT routers, the ed3k nodes of the list built into OctoMX and public STUN servers; the web index sites once at start (can be turned off). |
 
 <!-- facts:end -->
 
@@ -212,9 +213,9 @@ built-in demo data:
 
 | | |
 |---|---|
-| **Windows** | Unzip `OctoMX-6.01-win64.zip` anywhere and double-click `octomx.exe`. Nothing is installed. Windows Firewall may ask whether OctoMX may accept connections. |
-| **Linux** | `tar xf OctoMX-6.01-linux-x86_64.tar.xz` and run `OctoMX-6.1-linux-x86_64/octomx` (the folder inside is named with 6.1, so that older copies can update to it by themselves). Qt does not need to be installed. Run `./install-desktop-entry.sh` once for a menu entry and icon. |
-| **macOS** | Unzip `OctoMX-6.01-macos-universal.zip` (one app for Apple Silicon and Intel Macs, macOS 14.4 or newer) and drag `OctoMX.app` into Applications. The first time, right-click `OctoMX.app` and choose **Open**, then **Open** again (on macOS 15: System Settings > Privacy & Security > **Open Anyway**): the app has no Apple Developer ID signature. `README-mac.txt` in the archive has the details. |
+| **Windows** | Unzip `OctoMX-6.02-win64.zip` anywhere and double-click `octomx.exe`. Nothing is installed. Windows Firewall may ask whether OctoMX may accept connections. |
+| **Linux** | `tar xf OctoMX-6.02-linux-x86_64.tar.xz` and run `OctoMX-6.2-linux-x86_64/octomx` (the folder inside is named with 6.2, so that older copies can update to it by themselves). Qt does not need to be installed. Run `./install-desktop-entry.sh` once for a menu entry and icon. |
+| **macOS** | Unzip `OctoMX-6.02-macos-universal.zip` (one app for Apple Silicon and Intel Macs, macOS 14.4 or newer) and drag `OctoMX.app` into Applications. The first time, right-click `OctoMX.app` and choose **Open**, then **Open** again (on macOS 15: System Settings > Privacy & Security > **Open Anyway**): the app has no Apple Developer ID signature. `README-mac.txt` in the archive has the details. |
 
 `SHA256SUMS` next to the archives has their checksums.
 
@@ -231,7 +232,7 @@ libraries are too old, and changes nothing.
 1. Download the `.deb` of the release and, in its folder:
 
    ```sh
-   sudo apt install ./octomx_6.01_amd64.deb
+   sudo apt install ./octomx_6.02_amd64.deb
    ```
 
    The package also adds the OctoMX APT repository (`/etc/apt/sources.list.d/octomx.sources`,
@@ -557,7 +558,7 @@ I2P; OctoMX over I2P is chat only.**
   OctoMX network again, so their I2P connections drop for a minute or two.
 
 What it does not do: it is slow. It does not hide your searches or the other networks, which work as
-always. Your internet provider sees that you use I2P, and the first start fetches a list of routers from a
+always; only ed3k is off while *Only over I2P* is chosen for new torrents or for the OctoMX network. Your internet provider sees that you use I2P, and the first start fetches a list of routers from a
 public I2P server.
 
 ### Proxy and VPN adapter
