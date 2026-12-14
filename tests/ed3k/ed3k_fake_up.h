@@ -40,12 +40,14 @@ struct FakeUp {
     int wrongPlain = -1, dictionary = -1;              // this block's frame decodes to another length / names a dictionary
     QList<bool> raws;                                  // BlockRequest.raw of every request
     QList<qint64> asked;                               // the blocks asked, in order
+    QList<qint64> askedAt;                             // and when each request came (Node::now())
     QList<quint64> badBlocks;                          // offsets of the BadBlock frames received
     bool hold = false;                                 // blocks wait for release()
     QByteArray have;                                   // a partial source: its `have` (4 MiB a bit); empty: all
     bool takeIdle = false;                             // 12.5: a slot with no range asked for 30 s is taken back
     qint64 trickleBlock = -1;                          // this block goes out slowly: its bytes over trickleSecs
-    int trickleSecs = 0;                               // (Node::second() each, in tenths)
+    int trickleSecs = 0;                               // (Node::second() each), by the clock: what is due is sent
+                                                       // however late the timer of a busy machine fires
     QList<quint64> hashFirsts;                         // HashRequest.first of every request
     QList<quint32> hashCounts;                         // and its count
     qint64 hashMissingFrom = -1;                       // values from this block on not held: NOT_FOUND
@@ -154,14 +156,17 @@ struct FakeUp {
         x->send(Msg::Block, m.encode());
         if (b == trickleBlock && trickleSecs > 0) {
             auto *t = new QTimer(x.data());
-            const qint64 step = qMax<qint64>(1, d.size() / (10 * trickleSecs));
+            const qint64 span = qMax<qint64>(1, trickleSecs * Node::second());
             auto at = std::make_shared<qint64>(0);
+            auto since = std::make_shared<QElapsedTimer>();
+            since->start();
             x->holdFrames(true);                       // no frame inside the payload (12.3)
             trickling = true;
-            QObject::connect(t, &QTimer::timeout, t, [this, t, x, d, step, at] {
+            QObject::connect(t, &QTimer::timeout, t, [this, t, x, d, span, at, since] {
                 if (!x || !x->stream()) return t->stop();
-                x->stream()->write(d.mid(*at, step));
-                *at += step;
+                const qint64 due = qMin<qint64>(d.size(), d.size() * qMin(since->elapsed(), span) / span);
+                if (due > *at) x->stream()->write(d.mid(*at, due - *at));
+                *at = qMax(*at, due);
                 if (*at >= d.size()) {
                     t->stop();
                     x->holdFrames(false);
@@ -207,6 +212,7 @@ struct FakeUp {
                     for (quint64 off : std::as_const(m.offset)) {
                         const qint64 b = qint64(off) / kBlock;
                         asked << b;
+                        askedAt << Node::now();
                         if (hold) held << [this, px, b] { sendBlock(px, b); };
                         else sendBlock(px, b);
                     }

@@ -57,6 +57,8 @@ public:
     void offerEd2kPeer(const QByteArray &userHash, const QHostAddress &ip, quint16 tcpPort);
     int ed2kDials() const { return m_ed2kDials; }              // tests
     int portWanted() const;                                    // ed3k/port, 0 = the number of the eD2k TCP port
+    // [ed3k-12] review 2, Low 2: the UDP numbers the other enabled networks of this profile are set to bind
+    QSet<int> udpOfOthers() const;
     NodeListFetch *fetcher() const { return m_fetch; }         // tests
     std::shared_ptr<FileValues> valuesForTests(const QByteArray &root, qint64 size) const
     {

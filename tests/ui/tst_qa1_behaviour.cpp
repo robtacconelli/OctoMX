@@ -342,6 +342,12 @@ private slots:
         mw->addLinks({node});
         QCOMPARE(st->sl(keys::ed3k::Nodes), QStringList{node});
         if (rows >= 0) QCOMPARE(mw->findChild<TransfersPage *>()->downloadList()->model()->rowCount(), rows);
+        // review 2, Low 1: a link that does not parse is shown without control, bidi or zero-width characters
+        const QString hostile = QStringLiteral("ed3k:node?id=zz\u202Egpj.exe\u200B\u2066x\ny\u0007z");
+        mw->addEd3kNodeLink(hostile);
+        QVERIFY2(mw->notice().endsWith(QStringLiteral("ed3k:node?id=zzgpj.exexyz")), qPrintable(mw->notice()));
+        mw->askEd3kNodeSource(QStringLiteral("ed3k:nodes?url=\u202Ehttps"));
+        QVERIFY2(mw->notice().endsWith(QStringLiteral("ed3k:nodes?url=https")), qPrintable(mw->notice()));
         MainWindow::s_nodeSourceHook = nullptr;
         st->setValue(keys::ed3k::NodeSources, QStringList());
         st->setValue(keys::ed3k::Nodes, QStringList());

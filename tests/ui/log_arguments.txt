@@ -783,3 +783,6 @@ why  # program: why a fetched list is not used (a reason of NodeListFetch, the n
 [src/net/ed3k/ed3k_plugin.cpp]
 v.logReason  # marked where built: netpolicy's Verdict::logReason (the adapter's name marked)
 l  # marked where built: the lines of NodeListFetch, the host marked
+
+[src/net/ed3k/ed3k_share.cpp]
+skipped  # number: lines of roots.txt skipped

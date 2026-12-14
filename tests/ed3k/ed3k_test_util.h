@@ -15,6 +15,27 @@ static const QString kNet = QStringLiteral("octomx test");
 // the files of a start are published at once in the tests (no spread over 4 h, 10.4)
 inline const bool kNoStartSpread = (Publisher::s_startSpread = 0, true);
 
+// [ed3k-12] How late this thread's timers fire while it lives: the most a 20 ms timer came after its time. A
+// protocol timer of the code under test fires as late as that on a busy machine, so a test bounds the time of an
+// event by the protocol's own wait plus this measured slack, not by a constant
+struct LoopLag {
+    QTimer tick;
+    QElapsedTimer since;
+    qint64 last = 0, worst = 0;
+    LoopLag()
+    {
+        since.start();
+        QObject::connect(&tick, &QTimer::timeout, &tick, [this] {
+            const qint64 t = since.elapsed();
+            worst = qMax(worst, t - last - 20);
+            last = t;
+        });
+        tick.setTimerType(Qt::PreciseTimer);
+        tick.start(20);
+    }
+    qint64 most() const { return qMax(worst, since.elapsed() - last - 20); }   // the tick now due included
+};
+
 class FakeLibrary : public LibraryAccess {
 public:
     QHash<QByteArray, QByteArray> data;                    // sha1 -> content

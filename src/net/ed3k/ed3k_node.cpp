@@ -27,6 +27,7 @@ int recent(QList<qint64> *l, qint64 now, qint64 ms)
 qint64 Node::now()
 {
     static QElapsedTimer t = [] { QElapsedTimer x; x.start(); return x; }();
+    if (s_frozenAt >= 0) return s_frozenAt;
     return t.elapsed() + 24 * kHour + s_nowShift;   // never near 0, so "0 = never" stays far away
 }
 
@@ -266,8 +267,10 @@ void Node::addConn(QuicConn *c)
     }
     // 5.5: closed with PROTOCOL without the peer's Hello within 30 s of the handshake (third audit: counted from
     // the handshake's end, not from the dial)
+    // [ed3k-12] not a queue wait: second() does not scale it (a test at 5 ms a second closed a slow machine's
+    // connections 150 ms after the handshake)
     const auto deadline = [this, c] {
-        QTimer::singleShot(int(30 * second()), c, [this, c] {
+        QTimer::singleShot(int(s_helloWaitMs), c, [this, c] {
             const Session *x = session(c);
             if (x && !x->helloDone) c->close(CloseProtocol);
         });

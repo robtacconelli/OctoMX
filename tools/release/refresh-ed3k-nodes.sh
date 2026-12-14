@@ -4,7 +4,8 @@
 #
 # Replaces the ed3k node list built into OctoMX (src/net/ed3k/res/nodes.ed3knod, ed3k bootstrap.md 1 source 5)
 # with a newer one, after checking it with the program's own reader (ed3k_nodelist_check: the signature by the key
-# in the file, the public network's tag, not made in the future, at least one entry the program would dial).
+# in the file, that key the one the built-in list is signed with (kShippedListKeyHex in src/net/ed3k/ed3k_kad.h, with
+# where it comes from), the public network's tag, not made in the future, at least one entry the program would dial).
 # The usual file is the one eMuleQt publishes with its releases (data/config/nodes.ed3knod); see NOTICE.
 # Run it before each release (docs/RELEASE.md), then build: the list is compiled into the program.
 #   --build  a Linux build tree (default build/linux; ed3k_nodelist_check is built there if needed)

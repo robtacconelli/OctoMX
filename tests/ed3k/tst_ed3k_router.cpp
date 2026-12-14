@@ -81,8 +81,9 @@ struct Asked {
 Asked ask(Node *from, QuicConn *to, Msg type, const QByteArray &body)
 {
     Asked a;
-    from->request(to, type, body, 5000, [&a](int t, const QByteArray &b) { a.type = t; a.body = b; a.done = true; });
-    for (int i = 0; i < 200 && !a.done; ++i) QTest::qWait(25);
+    // the answer, however long a slow machine takes for it (a request no answer comes to ends after 30 s)
+    from->request(to, type, body, 30000, [&a](int t, const QByteArray &b) { a.type = t; a.body = b; a.done = true; });
+    (void)QTest::qWaitFor([&a] { return a.done; }, 31000);
     return a;
 }
 
@@ -1531,6 +1532,7 @@ private slots:
                            co = connectTo(other.get(), r.contact);
         QVERIFY(cb && cf && co);
         Kad *k = r.n->kad();
+        const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         k->maxRecordsInAll = 1500;                     // 600 a host: two hosts at their bound leave room for a third
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
@@ -1600,6 +1602,7 @@ private slots:
         QPointer<QuicConn> cb = connectTo(bad.get(), r.contact), co = connectTo(other.get(), r.contact);
         QVERIFY(cb && co);
         Kad *k = r.n->kad();
+        const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
         const QMap<int, int> types = flood(bad.get(), cb, keywordStore(*id, "overword", 1, t + 3600), 15000);
@@ -1629,6 +1632,7 @@ private slots:
                            cd = connectTo(d.get(), r.contact);
         QVERIFY(ca && cb && cc && cd);
         Kad *k = r.n->kad();
+        const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         k->maxAnswers = 80;                            // a host 10 a minute, a site 20
         KadRequestMsg find;
         find.kind = int(Kind::Source);
@@ -1664,6 +1668,7 @@ private slots:
         for (const auto &c : std::as_const(cs)) QVERIFY(c);
         QVERIFY(cl);
         Kad *k = r.n->kad();
+        const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         k->maxAnswers = 640;
         k->maxVerifies = 640;
         k->maxVerifiesPerHost = 80;
@@ -1694,6 +1699,7 @@ private slots:
         QPointer<QuicConn> ca = connectTo(a.get(), r.contact), cb = connectTo(b.get(), r.contact);
         QVERIFY(ca && cb);
         Kad *k = r.n->kad();
+        const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
         QCOMPARE(resultsOf(ask(a.get(), ca, Msg::KadRequest, keywordStore(*id, "scanword", 30, t + 3600))).count(quint64(Stored)), 30);
@@ -1728,6 +1734,7 @@ private slots:
         QPointer<QuicConn> co = connectTo(other.get(), r.contact);
         QVERIFY(ca && co);
         Kad *k = r.n->kad();
+        const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
         QCOMPARE(resultsOf(ask(a.get(), ca, Msg::KadRequest, keywordStore(*id, "scanword", 30, t + 3600))).count(quint64(Stored)), 30);
@@ -1766,6 +1773,7 @@ private slots:
         QPointer<QuicConn> cl = connectTo(light.get(), r.contact);
         QVERIFY(ca && cl);
         Kad *k = r.n->kad();
+        const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
         QCOMPARE(resultsOf(ask(a.get(), ca, Msg::KadRequest, keywordStore(*id, "scanword", 30, t + 3600))).count(quint64(Stored)), 30);
@@ -1991,6 +1999,7 @@ private slots:
     void helloWithin30sOfTheHandshake()
     {
         Node::setSecondForTests(100);
+        Node::s_helloWaitMs = 3000;
         auto leaf = leafNode();
         const auto muteId = Identity::generate();
         quint16 port = 0;
@@ -2018,6 +2027,7 @@ private slots:
         // 3 s; a coarse Qt timer may fire up to 5 % early
         QVERIFY2(closed - ready >= 2800 && closed - ready < 3800, qPrintable(QString("%1 %2").arg(ready).arg(closed)));
         Node::setSecondForTests(1000);
+        Node::s_helloWaitMs = 30000;
     }
 
     // third audit, round 2 item (9.2, 10.2): a new local interface address is a local network signal (maintenance

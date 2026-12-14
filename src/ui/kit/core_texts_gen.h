@@ -712,6 +712,7 @@ static const char *const kCoreTexts[] = {
     QT_TRANSLATE_NOOP("CoreText", "OctoMX users connected"),
     QT_TRANSLATE_NOOP("CoreText", "OctoMX's own search got no answer, but the Windows UPnP service knows the router, so the ports are mapped through Windows."),
     QT_TRANSLATE_NOOP("CoreText", "Off"),
+    QT_TRANSLATE_NOOP("CoreText", "Off while \"Only over I2P\" is chosen: ed3k is an open network and would show your address"),
     QT_TRANSLATE_NOOP("CoreText", "Off while a proxy is set: Kad works over UDP only, which cannot go through the proxy"),
     QT_TRANSLATE_NOOP("CoreText", "Off while a proxy is set: ed3k works over UDP only, which cannot go through the proxy"),
     QT_TRANSLATE_NOOP("CoreText", "Off while a proxy is set: the OctoMX network cannot run through a proxy"),

@@ -4,6 +4,7 @@
 // what the library does not share (any more) cannot be read here.
 #pragma once
 
+#include <QtCore/QDateTime>
 #include <QtCore/QHash>
 #include <QtCore/QObject>
 #include <QtCore/QPointer>
@@ -64,6 +65,11 @@ private:
     QTimer m_changeSoon;
     bool m_busy = false;
     int m_hashedNow = 0;
+    // [ed3k-12] the file read now, and the generation of reads: setFiles() moves it on when that file is no longer
+    // shared, which ends the read in flight (it looks between two blocks) and drops its result
+    SharedFile m_reading;
+    std::shared_ptr<std::atomic<quint64>> m_readGen = std::make_shared<std::atomic<quint64>>(0);
+    bool stillShared(const SharedFile &f, const QDateTime &mtime) const;
 };
 
 // Puts source and keyword records on the network and renews them.

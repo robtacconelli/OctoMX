@@ -124,7 +124,8 @@ void Ed3kPlugin::init(const PluginContext &ctx)
         } else if (key == keys::ed3k::NodeSources && m_started) {   // [ed3k-12]
             m_node->kad()->setFetchAllowed(!NodeListFetch::sources(m_ctx.settings->sl(keys::ed3k::NodeSources)).isEmpty());
         } else if ((key == keys::ed3k::Port || key == keys::ed2k::TcpPort || key == keys::ed3k::IndexNode || key == keys::ed3k::Router
-                    || key == keys::ed3k::DeclineKinds)
+                    || key == keys::ed3k::DeclineKinds || key.endsWith(QLatin1String("/enabled")) || key.endsWith(QLatin1String("port"), Qt::CaseInsensitive)
+                    || key == keys::connection::RandomizePorts)
                    && m_started) {
             QTimer::singleShot(0, this, [this] {               // several at once: one restart
                 if (!m_started || (portWanted() == m_wantedPort
@@ -189,7 +190,8 @@ void Ed3kPlugin::start()
     if (!m_network.isEmpty())                                   // a test network stays on this computer
         bound = s->bind(QHostAddress::LocalHost, quint16(wanted)) || (wanted && s->bind(QHostAddress::LocalHost, 0));
     else
-        bound = netpolicy::bindUdp(s, m_ctx.settings, quint16(wanted), &why) || (wanted != 4680 && netpolicy::bindUdp(s, m_ctx.settings, 4680, &why))
+        bound = netpolicy::bindUdp(s, m_ctx.settings, quint16(wanted), &why)
+                || (wanted != 4680 && !udpOfOthers().contains(4680) && netpolicy::bindUdp(s, m_ctx.settings, 4680, &why))
                 || netpolicy::bindUdp(s, m_ctx.settings, 0, &why);
     if (bound && wanted && s->localPort() != wanted)
         emit logMessage(QStringLiteral("ed3k: UDP port %1 is taken, port %2 is used").arg(QString::number(wanted), QString::number(s->localPort())));
@@ -247,8 +249,29 @@ void Ed3kPlugin::start()
 int Ed3kPlugin::portWanted() const
 {
     const int p = m_ctx.settings ? m_ctx.settings->i(keys::ed3k::Port) : 0;
-    if (p > 0 || !m_ctx.settings) return p;
-    return qBound(0, m_ctx.settings->i(keys::ed2k::TcpPort), 65535);   // Protocol.md 14.1
+    if (!m_ctx.settings) return p;
+    const int first = p > 0 ? p : qBound(0, m_ctx.settings->i(keys::ed2k::TcpPort), 65535);   // Protocol.md 14.1
+    // review 2, Low 2: never a number another enabled network is set to use for UDP, whichever binds first; then
+    // the number ed3k had before 6.02, then any
+    const QSet<int> others = udpOfOthers();
+    if (!others.contains(first)) return first;
+    return others.contains(4680) ? 0 : 4680;
+}
+
+QSet<int> Ed3kPlugin::udpOfOthers() const
+{
+    QSet<int> out;
+    const Settings *s = m_ctx.settings;
+    if (!s) return out;
+    const auto on = [s](Net n) { return s->b(keys::enabledKey(n)); };
+    const bool random = s->b(keys::connection::RandomizePorts);
+    if (on(Net::ED2K) || on(Net::Kad)) out << s->i(keys::ed2k::UdpPort) << s->i(keys::kad::UdpPort);   // one socket
+    if (on(Net::BitTorrent) && !random) out << s->i(keys::bt::ListenPort);                            // DHT and uTP
+    if (on(Net::Gnutella)) out << s->i(keys::gnutella::Port);
+    if (on(Net::Overlay) && !random) out << s->i(keys::connection::TcpPort);                         // librats over UDP
+    if (on(Net::Rats)) out << s->i(keys::rats::ListenPort) << s->i(keys::rats::DhtPort);
+    out.remove(0);                                                                                    // 0: a random port
+    return out;
 }
 
 QByteArray Ed3kPlugin::shippedList()

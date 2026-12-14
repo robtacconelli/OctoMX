@@ -986,11 +986,29 @@ void MainWindow::addLinks(const QStringList &uris, const QString &saveDir, int i
 
 std::function<bool(const QString &host)> MainWindow::s_nodeSourceHook;
 
+namespace {
+// [ed3k-12] review 2, Low 1: a link echoed in a notice: no control, format (bidi, zero width) or unassigned
+// characters and no line breaks, at most 100 characters
+QString shownLink(const QString &link)
+{
+    QString out;
+    for (const char32_t c : link.toUcs4()) {
+        const QChar::Category k = QChar::category(c);
+        if (k == QChar::Other_Control || k == QChar::Other_Format || k == QChar::Other_NotAssigned || k == QChar::Other_Surrogate
+            || k == QChar::Other_PrivateUse || k == QChar::Separator_Line || k == QChar::Separator_Paragraph)
+            continue;
+        out += QString::fromUcs4(&c, 1);
+        if (out.size() >= 100) break;
+    }
+    return out;
+}
+} // namespace
+
 void MainWindow::addEd3kNodeLink(const QString &link)
 {
     const QString l = link.trimmed();
     if (!isEd3kNodeLink(l)) {
-        showNotice(tr("Not an ed3k node link OctoMX can use: %1").arg(l.left(100)));
+        showNotice(tr("Not an ed3k node link OctoMX can use: %1").arg(shownLink(l)));
         return;
     }
     QStringList nodes = m_core->settings()->value(keys::ed3k::Nodes).toStringList();
@@ -998,7 +1016,7 @@ void MainWindow::addEd3kNodeLink(const QString &link)
         nodes << l;
         m_core->settings()->setValue(keys::ed3k::Nodes, nodes);
     }
-    showNotice(tr("ed3k node added to your first nodes: %1").arg(l.left(100)));
+    showNotice(tr("ed3k node added to your first nodes: %1").arg(shownLink(l)));
 }
 
 void MainWindow::askEd3kNodeSource(const QString &link)
@@ -1007,7 +1025,7 @@ void MainWindow::askEd3kNodeSource(const QString &link)
     QString url;
     QByteArray key;
     if (!parseEd3kNodesLink(l, &url, &key)) {
-        showNotice(tr("Not an ed3k node list link OctoMX can use: %1").arg(l.left(100)));
+        showNotice(tr("Not an ed3k node list link OctoMX can use: %1").arg(shownLink(l)));
         return;
     }
     const QString host = QUrl(url).host();

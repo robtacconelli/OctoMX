@@ -11,6 +11,7 @@
 
 #include "core/download_request.h"
 #include "core/json_settings.h"
+#include "core/network_manager.h"
 #include "mx/ed3k_links.h"
 #include "mx/settings_keys.h"
 #include "mx/simple_settings.h"
@@ -104,9 +105,19 @@ struct TestCert {
     }
 };
 
+// a TLS server that counts every TCP connection it accepts, TLS or not
+struct CountingSslServer : QSslServer {
+    int accepted = 0;
+    void incomingConnection(qintptr handle) override
+    {
+        ++accepted;
+        QSslServer::incomingConnection(handle);
+    }
+};
+
 // an HTTPS server on this computer: answers every request with `status`, `body` and, for a redirect, `location`
 struct HttpsServer {
-    QSslServer s;
+    CountingSslServer s;
     int handshakes = 0, requests = 0, status = 200;
     QByteArray body, location, lastRequest;
     explicit HttpsServer(const TestCert &c)
@@ -231,6 +242,53 @@ private slots:
         }
     }
 
+    // review 2, Low 2: ed3k's UDP number is never one another enabled network of the profile is set to use for UDP,
+    // whichever starts first: then 4680, then any. A default profile: eD2k and Kad on UDP 4672, ed3k on 4662
+    void portAvoidsOtherNetworks_data()
+    {
+        QTest::addColumn<QString>("file");
+        QTest::addColumn<int>("port");
+        QTest::newRow("default profile") << "{}" << 4662;
+        QTest::newRow("eD2k UDP = its TCP") << "{\"ed2k/udpPort\": 4662}" << 4680;
+        QTest::newRow("Kad UDP") << "{\"kad/udpPort\": 4662}" << 4680;
+        QTest::newRow("eD2k and Kad off") << "{\"ed2k/udpPort\": 4662, \"ed2k/enabled\": false, \"kad/enabled\": false}" << 4662;
+        QTest::newRow("BitTorrent") << "{\"bt/listenPort\": 4662}" << 4680;
+        QTest::newRow("BitTorrent, random ports") << "{\"bt/listenPort\": 4662, \"connection/randomizePorts\": true}" << 4662;
+        QTest::newRow("Gnutella") << "{\"gnutella/port\": 4662}" << 4680;
+        QTest::newRow("Gnutella off") << "{\"gnutella/port\": 4662, \"gnutella/enabled\": false}" << 4662;
+        QTest::newRow("OctoMX network") << "{\"connection/tcpPort\": 4662, \"overlay/enabled\": true}" << 4680;
+        QTest::newRow("Rats") << "{\"rats/listenPort\": 4662, \"rats/enabled\": true}" << 4680;
+        QTest::newRow("Rats DHT") << "{\"rats/dhtPort\": 4662, \"rats/enabled\": true}" << 4680;
+        QTest::newRow("4680 taken too") << "{\"ed2k/udpPort\": 4662, \"gnutella/port\": 4680}" << 0;
+        QTest::newRow("ed3k port set, taken") << "{\"ed3k/port\": 5000, \"gnutella/port\": 5000}" << 4680;
+        QTest::newRow("ed3k port set") << "{\"ed3k/port\": 5000}" << 5000;
+        QTest::newRow("eD2k TCP moved") << "{\"ed2k/tcpPort\": 4711}" << 4711;
+    }
+    void portAvoidsOtherNetworks()
+    {
+        QFETCH(QString, file);
+        QFETCH(int, port);
+        QTemporaryDir dir;
+        const QString path = dir.filePath("settings.json");
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(file.toUtf8());
+        f.close();
+        JsonSettings s(path);
+        QVERIFY(s.load());
+        PluginContext c;
+        c.settings = &s;
+        c.profileDir = dir.path();
+        c.dataDir = dir.filePath("ed3k");
+        Ed3kPlugin p(nullptr, kNet);
+        p.init(c);
+        QCOMPARE(p.portWanted(), port);
+        if (QTest::currentDataTag() == QLatin1String("default profile")) {
+            QVERIFY(p.udpOfOthers().contains(4672));         // eD2k and Kad: one socket
+            QVERIFY(!p.udpOfOthers().contains(4662));
+        }
+    }
+
     // bootstrap.md 1 source 5: a fresh profile finds the network through the list that comes with the program, with
     // no action of the user; the list is checked (another network's, a changed byte: not used) but not for its age
     void shippedListFindsTheNetwork()
@@ -277,6 +335,11 @@ private slots:
         QList<Contact> l;
         QVERIFY(Kad::readNodeList(real, QString(), &l));
         QVERIFY(!l.isEmpty());
+        // signed by the pinned key (review 2, Low 3); a list of the same nodes signed by another key is refused
+        QList<Contact> pinned, other;
+        QVERIFY(Kad::readNodeList(real, QString(), &pinned, QByteArray::fromHex(kShippedListKeyHex)));
+        QVERIFY(!Kad::readNodeList(nodeList(l, Identity::generate(), QDateTime::currentSecsSinceEpoch(), QString()), QString(), &other,
+                                   QByteArray::fromHex(kShippedListKeyHex)));
         QVERIFY(!Kad::readNodeList(real, kNet, &l));
     }
 
@@ -342,6 +405,10 @@ private slots:
         ed3kjoin::offer(ed2kUserHash(second->id()), lo, second->adopted().port);
         QCOMPARE(u.p->ed2kDials(), 2);
         QTRY_VERIFY_WITH_TIMEOUT(u.p->node()->kad()->contacts() == 2, 10000);
+        // review 2, Low 7: the same address past the second, still within its 10 min: not dialled (the rule alone)
+        QTest::qWait(1100);
+        ed3kjoin::offer(ed2kUserHash(router->id()), lo, port);
+        QCOMPARE(u.p->ed2kDials(), 2);
         // a hash that names another node at that port: the handshake fails (WRONG_PEER), nothing enters
         auto third = testNode(true);
         QTest::qWait(1100);
@@ -349,6 +416,14 @@ private slots:
         QCOMPARE(u.p->ed2kDials(), 3);
         QTest::qWait(2000);
         QCOMPARE(u.p->node()->kad()->contacts(), 2);
+        // review 2, Low 7: with 10 contacts in the table, a new address past the second is not dialled (the rule alone)
+        for (int i = 0; u.p->node()->kad()->contacts() < 10 && i < 100; ++i)
+            u.p->node()->kad()->insertForTests({randomBytes(16), Endpoint::parse(QString("198.18.%1.1:4662").arg(i))});
+        QCOMPARE(u.p->node()->kad()->contacts(), 10);
+        auto fourth = testNode(true);
+        QTest::qWait(1100);
+        ed3kjoin::offer(ed2kUserHash(fourth->id()), lo, fourth->adopted().port);
+        QCOMPARE(u.p->ed2kDials(), 3);
         u.p->stop();
         ed3kjoin::offer(ed2kUserHash(third->id()), lo, third->adopted().port);   // stopped: no receiver
         QCOMPARE(u.p->ed2kDials(), 3);
@@ -405,6 +480,39 @@ private slots:
         NodeListFetch::s_caForTests.clear();
     }
 
+    // review 2, Low 7: a fetched list is used up to 30 days after it was made (bootstrap.md 2), end to end
+    void fetchedListAge()
+    {
+        TestCert cert;
+        NodeListFetch::s_caForTests = {cert.cert};
+        const auto signer = Identity::generate();
+        for (const int days : {31, 29}) {
+            HttpsServer web(cert);
+            auto router = testNode(true);
+            web.body = nodeList({contactOf(*router)}, signer, QDateTime::currentSecsSinceEpoch() - qint64(days) * 86400);
+            SimpleSettings settings;
+            settings.setValue(keys::ed3k::NodeSources, QStringList{formatEd3kNodesLink(web.url(), signer->publicKey())});
+            User u;
+            PluginContext c;
+            c.library = &u.lib;
+            c.profileDir = u.dir.path();
+            c.dataDir = u.dir.filePath("ed3k-a");
+            c.settings = &settings;
+            u.p = std::make_unique<Ed3kPlugin>(nullptr, kNet);
+            u.p->init(c);
+            u.p->start();
+            QTRY_COMPARE_WITH_TIMEOUT(web.requests, 1, 15000);
+            if (days > 30) {
+                QTest::qWait(3000);
+                QVERIFY(!u.p->node()->connectionTo(router->id()));
+                QCOMPARE(u.p->node()->kad()->seedDials(), 0);
+            } else {
+                QTRY_VERIFY_WITH_TIMEOUT(u.p->node()->connectionTo(router->id()), 15000);
+            }
+        }
+        NodeListFetch::s_caForTests.clear();
+    }
+
     // every refusal of the fetch, each against a server that counts what reaches it
     void fetchRefusals_data()
     {
@@ -412,6 +520,9 @@ private slots:
         QTest::newRow("http") << "http";
         QTest::newRow("redirect to another host") << "redirect";
         QTest::newRow("redirect to http on the same host") << "redirect-http";
+        // review 2, Low 7: the same server and port, so that the host check alone refuses (and for "redirect-http",
+        // the same host and port, the https check alone): checked by the connections the server saw
+        QTest::newRow("redirect to another name, same port") << "redirect-name";
         QTest::newRow("too large") << "large";
         QTest::newRow("wrong key") << "key";
         QTest::newRow("I2P only for torrents") << "i2p";
@@ -442,6 +553,10 @@ private slots:
             web.status = 302;
             web.location = web.url().replace("https://", "http://").toUtf8();
         }
+        if (what == "redirect-name") {
+            web.status = 302;
+            web.location = web.url(QStringLiteral("127.0.0.1")).toUtf8();
+        }
         if (what == "large") web.body = good + QByteArray(33 * 1024, 'x');
         if (what == "key") key = Identity::generate()->publicKey();
         if (what == "i2p") settings.setValue(keys::i2p::TorrentMode, QStringLiteral("only"));
@@ -465,6 +580,7 @@ private slots:
         }
         QCOMPARE(src.size(), 1);
         NodeListFetch f(&settings, QStringLiteral("OctoMX/" MX_VERSION_STRING));
+        QObject::connect(&f, &NodeListFetch::log, &f, [](const QString &l) { qInfo("%s", qPrintable(l)); });
         int used = -1, accepted = 0;
         QObject::connect(&f, &NodeListFetch::finished, &f, [&](int n) { used = n; });
         const int sent = NodeListFetch::s_requestsForTests;
@@ -487,6 +603,11 @@ private slots:
             QCOMPARE(web.handshakes, 0);                       // and not around it
         }
         if (what == "redirect" || what == "redirect-http") QCOMPARE(web.requests, 1);
+        if (what.startsWith("redirect-")) {                    // not followed: no second connection to the server
+            QCOMPARE(web.requests, 1);
+            QCOMPARE(web.handshakes, 1);
+            QCOMPARE(web.s.accepted, 1);                       // nor a connection that is not TLS
+        }
         NodeListFetch::s_caForTests.clear();
     }
 
@@ -610,6 +731,193 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(share->waiting(), 0, 15000);
         QCOMPARE(share->files().size(), 0);
         lib.gate->setLimit(0);
+    }
+
+    // review 2, Medium 1: a file unshared while the first-start pass reads it (the folder unshared, or its torrent
+    // now only over I2P, which takes its files out of the shared files) is not read to its end and not taken; the
+    // list is given again as the plugin does at every change of the library. A file shared again is read again
+    void libraryUnsharedMidRead()
+    {
+        QTemporaryDir dir;
+        DiskLibrary lib;
+        const qint64 size = 32 * kBlock;                         // 8 MiB, 32 blocks
+        for (int i = 0; i < 3; ++i) QVERIFY(lib.add(dir.filePath(QStringLiteral("generated-%1.bin").arg(i)), size, 31 + i).size);
+        const SharedFile first = lib.files.first();
+        lib.gate->setLimit(2 * 1024 * 1024);                     // 4 s for a file: time to unshare it
+        ShareIndex::s_reads = 0;
+        auto share = std::make_unique<ShareIndex>(&lib, dir.filePath(QStringLiteral("ed3k")));
+        share->setFiles(lib.files);
+        QTRY_VERIFY(ShareIndex::s_reads.load() > 0);
+        lib.files.removeFirst();
+        const int atUnshare = ShareIndex::s_reads.load();
+        share->setFiles(lib.files);
+        lib.gate->setLimit(0);
+        QTRY_COMPARE_WITH_TIMEOUT(share->waiting(), 0, 20000);
+        QTest::qWait(300);
+        QCOMPARE(share->files().size(), 2);
+        for (const SharedRoot &r : share->files()) QVERIFY(r.file.path != first.path);
+        // the read of the first file ended at once: the two others' blocks, and at most two of its own after
+        QVERIFY2(ShareIndex::s_reads.load() <= atUnshare + 2 + 2 * 32, qPrintable(QString("%1 %2").arg(atUnshare).arg(ShareIndex::s_reads.load())));
+        // shared again: read again, and taken
+        lib.files.prepend(first);
+        share->setFiles(lib.files);
+        QTRY_COMPARE_WITH_TIMEOUT(share->files().size(), 3, 20000);
+        // the read ended, its result not yet taken (it waits for this thread), when the file leaves the list: dropped
+        share.reset();
+        QFile::remove(dir.filePath(QStringLiteral("ed3k/roots.txt")));
+        ShareIndex::s_reads = 0;
+        share = std::make_unique<ShareIndex>(&lib, dir.filePath(QStringLiteral("ed3k")));
+        share->setFiles({first});
+        QElapsedTimer waited;
+        waited.start();
+        while (ShareIndex::s_reads.load() < 32 && waited.elapsed() < 20000) QThread::msleep(1);   // no event handled
+        QCOMPARE(ShareIndex::s_reads.load(), 32);
+        QThread::msleep(200);                                    // its result is on its way to this thread
+        share->setFiles({});
+        QTRY_COMPARE_WITH_TIMEOUT(share->waiting(), 0, 20000);
+        QTest::qWait(300);
+        QCOMPARE(share->files().size(), 0);
+        // the library no longer has the file when its read ends, and the list was not given again yet: not taken
+        share.reset();
+        QFile::remove(dir.filePath(QStringLiteral("ed3k/roots.txt")));
+        lib.gate->setLimit(2 * 1024 * 1024);
+        ShareIndex::s_reads = 0;
+        share = std::make_unique<ShareIndex>(&lib, dir.filePath(QStringLiteral("ed3k")));
+        share->setFiles({first});
+        QTRY_VERIFY(ShareIndex::s_reads.load() > 0);
+        const QList<SharedFile> all = lib.files;
+        lib.files.removeFirst();
+        lib.gate->setLimit(0);
+        QTRY_COMPARE_WITH_TIMEOUT(share->waiting(), 0, 20000);
+        QTest::qWait(300);
+        QCOMPARE(share->files().size(), 0);
+        lib.files = all;
+        // unshared while its read waits for the library: not taken when the wait ends
+        share.reset();
+        QFile::remove(dir.filePath(QStringLiteral("ed3k/roots.txt")));
+        lib.gate->setPaused(true);
+        share = std::make_unique<ShareIndex>(&lib, dir.filePath(QStringLiteral("ed3k")));
+        share->setFiles(lib.files);
+        QTest::qWait(300);
+        lib.files.removeFirst();
+        share->setFiles(lib.files);
+        lib.gate->setPaused(false);
+        QTRY_COMPARE_WITH_TIMEOUT(share->waiting(), 0, 20000);
+        QTest::qWait(300);
+        QCOMPARE(share->files().size(), 2);
+        for (const SharedRoot &r : share->files()) QVERIFY(r.file.path != first.path);
+    }
+
+    // review 2, Low 6: a line of roots.txt whose root is not 64 hex digits is skipped (counted in one debug line) and
+    // the file read again; a good line is taken as before
+    void rootsLineChecked()
+    {
+        QTemporaryDir dir;
+        DiskLibrary lib;
+        const SharedFile good = lib.add(dir.filePath("generated-good.bin"), 1000, 3);
+        const SharedFile bad = lib.add(dir.filePath("generated-bad.bin"), 2000, 4);
+        QFile g(good.path), b(bad.path);
+        QVERIFY(g.open(QIODevice::ReadOnly) && b.open(QIODevice::ReadOnly));
+        const QByteArray goodRoot = hash::Blake3::hash(g.readAll()), badRoot = hash::Blake3::hash(b.readAll());
+        QVERIFY(QDir().mkpath(dir.filePath("ed3k")));
+        QFile r(dir.filePath("ed3k/roots.txt"));
+        QVERIFY(r.open(QIODevice::WriteOnly));
+        QByteArray damaged = badRoot.toHex();
+        damaged[10] = 'z';
+        damaged[11] = 'z';
+        r.write("1000-" + good.hashes.sha1.toHex() + ' ' + goodRoot.toHex() + '\n');
+        r.write("2000-" + bad.hashes.sha1.toHex() + ' ' + damaged + '\n');
+        r.write("2000-" + bad.hashes.sha1.toHex() + " 0123\n");
+        r.close();
+        QTest::ignoreMessage(QtDebugMsg, "ed3k: 2 lines of roots.txt skipped (not a size, a hash and a root)");
+        ShareIndex share(&lib, dir.filePath("ed3k"));
+        share.setFiles(lib.files);
+        QVERIFY(share.find(goodRoot));                           // taken from roots.txt
+        QCOMPARE(share.waiting(), 1);                            // the other one read again
+        QTRY_VERIFY(share.find(badRoot));
+        QCOMPARE(share.files().size(), 2);
+    }
+
+    // review 2, Medium 2: "Only over I2P" for new torrents, for the OctoMX network, or both keeps ed3k off: not
+    // started (no socket: its port stays free; not one datagram), with the reason on the Networks page; switched at
+    // run time it stops, and starts again when the choice is taken back
+    void offWhileOnlyOverI2p_data()
+    {
+        QTest::addColumn<bool>("torrents");
+        QTest::addColumn<bool>("overlay");
+        QTest::newRow("new torrents") << true << false;
+        QTest::newRow("OctoMX network") << false << true;
+        QTest::newRow("both") << true << true;
+    }
+    void offWhileOnlyOverI2p()
+    {
+        QFETCH(bool, torrents);
+        QFETCH(bool, overlay);
+        quint16 port = 0;
+        {
+            QUdpSocket probe;                                    // a port free now
+            QVERIFY(probe.bind(QHostAddress::LocalHost, 0));
+            port = probe.localPort();
+        }
+        const auto portFree = [port] {
+            QUdpSocket t;
+            return t.bind(QHostAddress::LocalHost, port);
+        };
+        int sent = 0;
+        QuicEndpoint::s_sentForTests = [&sent](const QuicEndpoint *, const Endpoint &, qint64) { ++sent; };
+        const auto only = [&](SimpleSettings &s, bool on) {
+            s.setValue(keys::i2p::TorrentMode, on && torrents ? QStringLiteral("only") : QStringLiteral("normal"));
+            s.setValue(keys::i2p::OverlayMode, on && overlay ? QStringLiteral("only") : QStringLiteral("off"));
+        };
+        const QString why = QStringLiteral("Off while \"Only over I2P\" is chosen");
+        FakeLibrary lib;
+        lib.add("generated-shared.bin", randomBytes(3000));
+        for (const bool atStart : {true, false}) {
+            QTemporaryDir dir;
+            SimpleSettings s;
+            s.setValue(keys::enabledKey(Net::Ed3k), true);
+            s.setValue(keys::ed3k::Port, port);
+            only(s, atStart);
+            NetworkManager nm(&s, {new Ed3kPlugin(nullptr, kNet)});
+            nm.initPlugins(dir.path(), &lib, nullptr);
+            nm.startNetworks(true);
+            if (!atStart) {                                      // running, then switched
+                QTRY_VERIFY_WITH_TIMEOUT(nm.isRunning(Net::Ed3k), 5000);
+                QVERIFY(!portFree());
+                only(s, true);
+                sent = 0;
+            }
+            QTRY_VERIFY_WITH_TIMEOUT(!nm.isRunning(Net::Ed3k), 5000);
+            const int at = sent;
+            QTest::qWait(1500);
+            QVERIFY(!nm.isRunning(Net::Ed3k));
+            QVERIFY(portFree());
+            QCOMPARE(sent, at);
+            if (atStart) QCOMPARE(sent, 0);
+            QVERIFY2(nm.status(Net::Ed3k).statusText.contains(why), qPrintable(nm.status(Net::Ed3k).statusText));
+            // taken back: ed3k starts again
+            only(s, false);
+            QTRY_VERIFY_WITH_TIMEOUT(nm.isRunning(Net::Ed3k), 5000);
+            QVERIFY(!portFree());
+            nm.stopAll();
+        }
+        // the plugin itself, started without the manager (as the reviewer did): no node, no socket
+        QTemporaryDir dir;
+        SimpleSettings s;
+        s.setValue(keys::ed3k::Port, port);
+        only(s, true);
+        PluginContext c;
+        c.library = &lib;
+        c.profileDir = dir.path();
+        c.dataDir = dir.filePath("ed3k");
+        c.settings = &s;
+        Ed3kPlugin p(nullptr, kNet);
+        p.init(c);
+        p.start();
+        QVERIFY(!p.node());
+        QVERIFY(portFree());
+        QVERIFY(p.status().statusText.contains(why));
+        QuicEndpoint::s_sentForTests = nullptr;
     }
 
     // [ed3k-12] not a test: the speed of the first start's hashing over a generated library, for the release notes.

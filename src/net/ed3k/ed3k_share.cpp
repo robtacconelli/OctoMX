@@ -9,6 +9,7 @@
 #include <QtCore/QFileInfo>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSaveFile>
+#include <cctype>
 
 #include "ed3k_words.h"
 #include "mx/background.h"
@@ -46,10 +47,21 @@ ShareIndex::ShareIndex(LibraryAccess *lib, const QString &dir, QObject *parent)
     QDir().mkpath(QDir(m_dir).filePath(QStringLiteral("trees")));
     QFile f(QDir(m_dir).filePath(QStringLiteral("roots.txt")));
     if (!f.open(QIODevice::ReadOnly)) return;
+    // review 2, Low 6: a root is 64 hex digits, nothing else (QByteArray::fromHex would skip what is not one); a torn
+    // or damaged line is skipped, and the file read again in full at the next start
+    const auto hex = [](const QByteArray &h) {
+        for (const char c : h)
+            if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+        return h.size() == 64;
+    };
+    int skipped = 0;
     while (!f.atEnd()) {
-        const QList<QByteArray> w = f.readLine(512).trimmed().split(' ');
-        if (w.size() == 2 && w[1].size() == 64) m_roots.insert(w[0], QByteArray::fromHex(w[1]));
+        const QByteArray line = f.readLine(512).trimmed();
+        const QList<QByteArray> w = line.split(' ');
+        if (w.size() == 2 && !w[0].isEmpty() && hex(w[1])) m_roots.insert(w[0], QByteArray::fromHex(w[1]));
+        else if (!line.isEmpty()) ++skipped;
     }
+    if (skipped) qDebug("ed3k: %d lines of roots.txt skipped (not a size, a hash and a root)", skipped);
 }
 
 ShareIndex::~ShareIndex()
@@ -78,15 +90,35 @@ void ShareIndex::setFiles(const QList<SharedFile> &files)
 {
     m_files.clear();
     m_queue.clear();
+    bool reading = false;                                      // the file read now is still in the list
     for (const SharedFile &f : files) {
         const QByteArray key = keyOf(f);
         if (key.isEmpty() || f.size <= 0) continue;            // not hashed by the library yet
         const QByteArray root = m_roots.value(key);
-        if (root.isEmpty() || (f.size > kBlock && !QFile::exists(treeFile(root)))) m_queue << f;
+        if (m_busy && !keyOf(m_reading).isEmpty() && key == keyOf(m_reading) && f.path == m_reading.path) reading = true;   // not read twice
+        else if (root.isEmpty() || (f.size > kBlock && !QFile::exists(treeFile(root)))) m_queue << f;
         else m_files.insert(root, {root, f});
+    }
+    // review 2, Medium 1: a file no longer shared (unshared, or its torrent now only over I2P) is not read to its
+    // end, and what was read of it is not taken
+    if (m_busy && !reading && !keyOf(m_reading).isEmpty()) {
+        ++*m_readGen;
+        m_reading = {};                                        // shared again later: read again from the start
     }
     next();
     emit changed();
+}
+
+// review 2, Medium 1: as the library shares it now, at the same path, size and modification time as it was read from
+// the disk; a file read through the library (no file at its path: mtime not valid) as long as the library still
+// gives its bytes (as each block's read did)
+bool ShareIndex::stillShared(const SharedFile &f, const QDateTime &mtime) const
+{
+    if (!m_lib) return false;
+    SharedFile now;
+    if (m_lib->findByHash(f.hashes, &now))
+        return now.path == f.path && now.size == f.size && (!mtime.isValid() || QFileInfo(f.path).lastModified() == mtime);
+    return !mtime.isValid() && m_lib->read(f.hashes, 0, 1).size() == 1;
 }
 
 const SharedRoot *ShareIndex::find(const QByteArray &root) const
@@ -99,9 +131,11 @@ void ShareIndex::next()
 {
     if (m_busy || m_queue.isEmpty() || !m_lib) return;
     m_busy = true;
-    const SharedFile f = m_queue.takeFirst();
+    const SharedFile f = m_reading = m_queue.takeFirst();
     const QPointer<ShareIndex> self(this);
-    m_hashPool.start([self, f, lib = m_lib, stop = m_stop, gate = m_gate, job = m_job] {
+    const quint64 mine = *m_readGen;
+    m_hashPool.start([self, f, lib = m_lib, stop = m_stop, gate = m_gate, job = m_job, gen = m_readGen, mine] {
+        const auto over = [&] { return *stop || *gen != mine; };   // the program ends, or the file is not shared
         // [ed3k-12] as the library reads the shares: the thread at idle priority for the CPU and the disk, the
         // library's gate between two blocks, the disk cache left to other programs (background::Reader)
         background::lowerThread(background::Level::Idle);
@@ -112,7 +146,9 @@ void ShareIndex::next()
         SharedFile now;
         const QString path = ok && lib->findByHash(f.hashes, &now) && now.path == f.path ? f.path : QString();
         const QFileInfo before(path);
+        QDateTime mtime;                                         // of the file read from the disk
         if (ok && !path.isEmpty() && before.size() == f.size) {
+            mtime = before.lastModified();
             background::Reader in(kBlock);
             QByteArray buf(kBlock, Qt::Uninitialized), pending;
             QElapsedTimer clock;
@@ -120,7 +156,7 @@ void ShareIndex::next()
             clock.start();
             qint64 at = 0;
             hash::Blake3 one;
-            while (ok && !*stop) {
+            while (ok && !over()) {
                 if (gate && gate->mustWait(*job)) {             // paused: the file is not held open meanwhile
                     const qint64 from = in.offset();
                     in.close();
@@ -147,14 +183,14 @@ void ShareIndex::next()
             }
             in.close();
             const QFileInfo after(path);
-            ok = ok && !*stop && at == f.size && after.size() == f.size && after.lastModified() == before.lastModified();
+            ok = ok && !over() && at == f.size && after.size() == f.size && after.lastModified() == before.lastModified();
             // a file of two blocks and more: the root is the tree's (one pass over the data, not two)
             if (ok) root = f.size > kBlock ? HashTree(values).root() : one.finish();
         } else if (ok) {
             hash::Blake3 all;
             for (qint64 at = 0; at < f.size && ok; at += kBlock) {
                 const qint64 n = qMin(kBlock, f.size - at);
-                const QByteArray d = *stop ? QByteArray() : lib->read(f.hashes, at, n);
+                const QByteArray d = over() ? QByteArray() : lib->read(f.hashes, at, n);
                 ok = d.size() == n;
                 ++ShareIndex::s_reads;
                 all.add(d);
@@ -164,10 +200,11 @@ void ShareIndex::next()
         }
         if (!ok) values.clear();
         if (*stop) return;
-        QMetaObject::invokeMethod(qApp, [self, f, root, values] {
+        QMetaObject::invokeMethod(qApp, [self, f, root, values, gen, mine, mtime] {
             if (!self) return;
             self->m_busy = false;
-            if (!root.isEmpty()) {
+            self->m_reading = {};
+            if (!root.isEmpty() && *gen == mine && self->stillShared(f, mtime)) {
                 bool saved = values.isEmpty();
                 if (!saved) {
                     QSaveFile t(self->treeFile(root));

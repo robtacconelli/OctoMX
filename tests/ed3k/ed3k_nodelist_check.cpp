@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [ed3k-12] ed3k_nodelist_check <file>: is it a node list the program uses as its shipped list (ed3k bootstrap.md 2:
-// signed by the key in the file, of the public network, created at most 1 h ahead, usable entries)? The same reader
+// signed by the key in the file, of the public network, created at most 1 h ahead, usable entries)? And is that key the
+// one the built-in list is signed with (kShippedListKeyHex, ed3k_kad.h; review 2, Low 3)? The same reader
 // as the program (Kad::readNodeList). Prints what it found; exit 0 when the program would use it, 1 when not.
 // Used by tools/release/refresh-ed3k-nodes.sh before a release.
 #include "ed3k_base.h"
@@ -31,6 +32,10 @@ int main(int argc, char **argv)
     qint64 created = 0;
     if (!Kad::readNodeList(data, QString(), &nodes, QByteArray(), &created)) {
         std::printf("NOT a node list of the public ed3k network this program can use (size %lld bytes)\n", qlonglong(data.size()));
+        return 1;
+    }
+    if (QList<Contact> again; !Kad::readNodeList(data, QString(), &again, QByteArray::fromHex(kShippedListKeyHex))) {
+        std::printf("NOT signed by the key of the built-in list (%s, ed3k_kad.h kShippedListKeyHex)\n", kShippedListKeyHex);
         return 1;
     }
     int usable = 0, global = 0;

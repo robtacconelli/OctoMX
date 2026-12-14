@@ -189,6 +189,16 @@ private:
     static inline qint64 s_second = 1000;
 public:
     static inline qint64 s_nowShift = 0;                        // tests: ms added to now()
+    static inline qint64 s_helloWaitMs = 30000;                 // 5.5: the peer's Hello within 30 s (tests: shorter)
+    // tests: now() stands at this value while it is >= 0 (the rate limits "a minute" of a check that must not depend
+    // on how fast the machine runs it); Node::Frozen sets and clears it
+    static inline qint64 s_frozenAt = -1;
+    struct Frozen {
+        Frozen() { s_frozenAt = Node::now(); }
+        ~Frozen() { s_frozenAt = -1; }
+        Frozen(const Frozen &) = delete;
+        Frozen &operator=(const Frozen &) = delete;
+    };
 private:
     struct Report { Endpoint ep; qint64 at = 0; };
     void addConn(QuicConn *c);

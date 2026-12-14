@@ -164,7 +164,14 @@ Policy fromSettings(const Settings *s)
     }
     p.bind = sv(s, c::BindInterface, QString()).toString().trimmed();
     p.ipv6 = sv(s, c::Ipv6, true).toBool();
+    p.i2pOnly = i2pOnly(s);
     return p;
+}
+
+bool i2pOnly(const Settings *s)
+{
+    return sv(s, keys::i2p::TorrentMode, QString()).toString() == QLatin1String("only")
+           || sv(s, keys::i2p::OverlayMode, QString()).toString() == QLatin1String("only");
 }
 
 Adapter resolveAdapter(const QString &wantedIn)
@@ -243,6 +250,8 @@ Verdict verdictFor(Net n, const Policy &p, const Adapter &a, const Routes &r)
         v.logReason = why.logged();
         return v;
     };
+    if (n == Net::Ed3k && p.i2pOnly)   // [ed3k-12] review 2, Medium 2
+        return no(Sentence(MX_TR("Off while \"Only over I2P\" is chosen: ed3k is an open network and would show your address")));
     if (p.proxy.active() && (p.proxy.host.isEmpty() || p.proxy.port == 0))
         return no(Sentence(MX_TR("Off: a proxy is chosen but its address is empty (Internet Connection, Outgoing)")));
     if (p.bindWanted()) {
@@ -454,7 +463,8 @@ Monitor::Monitor(Settings *settings, QObject *parent) : QObject(parent), m_setti
     connect(m_timer, &QTimer::timeout, this, &Monitor::recheck);
     if (m_settings)
         connect(m_settings, &Settings::changed, this, [this](const QString &key, const QVariant &) {
-            if (key.startsWith(QLatin1String("connection/"))) QTimer::singleShot(0, this, &Monitor::recheck);
+            if (key.startsWith(QLatin1String("connection/")) || key == keys::i2p::TorrentMode || key == keys::i2p::OverlayMode)
+                QTimer::singleShot(0, this, &Monitor::recheck);
         });
     recheck();
 }
@@ -468,7 +478,8 @@ Monitor::~Monitor()
 Verdict Monitor::verdict(Net n) const
 {
     // a setting changed a moment ago (its recheck is still queued): never decide on the old one
-    if (fromSettings(m_settings).fingerprint() != m_policy.fingerprint())
+    const Policy now = fromSettings(m_settings);
+    if (now.fingerprint() != m_policy.fingerprint() || now.i2pOnly != m_policy.i2pOnly)
         const_cast<Monitor *>(this)->recheck();
     return verdictFor(n, m_policy, m_adapter, m_routes);
 }
@@ -535,7 +546,7 @@ void Monitor::recheck()
     } else {
         m_timer->stop();
     }
-    const QString state = m_policy.fingerprint() + QLatin1Char('#') + m_adapter.fingerprint() + QLatin1Char('#')
+    const QString state = m_policy.fingerprint() + (m_policy.i2pOnly ? QLatin1Char('I') : QLatin1Char('-')) + m_adapter.fingerprint() + QLatin1Char('#')
                           + (r.proxyViaAdapter ? QLatin1Char('1') : QLatin1Char('0')) + r.proxyProblem
                           + (r.internetViaAdapter ? QLatin1Char('1') : QLatin1Char('0'));
     if (state == m_state) return;

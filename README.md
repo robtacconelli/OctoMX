@@ -359,7 +359,11 @@ says why; the other networks are not affected.
   seconds, 3 redirects on the same host. Remove a source in Settings > ed3k.
 * **A node list file** (`.ed3knod`) is imported on the Networks page (Import .MET...).
 * **Port:** UDP, by default the same number as the eD2k TCP port (eD2k users who also run ed3k look for
-  you there); mapped by UPnP / NAT-PMP with the other ports, shown in the Connection Test.
+  you there), unless another network of the profile is set to use that UDP number: then 4680, else any
+  free one. Mapped by UPnP / NAT-PMP with the other ports, shown in the Connection Test.
+* **Off** while a proxy is set (ed3k is UDP only) and while "Only over I2P" is chosen for new torrents or
+  for the OctoMX network (ed3k is an open network and would show your address); the Networks row and the
+  Connection Test say why, and it starts again when the choice is taken back.
 * **Your shared files** are read once more, for their ed3k hash (BLAKE3), after the library's own
   hashing and with its rules (Settings > Library > Hashing: pause, speed limit, slower while downloads
   run): one file at a time, at the lowest CPU and disk priority, without filling the disk cache; a

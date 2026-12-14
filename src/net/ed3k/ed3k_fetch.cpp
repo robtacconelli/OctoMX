@@ -42,9 +42,8 @@ QString NodeListFetch::refusal(const Settings *s)
 {
     if (!s) return QStringLiteral("no settings");
     // I2P only (for new torrents, or the OctoMX network inside I2P only): no request of the user's own address to a
-    // host a link chose
-    if (s->s(keys::i2p::TorrentMode) == QLatin1String("only") || s->s(keys::i2p::OverlayMode) == QLatin1String("only"))
-        return QStringLiteral("I2P only is chosen");
+    // host a link chose. The same rule keeps all of ed3k off (netpolicy::verdict(Net::Ed3k))
+    if (netpolicy::i2pOnly(s)) return QStringLiteral("I2P only is chosen");
     const netpolicy::Verdict v = netpolicy::verdict(Net::Unknown, s);
     if (!v.allowed) return v.logReason;
     return QString();

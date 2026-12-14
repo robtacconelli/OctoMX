@@ -16,6 +16,12 @@
 
 namespace mx::ed3k {
 
+// [ed3k-12] review 2, Low 3: the key the node list built into OctoMX is signed with (src/net/ed3k/res/nodes.ed3knod,
+// field 2): the key of the list eMuleQt publishes with its releases (data/config/nodes.ed3knod of eMuleQt 0.8.17,
+// commit 6a60a44; NOTICE). The release check (ed3k_nodelist_check, tools/release/refresh-ed3k-nodes.sh) and the test
+// of the built-in list refuse a list signed by another key. A new signer is a decision: change it here
+inline constexpr char kShippedListKeyHex[] = "65e15febf972d61a04dad5f9d5934493de5e7686d258ea20d730688ee03029ff";
+
 // Counts of hosts, sites and blocks in a set of contacts.
 class Diversity {
 public:

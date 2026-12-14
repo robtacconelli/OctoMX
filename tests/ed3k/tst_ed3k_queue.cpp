@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ed3k: waiting in an uploader's queue and choosing sources (Protocol.md 12.3 to 12.5), against uploaders
 // written here frame by frame, and against OctoMX's own uploader. Only generated data, on this computer.
+#include <optional>
+
 #include "ui/kit/core_text.h"
 #include "ui/kit/translation.h"
 #include "ed3k_test_util.h"
@@ -127,8 +129,11 @@ struct RawDown {
         auto *s = new QUdpSocket;
         if (!s->bind(QHostAddress::LocalHost, 0)) return false;
         n->start(s);
-        n->reach(PeerAddr{up->id(), up->adopted(), {}}, [this](QuicConn *x) { c = x; });
-        return QTest::qWaitFor([this] { return bool(c); }, 10000);
+        // the session, Hellos exchanged (sessionReady), however long a slow machine takes: reach() gives up after 25 s
+        const auto over = std::make_shared<bool>(false);
+        n->reach(PeerAddr{up->id(), up->adopted(), {}}, [this, over](QuicConn *x) { c = x; *over = true; });
+        (void)QTest::qWaitFor([over] { return *over; }, 30000);
+        return bool(c);
     }
     void open(const QByteArray &root)
     {
@@ -995,18 +1000,31 @@ private slots:
         Client cp(b.p->openSource("d", h, content.size(), part.source()), content.size());
         cp.s->open();
         QTRY_VERIFY_WITH_TIMEOUT(cp.ready(), 10000);
-        QElapsedTimer t;
-        t.start();
+        // [ed3k-12] by the code's clock (Node::now()) and against the fetchers' changes, not by a bound of wall time: on
+        // a slow machine a change takes longer, and the first check of the 20 s comes later by as much as the timers
+        LoopLag lag;
+        const qint64 start = Node::now(), wait = 20 * Node::second();
         cp.s->request(0, kBlock);
-        while (part.asked.isEmpty() && t.elapsed() < 5000) {
+        QList<qint64> changes;                         // when another fetcher took the place of the one before
+        while (part.asked.isEmpty() && Node::now() - start < 3 * wait) {
             QTest::qWait(300);
             QVERIFY(hostile());                        // a new one with a slot, then the old one goes
             cs.erase(cs.begin());
+            changes << Node::now();
         }
-        const qint64 at = t.elapsed();
         QCOMPARE(part.asked, QList<qint64>({0}));
-        QVERIFY2(at < 2900, qPrintable(QString::number(at)));
-        QVERIFY(ups.size() >= 4);                      // fetchers came and went meanwhile
+        const qint64 asked = part.askedAt.first(), at = asked - start;
+        qint64 last = -1;                              // the last change before the partial source was asked
+        for (const qint64 c : std::as_const(changes))
+            if (c < asked) last = c;
+        const QString seen = QString("asked at %1 ms, the last change %2 ms before, timers up to %3 ms late")
+                                 .arg(at).arg(last < 0 ? -1 : asked - last).arg(lag.most());
+        QVERIFY2(at >= wait, qPrintable(seen));        // the 20 s from the download's first wait
+        QVERIFY2(last >= 0, qPrintable(seen));         // fetchers came and went meanwhile
+        QVERIFY2(asked - last < wait, qPrintable(seen));   // not counted again from a later fetcher
+        // and not later than its check after the 20 s: a watch period (2 s) and the timers' measured lateness, for the
+        // first wait and for the check (and 100 ms for the frames between the two nodes of this thread)
+        QVERIFY2(at < wait + 2 * Node::second() + 2 * lag.most() + 100, qPrintable(seen));
         QCOMPARE(part.slotsTaken, 0);
         cs.clear();
         Node::setSecondForTests(1000);
@@ -1275,17 +1293,24 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(cs.ready(), 10000);
         cs.s->request(kBlock, kBlock);
         QTRY_COMPARE_WITH_TIMEOUT(slow.asked, QList<qint64>({n - 1}), 5000);
-        QElapsedTimer t;
-        t.start();
+        // [ed3k-12] the trickle is sent by the clock (FakeUp), and the time of the change is taken by the code's clock
+        // from when block n-1 was asked of the slow one, bounded by the 30 s plus a watch period (2 s) and the timers'
+        // measured lateness
+        LoopLag lag;
         Client co(b.p->openSource("d", h, content.size(), other.source()), content.size());
         Client cl(b.p->openSource("d", h, content.size(), liar.source()), content.size());
         for (Client *c : {&co, &cl}) c->s->open();
         QTRY_VERIFY_WITH_TIMEOUT(co.ready() && cl.ready(), 10000);
+        const qint64 ready = Node::now();
         co.s->request(2 * kBlock, kBlock);
         cl.s->request(0, kBlock);
         if (secs > 60) {
-            QTRY_VERIFY_WITH_TIMEOUT(other.asked.contains(n - 1), 5000);
-            QVERIFY2(t.elapsed() >= 2800 && t.elapsed() < 3800, qPrintable(QString::number(t.elapsed())));   // at 30 s
+            QTRY_VERIFY_WITH_TIMEOUT(other.asked.contains(n - 1), 15000);
+            const qint64 at = other.askedAt[other.asked.indexOf(n - 1)] - slow.askedAt.first(), due = 30 * Node::second();
+            const QString seen = QString("at %1 ms, the others ready at %2 ms, timers up to %3 ms late")
+                                     .arg(at).arg(ready - slow.askedAt.first()).arg(lag.most());
+            QVERIFY2(at >= due - 2 * Node::second(), qPrintable(seen));   // at 30 s (less the frames on their way)
+            QVERIFY2(at < qMax(due, ready - slow.askedAt.first()) + 2 * Node::second() + 2 * lag.most() + 100, qPrintable(seen));
         }
         QTRY_COMPARE_WITH_TIMEOUT(cl.s->state(), RangeSource::Failed, 5000);
         if (secs <= 60) QVERIFY(!other.asked.contains(n - 1));   // the role kept past 30 s
@@ -1327,15 +1352,18 @@ private slots:
             return true;
         };
         QVERIFY(part());
-        QElapsedTimer t;
-        t.start();
-        QTRY_COMPARE_WITH_TIMEOUT(ups[0]->asked.size(), 16, 6000);   // all 16 after the 20 s
+        const qint64 start = Node::now();
+        QTRY_COMPARE_WITH_TIMEOUT(ups[0]->asked.size(), 16, 15000);  // all 16 after the 20 s
+        // [ed3k-12] the seven come at one instant of the code's clock (Node::now() stands still until they are in):
+        // inside the 45 s and before any of them is idle 10 s, however long a slow machine takes to open them
+        std::optional<Node::Frozen> instant(std::in_place);
+        QVERIFY2(Node::now() - start < 45 * Node::second(), qPrintable(QString::number(Node::now() - start)));
         for (int i = 1; i < 8; ++i) {
             QTest::qWait(20);
             QVERIFY(part());
         }
-        QTest::qWait(200);
-        QVERIFY2(t.elapsed() < 8500, qPrintable(QString::number(t.elapsed())));   // still inside the 45 s
+        for (int i = 1; i < 8; ++i) QTRY_VERIFY_WITH_TIMEOUT(!ups[i]->asked.isEmpty(), 10000);
+        QTest::qWait(int(4 * Node::second()));        // two watch periods for a block too many
         qsizetype all = 0;
         for (int i = 0; i < 8; ++i) {
             if (i > 0) QCOMPARE(ups[i]->asked.size(), 1);      // one each, beyond the budget
@@ -1343,6 +1371,7 @@ private slots:
         }
         QCOMPARE(all, qsizetype(16 + 7));
         for (int i = 0; i < 8; ++i) QCOMPARE(cs[i]->done, qint64(0));   // held
+        instant.reset();
         for (int i = 0; i < 8; ++i) QTRY_VERIFY_WITH_TIMEOUT(cs[i]->done == 16 * kBlock, 15000);
         for (int i = 0; i < 8; ++i) QCOMPARE(ups[i]->slotsTaken, 0);
         cs.clear();
@@ -1902,16 +1931,16 @@ private slots:
         QTest::qWait(100);
         d3.ask({quint64(kPiece + kBlock)});
         // the hung reads: piece 0 unreadable, told to every peer of the file, d3 included
-        QTRY_COMPARE_WITH_TIMEOUT(d3.lastHave(), QByteArray::fromHex("fe"), 2000);
-        QTRY_COMPARE_WITH_TIMEOUT(d1.lastHave(), QByteArray::fromHex("fe"), 2000);
-        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray::fromHex("fe"), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(d3.lastHave(), QByteArray::fromHex("fe"), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(d1.lastHave(), QByteArray::fromHex("fe"), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray::fromHex("fe"), 10000);
         QTRY_COMPARE_WITH_TIMEOUT(d3.blocks(kPiece + kBlock), 1, 10000);
         QCOMPARE(d3.lastHave(), QByteArray::fromHex("fe"));          // piece 1 never cleared
         a.lib.hangAt = -1;
         // after 10 min the piece is read again: every peer is told (`have` empty: the complete file)
         QTRY_COMPARE_WITH_TIMEOUT(d1.lastHave(), QByteArray(), 8000);
-        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray(), 2000);
-        QTRY_COMPARE_WITH_TIMEOUT(d3.lastHave(), QByteArray(), 2000);
+        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(d3.lastHave(), QByteArray(), 10000);
         // bug 10: when each Block went out is kept 10 min (what BadBlock checks), not for the stream's life
         QTRY_COMPARE_WITH_TIMEOUT(a.p->uploads()->sentAtSize(d3.n->id()), 0, 5000);
         // a read that hangs while the slot is held: d1 asks, then closes its stream at once
@@ -1919,7 +1948,7 @@ private slots:
         d1.ask({quint64(kPiece + 2 * kBlock)});
         QTest::qWait(50);
         d1.q->finish();
-        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray::fromHex("fd"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(d2.lastHave(), QByteArray::fromHex("fd"), 10000);
         a.lib.hangAt = -1;
         QTest::qWait(3500);                            // the hung read is over
         Node::setSecondForTests(1000);
