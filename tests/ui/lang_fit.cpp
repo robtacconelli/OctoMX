@@ -88,6 +88,7 @@
 #include "ui/kit/session.h"
 #include "ui/kit/theme.h"
 #include "ui/kit/translation.h"
+#include "ui/kit/widgets.h"
 #include "ui/main_window.h"
 #include "ui/pages/page.h"
 #include "ui/pages/search_page.h"
@@ -418,6 +419,64 @@ void inspectInsideMenus(Core *core, MainWindow *mw)
     closeOthers(mw);
 }
 
+// [lang-4] the ed3k surfaces the walk does not meet otherwise: the Search networks menu (its ed3k entry is there
+// while ed3k is on) and a download with ed3k sources in the plugin's longest states (the demo core has no ed3k)
+void inspectEd3k(Core *core, MainWindow *mw)
+{
+    mw->showPage(QStringLiteral("search"));
+    settle(60);
+    if (auto *b = mw->findChild<MenuButton *>(QStringLiteral("searchNetworks")))
+        inspectMenu(b->menu(), QStringLiteral("menu-search-networks"));
+    closeOthers(mw);
+    TransferInfo t;
+    t.id = QStringLiteral("langfit-ed3k");
+    t.name = QStringLiteral("ubuntu-24.04-desktop-amd64.iso");
+    t.size = Q_INT64_C(6114656256);
+    t.done = Q_INT64_C(1500000000);
+    t.state = TransferState::Transferring;
+    t.networks = {Net::Ed3k};
+    const QList<TypedText> states = {
+        MX_TT("Different size: this download is %1 bytes, this user has %2 bytes").num(t.size).num(Q_INT64_C(6114656000)),
+        MX_TT("Waiting: another download asks this user first"),
+        MX_TT("Waiting: another download of this user has the turn"),
+        MX_TT("Ready (another download of this user has the turn)"),
+        MX_TT("This user is busy sending hash values, asks again in %1").arg(MX_TT("%1 min").num(3)),
+        MX_TT("Not used: its hash values were for another size"),
+        MX_TT("Remotely Queued (%1)").num(12),
+        MX_TT("Transferring"),
+    };
+    for (int i = 0; i < states.size(); ++i) {
+        TransferSource src;
+        src.net = Net::Ed3k;
+        src.user.net = Net::Ed3k;
+        src.user.id = QStringLiteral("198.51.100.%1:4662").arg(20 + i);
+        src.user.name = src.user.id;
+        src.statusText = states.at(i);
+        src.id = src.user.id;
+        src.client = QStringLiteral("OctoMX 6.02");
+        src.connection = QStringLiteral("QUIC");
+        t.sources << src;
+    }
+    t.sourcesTotal = t.sources.size();
+    t.sourcesActive = 1;
+    mockInsertDownload(core, t);
+    mw->showPage(QStringLiteral("transfers"));
+    settle(100);
+    if (auto *tp = mw->findChild<TransfersPage *>()) {
+        MxListView *l = tp->downloadList();
+        auto *m = qobject_cast<TransferModel *>(l->model());
+        for (int r = 0; m && r < m->rowCount(); ++r)
+            if (m->transferAt(r).id == t.id) {
+                const QModelIndex vi = l->mapFromSource(m->index(r, 0));
+                l->expand(vi);
+                l->scrollTo(vi, QAbstractItemView::PositionAtTop);
+            }
+        settle(100);
+        inspect(mw, QStringLiteral("main-transfers-ed3k"));
+    }
+    closeOthers(mw);
+}
+
 TransferInfo firstDownload(Core *core)
 {
     const QList<TransferInfo> l = core->transfers()->downloads();
@@ -466,6 +525,7 @@ void runAll(Core *core, MainWindow *mw)
     mw->setHotlistVisible(false);
     closeOthers(mw);
     inspectInsideMenus(core, mw);   // [bundle-1]
+    inspectEd3k(core, mw);          // [lang-4]
 
     // ---- the menus of the window
     inspectMenu(mw->helpMenu(), QStringLiteral("menu-help"));

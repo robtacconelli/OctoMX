@@ -348,6 +348,16 @@ bool hasSettingTip(const QString &key)
     return tipTable().contains(key);
 }
 
+QStringList settingTipKeys()
+{
+    QStringList out;
+    for (auto it = tipTable().constBegin(); it != tipTable().constEnd(); ++it)
+        if (it.value())
+            out << it.key();
+    out.sort();
+    return out;
+}
+
 QString settingTip(const QString &key)
 {
     const SettingDef *d = findSetting(key);

@@ -5907,7 +5907,7 @@
     </message>
     <message>
         <source>Different size: this download is %1 bytes, this user has %2 bytes</source>
-        <translation>Taille différente : ce téléchargement fait %1 octets, cet utilisateur a %2</translation>
+        <translation>Taille différente : ce téléchargement fait %1 octets, cet utilisateur a %2 octets</translation>
     </message>
     <message>
         <source>Encryption (TLS)</source>
