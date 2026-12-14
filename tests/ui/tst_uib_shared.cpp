@@ -156,6 +156,7 @@ private slots:
         QVERIFY(fileRow.isValid());
         const QString path = fileRow.data(IdRole).toString();
         p->list()->selectRow(fileRow);
+        m_app.core->settings()->setValue(keys::ed3k::Enabled, false);   // [ed3k-12] on by default since 6.02
         p->showContextMenu(fileRow, p->list()->viewport()->mapToGlobal(QPoint(40, 40)));
         QMenu *m = uib::openMenu();
         QVERIFY(m);

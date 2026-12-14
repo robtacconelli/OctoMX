@@ -575,6 +575,7 @@ void Kad::start()
         }
     }
     m_nextSave = Node::now() + 60 * kMin;
+    m_startedAt = Node::now();
     m_quietFrom = Node::now();
     m_lastTick = awakeNow();
     m_timer.start(2000);
@@ -615,7 +616,8 @@ void Kad::removeSeed(const QByteArray &id)
     m_seeds.removeIf([&](const Contact &c) { return c.id == id; });
 }
 
-bool Kad::readNodeList(const QByteArray &data, const QString &network, QList<Contact> *nodes)
+bool Kad::readNodeList(const QByteArray &data, const QString &network, QList<Contact> *nodes, const QByteArray &wantKey,
+                       qint64 *createdOut)
 {
     if (!data.startsWith("ed3knod\1") || data.size() > 32 * 1024) return false;
     QByteArray body, key, n4, tag;
@@ -633,7 +635,7 @@ bool Kad::readNodeList(const QByteArray &data, const QString &network, QList<Con
         if (x.alg == 0) return false;                          // alg 0 makes it invalid (10.7)
         if (x.alg == 1) { sig = x.sig; ++ed; }
     }
-    if (ed != 1 || !verifyStrict(key, "ed3k v1 nodes" + body, sig)) return false;
+    if (ed != 1 || (!wantKey.isEmpty() && key != wantKey) || !verifyStrict(key, "ed3k v1 nodes" + body, sig)) return false;
     PbReader b(body);
     while (b.next()) {
         if (b.field() == 1 && b.isNum()) created = b.num();
@@ -642,6 +644,7 @@ bool Kad::readNodeList(const QByteArray &data, const QString &network, QList<Con
         else if (b.field() == 5 && b.isBytes()) tag = b.bytes();
     }
     const QByteArray net = netIdOf(network);
+    if (createdOut) *createdOut = qint64(qMin<quint64>(created, quint64(std::numeric_limits<qint64>::max())));
     return b.ok() && created <= quint64(nowSec() + 3600) && tag == (net.isEmpty() ? QByteArray() : H("ed3k v1 nodes net", net, 16))
            && parseContacts(n4, false, nodes, 200);
 }
@@ -650,6 +653,42 @@ int Kad::importNodeList(const QByteArray &data)
 {
     QList<Contact> l;
     if (!readNodeList(data, m_node->options().network, &l)) return -1;
+    return takeList(l);
+}
+
+int Kad::importFetched(const QByteArray &data, const QByteArray &key, int maxAgeDays)
+{
+    QList<Contact> l;
+    qint64 created = 0;
+    if (key.size() != 32 || !readNodeList(data, m_node->options().network, &l, key, &created)) return -1;
+    if (maxAgeDays > 0 && created < nowSec() - qint64(maxAgeDays) * 86400) return -1;   // bootstrap.md 2: too old
+    if (m_fetched.size() >= 4) m_fetched.removeFirst();
+    m_fetched << l;
+    return takeList(l);
+}
+
+int Kad::useShipped()
+{
+    QList<Contact> l;
+    if (m_shipped.isEmpty() || !readNodeList(m_shipped, m_node->options().network, &l)) return 0;   // no age check
+    return takeList(l);
+}
+
+bool Kad::allDialled() const
+{
+    if (m_seedPending > 0) return false;
+    for (const Contact &c : m_seeds)
+        if (!m_dialled.contains(c.id)) return false;
+    return true;
+}
+
+bool Kad::firstSourcesTried(qint64 t) const
+{
+    return t - m_startedAt >= kMin || allDialled();           // 60 s after start, whichever first
+}
+
+int Kad::takeList(QList<Contact> l)
+{
     std::shuffle(l.begin(), l.end(), *QRandomGenerator::global());
     Diversity d(1, 2, 8, m_node->named());
     int n = 0;
@@ -934,12 +973,47 @@ void Kad::onSession(QuicConn *c, const HelloMsg &h)
     } else
         for (int i = int(m_table.size()) - 1; i >= 0; --i)
             if (m_table[i].c.id == c->peerId()) remove(i, false);  // remembered like any removal (ip-diversity 2)
+    // [ed3k-12] an eD2k peer dialled by its derived user hash (bootstrap.md 1 source 4)
+    bool fromEd2k = false;
+    m_ed2kConns.removeIf([&](const QPointer<QuicConn> &x) {
+        if (x == c) fromEd2k = true;
+        return !x || x == c;
+    });
+    if (fromEd2k && !router) askLikeLanPeer(c, h);
     if (router && c->weDialled() && !m_firstObserved.isValid()) {
         const Endpoint seen = Endpoint::fromWire(h.observed);
         if (acceptable(seen, m_node->named()) && seen.v4()) m_firstObserved = seen;
         routingMaybeChanged();
     }
     emit changed();
+}
+
+void Kad::dialEd2kPeer(const QByteArray &obfId, const Endpoint &ep)
+{
+    if (obfId.size() != 12 || !ep.isValid()) return;
+    m_ed2kConns.removeIf([](const QPointer<QuicConn> &x) { return !x; });
+    if (m_ed2kConns.size() >= 16) return;                      // a few at a time
+    if (QuicConn *c = m_node->dialByObfId(obfId, ep)) m_ed2kConns << c;
+}
+
+void Kad::askLikeLanPeer(QuicConn *c, const HelloMsg &h)
+{
+    // bootstrap.md 1 source 4: its routing ID is of the address its Hello advertises, taken as sent; none, none asked
+    const Endpoint adv = Endpoint::fromWire(h.ep4);
+    if (!adv.isValid() || !acceptable(adv, m_node->named())) return;
+    QByteArray target = routing({c->peerId(), adv});
+    for (char &b : target) b = char(~quint8(b));               // every bit flipped: each contact it knows is closer
+    KadRequestMsg op;
+    op.target = target;
+    op.want = 1;
+    ++m_ed2kAsked;
+    const QPointer<Kad> self(this);
+    m_node->request(c, Msg::KadRequest, op.encode(), 5000, [self](int type, const QByteArray &b) {
+        KadAnswerMsg a;
+        QList<Contact> nodes;
+        if (!self || type != int(Msg::KadAnswer) || !a.parse(b) || !parseContacts(a.nodes4, false, &nodes, 20)) return;
+        for (const Contact &n : std::as_const(nodes)) self->addSeed(n, false);
+    });
 }
 
 void Kad::verifyDialIn(QuicConn *c)
@@ -996,12 +1070,19 @@ void Kad::firstContact()
     // a few at a time, at random; who answers with a Hello enters the table by itself
     QList<Contact> l = m_seeds;
     std::shuffle(l.begin(), l.end(), *QRandomGenerator::global());
+    // [ed3k-12] the candidates not dialled yet first, so that "every candidate dialled" comes (bootstrap.md 1)
+    std::stable_partition(l.begin(), l.end(), [this](const Contact &c) { return !m_dialled.contains(c.id); });
     for (int i = 0; i < l.size() && i < 10; ++i) {
         PeerAddr p;
         p.id = l[i].id;
         p.ep = l[i].ep;
         ++m_seedDials;
-        m_node->reach(p, [this, c = l[i]](QuicConn *conn) {
+        ++m_seedPending;
+        m_dialled.insert(l[i].id);
+        const QPointer<Kad> self(this);
+        m_node->reach(p, [this, self, c = l[i]](QuicConn *conn) {
+            if (!self) return;
+            --m_seedPending;
             if (!conn && !m_offline) m_failedSites.insert(groupKey(c.ep, Group::Site));   // an attempt that failed (10.2)
             if (conn || m_kept.contains(c) || m_offline) return;   // offline: it says nothing of the node
             m_seeds.removeAll(c);                              // a listed node that does not answer is dropped
@@ -1058,20 +1139,39 @@ void Kad::maintain()
     const bool linked = !m_table.isEmpty() || !indexNodes().isEmpty();
     // bootstrap.md 4.1 (spec 334c62b): a table that held a contact and is empty again gets a rejoin 5 min after it
     // was first seen empty, then again after 15 min doubling up to 6 h while it stays empty; the wait starts over
-    // once it holds 10 again. Before it ever held one, the seeds are tried every minute (OctoMX fetches no list:
-    // the nodes the user gave are all it has)
+    // once it holds 10 again. Before it ever held one, the seeds are tried every minute ([ed3k-12] with the shipped
+    // list and the fetched ones among them, below)
     if (linked) m_everLinked = true;
     if (m_table.size() >= 10) m_rejoinWait = 0;
     if (linked) m_rejoining = false;
     else if (!m_everLinked) m_nextSeeds = qMin(m_nextSeeds, t + kMin);
     else if (!m_rejoining) {
         m_rejoining = true;
+        // 4.1: the candidates of a rejoin: the shipped list (also when it was not used), the lists of the last fetch
+        // and the contacts dropped for failed attempts (put back among the seeds by remove())
+        if (useShipped() > 0) m_shippedUsed = true;
+        for (const QList<Contact> &f : std::as_const(m_fetched)) takeList(f);
         m_nextSeeds = t + (m_rejoinWait ? m_rejoinWait : 5 * kMin);
     }
     if (t >= m_nextSeeds && (m_table.size() < kBucket && !m_seeds.isEmpty())) {
         if (m_rejoining) m_rejoinWait = qMin<qint64>(m_rejoinWait ? 2 * m_rejoinWait : 15 * kMin, 360 * kMin);
         m_nextSeeds = t + (m_rejoining ? m_rejoinWait : linked ? 30 * kMin : kMin);
         firstContact();
+    }
+    // [ed3k-12] bootstrap.md 1 sources 5 and 6: once sources 1 to 4 were tried with < 10 contacts, the shipped list;
+    // its nodes count as those of sources 1 to 5, so a fetch follows only if the table still holds < 10 when they
+    // were tried too (all dialled, or 60 s after the shipped list), at most once per 6 h
+    if (m_table.size() < 10 && firstSourcesTried(t)) {
+        if (!m_shippedUsed) {
+            m_shippedUsed = true;
+            m_shippedAt = t;
+            if (useShipped() > 0) m_nextSeeds = t;
+        } else if (m_fetchOn && (allDialled() || t - m_shippedAt >= kMin)
+                   && (m_lastFetch < 0 || t - m_lastFetch >= 360 * kMin)) {
+            m_lastFetch = t;
+            ++m_fetches;
+            emit fetchNodeLists();
+        }
     }
     for (const Contact &c : std::as_const(m_kept)) {           // the user's own nodes stay connected when they keep an index
         PeerAddr p;

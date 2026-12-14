@@ -299,7 +299,8 @@ private slots:
             sp->closeTab(t);
             return found;
         };
-        QVERIFY(!st->b(keys::ed3k::Enabled));
+        QVERIFY(st->b(keys::ed3k::Enabled));                // [ed3k-12] on by default
+        st->setValue(keys::ed3k::Enabled, false);
         QCOMPARE(downloadMenu(), 1);
         QCOMPARE(searchMenu(), 1);
         QVERIFY(!tabOffersEd3k());
@@ -307,7 +308,43 @@ private slots:
         QCOMPARE(downloadMenu(), 2);
         QCOMPARE(searchMenu(), 2);
         QVERIFY(tabOffersEd3k());
-        st->setValue(keys::ed3k::Enabled, false);
+    }
+
+    // [ed3k-12] ed3k bootstrap.md 3 "MUST ask": an ed3k:nodes link is used only after the user accepted it, with the
+    // host shown; an ed3k:node link joins the first nodes; neither starts a download
+    void ed3kNodeLinksAsk()
+    {
+        MainWindow *mw = m_app.mw;
+        Settings *st = m_app.core->settings();
+        st->setValue(keys::ed3k::NodeSources, QStringList());
+        st->setValue(keys::ed3k::Nodes, QStringList());
+        const QString key = QString(51, QLatin1Char('b')) + QLatin1Char('a');   // the spare bits 0
+        const QString link = QStringLiteral("ed3k:nodes?url=https%3A%2F%2Fnodes.example%2Flist&key=") + key;
+        QStringList asked;
+        bool answer = false;
+        MainWindow::s_nodeSourceHook = [&](const QString &host) {
+            asked << host;
+            return answer;
+        };
+        const int rows = mw->findChild<TransfersPage *>() ? mw->findChild<TransfersPage *>()->downloadList()->model()->rowCount() : -1;
+        mw->addLinks({link});
+        QTRY_COMPARE(asked, QStringList{QStringLiteral("nodes.example")});
+        QVERIFY(st->sl(keys::ed3k::NodeSources).isEmpty());   // Cancel: nothing kept
+        answer = true;
+        mw->addLinks({link});
+        QTRY_COMPARE(asked.size(), 2);
+        QCOMPARE(st->sl(keys::ed3k::NodeSources), QStringList{QStringLiteral("ed3k:nodes?url=https%3A%2F%2Fnodes.example%2Flist&key=") + key});
+        QVERIFY(mw->notice().contains(QStringLiteral("nodes.example")));
+        mw->addLinks({QStringLiteral("ed3k:nodes?url=http%3A%2F%2Fnodes.example%2Flist&key=") + key});   // not HTTPS: not asked
+        QTest::qWait(50);
+        QCOMPARE(asked.size(), 2);
+        const QString node = QStringLiteral("ed3k:node?id=00112233445566778899aabbccddeeff&ep=192.0.2.1:4662");
+        mw->addLinks({node});
+        QCOMPARE(st->sl(keys::ed3k::Nodes), QStringList{node});
+        if (rows >= 0) QCOMPARE(mw->findChild<TransfersPage *>()->downloadList()->model()->rowCount(), rows);
+        MainWindow::s_nodeSourceHook = nullptr;
+        st->setValue(keys::ed3k::NodeSources, QStringList());
+        st->setValue(keys::ed3k::Nodes, QStringList());
     }
 
     void floatAndDockBack()

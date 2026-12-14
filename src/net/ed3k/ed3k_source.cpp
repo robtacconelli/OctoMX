@@ -332,7 +332,7 @@ void Ed3kSource::askValuesAgain(qint64 t)
 {
     const qint64 n = blockCount(m_f->size), last = n - 1;
     if (!m_x || !m_slot || m_hashFirst >= 0 || n <= 1) return;
-    if (m_text.english().startsWith(QLatin1String("Hash values busy"))) setState(m_state, m_reqs.isEmpty() ? MX_TT("Ready") : MX_TT("Transferring"));
+    if (m_text.english().startsWith(QLatin1String("This user is busy sending hash values"))) setState(m_state, m_reqs.isEmpty() ? MX_TT("Ready") : MX_TT("Transferring"));
     const auto has = [&](qint64 b) {
         const qint64 i = b * kBlock / kPiece;
         return i / 8 >= m_have.size() || (quint8(m_have[i / 8]) >> (i % 8) & 1);
@@ -741,7 +741,7 @@ bool Ed3kSource::onFrame(int type, const QByteArray &body)
                 askMore();                           // gives back the ranges lacking values: available() leaves them out
                 if (!self || !m_x) return false;
                 setState(m_reqs.isEmpty() ? Ready : m_state,
-                         MX_TT("Hash values busy at this user, asks again in %1").arg(wait >= 120 ? MX_TT("%1 min").num((wait + 59) / 60) : MX_TT("%1 s").num(wait)));
+                         MX_TT("This user is busy sending hash values, asks again in %1").arg(wait >= 120 ? MX_TT("%1 min").num((wait + 59) / 60) : MX_TT("%1 s").num(wait)));
                 return true;
             } else {                                 // L1: not held there; other parts may be (a partial source)
                 m_partsRefused.insert(m_hashFirst / s_partBlocks * s_partBlocks);
@@ -779,7 +779,7 @@ void Ed3kSource::onStatus(const FileStatusMsg &s)
         if (s.size != quint64(m_f->size)) {
             // not used for this size for 4 h; for another size it may be
             if (m_hub) m_hub->avoid(sizeKey(*m_f), m_peer.id, kAvoid);
-            return fail(MX_TT("Different size: this download is %1 bytes, this user has %2").num(m_f->size).num(s.size), false);
+            return fail(MX_TT("Different size: this download is %1 bytes, this user has %2 bytes").num(m_f->size).num(s.size), false);
         }
         emit stateChanged();                         // the engine reads the size it confirmed
         if (!self) return;
@@ -902,7 +902,7 @@ void Ed3kSource::request(qint64 off, qint64 len)
 void Ed3kSource::askMore()
 {
     if (!m_slot || !m_x || m_reqs.isEmpty() || m_handing) return;
-    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(MX_TT("Not used: its hash values were of a false size"));
+    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(MX_TT("Not used: its hash values were for another size"));
     const qint64 n = blockCount(m_f->size);
     const auto ranges = available();
     // 16 blocks outstanding; 2 while another download of this uploader waits with ranges, so its turn is not
@@ -1058,7 +1058,7 @@ void Ed3kSource::blockComplete()
         if (!zstdDecode(d, plain, &out) || out.size() != qsizetype(plain)) return fail(MX_TT("Protocol error"), true);
         d = out;
     }
-    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(MX_TT("Not used: its hash values were of a false size"));
+    if (m_hub && m_hub->avoided(m_f->root, m_peer.id)) return fail(MX_TT("Not used: its hash values were for another size"));
     const qint64 n = blockCount(m_f->size);
     if (n > 1 && (!m_f->cv.contains(b) || (b != n - 1 && holdsForProof(Node::now())))) {
         // its values were dropped while it came (a false size, 12.3): checked once there are values again; or held

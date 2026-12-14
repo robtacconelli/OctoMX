@@ -15,7 +15,14 @@
 #include "mx/diagnostics.h"
 #include "mxhash/links.h"
 #include "mx/net_policy.h"
+#include "mx/ed3k_links.h"
+#include "mx/log_text.h"
 #include "mx/settings_keys.h"
+
+static void initEd3kResources()
+{
+    Q_INIT_RESOURCE(ed3k);   // the shipped node list (a static library: initialised by hand)
+}
 
 namespace mx {
 NetworkPlugin *createEd3kPlugin(QObject *parent, const QString &testNetwork) { return new ed3k::Ed3kPlugin(parent, testNetwork); }
@@ -114,11 +121,13 @@ void Ed3kPlugin::init(const PluginContext &ctx)
         if (key == keys::ed3k::Nodes && m_started) {
             m_node->kad()->forgetKept();
             useNodesSetting();
-        } else if ((key == keys::ed3k::Port || key == keys::ed3k::IndexNode || key == keys::ed3k::Router
+        } else if (key == keys::ed3k::NodeSources && m_started) {   // [ed3k-12]
+            m_node->kad()->setFetchAllowed(!NodeListFetch::sources(m_ctx.settings->sl(keys::ed3k::NodeSources)).isEmpty());
+        } else if ((key == keys::ed3k::Port || key == keys::ed2k::TcpPort || key == keys::ed3k::IndexNode || key == keys::ed3k::Router
                     || key == keys::ed3k::DeclineKinds)
                    && m_started) {
             QTimer::singleShot(0, this, [this] {               // several at once: one restart
-                if (!m_started || (m_ctx.settings->i(keys::ed3k::Port) == m_wantedPort
+                if (!m_started || (portWanted() == m_wantedPort
                                    && m_ctx.settings->b(keys::ed3k::IndexNode) == m_node->options().indexNode
                                    && m_ctx.settings->b(keys::ed3k::Router) == m_node->options().router
                                    && declinedKinds() == m_node->options().declineKinds))
@@ -131,10 +140,19 @@ void Ed3kPlugin::init(const PluginContext &ctx)
 }
 
 // The key is the node's identity and stays the same for good; made at the first start.
-std::shared_ptr<Identity> Ed3kPlugin::loadIdentity()
+std::shared_ptr<Identity> Ed3kPlugin::loadIdentity() { return identityIn(m_ctx.dataDir); }
+
+// [ed3k-12] Protocol.md 14.2 for a new profile: eD2k asks for the user hash derived from this profile's node ID
+// (mx/ed3k_links.h); the identity is made then if it is not there yet, where the plugin will find it
+[[maybe_unused]] static const bool kUserHashProvider = (ed3kjoin::setUserHashProvider([](const QString &profileDir) {
+    const auto id = Ed3kPlugin::identityIn(QDir(profileDir).filePath(QStringLiteral("ed3k")));
+    return id ? ed2kUserHash(id->nodeId()) : QByteArray();
+}), true);
+
+std::shared_ptr<Identity> Ed3kPlugin::identityIn(const QString &dataDir)
 {
-    QDir().mkpath(m_ctx.dataDir);
-    const QString path = QDir(m_ctx.dataDir).filePath(QStringLiteral("identity.key"));
+    QDir().mkpath(dataDir);
+    const QString path = QDir(dataDir).filePath(QStringLiteral("identity.key"));
     QFile f(path);
     if (f.open(QIODevice::ReadOnly))
         if (auto id = Identity::fromSeed(f.readAll())) return id;
@@ -157,17 +175,24 @@ void Ed3kPlugin::start()
         const netpolicy::Verdict v = netpolicy::verdict(Net::Ed3k, m_ctx.settings);
         if (!v.allowed) {
             m_error = v.reason;
-            emit logMessage(v.reason);
+            emit logMessage(v.logReason);
             emit statusChanged(status());
             return;
         }
     }
     auto *s = new QUdpSocket;
-    const int wanted = m_wantedPort = m_ctx.settings ? m_ctx.settings->i(keys::ed3k::Port) : 0;
+    const int wanted = m_wantedPort = portWanted();
     QString why;
     bool bound = false;
-    if (!m_network.isEmpty()) bound = s->bind(QHostAddress::LocalHost, quint16(wanted));      // a test network stays on this computer
-    else bound = netpolicy::bindUdp(s, m_ctx.settings, quint16(wanted), &why) || netpolicy::bindUdp(s, m_ctx.settings, 0, &why);
+    // [ed3k-12] the port wanted (Protocol.md 14.1: by default the number of the eD2k TCP port), else the one ed3k had
+    // before 6.02, else any
+    if (!m_network.isEmpty())                                   // a test network stays on this computer
+        bound = s->bind(QHostAddress::LocalHost, quint16(wanted)) || (wanted && s->bind(QHostAddress::LocalHost, 0));
+    else
+        bound = netpolicy::bindUdp(s, m_ctx.settings, quint16(wanted), &why) || (wanted != 4680 && netpolicy::bindUdp(s, m_ctx.settings, 4680, &why))
+                || netpolicy::bindUdp(s, m_ctx.settings, 0, &why);
+    if (bound && wanted && s->localPort() != wanted)
+        emit logMessage(QStringLiteral("ed3k: UDP port %1 is taken, port %2 is used").arg(QString::number(wanted), QString::number(s->localPort())));
     if (bound && s->localAddress().protocol() != QAbstractSocket::IPv4Protocol) {     // IPv4 only (see QuicEndpoint)
         bound = false;
         why = MX_TR("ed3k needs an IPv4 address");
@@ -208,10 +233,65 @@ void Ed3kPlugin::start()
     loadBad();
     if (QFile f(QDir(m_ctx.dataDir).filePath(QStringLiteral("nodes.ed3knod"))); f.open(QIODevice::ReadOnly))
         m_node->kad()->importNodeList(f.read(64 * 1024));
+    // [ed3k-12] bootstrap.md 1 sources 4 to 6: the shipped list, eD2k peers that run ed3k too, fetched lists
+    m_node->kad()->setShippedList(shippedList());
+    m_node->kad()->setFetchAllowed(m_ctx.settings && !NodeListFetch::sources(m_ctx.settings->sl(keys::ed3k::NodeSources)).isEmpty());
+    connect(m_node->kad(), &Kad::fetchNodeLists, this, &Ed3kPlugin::fetchNodeLists);
+    ed3kjoin::setReceiver(this, [this](const QByteArray &uh, const QHostAddress &ip, quint16 port) { offerEd2kPeer(uh, ip, port); });
     m_started = true;
     m_timer.start(1000);
     m_share->setFiles(m_files);
     emit statusChanged(status());
+}
+
+int Ed3kPlugin::portWanted() const
+{
+    const int p = m_ctx.settings ? m_ctx.settings->i(keys::ed3k::Port) : 0;
+    if (p > 0 || !m_ctx.settings) return p;
+    return qBound(0, m_ctx.settings->i(keys::ed2k::TcpPort), 65535);   // Protocol.md 14.1
+}
+
+QByteArray Ed3kPlugin::shippedList()
+{
+    if (!s_shippedForTests.isEmpty()) return s_shippedForTests;
+    initEd3kResources();
+    QFile f(QStringLiteral(":/mx/ed3k/nodes.ed3knod"));
+    return f.open(QIODevice::ReadOnly) ? f.read(64 * 1024) : QByteArray();
+}
+
+void Ed3kPlugin::offerEd2kPeer(const QByteArray &userHash, const QHostAddress &ip, quint16 tcpPort)
+{
+    // bootstrap.md 1 source 4 with eMuleQt's limits: while the table holds < 10 contacts, one a second, each address
+    // once in 10 min
+    if (!m_started || (m_ctx.settings && !m_ctx.settings->b(keys::ed3k::SeedFromEd2k))) return;
+    const QByteArray obf = nodeIdFromUserHash(userHash);
+    if (obf.isEmpty() || m_node->kad()->contacts() >= 10) return;
+    const Endpoint ep = Endpoint::from(ip, tcpPort);
+    if (!ep.v4() || !acceptable(ep, m_node->named()) || ep == m_node->adopted()) return;
+    const qint64 t = Node::now();
+    if (m_lastEd2kDial >= 0 && t - m_lastEd2kDial < 1000) return;
+    m_ed2kTried.removeIf([t](const auto &it) { return t - it.value() >= 10 * kMin; });
+    if (m_ed2kTried.contains(ep.wire()) || !m_node->mayDial(ep, {})) return;
+    m_ed2kTried.insert(ep.wire(), t);
+    m_lastEd2kDial = t;
+    ++m_ed2kDials;
+    m_node->kad()->dialEd2kPeer(obf, ep);
+}
+
+void Ed3kPlugin::fetchNodeLists()
+{
+    if (!m_started || !m_ctx.settings) return;
+    const QList<NodeListFetch::Source> src = NodeListFetch::sources(m_ctx.settings->sl(keys::ed3k::NodeSources));
+    if (src.isEmpty()) return;
+    if (!m_fetch) {
+        m_fetch = new NodeListFetch(m_ctx.settings, QStringLiteral("OctoMX/" MX_VERSION_STRING), this);
+        connect(m_fetch, &NodeListFetch::log, this, [this](const QString &l) { emit logMessage(l); });
+    }
+    const QPointer<Ed3kPlugin> self(this);
+    m_fetch->run(src, [self](const QByteArray &body, const NodeListFetch::Source &from) {
+        // bootstrap.md 2: signed by the source's key, the other checks, at most 30 days old
+        return self && self->m_started && self->m_node->kad()->importFetched(body, from.key, 30) >= 0;
+    });
 }
 
 void Ed3kPlugin::useNodesSetting()
@@ -219,7 +299,7 @@ void Ed3kPlugin::useNodesSetting()
     const QStringList nodes = m_ctx.settings ? m_ctx.settings->sl(keys::ed3k::Nodes) : QStringList();
     for (const QString &n : nodes) {
         if (parseNodeLink(n).id.isEmpty() && !n.trimmed().isEmpty())
-            emit logMessage(QStringLiteral("ed3k: not a node link: %1").arg(n.left(100)));
+            emit logMessage(QStringLiteral("ed3k: not a node link: %1").arg(userText(n.left(100))));
         addServer(n, QString());
     }
 }
@@ -228,6 +308,7 @@ void Ed3kPlugin::stop()
 {
     if (!m_started) return;
     m_started = false;
+    ed3kjoin::clearReceiver(this);
     m_timer.stop();
     const auto searches = m_searches.keys();
     m_searches.clear();
@@ -623,7 +704,7 @@ PluginDiagnostics Ed3kPlugin::diagnostics() const
         d.udpEvidence = MX_TT("ed3k nodes reached this port without being asked to");
     } else {
         d.udpEvidence = n == Node::NatUnknown ? MX_TT("not enough ed3k nodes have reported yet")
-                                              : MX_TT("not shown yet; %1 stand in").arg(typedNoun(m_node->relays().size(), MX_TR("relay")));
+                                              : MX_TT("not confirmed from outside yet; for now through %1").arg(typedNoun(m_node->relays().size(), MX_TR("relay")));
     }
     const Endpoint own = m_node->adopted();
     if (own.isValid()) {

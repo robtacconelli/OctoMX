@@ -56,8 +56,10 @@ private slots:
     void everySettingHasItsEffect()
     {
         SimpleSettings settings;
-        QVERIFY(!settings.b(keys::ed3k::Enabled));                      // experimental: off until the user turns it on
-        const quint16 port = freePort(), port2 = freePort();
+        QVERIFY(settings.b(keys::ed3k::Enabled));                       // [ed3k-12] a preview, on by default
+        QCOMPARE(settings.i(keys::ed3k::Port), 0);                      // the number of the eD2k TCP port
+        settings.setValue(keys::ed3k::Enabled, false);
+        const quint16 port = freePort(), port2 = freePort(), port3 = freePort(), port4 = freePort();
         settings.setValue(keys::ed3k::Port, int(port));
         auto *p = new Ed3kPlugin(nullptr, kNet);
         QTemporaryDir dir;
@@ -71,6 +73,14 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(net.isRunning(Net::Ed3k), 5000);
         // ed3k/port
         QTRY_COMPARE_WITH_TIMEOUT(p->status().listenPort, int(port), 5000);
+        settings.setValue(keys::ed3k::Port, int(port2));
+        QTRY_COMPARE_WITH_TIMEOUT(p->status().listenPort, int(port2), 5000);
+        // [ed3k-12] 0: the number of the eD2k TCP port (Protocol.md 14.1), followed when that changes
+        settings.setValue(keys::ed2k::TcpPort, int(port3));
+        settings.setValue(keys::ed3k::Port, 0);
+        QTRY_COMPARE_WITH_TIMEOUT(p->status().listenPort, int(port3), 5000);
+        settings.setValue(keys::ed2k::TcpPort, int(port4));
+        QTRY_COMPARE_WITH_TIMEOUT(p->status().listenPort, int(port4), 5000);
         settings.setValue(keys::ed3k::Port, int(port2));
         QTRY_COMPARE_WITH_TIMEOUT(p->status().listenPort, int(port2), 5000);
         // ed3k/nodes
@@ -414,7 +424,7 @@ private slots:
         for (const char *r : {"two for Y", "one for Y", "no majority", "the link's size first", "refused when it acts", "data held",
                               "another network", "a source in use", "back on the link's size", "back after the trial",
                               "held is no proof", "proven by the plugin", "Restart Download", "Restart Download, a link-size answer",
-                              "program restart", "repair in place", "manually resumed", "Gnutella on trial", "Gnutella control",
+                              "program restart", "crash loop", "repair in place", "manually resumed", "Gnutella on trial", "Gnutella control",
                               "HTTP on trial", "HTTP control"})
             QTest::newRow(r) << QString(r);
     }
@@ -424,7 +434,7 @@ private slots:
         Env env(QStringLiteral("ed3k-votes"));
         env.settings.setValue(keys::ed3k::Enabled, true);
         env.settings.setValue(keys::gnutella::Enabled, true);
-        env.tuning.sizeTrialMs = 4000;
+        env.tuning.sizeTrialMs = row == QLatin1String("crash loop") ? 8000 : 4000;
         auto *p = env.addPlugin(Net::Ed3k, NetworkPlugin::CanFetchRanges);
         auto *g = env.addPlugin(Net::Gnutella, NetworkPlugin::CanFetchRanges);
         auto *web = env.addPlugin(Net::Http, NetworkPlugin::CanFetchRanges);
@@ -573,6 +583,27 @@ private slots:
             QVERIFY(QTest::qWaitFor([&] { return notices->size() == 1 && env.info(id).size == X; }, 8000));
             QVERIFY(notices->first().at(1).toString().contains(QStringLiteral("nothing proved %1 bytes").arg(Y)));
             QCOMPARE(env.info(id).hashes.sha1, r.hashes.sha1);
+        } else if (row == "crash loop") {
+            // [ed3k-12] review Low 2: restarts about every second for 5 s do not extend the trial of 8 s. Kept: the
+            // way back comes 8 s after the switch (allowed up to 10.5 s on a loaded machine); re-armed at each
+            // start it would come 8 s after the last restart, 13 s or later
+            vote(p, {Y, Y});
+            QVERIFY(switched());
+            QElapsedTimer since;
+            since.start();
+            int restarts = 0;
+            while (since.elapsed() < 5000) {
+                QTest::qWait(1000);
+                env.engineDown(true);
+                env.engineUp();
+                notices = std::make_unique<QSignalSpy>(env.engine.get(), &DownloadEngine::downloadNotice);
+                ++restarts;
+            }
+            QVERIFY2(restarts >= 3, qPrintable(QString::number(restarts)));
+            QCOMPARE(env.info(id).size, Y);                  // still on trial
+            QVERIFY(QTest::qWaitFor([&] { return env.info(id).size == X; }, int(qMax<qint64>(0, 10500 - since.elapsed()))));
+            QVERIFY(since.elapsed() >= 7500);
+            QVERIFY(notices->size() == 1 && notices->first().at(1).toString().contains(QStringLiteral("nothing proved %1 bytes").arg(Y)));
         } else if (row == "repair in place") {
             SourceConfig sc;                             // the file from a source, then damaged in the library
             sc.data = data;

@@ -4,11 +4,14 @@
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
+#include <QtCore/QFileInfo>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSaveFile>
 
 #include "ed3k_words.h"
+#include "mx/background.h"
 #include "mx/upload_slots.h"
 #include "mxhash/blake3.h"
 
@@ -35,6 +38,11 @@ ShareIndex::ShareIndex(LibraryAccess *lib, const QString &dir, QObject *parent)
     : QObject(parent), m_lib(lib), m_dir(dir), m_stop(std::make_shared<std::atomic_bool>(false))
 {
     m_pool.setMaxThreadCount(2);
+    m_hashPool.setMaxThreadCount(1);
+    m_changeSoon.setSingleShot(true);
+    m_changeSoon.setInterval(1000);
+    connect(&m_changeSoon, &QTimer::timeout, this, &ShareIndex::changed);
+    if (m_lib) m_gate = m_lib->hashGate();
     QDir().mkpath(QDir(m_dir).filePath(QStringLiteral("trees")));
     QFile f(QDir(m_dir).filePath(QStringLiteral("roots.txt")));
     if (!f.open(QIODevice::ReadOnly)) return;
@@ -47,8 +55,11 @@ ShareIndex::ShareIndex(LibraryAccess *lib, const QString &dir, QObject *parent)
 ShareIndex::~ShareIndex()
 {
     *m_stop = true;
+    if (m_gate) m_gate->cancel(*m_job);
     m_pool.clear();
+    m_hashPool.clear();
     m_pool.waitForDone();
+    m_hashPool.waitForDone();
 }
 
 // the same content has the same key, wherever the file is
@@ -90,18 +101,68 @@ void ShareIndex::next()
     m_busy = true;
     const SharedFile f = m_queue.takeFirst();
     const QPointer<ShareIndex> self(this);
-    m_pool.start([self, f, lib = m_lib, stop = m_stop] {
-        hash::Blake3 all;
-        QByteArray values;
-        bool ok = true;
-        for (qint64 at = 0; at < f.size && ok; at += kBlock) {
-            const qint64 n = qMin(kBlock, f.size - at);
-            const QByteArray d = *stop ? QByteArray() : lib->read(f.hashes, at, n);
-            ok = d.size() == n;
-            all.add(d);
-            if (ok && f.size > kBlock) values += hash::Blake3::subtreeCv(d, quint64(at / 1024));
+    m_hashPool.start([self, f, lib = m_lib, stop = m_stop, gate = m_gate, job = m_job] {
+        // [ed3k-12] as the library reads the shares: the thread at idle priority for the CPU and the disk, the
+        // library's gate between two blocks, the disk cache left to other programs (background::Reader)
+        background::lowerThread(background::Level::Idle);
+        QByteArray root, values;
+        bool ok = !gate || !gate->mustWait(*job) || gate->wait(*job);
+        // the file the library shares under these hashes, read straight with the reader that leaves the disk
+        // cache alone; without a file on the disk (tests) through the library
+        SharedFile now;
+        const QString path = ok && lib->findByHash(f.hashes, &now) && now.path == f.path ? f.path : QString();
+        const QFileInfo before(path);
+        if (ok && !path.isEmpty() && before.size() == f.size) {
+            background::Reader in(kBlock);
+            QByteArray buf(kBlock, Qt::Uninitialized), pending;
+            QElapsedTimer clock;
+            ok = in.open(path);
+            clock.start();
+            qint64 at = 0;
+            hash::Blake3 one;
+            while (ok && !*stop) {
+                if (gate && gate->mustWait(*job)) {             // paused: the file is not held open meanwhile
+                    const qint64 from = in.offset();
+                    in.close();
+                    ok = gate->wait(*job) && in.open(path, from);
+                    clock.start();
+                    if (!ok) break;
+                }
+                const qint64 got = in.read(buf.data());
+                const qint64 readUs = clock.nsecsElapsed() / 1000;
+                if (got < 0) { ok = false; break; }
+                if (got) pending.append(buf.constData(), got);
+                // whole blocks, the last one shorter
+                while (pending.size() >= kBlock || (got == 0 && !pending.isEmpty())) {
+                    const QByteArrayView d = QByteArrayView(pending).first(qMin<qsizetype>(kBlock, pending.size()));
+                    ++ShareIndex::s_reads;
+                    if (f.size > kBlock) values += hash::Blake3::subtreeCv(d, quint64(at / 1024));
+                    else one.add(d);
+                    at += d.size();
+                    pending.remove(0, d.size());
+                }
+                if (got == 0) break;
+                if (gate && !gate->pace(*job, got, clock.nsecsElapsed() / 1000, readUs)) { ok = false; break; }
+                clock.start();
+            }
+            in.close();
+            const QFileInfo after(path);
+            ok = ok && !*stop && at == f.size && after.size() == f.size && after.lastModified() == before.lastModified();
+            // a file of two blocks and more: the root is the tree's (one pass over the data, not two)
+            if (ok) root = f.size > kBlock ? HashTree(values).root() : one.finish();
+        } else if (ok) {
+            hash::Blake3 all;
+            for (qint64 at = 0; at < f.size && ok; at += kBlock) {
+                const qint64 n = qMin(kBlock, f.size - at);
+                const QByteArray d = *stop ? QByteArray() : lib->read(f.hashes, at, n);
+                ok = d.size() == n;
+                ++ShareIndex::s_reads;
+                all.add(d);
+                if (ok && f.size > kBlock) values += hash::Blake3::subtreeCv(d, quint64(at / 1024));
+            }
+            if (ok) root = all.finish();
         }
-        const QByteArray root = ok ? all.finish() : QByteArray();
+        if (!ok) values.clear();
         if (*stop) return;
         QMetaObject::invokeMethod(qApp, [self, f, root, values] {
             if (!self) return;
@@ -117,7 +178,14 @@ void ShareIndex::next()
                     QFile r(QDir(self->m_dir).filePath(QStringLiteral("roots.txt")));
                     if (r.open(QIODevice::Append)) r.write(keyOf(f) + ' ' + root.toHex() + '\n');
                     self->m_files.insert(root, {root, f});
-                    emit self->changed();
+                    ++self->m_hashedNow;
+                    // the last one of the queue at once (tests, a single new file), else at most once a second
+                    if (self->m_queue.isEmpty()) {
+                        self->m_changeSoon.stop();
+                        emit self->changed();
+                    } else if (!self->m_changeSoon.isActive()) {
+                        self->m_changeSoon.start();
+                    }
                 }
             }
             self->next();
@@ -164,6 +232,7 @@ void Publisher::filesChanged()
     m_sources.clear();
     m_words.clear();
     QHash<QString, int> words;
+    QHash<QByteArray, QStringList> wordsOf;
     for (const SharedRoot &f : m_share->files()) {
         const QByteArray target = fileTarget(f.root);
         Item i = had.value(target);
@@ -174,9 +243,12 @@ void Publisher::filesChanged()
         i.target = target;
         i.root = f.root;
         m_sources << i;
-        const QStringList l = publishKeywords(f.file.name);
+        const auto known = m_wordsOf.constFind(wordsKey(f));
+        const QStringList l = known != m_wordsOf.constEnd() ? *known : publishKeywords(f.file.name);
+        wordsOf.insert(wordsKey(f), l);
         for (const QString &w : l) ++words[w];
     }
+    m_wordsOf = wordsOf;
     for (auto it = words.cbegin(); it != words.cend(); ++it) {
         const QByteArray target = keywordTarget(it.key());
         for (int part = 0; part * 256 < it.value() && part < 64; ++part) {
@@ -239,7 +311,7 @@ QList<QByteArray> Publisher::rootsFor(const QString &word, int part) const
 {
     QList<QByteArray> roots;                                   // in the order of their roots, so parts stay apart
     for (const SharedRoot &f : m_share->files())
-        if (publishKeywords(f.file.name).contains(word)) roots << f.root;
+        if (m_wordsOf.value(wordsKey(f)).contains(word)) roots << f.root;
     std::sort(roots.begin(), roots.end());
     return roots.mid(qsizetype(part) * 256, 256);
 }

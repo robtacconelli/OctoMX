@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mxnet_ed3k: the experimental ed3k network (draft specification, see ed3k_version.h)
+# mxnet_ed3k: the ed3k network (a preview: its specification is a draft) (draft specification, see ed3k_version.h)
 find_package(OpenSSL REQUIRED)
 add_library(mxnet_ed3k STATIC
     ed3k_version.h
@@ -16,6 +16,9 @@ add_library(mxnet_ed3k STATIC
     ed3k_share.h ed3k_share.cpp
     ed3k_source.h ed3k_source.cpp
     ed3k_plugin.h ed3k_plugin_impl.h ed3k_plugin.cpp
+    ed3k_fetch.h ed3k_fetch.cpp
+    # [ed3k-12] the shipped node list (bootstrap.md 1 source 5), refreshed by tools/release/refresh-ed3k-nodes.sh
+    ed3k.qrc
 )
 target_include_directories(mxnet_ed3k PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mxnet_ed3k PUBLIC mxapi mxhash Qt6::Core Qt6::Network PRIVATE OpenSSL::SSL OpenSSL::Crypto)

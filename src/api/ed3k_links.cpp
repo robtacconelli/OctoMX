@@ -88,6 +88,51 @@ QString formatEd3kNodesLink(const QString &url, const QByteArray &key)
            + base32Encode(key);
 }
 
+namespace ed3kjoin {
+namespace {
+const void *s_owner = nullptr;
+Receiver &receiver()
+{
+    static Receiver r;
+    return r;
+}
+} // namespace
+
+void setReceiver(const void *owner, const Receiver &r)
+{
+    s_owner = owner;
+    receiver() = r;
+}
+
+void clearReceiver(const void *owner)
+{
+    if (s_owner != owner) return;
+    s_owner = nullptr;
+    receiver() = nullptr;
+}
+
+UserHashProvider &provider()
+{
+    static UserHashProvider p;
+    return p;
+}
+
+void setUserHashProvider(const UserHashProvider &p) { provider() = p; }
+
+QByteArray derivedUserHash(const QString &profileDir)
+{
+    const QByteArray h = provider() ? provider()(profileDir) : QByteArray();
+    return h.size() == 16 ? h : QByteArray();
+}
+
+void offer(const QByteArray &userHash, const QHostAddress &ip, quint16 tcpPort)
+{
+    // eMule's own mark (bytes 5 and 14) is in every derived hash: anything else is no ed3k node
+    if (userHash.size() != 16 || userHash[5] != char(14) || userHash[14] != char(111) || !tcpPort || ip.isNull()) return;
+    if (receiver()) receiver()(userHash, ip, tcpPort);
+}
+} // namespace ed3kjoin
+
 bool isEd3kNodeLink(const QString &link)
 {
     const QString s = link.trimmed();

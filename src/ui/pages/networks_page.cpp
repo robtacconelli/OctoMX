@@ -598,7 +598,7 @@ void NetworksPage::importList()
 {
     const QString path = s_importHook ? s_importHook(this)
                                       : QFileDialog::getOpenFileName(this, tr("Import .MET"), QString(),
-                                                                     tr("Server lists (*.met *.met.gz *.txt *.dat *.ed3knod);;All files (*)"));
+                                                                     tr("Server and node lists (*.met *.met.gz *.txt *.dat *.ed3knod);;All files (*)"));
     if (path.isEmpty())
         return;
     // binary eD2k server.met (also gzip'ed), "host:port name" text lists and ed2k://|server| links

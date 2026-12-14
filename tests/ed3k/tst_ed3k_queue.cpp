@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ed3k: waiting in an uploader's queue and choosing sources (Protocol.md 12.3 to 12.5), against uploaders
 // written here frame by frame, and against OctoMX's own uploader. Only generated data, on this computer.
+#include "ui/kit/core_text.h"
+#include "ui/kit/translation.h"
 #include "ed3k_test_util.h"
 #include "ed3k_fake_up.h"
 #include "ed3k_tree.h"
@@ -281,6 +283,14 @@ private slots:
         Client c(b.p->openSource("d", hashesOf(up.root), up.content.size(), up.source()), up.content.size());
         c.s->open();
         QTRY_COMPARE_WITH_TIMEOUT(c.s->stateText(), QString("Remotely Queued (5)"), 10000);
+        // [ed3k-12] the state is a typed text: the Sources panel shows it in the user's language, the number kept
+        const TypedNode *typed = c.s->stateTyped().node();
+        QVERIFY(typed && typed->type == TypedNode::Type::Template && typed->text == QLatin1String("Remotely Queued (%1)"));
+        ui::translation::setLanguage(QStringLiteral("it"));
+        ui::coretext::clearCache();
+        QCOMPARE(ui::coreText(c.s->stateTyped()), QStringLiteral("In coda remota (5)"));
+        ui::translation::setLanguage(QStringLiteral("en"));
+        ui::coretext::clearCache();
         QCOMPARE(c.s->descriptor().extra.value("queueRank").toInt(), 5);
         QTest::qWait(500);                             // the uploader closed the stream: still queued
         QCOMPARE(c.s->state(), RangeSource::Queued);
@@ -2514,11 +2524,11 @@ private slots:
         c.s->request(0, kBlock);
         QTRY_COMPARE_WITH_TIMEOUT(u.hashFirsts.size(), 1, 3000);
         QTRY_COMPARE_WITH_TIMEOUT(c.errors, QStringList({RangeSource::rangeNotAvailableError()}), 3000);
-        QVERIFY2(c.s->stateText().startsWith("Hash values busy at this user, asks again in"), qPrintable(c.s->stateText()));
+        QVERIFY2(c.s->stateText().startsWith("This user is busy sending hash values, asks again in"), qPrintable(c.s->stateText()));
         QVERIFY(c.s->available().isEmpty());            // no block has values yet: none offered while it waits
         const qint64 wait = qint64(retry ? retry : 60) * 100;
         if (retry > 3600) {
-            QCOMPARE(c.s->stateText(), QString("Hash values busy at this user, asks again in 120 min"));
+            QCOMPARE(c.s->stateText(), QString("This user is busy sending hash values, asks again in 120 min"));
             QTest::qWait(7000);                          // past the 60 s after which no values were a fault
             QVERIFY(c.s->state() != RangeSource::Failed);
             QCOMPARE(u.hashFirsts.size(), 1);

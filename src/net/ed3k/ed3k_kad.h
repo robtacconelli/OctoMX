@@ -135,13 +135,35 @@ public:
     void removeSeed(const QByteArray &id);
     void forgetKept() { m_kept.clear(); }
     QList<Contact> keptSeeds() const { return m_kept; }
-    // the nodes of a signed node list file (bootstrap.md 2); false = not one, or of another network
-    static bool readNodeList(const QByteArray &data, const QString &network, QList<Contact> *nodes);
+    // the nodes of a signed node list file (bootstrap.md 2); false = not one, or of another network. [ed3k-12] key:
+    // the signer a source names (empty: the key in the file, a list the user opened or the shipped one); created:
+    // when the list was made (seconds since 1970)
+    static bool readNodeList(const QByteArray &data, const QString &network, QList<Contact> *nodes,
+                             const QByteArray &key = QByteArray(), qint64 *created = nullptr);
     // the same, as candidates for the first contact; -1 = not a list, else the nodes taken from it
     int importNodeList(const QByteArray &data);
+    // [ed3k-12] bootstrap.md 1 source 5: the list that comes with OctoMX. Checked as a list the user opened, never
+    // refused for its age; used once where lists would be fetched (every candidate of sources 1 to 4 dialled, or
+    // 60 s after start) and again at each rejoin (4.1)
+    void setShippedList(const QByteArray &data) { m_shipped = data; }
+    bool shippedUsed() const { return m_shippedUsed; }
+    // [ed3k-12] bootstrap.md 1 source 6: fetching allowed (the user accepted a source); fetchNodeLists() asks for it
+    // when the table still holds < 10 contacts at the check after the shipped list, at most once per 6 h
+    void setFetchAllowed(bool on) { m_fetchOn = on; }
+    // a fetched list, signed by the source's key, at most maxAgeDays old (0: any age); -1 refused, else nodes taken
+    int importFetched(const QByteArray &data, const QByteArray &key, int maxAgeDays);
+    int fetchesForTests() const { return m_fetches; }
+    int seedsForTests() const { return int(m_seeds.size()); }
+    QList<Contact> seedListForTests() const { return m_seeds; }
+    // [ed3k-12] bootstrap.md 1 source 4: an eD2k peer whose derived user hash gave obfId, dialled at the number of
+    // its eD2k TCP port. A ROUTER (nat = 1) enters the table as any dialled one; another is asked once, like a LAN
+    // peer, for its routing ID with every bit flipped, and the nodes it names become candidates
+    void dialEd2kPeer(const QByteArray &obfId, const Endpoint &ep);
+    int ed2kAsked() const { return m_ed2kAsked; }
+    void startedAgoForTests(qint64 ms) { m_startedAt -= ms; }
 
     int contacts() const;                                      // routers in the table
-    int seedDials() const { return m_seedDials; }              // [ed3k-12] first-contact candidates dialled so far
+    int seedDials() const { return m_seedDials; }              // [ed3k-12] first-contact candidates dialled since the start
     QList<Contact> indexNodes() const;                         // connected ones
     bool canStore() const;
 
@@ -251,8 +273,22 @@ public:
     qint64 answeredBytesTo(const Endpoint &e) const;           // to its host in the last minute, BUSY answers too (tests)
 signals:
     void changed();
+    void fetchNodeLists();                                     // [ed3k-12] bootstrap.md 1 source 6: time to fetch
 private:
     friend class Lookup;
+    int takeList(QList<Contact> l);                            // bootstrap.md 4: <= 50 of a list, as candidates
+    int useShipped();
+    bool firstSourcesTried(qint64 t) const;                    // bootstrap.md 1: the point where lists would be fetched
+    bool allDialled() const;                                   // every candidate dialled and answered or failed
+    QByteArray m_shipped;
+    QList<QList<Contact>> m_fetched;                           // the lists of the last fetch (for a rejoin, 4.1)
+    QSet<QByteArray> m_dialled;                                // candidates dialled (node IDs)
+    QList<QPointer<QuicConn>> m_ed2kConns;                     // dials of eD2k peers whose Hello has not come yet
+    void askLikeLanPeer(QuicConn *c, const HelloMsg &h);
+    int m_ed2kAsked = 0;
+    qint64 m_startedAt = 0, m_shippedAt = 0, m_lastFetch = -1;
+    int m_seedPending = 0, m_fetches = 0;
+    bool m_shippedUsed = false, m_fetchOn = false;
     // spread: once due (60 min after it was verified) a contact is asked again after a random 0 to 60 min (10.2,
     // spec 334c62b)
     struct Entry { Contact c; int fails = 0; qint64 verified = 0, failedAt = 0, spread = 0; bool dialledIn = false, held = false; };

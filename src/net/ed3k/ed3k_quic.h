@@ -141,6 +141,7 @@ public:
     void blockHost(const Endpoint &e, qint64 ms);         // no new flows from there (4.6)
     // bytes on the wire: accounted by the owner (down, up)
     std::function<void(qint64, qint64)> traffic;
+    static inline std::function<void(const QuicEndpoint *, const Endpoint &, qint64)> s_sentForTests;   // measurements
     std::function<void(const QByteArray &)> stray;        // a datagram that is not ed3k
     std::function<void(const Endpoint &)> unmasked;       // a datagram of ours arrived (step 1 or 2 of 4.5)
     int flows() const { return int(m_flows.size()); }

@@ -139,6 +139,9 @@ public:
     void askReachTestForTests() { askReachTest(); }
     bool relaysHeldForTests() const { return relaysHeld(); }
     QuicConn *dialForTests(const QByteArray &id, const Endpoint &to);   // a dial of its own, as in a dial race
+    // [ed3k-12] Protocol.md 14.2: a dial by the obf_id a derived eD2k user hash gives (12 bytes); the handshake
+    // proves the node ID starts with it (else WRONG_PEER)
+    QuicConn *dialByObfId(const QByteArray &obfId, const Endpoint &to) { return dialForTests(obfId, to); }
     int closeDialledForTests(const QuicConn *keep);             // closes the others we dialled; returns how many it closed
     qint64 nextReachTestIn() const { return m_nextTest - now(); }
     int rateKeysForTests() const { return m_rate.size(); }

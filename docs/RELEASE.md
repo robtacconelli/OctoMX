@@ -269,6 +269,15 @@ hold both keys, one block after the other), then sign with the new one.
 
 ### Steps of a release, in order
 
+Before the first step, while the source can still change [ed3k-12]: the ed3k node list built into the
+program (ed3k bootstrap.md 1 source 5). Take the newest `data/config/nodes.ed3knod` eMuleQt published
+(their node list: NOTICE says where it comes from) and run
+`tools/release/refresh-ed3k-nodes.sh <that file>`: it checks the list with the program's own reader
+(signature by the key in the file, the public network, at least one node the program would dial),
+prints the old and the new list's date and size, and replaces `src/net/ed3k/res/nodes.ed3knod`
+only when the new one passes. Commit the file when it changed; the release builds compile it in.
+A list is never refused for its age, so an old one still works, but a fresh one finds more nodes.
+
 1. `tools/release.sh` (with `tools/release/files/deb/octomx-archive-keyring.asc` in the checkout,
    or `MX_APT_KEYRING=<file>`): `dist/` has the `.deb`, `SHA256SUMS` lists it, `SHA256SUMS.sig` signs it.
 2. Check the dependencies against the distributions, from their own servers, each in its own new folder:

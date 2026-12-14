@@ -5,6 +5,7 @@
 #include <QtCore/QTimer>
 #include <memory>
 
+#include "ed3k_fetch.h"
 #include "ed3k_plugin.h"
 #include "ed3k_share.h"
 #include "ed3k_source.h"
@@ -48,6 +49,15 @@ public:
     Uploads *uploads() const { return m_uploads.get(); }       // tests
     Publisher *publisher() const { return m_publish.get(); }   // tests
     ShareIndex *share() const { return m_share.get(); }         // tests
+    // [ed3k-12] the node list that comes with OctoMX (bootstrap.md 1 source 5): the resource, or the tests' own
+    static QByteArray shippedList();
+    static std::shared_ptr<Identity> identityIn(const QString &dataDir);   // identity.key there, made when missing
+    static inline QByteArray s_shippedForTests;                // non-empty: replaces the resource
+    // [ed3k-12] bootstrap.md 1 source 4: an eD2k peer offered by eD2k (mx/ed3k_links.h ed3kjoin)
+    void offerEd2kPeer(const QByteArray &userHash, const QHostAddress &ip, quint16 tcpPort);
+    int ed2kDials() const { return m_ed2kDials; }              // tests
+    int portWanted() const;                                    // ed3k/port, 0 = the number of the eD2k TCP port
+    NodeListFetch *fetcher() const { return m_fetch; }         // tests
     std::shared_ptr<FileValues> valuesForTests(const QByteArray &root, qint64 size) const
     {
         return m_values.value(root + QByteArray::number(size)).lock();
@@ -88,6 +98,11 @@ private:
     ShownText m_error;
     QString m_lastText;
     int m_port = 0, m_wantedPort = 0;
+    void fetchNodeLists();
+    NodeListFetch *m_fetch = nullptr;
+    QHash<QByteArray, qint64> m_ed2kTried;                     // address -> when (each once in 10 min)
+    qint64 m_lastEd2kDial = -1;
+    int m_ed2kDials = 0;
     qint64 m_wireDown = 0, m_wireUp = 0, m_fileDown = 0, m_fileUp = 0;
     bool m_started = false;
 };

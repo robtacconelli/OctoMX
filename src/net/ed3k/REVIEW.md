@@ -9,7 +9,38 @@ The answers to your third audit (comment 7596836854) and the changes of d674522 
 earlier answers come further down.
 Router mode is on by default and takes effect only while the node is reachable from outside.
 
-ed3k is still experimental in OctoMX: it is not in OctoMX's main branch and not in any release.
+ed3k ships in OctoMX 6.02 as a preview, on by default (ed3k-12): the first contact needs no action of the user
+(the list eMuleQt publishes, built into the program; eD2K peers with a derived user hash; node list sources the
+user accepted from an ed3k:nodes link), see "ed3k-12" below.
+
+## ed3k-12: the first contact of a release (bootstrap.md 1 to 4, Protocol.md 14.1 and 14.2)
+- Source 5, the shipped list: src/net/ed3k/res/nodes.ed3knod, a Qt resource (eMuleQt's published list, NOTICE),
+  read by the reader of a list the user opens (signature by the key in the file, net_tag, created <= now + 1 h,
+  sizes), never refused for its age. Used once where lists would be fetched: every candidate of sources 1 to 4
+  dialled and answered or failed, or 60 s after the start, while the table holds < 10 (Kad::firstSourcesTried);
+  firstContact dials the candidates not dialled yet first, so "every candidate" comes. Again at each rejoin (4.1),
+  with the lists of the last fetch. Refreshed before each release by tools/release/refresh-ed3k-nodes.sh, which
+  checks a new file with the same reader (ed3k_nodelist_check).
+- Source 4, eD2K peers: an eD2K HighID peer whose handshake completed is offered to ed3k (mx/ed3k_links.h
+  ed3kjoin); a derived user hash (nodeIdFromUserHash) is dialled by its obf_id at the number of its eD2K TCP port
+  while the table holds < 10, at most one a second, each address once in 10 min (eMuleQt's limits), and only
+  while ed3k/seedFromEd2k is on. The handshake proves the ID (WRONG_PEER otherwise). A ROUTER with nat = 1 enters
+  the table as any dialled one; another is asked once with one KadRequest for its advertised routing ID with
+  every bit flipped, and the nodes it names become candidates (a one-step lookup: we do not walk on from it).
+  Dial-ins that do not enter the table are not asked (bootstrap.md 1 source 4, last sentence): not done.
+- Source 6, fetched lists: only from the ed3k:nodes links the user accepted in the window's question (the host
+  shown); the local API and the command line without a window refuse the link. At the check after the shipped
+  list, with < 10 contacts, at most once per 6 h: 2 sources at random, another for each that fails. HTTPS only;
+  a name's addresses and an address must be global unicast; redirects only to HTTPS on the same host and port, at
+  most 3 (stricter than 3 to any HTTPS URL); 32 KiB; 15 s to connect, 30 s in all; no cookie, no referrer, the
+  program's user agent; through the program's proxy or adapter (netpolicy::applyTo after
+  netpolicy::verdict(Net::Unknown)); none while I2P only is chosen (i2p/torrentMode or i2p/overlayMode "only").
+  The list must be signed by the link's key and at most 30 days old. Not done: the half-of-the-budget rule
+  between two lists (4: at most 25 dials from one list while a second is expected) and the 4-handshakes rule for
+  the first self lookup; a single list is used as soon as it arrives.
+- 14.1 inbound: ed3k/port 0 (the default) is the number of the eD2K TCP port; taken: 4680, else any.
+- 14.2 our own hash, for a NEW profile only: eD2K takes the hash derived from the profile's node ID when it has no
+  hash yet and ed3k is on. An existing hash is never changed (the credits), and there is no migration in 6.02.
 
 ## Ninth fix round (our reviewer, after b567f20)
 Our reviewer approved every ed3k fix of the eighth round and rejected b567f20 for your answer 3: only the sources
@@ -289,7 +320,7 @@ function run: it failed at the line in brackets).
 
 | § (document) | Text | OctoMX | Now (test) |
 |---|---|---|---|
-| bootstrap.md 1, 3 | Fetched node lists: auto-fetch under 10 contacts, at most every 6 h; HTTPS only with the http-source.md §5 address checks, 15 s and 30 s, 3 redirects | OctoMX fetches no list (a list is imported by the user, see Not done) | does not apply |
+| bootstrap.md 1, 3 | Fetched node lists: auto-fetch under 10 contacts, at most every 6 h; HTTPS only with the http-source.md §5 address checks, 15 s and 30 s, 3 redirects | [ed3k-12] fetched from the sources the user accepted, see "ed3k-12" above (redirects on the same host only) | yes |
 | bootstrap.md 4 | One entry per host address, 2 a site and 8 a block, 50 a list; at most half the dials from one list while a second is expected | already so for one list; OctoMX has no second list in flight | unchanged |
 | bootstrap.md 4.1 | Rejoin of an emptied table: 5 min after it was first seen empty, then 15 min doubling up to 6 h while it stays empty; reset at 10 contacts | the seeds every minute while empty | as the text (network rejoinBackoff 326, 331); before the table ever held a contact the seeds are still tried every minute (no fetch stands behind them) |
 | service.md | unchanged at 334c62b; required of every `ROUTER`: storing `SVC` | stored with the 5.1 checks and the `PROXY` limits | unchanged |
@@ -523,11 +554,13 @@ bounds; checks that cost CPU (signatures, up to 6 for a joint HEAD) each pass th
 
 ### 14, coexistence with eD2K (OPTIONAL)
 Section 14 is OPTIONAL, for a client speaking both protocols. OctoMX speaks both, through two separate plugins,
-and does neither part of 14 yet:
+and ([ed3k-12]) does 14.1, the dial of eD2K peers with a derived hash and the derived hash of a new profile
+("ed3k-12" above), not 14.4:
 - 14.2, our own user hash: OctoMX does not derive its eD2K user hash from its ed3k node ID. 14.2 "Costs" allows a
   non-derived hash ("A client that must not be recognised as ed3k node on eD2K keeps a non-derived user hash"),
   and lists what deriving costs: credits at other peers are lost once, and the two identities become linkable, so
-  the user should be told first. We keep the eD2K hash as it is while ed3k is experimental.
+  the user should be told first. [ed3k-12] A profile made from 6.02 on, with ed3k on, takes the derived hash
+  (nothing to lose yet); an existing profile keeps its hash, see "ed3k-12" above.
 - 14.4, one peer over both networks: its MUST is that a peer reachable over both protocols is used over ed3k only,
   matched by the peer's derived user hash (14.2) against its node ID. OctoMX does not match peers: the download
   engine cannot tell which eD2K source is which ed3k node, so it may use one peer over eD2K and ed3k at the same
@@ -539,8 +572,8 @@ and does neither part of 14 yet:
   with those 12 bytes is connected or holds a queue place or slot, and if so does not dial it.
 
 ## Not done
-- IPv6 (the socket is IPv4 only); serving partly downloaded files; source exchange between peers; coexistence with
-  eD2K (14.2 and 14.4, above); publishing or searching the kinds beyond SOURCE and KEYWORD (a router stores them for
+- IPv6 (the socket is IPv4 only); serving partly downloaded files; source exchange between peers; 14.4 and the
+  derived hash of an existing profile (above); publishing or searching the kinds beyond SOURCE and KEYWORD (a router stores them for
   others); the optional extensions as a client; credits, market and the hoster proxy of the draft.
 - Records are not kept over a restart; the level of a file at an index node starts at 0 again after one.
 - The operating system is not told that OctoMX opens `ed3k:` links (opened from the command line, pasted or typed

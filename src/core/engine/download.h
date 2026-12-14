@@ -616,6 +616,7 @@ private:
     FileHashes m_linkHashes;
     QHash<QString, qint64> m_sizeVotes;
     bool m_sizeTried = false, m_linkConfirmed = false, m_sizeSwitching = false, m_trialOver = false;
+    qint64 m_trialAt = 0;   // [ed3k-12] when the size on trial was started (ms since 1970, saved): a restart does not extend it
     // [ed3k-1] the ed3k plugin checked the final block under the root with the size in use (12.3): descriptor()
     // extra "sizeProven" of an ed3k source (persisted)
     bool m_sizeProven = false;

@@ -26,20 +26,33 @@ add_test(NAME ed3k_kinds COMMAND tst_ed3k_kinds)
 set_tests_properties(ed3k_kinds PROPERTIES TIMEOUT 300)
 
 add_executable(tst_ed3k_queue tst_ed3k_queue.cpp ed3k_test_util.h ed3k_fake_up.h)
-target_link_libraries(tst_ed3k_queue PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
+# mxui: a source state shown in Italian as the Sources panel shows it (ui/kit/core_text.h)
+target_link_libraries(tst_ed3k_queue PRIVATE mxnet_ed3k mxui Qt6::Test Qt6::Network)
 add_test(NAME ed3k_queue COMMAND tst_ed3k_queue)
 set_tests_properties(ed3k_queue PROPERTIES TIMEOUT 600)
 
 if(TARGET mxcore)
+    find_package(OpenSSL REQUIRED)
+    # [ed3k-12] the first contact of a fresh profile: shipped list, eD2k peers, fetched lists, the defaults
+    add_executable(tst_ed3k_join tst_ed3k_join.cpp ed3k_test_util.h)
+    target_link_libraries(tst_ed3k_join PRIVATE mxnet_ed3k mxnet_ed2k mxcore Qt6::Test Qt6::Network OpenSSL::SSL OpenSSL::Crypto)
+    add_test(NAME ed3k_join COMMAND tst_ed3k_join)
+    set_tests_properties(ed3k_join PROPERTIES TIMEOUT 300
+        ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root")
     add_executable(tst_ed3k_core tst_ed3k_core.cpp ed3k_fake_up.h ${CMAKE_SOURCE_DIR}/tests/engine/engine_fakes.h
                    ${CMAKE_SOURCE_DIR}/tests/core/fake_plugin.h)
     target_link_libraries(tst_ed3k_core PRIVATE mxnet_ed3k mxcore Qt6::Test)
     target_include_directories(tst_ed3k_core PRIVATE ${CMAKE_SOURCE_DIR}/tests/engine ${CMAKE_SOURCE_DIR}/tests/core)
     add_test(NAME ed3k_core COMMAND tst_ed3k_core)
-    set_tests_properties(ed3k_core PROPERTIES TIMEOUT 300
+    # 39 functions, most of them engine downloads that wait out a size trial: 330 s alone on a loaded machine
+    set_tests_properties(ed3k_core PROPERTIES TIMEOUT 900
         ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_DOWNLOAD_DIR=${CMAKE_BINARY_DIR}/test-home/Downloads;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root")
 endif()
 
 # ed3k_probe: a light look at the public ed3k network (needs a node list file); not a test
 add_executable(ed3k_probe ed3k_probe.cpp)
 target_link_libraries(ed3k_probe PRIVATE mxnet_ed3k Qt6::Network)
+
+# [ed3k-12] the check of a shipped node list (tools/release/refresh-ed3k-nodes.sh); not a test of its own
+add_executable(ed3k_nodelist_check ed3k_nodelist_check.cpp)
+target_link_libraries(ed3k_nodelist_check PRIVATE mxnet_ed3k Qt6::Core)

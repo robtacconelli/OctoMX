@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "ed3k_version.h"
+#include "mx/net_policy.h"
 
 namespace mx::ed3k {
 
@@ -586,8 +587,10 @@ void QuicEndpoint::blockHost(const Endpoint &e, qint64 ms)
 void QuicEndpoint::writeWire(const QByteArray &d, const Endpoint &to)
 {
     if (!m_sock || !to.isValid()) return;
+    if (netpolicy::loopbackOnly() && !to.address().isLoopback()) return;   // [ed3k-12] tests: nothing leaves this computer
     const qint64 n = m_sock->writeDatagram(d, to.address(), to.port);
     if (n > 0 && traffic) traffic(0, n);
+    if (n > 0 && s_sentForTests) s_sentForTests(this, to, n);
 }
 
 void QuicEndpoint::send(QuicPath *p, QByteArrayView q)

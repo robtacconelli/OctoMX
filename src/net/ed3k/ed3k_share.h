@@ -15,6 +15,7 @@
 #include "ed3k_kad.h"
 #include "ed3k_node.h"
 #include "ed3k_tree.h"
+#include "mx/hash_gate.h"
 #include "mx/plugin.h"
 
 namespace mx::ed3k {
@@ -37,6 +38,8 @@ public:
     int waiting() const { return int(m_queue.size()) + (m_busy ? 1 : 0); }
     LibraryAccess *library() const { return m_lib; }
     QThreadPool *pool() { return &m_pool; }                     // disk reads; done before this object goes
+    int hashedFiles() const { return m_hashedNow; }             // files read for their root since the start
+    static inline std::atomic<int> s_reads{0};                  // tests: blocks read by the hashing
 signals:
     void changed();
 private:
@@ -50,8 +53,17 @@ private:
     QList<SharedFile> m_queue;
     QHash<QByteArray, std::shared_ptr<HashTree>> m_trees;
     std::shared_ptr<std::atomic_bool> m_stop;
+    // [ed3k-12] the library's own rules for reading the shares (mx/hash_gate.h): after the library has read
+    // all of its own files (a "last" job, as torrents of the shared files), the user's pause and limit,
+    // slower while downloads run
+    std::shared_ptr<HashGate> m_gate;
+    std::shared_ptr<HashGate::Job> m_job = std::make_shared<HashGate::Job>(true);
     QThreadPool m_pool;
+    QThreadPool m_hashPool;                                     // one thread, at idle priority for good
+    // [ed3k-12] a file read tells the publisher at most once a second: every change makes it go over all files
+    QTimer m_changeSoon;
     bool m_busy = false;
+    int m_hashedNow = 0;
 };
 
 // Puts source and keyword records on the network and renews them.
@@ -64,6 +76,13 @@ public:
     void filesChanged();
     void addressChanged();
     int published() const { return m_published; }               // files whose source record is out
+    int keywordCount() const { return int(m_words.size()); }    // measurements: keyword records (parts of 256 files)
+    int keywordsDue() const                                     // ... not stored yet, or due again within the hour
+    {
+        int n = 0;
+        for (const Item &i : m_words) n += i.due < Node::now() + 3600 * 1000;
+        return n;
+    }
     static inline qint64 s_clockShift = 0;                      // tests: seconds added to the wall clock
     // 10.4 "Storing many source records" (spec 334c62b): store times are not kept over a restart, so the files of a
     // start take first deadlines spread over its first 4 h (ms; the tests' helpers set 0)
@@ -100,6 +119,8 @@ private:
     Node *m_node;
     ShareIndex *m_share;
     QList<Item> m_sources, m_words;
+    QHash<QByteArray, QStringList> m_wordsOf;                   // [ed3k-12] root and name -> its keywords, made once
+    static QByteArray wordsKey(const SharedRoot &f) { return f.root + f.file.name.toUtf8(); }
     QHash<QString, int> m_levels;                              // word and root -> level at the index node
     QByteArray m_levelsAt;                                     // that index node's ID
     QTimer m_timer;

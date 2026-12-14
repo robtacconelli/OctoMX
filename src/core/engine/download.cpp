@@ -244,8 +244,14 @@ void Download::restoreState(const QByteArray &blob)
     m_sizeTried = m.value(QStringLiteral("sizeTried")).toBool();
     m_linkConfirmed = m.value(QStringLiteral("linkConfirmed")).toBool();
     m_sizeProven = m.value(QStringLiteral("sizeProven")).toBool();
-    if (m_sizeTried && m_rec.size != linkSize() && !isFinished())
-        QTimer::singleShot(m_host->tuning().sizeTrialMs, this, &Download::sizeTrialOver);
+    m_trialAt = m.value(QStringLiteral("trialAt")).toLongLong();
+    if (m_sizeTried && m_rec.size != linkSize() && !isFinished()) {
+        // [ed3k-12] what is left of the trial: a program that crashes or is restarted again and again does not
+        // extend it (review Low 2). A clock set back gives at most one whole trial again
+        const qint64 now = QDateTime::currentMSecsSinceEpoch(), trial = m_host->tuning().sizeTrialMs;
+        if (m_trialAt <= 0 || m_trialAt > now) m_trialAt = now;
+        QTimer::singleShot(qMax<qint64>(0, trial - (now - m_trialAt)), this, &Download::sizeTrialOver);
+    }
     m_trackers = m.value(QStringLiteral("trackers")).toStringList();
     const QVariantMap te = m.value(QStringLiteral("trackerEdit")).toMap();   // [trk-1]
     m_trackerEdit = TrackerEdit::fromVariant(te);
@@ -378,6 +384,7 @@ QByteArray Download::saveState() const
     if (m_linkSize > 0 && m_linkSize != m_rec.size) m.insert(QStringLiteral("linkSize"), m_linkSize);   // [ed3k-1]
     if (!m_linkHashes.isEmpty()) m.insert(QStringLiteral("linkHashes"), m_linkHashes.toVariant());
     if (m_sizeTried) m.insert(QStringLiteral("sizeTried"), true);
+    if (m_sizeTried && m_trialAt > 0) m.insert(QStringLiteral("trialAt"), m_trialAt);
     if (m_linkConfirmed) m.insert(QStringLiteral("linkConfirmed"), true);
     if (m_sizeProven) m.insert(QStringLiteral("sizeProven"), true);
     if (!m_trackers.isEmpty()) m.insert(QStringLiteral("trackers"), m_trackers);
@@ -2236,7 +2243,7 @@ void Download::onSourceState(SourceSlot *s)
     if (ed3k && !m_sizeProven && m_rec.size > 0 && rs->descriptor().extra.value(QStringLiteral("sizeProven")).toLongLong() == m_rec.size) {
         m_sizeProven = true;
         m_dirtyBlob = true;
-        qCInfo(lcEngine) << m_rec.id << "size" << m_rec.size << "proven by" << s->key;
+        qCInfo(lcEngine) << m_rec.id << "size" << m_rec.size << "proven by" << userText(s->key);
         persist(true);
     }
     if (st == RangeSource::Failed || st == RangeSource::Closed) {
@@ -7638,6 +7645,7 @@ QByteArray Download::restartBlob(bool keepTorrent, bool newSize) const
         m.insert(QStringLiteral("linkSize"), linkSize());
         m.insert(QStringLiteral("linkHashes"), linkHashes().toVariant());
         m.insert(QStringLiteral("sizeTried"), true);
+        m.insert(QStringLiteral("trialAt"), QDateTime::currentMSecsSinceEpoch());   // the trial starts now
         if (m_linkConfirmed) m.insert(QStringLiteral("linkConfirmed"), true);
     }
     // what is known about the file (not about the data): the trusted block hashes, proven-wrong claims; none of
@@ -7783,8 +7791,8 @@ void Download::noteSize(SourceSlot *s, qint64 size)
                               "size; what it gets is checked against the file's hash. It goes back to the link's size if a source has "
                               "that size or nothing proves the other one within %6."))
                    .user(m_rec.name)
-                   .arg(link)
-                   .arg(to)
+                   .arg(qint64(link))
+                   .arg(qint64(to))
                    .arg(qint64(most))
                    .arg(qint64(m_sizeVotes.size()))
                    .arg(trial);

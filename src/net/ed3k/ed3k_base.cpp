@@ -109,7 +109,7 @@ QString Endpoint::toString() const
 {
     if (ip.isEmpty()) return {};
     const QString a = address().toString();
-    return (v6() ? QStringLiteral("[%1]:%2") : QStringLiteral("%1:%2")).arg(a).arg(port);
+    return (v6() ? QStringLiteral("[%1]:%2") : QStringLiteral("%1:%2")).arg(a, QString::number(port));
 }
 
 size_t qHash(const Endpoint &e, size_t seed) { return qHashMulti(seed, e.ip, e.port); }

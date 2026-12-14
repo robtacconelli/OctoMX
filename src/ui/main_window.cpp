@@ -1017,7 +1017,7 @@ void MainWindow::askEd3kNodeSource(const QString &link)
     } else {
         QMessageBox box(QMessageBox::Question, tr("ed3k Node Lists"),
                         tr("Fetch ed3k node lists from %1 when ed3k finds too few nodes?").arg(host), QMessageBox::NoButton, this);
-        box.setInformativeText(tr("Say yes only if you trust whoever gave you this link: these lists choose the first ed3k users "
+        box.setInformativeText(tr("Accept only if you trust whoever gave you this link: these lists choose the first ed3k users "
                                   "OctoMX connects to. You can remove the source in Settings > ed3k."));
         QPushButton *use = box.addButton(tr("Use This Source"), QMessageBox::AcceptRole);
         box.addButton(QMessageBox::Cancel);

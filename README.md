@@ -333,10 +333,51 @@ Each network can be switched on and off on the Networks page and in the settings
 | **Kad** | The eMule Kademlia DHT: serverless keyword search and source finding for eD2k files. |
 | **Gnutella** | A Gnutella 0.6 leaf: connects to ultrapeers, searches, downloads, serves files and browses a user's files, over TLS when the other side can. |
 | **Soulseek** | Searches, downloads, uploads, remote queue positions, browsing a user's files and private messages. It needs a user name and a password of your choice (Settings, Soulseek) and does nothing before. Soulseek knows no file hashes: a file only found there comes from one user, and where another network knows a hash every part of a Soulseek copy is checked against it. |
-| **ed3k** (experimental, off by default) | A new serverless network by eMule developers over encrypted QUIC: searches, downloads (every 256 KB block checked before it is used) and serves files. Its specification is a draft and can still change, so it may need updates to stay connected. |
+| **ed3k** (preview) | A new serverless network by eMule developers over encrypted QUIC: searches, downloads (every 256 KB block checked before it is used) and serves files. On by default since 6.02. It is a preview: its specification is a draft and can still change, so OctoMX may need an update to stay connected. It finds its first nodes by itself (a node list built into OctoMX, eD2k users who also run ed3k); see "ed3k" below. |
 | **HTTP** | Downloads from http(s):// links and from web mirrors found by the other networks, in parallel ranges. |
 | **Web** | Searches public torrent index sites and the Internet Archive over HTTPS (search only; the results are downloaded through BitTorrent / HTTP). |
 | **Rats** | The rats-search P2P torrent search network (search only). |
+
+### ed3k
+
+ed3k is a preview in 6.02: on by default, its specification still a draft. With nothing to do on your
+part it looks for its first nodes, in this order: the nodes it knew at the last run, the `ed3k:node`
+links in Settings > ed3k, eD2k users whose user hash shows they also run ed3k (dialled over ed3k while
+it knows fewer than 10 nodes, at most one a second, each address once in 10 minutes), and the node list
+built into OctoMX (the one eMuleQt publishes, refreshed for each release; its signature is checked, its
+age is not). Until a node answers, the Networks row says "Looking for nodes..." and the Connection Test
+says why; the other networks are not affected.
+
+* **ed3k:node links** you paste or open join your first nodes. **ed3k:nodes links** name a web address
+  that serves signed node lists: OctoMX asks you first, showing the host, and only a source you accepted
+  is ever used. It is fetched over HTTPS only while ed3k knows fewer than 10 nodes, at most every 6 hours,
+  through the same proxy or adapter as the program's other web requests and never while I2P only is
+  chosen. The request carries the program's user agent (`OctoMX/<version>`) and nothing else about you:
+  no cookie, no referrer, no ed3k node ID; the host sees your address (or the proxy's), as any web site
+  would. A list must be signed by the key in the link and be at most 30 days old; at most 32 KB, 30
+  seconds, 3 redirects on the same host. Remove a source in Settings > ed3k.
+* **A node list file** (`.ed3knod`) is imported on the Networks page (Import .MET...).
+* **Port:** UDP, by default the same number as the eD2k TCP port (eD2k users who also run ed3k look for
+  you there); mapped by UPnP / NAT-PMP with the other ports, shown in the Connection Test.
+* **Your shared files** are read once more, for their ed3k hash (BLAKE3), after the library's own
+  hashing and with its rules (Settings > Library > Hashing: pause, speed limit, slower while downloads
+  run): one file at a time, at the lowest CPU and disk priority, without filling the disk cache; a
+  restart goes on with the files not read yet. Each file is offered on ed3k as soon as it is read. The
+  Shared Files page shows no progress for it. Measured on a SATA SSD: 150 MB/s (68 MB/s while downloads
+  run), so about 1 hour for 500 GB (2 hours while downloading); a hard disk takes longer.
+* **Publishing** your shared files on ed3k (measured with 5,000 files in a closed test network of 40
+  nodes): a source record for each file, about 3 MB in all, spread over the first 4 hours after a start and
+  renewed every 4 hours;
+  a keyword record for each word of the file names (about 9,000 for 5,000 files), one a second, so the
+  first time takes about 2.5 hours and about 70 MB, again every 22 hours (every 7 days from 20 December
+  2026). In the long run about 4 MB an hour (about 1.3 MB an hour from 20 December 2026), to ed3k nodes
+  anywhere in the network.
+* **Router** (Settings > ed3k, on): only while others can reach you from outside, you carry part of the
+  network (part of its search index, connection requests for users behind routers, port tests), within
+  limits on memory, disk and upload.
+* **Your eD2k user hash:** a profile made with 6.02 takes one derived from its ed3k node, so eD2k users
+  who also run ed3k reach it over ed3k. A profile made before keeps its hash and the credits other eD2k
+  users keep for it.
 
 ## Transfers
 
@@ -483,7 +524,7 @@ Defaults (all changeable in the settings or in the wizard):
 | Kad | UDP 4672 (shared with eD2k) |
 | Gnutella | TCP + UDP 6346 |
 | Soulseek | TCP 2234, TCP 2235 (obfuscated) |
-| ed3k (experimental) | UDP 4680 |
+| ed3k (preview) | UDP, the same number as the eD2k TCP port (4662) |
 | rats-search | 4444, plus a random UDP port for its DHT |
 
 Downloading and searching work without any open port. To be reachable by others (High ID on
@@ -525,7 +566,7 @@ Settings > Internet Connection applies to the whole program, and it fails closed
 
 * **Proxy** (SOCKS5 or HTTP): BitTorrent, eD2k, Gnutella, Soulseek, HTTP downloads, the web indexes and the
   update check go through it. What cannot go through a proxy does not run while one is set and
-  says so on the Networks page: Kad, the OctoMX network, rats-search, the UDP parts of eD2k and
+  says so on the Networks page: Kad, ed3k, the OctoMX network, rats-search, the UDP parts of eD2k and
   Gnutella, listening for incoming connections and port mapping. Nothing connects directly.
   BitTorrent's DHT, uTP and UDP trackers work only through a SOCKS5 proxy that relays UDP.
 * **Network adapter** (Connection Options, for example a VPN adapter): every network keeps to that
@@ -591,10 +632,16 @@ Plainly, from the status reports of the people who built it:
 * **Gnutella:** no out-of-band results / GUESS, no IPv6, no Mojito DHT.
 * **Soulseek:** no chat rooms, no wish list of your own, no children in the distributed search (OctoMX
   is a leaf there); only tested between our own programs and a server of our own.
-* **ed3k (experimental):** IPv4 only; a client and, if you allow it, an index node, but never a Kad router;
-  partly downloaded files are not served to others; none of the specification's optional extensions
-  (chat, rooms, credits, markets, proxies). It starts from a node list file
-  (`.ed3knod`) you import on the Networks page, or from node links in Settings.
+* **ed3k (preview):** IPv4 only; partly downloaded files are not served to others; none of the
+  specification's optional extensions (chat, rooms, credits, markets, proxies); no LAN discovery. A peer
+  reachable over both eD2k and ed3k is still used over both (the specification wants ed3k only). An eD2k
+  user hash made before 6.02 stays as it is (it holds the credits other users keep for you), so eD2k
+  users who also run ed3k cannot find such a profile through it; a profile made with 6.02 can be found.
+  When the sources of an ed3k download agree on another size than its link, it tries that size for up
+  to 4 minutes, once (sources of other networks wait meanwhile); going back to the link's size deletes
+  what came under the other size, and a link that is wrong is not always corrected. A few hosts spread
+  over a few networks can keep the keyword searches of one ed3k node busy for a minute. A download saved
+  while a size is on trial and opened by 6.01 or older keeps the size on trial.
 * **HTTP:** FTP is not supported. **Proxy:** SOCKS4 is not supported; see "Proxy and VPN adapter"
   for what is switched off while a proxy is set.
 * **OctoMX network:** two OctoMX users behind the same home router cannot connect to each other
