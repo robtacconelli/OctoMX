@@ -2150,6 +2150,10 @@
         <translation>Disattivato</translation>
     </message>
     <message>
+        <source>Off while &quot;Only over I2P&quot; is chosen: ed3k is an open network and would show your address</source>
+        <translation>Disattivato con &quot;Solo su I2P&quot;: ed3k è una rete aperta e mostrerebbe il tuo indirizzo</translation>
+    </message>
+    <message>
         <source>Off while a proxy is set: Kad works over UDP only, which cannot go through the proxy</source>
         <translation>Disattivato con un proxy: Kad funziona solo via UDP, che non può passare dal proxy</translation>
     </message>

@@ -6258,6 +6258,10 @@
         <translation>Verbundene OctoMX-Benutzer</translation>
     </message>
     <message>
+        <source>Off while &quot;Only over I2P&quot; is chosen: ed3k is an open network and would show your address</source>
+        <translation>Aus, solange „Nur über I2P“ gewählt ist: ed3k ist ein offenes Netzwerk und würde Ihre Adresse zeigen</translation>
+    </message>
+    <message>
         <source>Off while a proxy is set: ed3k works over UDP only, which cannot go through the proxy</source>
         <translation>Aus, solange ein Proxy eingestellt ist: ed3k arbeitet nur über UDP, das nicht durch den Proxy geht</translation>
     </message>

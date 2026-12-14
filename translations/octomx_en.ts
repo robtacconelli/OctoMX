@@ -2150,6 +2150,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Off while &quot;Only over I2P&quot; is chosen: ed3k is an open network and would show your address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Off while a proxy is set: Kad works over UDP only, which cannot go through the proxy</source>
         <translation type="unfinished"></translation>
     </message>
