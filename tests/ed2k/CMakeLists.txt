@@ -19,6 +19,12 @@ add_test(NAME kad_unit COMMAND tst_kad)
 set_tests_properties(kad_unit PROPERTIES TIMEOUT 2700)
 set_property(TEST kad_unit APPEND PROPERTY ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=900000")
 
+# [maps-1] the map of the Kad tab: the path of a lookup, the zones, and that reading it sends nothing
+add_executable(tst_kad_map tst_kad_map.cpp)
+target_link_libraries(tst_kad_map PRIVATE mxnet_ed2k ed2k_test_support Qt6::Test Qt6::Network ZLIB::ZLIB)
+add_test(NAME kad_map COMMAND tst_kad_map)
+set_tests_properties(kad_map PROPERTIES TIMEOUT 120)
+
 # [glue-3] upload queue control + bandwidth accounting over loopback (uses the core RateLimiter)
 if(TARGET mxcore)
     add_executable(tst_ed2k_glue3 tst_ed2k_glue3.cpp)
@@ -51,6 +57,12 @@ target_link_libraries(tst_ed2k_share PRIVATE mxnet_ed2k ed2k_test_support Qt6::T
 add_test(NAME ed2k_share COMMAND tst_ed2k_share)
 set_tests_properties(ed2k_share PROPERTIES TIMEOUT 300)
 
+# [maps-1] the map of the Networks page from fake servers: results per server, the files on the server, nothing is sent
+add_executable(tst_ed2k_map tst_ed2k_map.cpp)
+target_link_libraries(tst_ed2k_map PRIVATE mxnet_ed2k ed2k_test_support Qt6::Test Qt6::Network ZLIB::ZLIB)
+add_test(NAME ed2k_map COMMAND tst_ed2k_map)
+set_tests_properties(ed2k_map PROPERTIES TIMEOUT 300)
+
 # [iss-11] nothing of eD2k or Kad reaches outside this computer in a test: on Linux the eD2k tests run with
 # netguard (LD_PRELOAD), which refuses and reports any connect, datagram or name lookup that is not loopback;
 # a test that tried one ends with exit code 97. ed2k_netguard checks the guard itself.
@@ -62,7 +74,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME ed2k_netguard COMMAND netguard_selftest)
     set_tests_properties(ed2k_netguard PROPERTIES ENVIRONMENT
         "LD_PRELOAD=$<TARGET_FILE:mx_netguard>;MX_NETGUARD_LOG=${CMAKE_CURRENT_BINARY_DIR}/netguard-selftest.log")
-    foreach(t ed2k_unit kad_unit ed2k_glue3 ed2k_upload_rows ed2k_publish ed2k_share)
+    foreach(t ed2k_unit kad_unit kad_map ed2k_glue3 ed2k_upload_rows ed2k_publish ed2k_share ed2k_map)
         if(TEST ${t})
             set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:mx_netguard>" "MX_NETGUARD_FAIL=1")
         endif()

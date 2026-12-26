@@ -34,6 +34,8 @@ add_library(mxnet_ed2k STATIC
     ed2k_core.cpp
     ed2k_util.h
     ed2k_util.cpp
+    ed2k_map.h
+    ed2k_map.cpp
     kad/kad_id.h
     kad/kad_id.cpp
     kad/kad_wire.h
@@ -48,6 +50,8 @@ add_library(mxnet_ed2k STATIC
     kad/kad_node.cpp
     kad/kad_plugin.h
     kad/kad_plugin.cpp
+    kad/kad_trace.h
+    kad/kad_map.cpp
 )
 target_include_directories(mxnet_ed2k PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # [aich-615] mxhash: the AICH tree of OP_AICHANSWER
