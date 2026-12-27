@@ -40,6 +40,7 @@ mx_overlay_test(tst_overlay_misc)
 mx_overlay_test(tst_overlay_probe)   # [diag-1] "probe my ports", two nodes
 mx_overlay_test(tst_overlay_net)     # [ovl-2] multi-node: receipts, presence, connect-back, relay, Hotlist rules, 4.2 node
 set_tests_properties(overlay_tst_overlay_net PROPERTIES TIMEOUT 900)   # [i2p-2] at least 3 times what it needs on a slow machine (measured here under a full ctest: 53 s)
+mx_overlay_test(tst_rats_map)        # [maps-1] the map of the Rats tab
 mx_overlay_test(tst_overlay_upload)  # [up-1] partial files (have maps), verified hash sets, close reasons, upload row texts
 
 # console tools (not run by ctest)
@@ -64,3 +65,10 @@ set_tests_properties(overlay_tst_netsettings_ovl PROPERTIES ENVIRONMENT "QT_QPA_
                      TIMEOUT 900)   # [i2p-2] at least 3 times what it needs on a slow machine (measured here under a full ctest: 59 s)
 mx_overlay_test(tst_overlay_ignore)
 target_link_libraries(tst_overlay_ignore PRIVATE mxcore)
+
+# [maps-1] the network's map: links, users, messages by kind, the hidden identity (a fake SAM bridge), nothing is sent
+mx_overlay_test(tst_octomx_map)
+target_sources(tst_octomx_map PRIVATE ${CMAKE_SOURCE_DIR}/tests/i2p/fake_sam.h ${CMAKE_SOURCE_DIR}/tests/i2p/net_record.h)
+target_include_directories(tst_octomx_map PRIVATE ${CMAKE_SOURCE_DIR}/tests/i2p)
+target_link_libraries(tst_octomx_map PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(tst_octomx_map PROPERTIES ENABLE_EXPORTS ON)   # net_record.h stands in for the library's functions

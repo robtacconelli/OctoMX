@@ -1063,6 +1063,7 @@ void OverlayPlugin::publishSigned(const QString &topic, const QJsonObject &body)
     }
     m_seen.insert(jStr(body, "id", 64));
     m_node->publish(topic, env);
+    countMessage(topic, true);   // [maps-1]
 }
 
 void OverlayPlugin::subscribeTopic(const QString &topic, int maxBytes)
@@ -1074,20 +1075,25 @@ void OverlayPlugin::subscribeTopic(const QString &topic, int maxBytes)
     });
 }
 
-void OverlayPlugin::onTopic(const QString &topic, const QString &, const QByteArray &data)
+void OverlayPlugin::onTopic(const QString &topic, const QString &, const QByteArray &data, const QString &carrier)
 {
     QString uid;
     QJsonObject body;
     if (!parseEnvelope(topic, data, maxBytesForTopic(topic), true, &uid, &body)) return;
     if (uid == m_userId || !speaks(topic)) return;
     if (!m_seen.insert(jStr(body, "id", 64))) return;
+    countMessage(topic, false);   // [maps-1]
     notePeerClock(uid, jInt(body, "ts", 0));   // [i2p-1]
     if (topic == QLatin1String(kTopicPresence)) {
         const QString t = jStr(body, "t", 16);
         if (t != QLatin1String("presence") && t != QLatin1String("bye")) return;
         if (!onPresence(uid, body, t == QLatin1String("bye"))) return;
-        if (t == QLatin1String("presence")) holdPresence(uid, data);   // [i2p-3]
-        else m_heldPresence.remove(uid);
+        if (t == QLatin1String("presence")) {
+            holdPresence(uid, data);   // [i2p-3]
+            noteCarrier(uid, carrier, nowMs());   // [maps-1]
+        } else {
+            m_heldPresence.remove(uid);
+        }
         return;
     }
     if (topic == QLatin1String(kTopicRooms)) return onDirectory(body);
@@ -1189,6 +1195,7 @@ void OverlayPlugin::onPresenceSync(const QString &nodeId, const QJsonObject &o)
         m_heldPresence[uid].rxMs = nowMs() - age;
         UserInfo &u = m_users[uid];
         if (!u.direct) u.lastSeenMs = nowMs() - age;   // seen then, not now
+        noteCarrier(uid, nodeId, nowMs() - age);   // [maps-1]
     }
 }
 

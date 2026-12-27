@@ -33,6 +33,8 @@ set(RATS_VERSION_OVERRIDE 3.0.6)   # shallow clone has no tags; do not depend on
 # changes; the checkout stays at the pin (one checkout serves every tree). one-family-dials: a node bound to an address
 # of one family dials no address of the other that a peer, peers.json or peer exchange names. [net-612]
 # seen-after-validation: a gossip message is marked seen once a copy of it is valid (a broken copy hid the good one)
+# [maps-1] relay-carrier: which peer carries a relayed connection. topic-carrier: which peer handed over a gossip message
+# (made on top of seen-after-validation: the patches are applied in the order of their names)
 set(_rats_src ${MX_LIBRATS_DIR})
 file(GLOB _rats_patches CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/librats-patches/*.patch)
 if(_rats_patches)
@@ -94,6 +96,7 @@ set(MX_OVERLAY_SOURCES
     overlay_transfer.h
     overlay_transfer.cpp
     overlay_probe.cpp     # [diag-1] Connection Test: diagnostics + "probe my ports"
+    overlay_map.cpp       # [maps-1] the network's map
 )
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/overlay_plugin.cpp)
     set(MX_OVERLAY_SOURCES)   # bootstrap: rats part only
@@ -110,6 +113,7 @@ add_library(mxnet_overlay STATIC
     ovl_crypto.cpp
     rats_search_plugin.h
     rats_search_plugin.cpp
+    rats_map.cpp          # [maps-1] the map of the Rats tab
     ${MX_OVERLAY_SOURCES}
 )
 target_include_directories(mxnet_overlay PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
