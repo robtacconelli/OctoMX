@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # tools/site/check.sh: check a built octomx.com site before it is uploaded.
 #
-#   tools/site/check.sh <built dir> [--release <release dir>]
+#   tools/site/check.sh <built dir> [--release <release dir> [--mac-from <previous release dir>]]
 #
 # Fails (exit 1, one line per problem) when
 #   * a page loads anything from another host (only <a href> links the visitor clicks may leave
@@ -19,7 +19,14 @@
 #     breaks the Content-Security-Policy (inline script or style);
 #   * the site is larger than 5 MB or holds an archive;
 #   * with --release: version, file names or SHA-256 in the page differ from the release dir (the one
-#     other version allowed: "OctoMX <x> and newer" with x not newer than the release);
+#     other version allowed: "OctoMX <x> and newer" with x not newer than the release), or the
+#     SHA256SUMS shown is not the release dir's;
+#   * [mac-later] a build with --mac-from (release.json "mac_from"): the macOS package is not the one of
+#     the older release (named, tagged and, with --release and --mac-from, hashed as in that dir), its
+#     entry does not say "macOS: version <v> follows. Until then this is <old>." once, the hero button
+#     links it directly, or the release dir has a macOS archive after all. A build without it: any of
+#     that on the page, or a release dir without a macOS archive. The macOS checksum command must name
+#     the macOS file of the page;
 #   * a torrent of the release does not parse, its info is not exactly name / length / piece length /
 #     pieces, name, length or pieces (re-hashed from the archive, with --release) do not match, its
 #     first web seed is not the GitHub release address, or the magnet link in the page carries
@@ -33,7 +40,7 @@ set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1   # no __pycache__ next to the scripts
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-[ $# -ge 1 ] || { sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '3,38p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 rc=0
 python3 "$HERE/check.py" "$@" || rc=1
 for s in check-no-dashes.sh check-names.sh check-content.sh; do

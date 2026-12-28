@@ -4,7 +4,8 @@
 #
 #   tools/site/build.sh <release dir> --out <dir> [--mirrors <file>] [--date YYYY-MM-DD]
 #                       [--tag vX.Y.Z] [--notes <release notes .md>] [--force-https]
-#                       [--ed2k-web-source] [--gtm <id>] [--apt <repository dir>] [--no-check]
+#                       [--ed2k-web-source] [--gtm <id>] [--apt <repository dir>]
+#                       [--mac-from <previous release dir> [--mac-from-date YYYY-MM-DD]] [--no-check]
 #
 #   <release dir>  a folder with the three archives (and, since 6.00, octomx_<X.YY>_amd64.deb),
 #                  SHA256SUMS and SHA256SUMS.sig, for example
@@ -24,6 +25,15 @@
 #                  the strict Content-Security-Policy and the footer line that the site sets no cookies
 #   --apt          the APT repository made by tools/release/apt-repo.py for this release: served as
 #                  https://octomx.com/apt/, and the download section shows how to add it
+#   --mac-from     [mac-later] for a release published before its macOS package: the release dir has
+#                  no OctoMX-<v>-macos-universal.zip (neither the file nor its SHA256SUMS line), so the
+#                  macOS entry is the package of this earlier release folder (complete, like any
+#                  release dir), as its own site showed it (file, SHA-256, GitHub link, the same
+#                  torrent and magnet, eD2k), with the line "macOS: version <v> follows. Until then this
+#                  is <old>.". release-links.md leaves macOS out (one line says it follows). Without it
+#                  such a release dir is refused; with the macOS archive there, --mac-from is refused.
+#                  When the macOS package is in the release dir, build again without it
+#   --mac-from-date  the release date of --mac-from (the torrent's date); without it `gh release view`
 #   --no-check     do not run tools/site/check.sh on the result
 #
 # Besides the site: <out>/../release-links.md, the links of every package for the GitHub release
@@ -32,24 +42,27 @@
 #
 # Needs python3 (3.9 or newer) with Pillow. Nothing is downloaded. Example:
 #   tools/site/build.sh build/published-5.14 --date 2026-12-10 --out build/site
+#   tools/site/build.sh dist --date 2026-12-28 --mac-from build/published-6.16 --mac-from-date 2026-12-26 --out build/site
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1   # no __pycache__ next to the scripts
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-[ $# -ge 1 ] || { sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '3,45p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 CHECK=1
 ARGS=()
 RELEASE=""
 OUT=""
+MACFROM=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-check) CHECK=0 ;;
     --out) OUT=${2:?--out needs a folder}; ARGS+=("$1" "$2"); shift ;;
-    --mirrors|--date|--tag|--notes|--apt) ARGS+=("$1" "${2:?$1 needs a value}"); shift ;;
+    --mirrors|--date|--tag|--notes|--apt|--mac-from-date) ARGS+=("$1" "${2:?$1 needs a value}"); shift ;;
+    --mac-from) MACFROM=("$1" "${2:?$1 needs a folder}"); ARGS+=("${MACFROM[@]}"); shift ;;
     --force-https|--ed2k-web-source) ARGS+=("$1") ;;
     --gtm) [ $# -ge 2 ] || { echo "build.sh: --gtm needs a value (\"\" for no tag)" >&2; exit 2; }
            ARGS+=("--gtm=$2"); shift ;;
-    -h|--help) sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '3,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "build.sh: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$RELEASE" ] || { echo "build.sh: one release folder only" >&2; exit 2; }; RELEASE=$1 ;;
   esac
@@ -62,5 +75,5 @@ python3 -c 'import sys; assert sys.version_info >= (3, 9)' 2>/dev/null || { echo
 python3 -c 'import PIL' 2>/dev/null || { echo "build.sh: Pillow is needed (Debian/Ubuntu: apt install python3-pil)" >&2; exit 1; }
 python3 "$HERE/build.py" "$RELEASE" "${ARGS[@]}"
 if [ $CHECK = 1 ]; then
-  "$HERE/check.sh" "$OUT" --release "$RELEASE"
+  "$HERE/check.sh" "$OUT" --release "$RELEASE" "${MACFROM[@]}"
 fi

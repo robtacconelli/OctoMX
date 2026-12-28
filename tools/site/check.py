@@ -80,8 +80,47 @@ def version_mentions(index, version):
     return out
 
 
+# [mac-later] a release published before its macOS package (build.py --mac-from, release.json
+# "mac_from"): the one package of an older release is the macOS one, named and tagged as that release,
+# its entry says plainly that the new version follows, and the hero button has no direct link for it
+# (the script would label it with the release's version). A build without "mac_from" has none of it.
+MAC_SUFFIX = "-macos-universal.zip"
+
+
+def later_line(version, older):
+    return f"macOS: version {version} follows. Until then this is {older}."
+
+
+def mac_later_problems(index, info):
+    out = []
+    version, mf = info.get("version", ""), info.get("mac_from")
+    older = [p for p in info.get("packages", []) if "version" in p or "tag" in p]
+    said = re.findall(r'class="pkg-req pkg-later"><b>([^<]*)</b>', index)
+    if not mf:
+        if older or said or "follows. Until then this is" in index:
+            out.append("index.html or release.json has a package of an older release, but the build has no --mac-from")
+        return out
+    ov = str(mf.get("version", ""))
+    if not (re.fullmatch(r"\d+\.\d+(?:\.\d+)?", ov) and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version)
+            and version_key(ov) < version_key(version)):
+        out.append(f"release.json: mac_from version {ov!r} is not older than the release {version!r}")
+    want_file = f"OctoMX-{ov}{MAC_SUFFIX}"
+    if mf.get("file") != want_file or [p.get("file") for p in older] != [want_file]:
+        out.append(f"release.json: the one package of an older release must be {want_file} "
+                   f"(mac_from {mf.get('file')}, packages {[p.get('file') for p in older]})")
+    for p in older:
+        if p.get("version") != ov or p.get("tag") != mf.get("tag"):
+            out.append(f"release.json: {p.get('file')} has version / tag {p.get('version')} / {p.get('tag')}, "
+                       f"mac_from says {ov} / {mf.get('tag')}")
+    if said != [later_line(version, ov)]:
+        out.append(f"index.html: the macOS entry must say {later_line(version, ov)!r} once (it says {said})")
+    if "data-macos-url=" in index:
+        out.append("index.html: the hero button links the older macOS package directly")
+    return out
+
+
 def self_test():
-    """--self-test: the version rule on known good and bad pages."""
+    """--self-test: the version rule on known good and bad pages, and the [mac-later] rule."""
     note = "The eD2k link names GitHub as a web source too: OctoMX 5.15 and newer fetch from it"
     cases = [  # (page, release, problems expected)
         (f"<h1>OctoMX 6.00</h1><p>{note}</p>", "6.00", 0),
@@ -101,7 +140,32 @@ def self_test():
         if len(got) != want:
             fails += 1
             print(f"check.py self-test: release {release}, {page!r}: {len(got)} problem(s), want {want}: {got}")
-    print(f"check.py self-test: {len(cases) - fails} of {len(cases)} cases right")
+    pk = {"file": "OctoMX-6.17-win64.zip"}
+    mac = {"file": "OctoMX-6.16-macos-universal.zip", "version": "6.16", "tag": "v6.16.0"}
+    mf = {"version": "6.16", "tag": "v6.16.0", "file": "OctoMX-6.16-macos-universal.zip"}
+    line = '<p class="pkg-req pkg-later"><b>macOS: version 6.17 follows. Until then this is 6.16.</b></p>'
+    plain = {"version": "6.17", "packages": [pk, {"file": "OctoMX-6.17-macos-universal.zip"}]}
+    mixed = {"version": "6.17", "packages": [pk, mac], "mac_from": mf}
+    later = [  # (page, release.json, problems expected)
+        ("<p>x</p>", plain, 0),
+        (line, plain, 1),
+        ("<p>x</p>", dict(plain, packages=[pk, mac]), 1),
+        (line, mixed, 0),
+        ("<p>x</p>", mixed, 1),
+        (line + line, mixed, 1),
+        (line.replace("6.17 follows", "6.18 follows"), mixed, 1),
+        (line + '<a data-macos-url="x">', mixed, 1),
+        (line, dict(mixed, mac_from=dict(mf, version="6.17")), 4),
+        (line, dict(mixed, packages=[pk, dict(mac, tag="v6.17.0")]), 1),
+        (line, dict(mixed, packages=[dict(pk, version="6.16"), mac]), 2),
+    ]
+    for page, info, want in later:
+        got = mac_later_problems(page, info)
+        if len(got) != want:
+            fails += 1
+            print(f"check.py self-test: [mac-later] {page!r}, {info}: {len(got)} problem(s), want {want}: {got}")
+    n = len(cases) + len(later)
+    print(f"check.py self-test: {n - fails} of {n} cases right")
     return 1 if fails else 0
 
 
@@ -546,6 +610,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("site", nargs="?")
     ap.add_argument("--release")
+    ap.add_argument("--mac-from", help="[mac-later] the release dir the build's --mac-from named")
     ap.add_argument("--self-test", action="store_true", help="check the version rule on known pages and stop")
     a = ap.parse_args()
     if a.self_test:
@@ -807,14 +872,44 @@ def main():
             bad(f"the site is for version {info.get('version')}, the release dir for {version}")
         for f, h in sums.items():
             rel_pkgs[f] = {"sha256": h, "size": (rd / f).stat().st_size, "path": rd / f}
+        # [mac-later] the macOS package: the release dir's own, or (a build with --mac-from) the one of
+        # the older release dir, checked against that dir's SHA256SUMS
+        known = set(sums.values())
+        own_mac = [f for f in sums if f.startswith("OctoMX-") and f.endswith(MAC_SUFFIX)]
+        mf = info.get("mac_from")
+        if mf and own_mac:
+            bad(f"the site shows the macOS package of {mf.get('version')} (--mac-from), but the release dir has {own_mac}")
+        if not mf and not own_mac:
+            bad("the release dir has no macOS archive and the site was not built with --mac-from")
+        if a.mac_from and not mf:
+            bad(f"--mac-from {a.mac_from}: the site was not built with --mac-from")
+        if mf and not a.mac_from:
+            bad(f"the site was built with --mac-from (macOS {mf.get('version')}): give check.sh --mac-from <that release dir>")
+        if mf and a.mac_from:
+            md = Path(a.mac_from)
+            msums = {}
+            for line in (md / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+                m = re.fullmatch(r"([0-9a-f]{64}) [ *]?(\S+)", line.strip())
+                if m:
+                    msums[m.group(2)] = m.group(1)
+            f = mf.get("file", "")
+            if f not in msums or not (md / f).is_file():
+                bad(f"--mac-from {md}: SHA256SUMS or the folder has no {f}")
+            else:
+                rel_pkgs[f] = {"sha256": msums[f], "size": (md / f).stat().st_size, "path": md / f}
+                known.add(msums[f])
         for f, d in rel_pkgs.items():
             if d["sha256"] not in index:
                 bad(f"index.html lacks the SHA-256 of {f}")
             if f not in index:
                 bad(f"index.html lacks the file name {f}")
         for h in set(re.findall(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", index)):
-            if h not in sums.values():
+            if h not in known:
                 bad(f"index.html has a SHA-256 that is not in SHA256SUMS: {h}")
+        # the "Contents of SHA256SUMS" box is the release dir's file (without an older macOS package)
+        m = re.search(r'<pre class="sums"[^>]*>(.*?)</pre>', index, re.S)
+        if not m or sorted(html.unescape(m.group(1)).splitlines()) != sorted(f"{h}  {f}" for f, h in sums.items()):
+            bad("index.html: the contents of SHA256SUMS shown are not the release dir's SHA256SUMS")
         for msg in version_mentions(index, version):
             bad(msg)
         if f"OctoMX {version}" not in index:
@@ -823,6 +918,8 @@ def main():
         print("check: no --release given: the comparison with the release dir and the piece hashes are skipped")
 
     tag = info.get("tag", "")
+    for msg in mac_later_problems(index, info):
+        bad(msg)
     magnets = {}
     for u in re.findall(r'href="(magnet:[^"]+)"', index):
         q = parse_qs(urlsplit(u.replace("&amp;", "&")).query)
@@ -852,7 +949,7 @@ def main():
             bad(f"{tp.name}: infohash {ih} differs from release.json")
         if ti.get(b"piece length") != mt.PIECE:
             bad(f"{tp.name}: piece length is not {mt.PIECE}")
-        gh = f"{REPO}/releases/download/{tag}/{f}"
+        gh = f"{REPO}/releases/download/{p.get('tag', tag)}/{f}"   # [mac-later] an older package: its tag
         ul = t.get(b"url-list")
         ul = [ul] if isinstance(ul, bytes) else (ul or [])
         if not ul or ul[0] != gh.encode():
@@ -899,6 +996,8 @@ def main():
                     bad(f"eD2k link of {f}: the hash does not match the archive")
         if f'href="/torrents/{f}.torrent"' not in index:
             bad(f"index.html does not link /torrents/{f}.torrent")
+        if f.endswith(MAC_SUFFIX) and html.escape(f"shasum -a 256 {f}") not in index:
+            bad(f"index.html: the macOS checksum command does not name {f}")
     # torrents of older releases may stay in torrents/ (deploy.sh never deletes there): they only
     # have to parse
     if torrents_dir.is_dir():

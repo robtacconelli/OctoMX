@@ -332,6 +332,14 @@ A list is never refused for its age, so an old one still works, but a fresh one 
    package against `SHA256SUMS`, the redirect, and both signatures with gpgv) and
    `tools/site/deploy.sh` (it uploads `InRelease`, `Release` and `Release.gpg` last and keeps the
    by-hash files of earlier indexes).
+
+   [mac-later] A release published before its macOS package (Windows and Linux first, the Mac zip
+   added to the same GitHub release later): `dist` has no `OctoMX-<v>-macos-universal.zip`, so add
+   `--mac-from build/published-<previous> --mac-from-date <its date>` to `build.sh` (and
+   `--mac-from build/published-<previous>` to a separate `check.sh`). The macOS entry is then the
+   previous package, with "macOS: version <v> follows. Until then this is <previous>.", and
+   `release-links.md` leaves macOS out. When the Mac zip is in `dist` (and in `SHA256SUMS`), build and
+   deploy the site again without `--mac-from`.
 7. Check from outside: `curl -sI https://octomx.com/apt/pool/main/o/octomx/octomx_<v>_amd64.deb`
    answers 302 with the GitHub address, `curl -s https://octomx.com/apt/dists/stable/InRelease |
    gpgv --keyring <(gpg --dearmor < tools/release/files/deb/octomx-archive-keyring.asc) -` is a good

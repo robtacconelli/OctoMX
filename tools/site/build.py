@@ -38,6 +38,14 @@ and types) and the block also shows how to add the repository, with the key's fi
 
 torrents: one single-file BitTorrent v1 torrent per archive (tools/site/make-torrent.py), served as
 /torrents/<archive>.torrent, with the web seeds above in url-list and a magnet link next to it.
+
+[mac-later] A release published for Windows and Linux before its macOS package: with --mac-from <folder
+of the previous release> (and --mac-from-date, its date) a release folder without
+OctoMX-<v>-macos-universal.zip is built with the macOS package of that folder, everything of it (file,
+size, SHA-256, GitHub address, torrent, magnet, eD2k link) as the previous release's site had it, and
+the line "macOS: version <v> follows. Until then this is <old>." in its entry. SHA256SUMS on the page,
+the hero button's direct links and release-links.md have the release's own files only; release.json
+says "mac_from". Without --mac-from such a folder is refused; with the macOS archive there, --mac-from is.
 """
 import argparse
 import datetime as dt
@@ -98,7 +106,8 @@ def sha256_file(p):
 # ------------------------------------------------------------------------------------------------
 # release folder
 
-def read_release(rdir, tag_opt):
+def read_release(rdir, tag_opt, mac_later=False):
+    """mac_later: [mac-later] the folder may lack the macOS archive (build option --mac-from)"""
     rdir = Path(rdir)
     if not rdir.is_dir():
         die(f"no release folder {rdir}")
@@ -119,6 +128,16 @@ def read_release(rdir, tag_opt):
     pkgs = []
     for key, suffix, label, req, short in PLATFORMS:
         found = [f for f in sums if re.fullmatch(r"OctoMX-(\d+\.\d+(?:\.\d+)?)-" + re.escape(suffix), f)]
+        if not found and key == "macos":
+            # [mac-later] a release published for Windows and Linux first: the Mac archive must be in
+            # neither SHA256SUMS nor the folder (one there but not listed is a mistake, not a later Mac)
+            on_disk = sorted(f.name for f in rdir.glob("OctoMX-*-" + suffix))
+            if on_disk:
+                die(f"{on_disk[0]} is in {rdir} but not in SHA256SUMS")
+            if not mac_later:
+                die(f"SHA256SUMS lists no OctoMX-<version>-{suffix}; for a release published before its "
+                    "macOS package give --mac-from <the folder of the previous release>")
+            continue
         if len(found) != 1:
             die(f"SHA256SUMS must list exactly one OctoMX-<version>-{suffix} (found {found})")
         name = found[0]
@@ -134,7 +153,7 @@ def read_release(rdir, tag_opt):
         if digest != sums[name]:
             die(f"{name}: SHA-256 of the file differs from SHA256SUMS")
         pkgs.append({"key": key, "file": name, "sha256": digest, "size": p.stat().st_size,
-                     "label": label, "req": req, "short": short})
+                     "label": label, "req": req, "short": short, "dir": rdir})
     # [ver-1] the file names carry the shown version (6.00, tools/release/mxversion.py); the tag is the
     # full one (v6.0.0, or --tag for a patch release v6.0.1, whose files are still named 6.00)
     nums = [int(x) for x in version.split(".")] + [0]
@@ -145,6 +164,8 @@ def read_release(rdir, tag_opt):
     except ValueError as e:
         die(f"--tag {tag_opt}: {e}")
     tag = mxversion.tag(full)
+    for p in pkgs:   # the release each package comes from ([mac-later] the Mac one may be older)
+        p["version"], p["tag"] = version, tag
     # [pkg-1] the Debian package, one more line of SHA256SUMS since 6.00 (optional)
     deb = None
     debs = [f for f in sums if re.fullmatch(r"octomx_\d+\.\d+(?:[.+]\d+)?_amd64\.deb", f)]
@@ -163,6 +184,22 @@ def read_release(rdir, tag_opt):
         deb = {"file": name, "sha256": digest, "size": p.stat().st_size}
     return {"version": version, "tag": tag, "packages": pkgs, "deb": deb,
             "folder": mxversion.folder(full), "deb_version": mxversion.deb(full)}
+
+
+def add_mac_from(rel, mdir, date_opt, mirrors_path):
+    """[mac-later] a release published for Windows and Linux before its macOS package: the macOS package
+    of the earlier release folder mdir (complete and checked like any release folder), with its own
+    version, tag, date and download sources, as the site of that release showed it; the page says that
+    the new version follows (later_note)."""
+    old = read_release(mdir, None)
+    if tuple(map(int, old["version"].split("."))) >= tuple(map(int, rel["version"].split("."))):
+        die(f"--mac-from {mdir} is version {old['version']}, not older than the release ({rel['version']})")
+    mac = next(p for p in old["packages"] if p["key"] == "macos")
+    mac["date"] = release_date(old["tag"], date_opt, "--mac-from-date")
+    mac["mirrors"] = read_mirrors(mirrors_path, old)
+    rel["packages"].append(mac)   # last, where PLATFORMS has it
+    rel["mac_from"] = {"version": old["version"], "tag": old["tag"], "date": mac["date"].isoformat(),
+                       "file": mac["file"]}
 
 
 def read_apt(adir, rel):
@@ -189,12 +226,12 @@ def read_apt(adir, rel):
     return info
 
 
-def release_date(tag, date_opt):
+def release_date(tag, date_opt, opt="--date"):
     if date_opt:
         try:
             return dt.date.fromisoformat(date_opt)
         except ValueError:
-            die(f"--date {date_opt!r} is not YYYY-MM-DD")
+            die(f"{opt} {date_opt!r} is not YYYY-MM-DD")
     if shutil.which("gh"):
         try:
             out = subprocess.run(["gh", "release", "view", tag, "--repo", "robtacconelli/OctoMX",
@@ -204,7 +241,7 @@ def release_date(tag, date_opt):
                 return dt.date.fromisoformat(out.stdout.strip()[:10])
         except (OSError, subprocess.TimeoutExpired, ValueError):
             pass
-    die(f"no release date: give --date YYYY-MM-DD (gh release view {tag} did not answer)")
+    die(f"no release date: give {opt} YYYY-MM-DD (gh release view {tag} did not answer)")
 
 
 def human_date(d):
@@ -257,6 +294,7 @@ def read_mirrors(path, rel):
 
 
 def mirror_url(m, rel, fname):
+    """rel: the release, or a package (it has the version and tag of its own release, [mac-later])"""
     return (m["url"].replace("{version}", rel["version"]).replace("{tag}", rel["tag"])
             .replace("{file}", fname))
 
@@ -278,24 +316,26 @@ def load_make_torrent():
     return load_tool("make-torrent")
 
 
-def make_ed2k_links(rel, mirrors, rdir, web_source):
+def make_ed2k_links(rel, web_source):
     """eD2k link per archive; with web_source the GitHub address goes in as |s=...| (read by OctoMX
     only if its engine uses it: see the build option --ed2k-web-source)."""
     ek = load_tool("ed2k-link")
     for p in rel["packages"]:
-        d = ek.ed2k_hash(str(Path(rdir) / p["file"]))
+        d = ek.ed2k_hash(str(Path(p["dir"]) / p["file"]))
         p["ed2k_hash"] = d.hex().upper()
         p["ed2k"] = ek.ed2k_link(p["file"], p["size"], d,
-                                 [mirror_url(mirrors[0], rel, p["file"])] if web_source else [])
+                                 [mirror_url(p["mirrors"][0], p, p["file"])] if web_source else [])
 
 
-def make_torrents(rel, date, mirrors, rdir, out):
+def make_torrents(rel, out):
     mt = load_make_torrent()
     (out / "torrents").mkdir()
     for p in rel["packages"]:
-        ws = webseeds(mirrors, rel, p["file"])
-        data, ih, info = mt.make(str(Path(rdir) / p["file"]), ws, date,
-                                 f"OctoMX {rel['version']} for {PLATFORM_NAMES[p['key']]}, {BASE_URL}",
+        # [mac-later] an older Mac package gets the torrent its own release's site made (its web seeds,
+        # date and comment): the same file under the same name, so its magnet stays the same
+        ws = webseeds(p["mirrors"], p, p["file"])
+        data, ih, info = mt.make(str(Path(p["dir"]) / p["file"]), ws, p["date"],
+                                 f"OctoMX {p['version']} for {PLATFORM_NAMES[p['key']]}, {BASE_URL}",
                                  TRACKERS)
         (out / "torrents" / (p["file"] + ".torrent")).write_bytes(data)
         p["infohash"] = ih
@@ -428,12 +468,21 @@ ED2K_NOTE_WEB = ("<b>Torrent, magnet and eD2k</b> links lead to the same files, 
                  "newer fetch from it; other eD2k clients may need somebody who shares the file on eD2k or Kad.")
 
 
+def later_note(rel, p):
+    """[mac-later] the line of a package taken from an older release (--mac-from); None for the release's own"""
+    if p["version"] == rel["version"]:
+        return None
+    return f"{p['label']}: version {rel['version']} follows. Until then this is {p['version']}."
+
+
 def downloads_html(rel, date, mirrors, arts, ed2k_web=False):
     out = []
-    first = mirrors[0]
     for p in rel["packages"]:
         f = p["file"]
-        srcs = [(m, mirror_url(m, rel, f)) for m in mirrors]
+        first = p["mirrors"][0]
+        srcs = [(m, mirror_url(m, p, f)) for m in p["mirrors"]]
+        note = later_note(rel, p)
+        later = f'\n      <p class="pkg-req pkg-later"><b>{esc(note)}</b></p>' if note else ""
         main_url = srcs[0][1]
         sha = p["sha256"]
         steps = START_STEPS[p["key"]](rel, f)
@@ -450,7 +499,7 @@ def downloads_html(rel, date, mirrors, arts, ed2k_web=False):
     {art_svg(arts['os-' + p['key']], 32)}
     <div>
       <h3 id="h-{p['key']}">{esc(p['label'])}</h3>
-      <p class="pkg-req">{esc(p['req'])}</p>
+      <p class="pkg-req">{esc(p['req'])}</p>{later}
     </div>
   </div>
   <p class="pkg-file"><code>{esc(f)}</code> <span class="pkg-size" title="{p['size']:,} bytes">{human_size(p['size'])}</span></p>
@@ -576,13 +625,17 @@ def deb_html(rel, mirrors, apt, arts):
 
 def hero_download(rel, mirrors, arts):
     """Without JavaScript the button goes to #download; the script turns it into the direct link for
-    the visitor's system with the data below."""
+    the visitor's system with the data below. [mac-later] A package of an older release (--mac-from)
+    has no data: the script would label it with the release's version, so on that system the button
+    stays the link to #download, where the package says which version it is."""
+    own = [p for p in rel["packages"] if not later_note(rel, p)]
     data = " ".join(
         f'data-{p["key"]}-url="{esc(mirror_url(mirrors[0], rel, p["file"]))}" '
-        f'data-{p["key"]}-size="{human_size(p["size"])}"' for p in rel["packages"])
+        f'data-{p["key"]}-size="{human_size(p["size"])}"' for p in own)
+    sub = ", ".join([p["short"] for p in own] + [f'{p["short"]} {p["version"]}' for p in rel["packages"] if p not in own])
     return (f'<a class="cta" id="hero-dl" href="#download" data-version="{esc(rel["version"])}" {data}>'
             f'{art_svg(arts["arrow-down"], 20)}<span class="cta-text">Download OctoMX {esc(rel["version"])}</span>'
-            f'<span class="cta-sub">Windows, Linux, macOS</span></a>')
+            f'<span class="cta-sub">{esc(sub)}</span></a>')
 
 
 def write_release_links(rel, date, mirrors, path):
@@ -591,7 +644,10 @@ def write_release_links(rel, date, mirrors, path):
         return t.replace("|", "\\|")
 
     lines = [f"## Downloads of OctoMX {rel['version']}", ""]
-    for p in rel["packages"]:
+    # [mac-later] the page of this release lists its own files only: a package of an older release
+    # (--mac-from) is left out, with one line that it follows (rebuild when it is there)
+    own = [p for p in rel["packages"] if not later_note(rel, p)]
+    for p in own:
         lines += [f"### {p['label']} ({p['req']}): `{p['file']}`", "",
                   "| | |", "|---|---|",
                   f"| GitHub | [{p['file']}]({mirror_url(mirrors[0], rel, p['file'])}) |",
@@ -604,7 +660,11 @@ def write_release_links(rel, date, mirrors, path):
         lines += [f"### Debian and Ubuntu (Ubuntu 24.04 or newer, Debian 13): `{d['file']}`", "",
                   f"`sudo apt install ./{d['file']}`, or from the repository: see {BASE_URL}#dl-deb", "",
                   f"SHA-256 `{d['sha256']}`", ""]
-    lines += [f"`SHA256SUMS` has the checksums of all {'four' if rel['deb'] else 'three'} and `SHA256SUMS.sig` is its signature. "
+    for p in rel["packages"]:
+        if p not in own:
+            lines += [f"### {p['label']} ({p['req']})", "", f"The {p['label']} package of {rel['version']} follows.", ""]
+    n = len(own) + (1 if rel["deb"] else 0)
+    lines += [f"`SHA256SUMS` has the checksums of all {['two', 'three', 'four'][n - 2]} and `SHA256SUMS.sig` is its signature. "
               "Torrent, magnet and eD2k links lead to the same files, with the same checksums.", ""]
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -857,15 +917,26 @@ def main():
     ap.add_argument("--ed2k-web-source", action="store_true")
     ap.add_argument("--gtm", help="Google Tag Manager id (default: website/site.json; empty: no tag)")
     ap.add_argument("--apt", help="the APT repository folder of tools/release/apt-repo.py: served as /apt/")
+    ap.add_argument("--mac-from", help="[mac-later] the folder of the previous release: its macOS package, "
+                    "while the release folder has none yet")
+    ap.add_argument("--mac-from-date", help="the release date of --mac-from (default: gh release view)")
     args = ap.parse_args()
     gtm = read_gtm(args.gtm)
+    if args.mac_from_date and not args.mac_from:
+        die("--mac-from-date is the date of the --mac-from release: give --mac-from too")
 
-    rel = read_release(args.release_dir, args.tag)
+    rel = read_release(args.release_dir, args.tag, mac_later=bool(args.mac_from))
+    if args.mac_from and any(p["key"] == "macos" for p in rel["packages"]):
+        die(f"--mac-from: {args.release_dir} has its own macOS package; build without --mac-from")
     apt = read_apt(args.apt, rel) if args.apt else None
     if apt and not rel["deb"]:
         die("--apt needs the .deb in the release folder (SHA256SUMS lists octomx_<version>_amd64.deb)")
     date = release_date(rel["tag"], args.date)
     mirrors = read_mirrors(args.mirrors, rel)
+    for p in rel["packages"]:
+        p["date"], p["mirrors"] = date, mirrors
+    if args.mac_from:
+        add_mac_from(rel, args.mac_from, args.mac_from_date, args.mirrors)
     notes_p = args.notes
     if not notes_p:
         guess = Path(args.release_dir).resolve().parent / "release-notes" / f"{rel['tag']}.md"
@@ -873,7 +944,8 @@ def main():
     notes = release_notes(notes_p)
 
     out = Path(args.out).resolve()
-    if out == ROOT or ROOT.is_relative_to(out) or out == Path(args.release_dir).resolve():
+    if out == ROOT or ROOT.is_relative_to(out) or out == Path(args.release_dir).resolve() \
+            or (args.mac_from and out == Path(args.mac_from).resolve()):
         die(f"refusing to write into {out}")
     if out.exists():
         if not (out / ".octomx-site").is_file() and any(out.iterdir()):
@@ -893,8 +965,8 @@ def main():
     shutil.copyfile(fonts / "COPYING.LGPL-2.1", out / "fonts/COPYING.LGPL-2.1.txt")
     shutil.copyfile(WEB / "fonts-README.txt", out / "fonts/README.txt")
     # torrents of this release (small files, served from the site itself)
-    make_torrents(rel, date, mirrors, args.release_dir, out)
-    make_ed2k_links(rel, mirrors, args.release_dir, args.ed2k_web_source)
+    make_torrents(rel, out)
+    make_ed2k_links(rel, args.ed2k_web_source)
     if apt:   # [pkg-1] the repository as it is (signed indexes, key, its .htaccess)
         shutil.copytree(Path(args.apt), out / "apt")
 
@@ -919,7 +991,8 @@ def main():
     (out / "site.webmanifest").write_text(manifest, encoding="utf-8")
 
     pk = {p["key"]: p for p in rel["packages"]}
-    sums_list = rel["packages"] + ([rel["deb"]] if rel["deb"] else [])
+    own = [p for p in rel["packages"] if not later_note(rel, p)]   # [mac-later] the files of SHA256SUMS
+    sums_list = own + ([rel["deb"]] if rel["deb"] else [])
     sums_url = mirror_url(mirrors[0], rel, "SHA256SUMS")
     sig_url = mirror_url(mirrors[0], rel, "SHA256SUMS.sig")
     tokens = {
@@ -936,7 +1009,8 @@ def main():
         "SUMS_URL": esc(sums_url),
         "SIG_URL": esc(sig_url),
         "SUMS_TEXT": esc("\n".join(f"{p['sha256']}  {p['file']}" for p in sums_list)),
-        "SUMS_WHAT": "all three archives and of the Debian package" if rel["deb"] else "all three archives",
+        "SUMS_WHAT": (("all three archives" if len(own) == 3 else "the " + " and ".join(p["label"] for p in own) + " archives")
+                      + (" and of the Debian package" if rel["deb"] else "")),
         "DEB": deb_html(rel, mirrors, apt, arts),
         "RELEASE_URL": esc(f"{REPO}/releases/tag/{rel['tag']}"),
         "MAIN_SOURCE": esc(mirrors[0]["name"]),
@@ -974,8 +1048,9 @@ def main():
     (out / "release.json").write_text(json.dumps({
         "version": rel["version"], "tag": rel["tag"], "date": date.isoformat(),
         "packages": [{"file": p["file"], "size": p["size"], "sha256": p["sha256"], "infohash": p["infohash"],
-                      "torrent": p["torrent"], "webseeds": webseeds(mirrors, rel, p["file"]),
-                      "ed2k": p["ed2k_hash"]}
+                      "torrent": p["torrent"], "webseeds": webseeds(p["mirrors"], p, p["file"]),
+                      "ed2k": p["ed2k_hash"],
+                      **({"version": p["version"], "tag": p["tag"]} if later_note(rel, p) else {})}
                      for p in rel["packages"]],
         "sources": [m["id"] for m in mirrors],
         "force_https": bool(args.force_https),
@@ -983,10 +1058,14 @@ def main():
         "gtm": gtm,
         "deb": rel["deb"],
         "apt": {k: apt[k] for k in ("version", "file", "size", "sha256", "fingerprint", "pool_mode", "date")} if apt else None,
+        **({"mac_from": rel["mac_from"]} if rel.get("mac_from") else {}),
     }, indent=1) + "\n", encoding="utf-8")
     write_release_links(rel, date, mirrors, out.parent / "release-links.md")
     total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
     nfiles = sum(1 for f in out.rglob("*") if f.is_file())
+    if rel.get("mac_from"):
+        print(f"build: [mac-later] macOS is {rel['mac_from']['version']} (--mac-from): build again without "
+              f"--mac-from when the macOS package of {rel['version']} is in the release folder")
     print(f"build: OctoMX {rel['version']} ({date.isoformat()}), {len(mirrors)} source(s), "
           f"{'with the APT repository, ' if apt else ('with the .deb, ' if rel['deb'] else '')}"
           f"{nfiles} files, {total:,} bytes, {'Google tag ' + gtm if gtm else 'no tag'}, in {out}")
