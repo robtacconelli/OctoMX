@@ -53,7 +53,11 @@ prune_sources() {
     local d
     for d in "zlib-$ZLIB_VER" "openssl-$OPENSSL_VER" "boost-$BOOST_VER" "libtorrent-rasterbar-$LIBTORRENT_VER"; do
         [ -d "$SRC/$d" ] || continue
-        (cd "$SRC/$d" && find . -type f ! -path './LICENSE*' ! -path './COPYING*' ! -path './LICENSE_1_0.txt' -delete && find . -type d -empty -delete)
+        # [wt-617] and the licences of what libtorrent brings for WebTorrent (deps/libdatachannel and its own deps)
+        (cd "$SRC/$d" && find . -type f ! -path './LICENSE*' ! -path './COPYING*' ! -path './LICENSE_1_0.txt' \
+             ! -path './deps/libdatachannel/LICENSE' ! -path './deps/libdatachannel/deps/libjuice/LICENSE' \
+             ! -path './deps/libdatachannel/deps/usrsctp/LICENSE.md' ! -path './deps/libdatachannel/deps/plog/LICENSE' \
+             -delete && find . -type d -empty -delete)
     done
     rm -rf "$DL" "$BLD"
     say "sources pruned to their licence files: $(cd "$SRC" && find . -maxdepth 2 -type f | grep -v '/librats/' | tr '\n' ' ')"
