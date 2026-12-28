@@ -69,7 +69,7 @@ cd src/boost-1.92.0 && ./bootstrap.sh --with-toolset=gcc && ./b2 --build-dir=bui
 ```
 cmake -S src/libtorrent-rasterbar-2.1.3 -B build/<t>/libtorrent <common> [toolchain] -DCMAKE_CXX_STANDARD=17 \
   -DOPENSSL_ROOT_DIR=$P -DOPENSSL_USE_STATIC_LIBS=ON -DBoost_ROOT=$P \
-  -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=OFF
+  -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=ON
 cmake --build ... && cmake --install ...
 # post-install: drop "$<$<CONFIG:Debug>:TORRENT_USE_ASSERTS>" from the exported target so
 # Debug consumers stay ABI-compatible with this Release library
@@ -77,6 +77,11 @@ cmake --build ... && cmake --install ...
 Exported target `LibtorrentRasterbar::torrent-rasterbar` carries the needed defines
 (`TORRENT_USE_OPENSSL`, `TORRENT_USE_LIBCRYPTO`, `TORRENT_SSL_PEERS`, `BOOST_ASIO_*`, win: `WIN32_LEAN_AND_MEAN`)
 and link deps (OpenSSL::SSL, Boost::headers, Threads; win: bcrypt mswsock ws2_32 iphlpapi crypt32).
+`-Dwebtorrent=ON` (6.17, WebTorrent; OctoMX keeps it off until the user switches it on) also builds the
+libraries libtorrent brings in `deps/libdatachannel` (libdatachannel, libjuice, usrsctp, plog; with the
+OpenSSL above, no GnuTLS) and installs `libdatachannel-static.a`, `libjuice-static.a` and `libusrsctp.a`
+beside libtorrent; the exported target lists them (`LibtorrentRasterbar::LibDataChannelStatic`,
+`LibJuiceStatic`, `usrsctp`, `plog`), so nothing changes for a consumer.
 
 ## Using them
 

@@ -8,6 +8,7 @@
 ed3k (QUIC)
 OctoMX
 BitTorrent
+WebTorrent
 BitTorrent (DHT)
 Kad
 Gnutella
@@ -161,3 +162,16 @@ virtual
 %n ultrapeers
 %n uploads
 (%n bytes)
+# the maps of the Networks page: names, units and words this language uses as they are
+ultrapeer
+Ping: %1
+Push
+Ping, pong
+ID %1, %2
+ID
+Bits
+ping
+ID: %1
+Relay
+relay %1
+Link:

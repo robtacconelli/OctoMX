@@ -11,6 +11,7 @@
 #include <QtWidgets/QCheckBox>
 #include <QtWidgets/QAbstractSlider>
 #include <QtWidgets/QHeaderView>
+#include <QtWidgets/QLabel>
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QRadioButton>
 #include <QtWidgets/QScrollBar>
@@ -24,6 +25,7 @@
 #include "ui/kit/widgets.h"
 #include "ui/models/search_model.h"
 #include "ui/pages/chat_page.h"
+#include "ui/pages/networks/overview_tab.h"
 #include "ui/pages/search_page.h"
 #include "ui/pages/transfers_page.h"
 #include "ui/dialogs/about_dialog.h"
@@ -36,6 +38,7 @@
 #include "ui/dialogs/setup_wizard.h"
 #include "ui/dialogs/share_dialogs.h"
 #include "ui/dialogs/simple_dialogs.h"
+#include "ui/pages/networks/network_actions.h"   // networkTabs(): networksViewNames()
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialogButtonBox>
 #include <QtWidgets/QTabBar>
@@ -45,6 +48,15 @@ using namespace mx;
 using namespace mx::ui;
 
 namespace {
+
+// [27 Dec] every view of the Networks page by the name selectSubTab() takes: the tabs Overview and Protocol Networks, then
+// Network Maps with each network chosen (the one place that knows them: a walk over the page uses it)
+QStringList networksViewNames()
+{
+    QStringList l{QStringLiteral("overview"), QStringLiteral("protocol")};
+    for (const NetworkTabInfo &t : networkTabs()) l << QString::fromLatin1(t.key);
+    return l;
+}
 
 void settle()
 {
@@ -587,9 +599,12 @@ private slots:
             audit(m_app.mw, QString::fromLatin1(id), &missing, &checked);
         }
         m_app.mw->showPage(QStringLiteral("networks"));
-        m_app.mw->page(QStringLiteral("networks"))->selectSubTab(QStringLiteral("other"));
-        QTest::qWait(20);
-        audit(m_app.mw, QStringLiteral("networks/other"), &missing, &checked);
+        for (const QString &t : networksViewNames()) {   // [maps-1]
+            if (!m_app.mw->page(QStringLiteral("networks"))->selectSubTab(t))
+                continue;
+            QTest::qWait(20);
+            audit(m_app.mw, QStringLiteral("networks/") + t, &missing, &checked);
+        }
         if (auto *chat = qobject_cast<ChatPage *>(m_app.mw->page(QStringLiteral("chat")))) {
             m_app.mw->showPage(QStringLiteral("chat"));
             chat->selectSubTab(QStringLiteral("list"));
@@ -764,6 +779,205 @@ private slots:
         m_app.start(profile());
     }
 
+    // [uig-617] every list of the Networks page in a small window. In 6.17 the list of networks beside the classic column
+    // of Overview got what the column of 494 px left of the page: 0 px on Linux at 640 x 480 with the Hotlist (which
+    // columnsAlwaysFillTheList skips, a list without a viewport), 14 px under wine, whose page was a little wider.
+    // Wanted on Overview: the list is hidden, or it shows every name whole (minimumListWidth()); with it the column
+    // narrows down to 379 px and nothing of it is cut or covered; without it the column is the one of 6.16, at the same
+    // place. On a network's tab the list under the map keeps a viewport of kNetListMin px (the box and a name) or
+    // nearly the whole page. Also with wider fonts, which take a list more room (wine draws Tahoma wider than Linux).
+    void networkListsInASmallWindow_data()
+    {
+        QTest::addColumn<double>("scale");
+        QTest::addColumn<QString>("font");
+        QTest::newRow("100%") << 1.0 << QString();
+        QTest::newRow("150%") << 1.5 << QString();
+        QTest::newRow("200%") << 2.0 << QString();
+        QTest::newRow("100% wide font") << 1.0 << QStringLiteral("Tahoma,11,bold");
+        QTest::newRow("200% wide font") << 2.0 << QStringLiteral("Tahoma,11,bold");
+    }
+
+    void networkListsInASmallWindow()
+    {
+        QFETCH(double, scale);
+        QFETCH(QString, font);
+        constexpr int kNetListMin = 120;
+        m_app.stop();
+        Fonts::instance()->attach(nullptr);
+        setUiScale(scale);
+        installClassicLook(qApp);
+        m_app.start(profile(QStringLiteral("netlists%1%2").arg(int(scale * 100)).arg(font.isEmpty() ? 0 : 1)));
+        if (!font.isEmpty()) {
+            m_app.core->settings()->setValue(keys::ui::FontNormal, font);
+            m_app.core->settings()->setValue(keys::ui::FontDynamic, font);
+        }
+        m_app.mw->setHotlistVisible(true);
+        m_app.mw->showPage(QStringLiteral("networks"));
+        Page *np = m_app.mw->page(QStringLiteral("networks"));
+        QVERIFY(np->selectSubTab(QStringLiteral("overview")));
+        settle();
+        auto *o = np->findChild<QWidget *>(QStringLiteral("networksOverview"));
+        auto *netList = np->findChild<MxListView *>(QStringLiteral("networkList"));
+        QVERIFY(o && netList);
+        if (!font.isEmpty())   // the fonts were taken (the lists of the page draw in the normal font)
+            QVERIFY(netList->font().bold());
+
+        // the right-most controls of the column, and where the column of 6.16 has them (overview_tab.cpp at 6.16)
+        const QList<QPair<QString, QRect>> rightMost{
+            {QStringLiteral("btnDisconnect"), SR(246, 9, 232, 22).translated(S(8), 0)},
+            {QStringLiteral("btnConnectionTest"), SR(1 + 340, 42 + 62, 126, 21).translated(S(8), 0)},
+            {QStringLiteral("btnChangeName"), SR(332, 23, 122, 22).translated(SR(1, 142, 477, 61).translated(S(8), 0).topLeft())},
+        };
+        const auto checkOverview = [&](const QString &where) {
+            QStringList out;
+            for (const auto &[name, classic] : rightMost) {
+                const QWidget *b = o->findChild<QWidget *>(name);
+                const QRect r(b->mapTo(o, QPoint(0, 0)), b->size());
+                if (!netList->isVisible() && r != classic)
+                    out << where + QStringLiteral(": no list, %1 moved").arg(name);
+                if (netList->isVisible() && (r.right() >= netList->x() || r.right() >= o->width()))
+                    out << where + QStringLiteral(": %1 under the list or cut (right %2, list at %3, page %4)")
+                                       .arg(name, QString::number(r.right()), QString::number(netList->x()), QString::number(o->width()));
+            }
+            if (!netList->isVisible())
+                return out;
+            if (netList->width() < netList->minimumListWidth())
+                out << where + QStringLiteral(": a list of %1 px, needs %2").arg(QString::number(netList->width()), QString::number(netList->minimumListWidth()));
+            // every name whole after its box (2 + 13 + 3 px) and the 2 px in front of the text
+            const QFontMetrics fm(netList->font());
+            for (int r = 0; r < netList->model()->rowCount(); ++r) {
+                const QString name = netList->model()->index(r, 0).data().toString();
+                const int need = S(2 + 13 + 3) + S(2) + fm.horizontalAdvance(name);
+                if (netList->header()->sectionSize(0) < need)
+                    out << where + QStringLiteral(": %1 needs %2 px, has %3").arg(name, QString::number(need), QString::number(netList->header()->sectionSize(0)));
+            }
+            return out;
+        };
+
+        // the smallest window, the 640 x 480 of columnsAlwaysFillTheList, and a little more: every tab with a list
+        const QSize smallest = m_app.mw->minimumSize();
+        const QList<QSize> sizes{smallest, smallest.expandedTo(QSize(S(640), S(480))), QSize(S(760), S(520))};
+        QStringList bad;
+        int tabs = 0;
+        for (const QSize &size : sizes) {
+            m_app.mw->resize(size);
+            settle();
+            const QString at = QStringLiteral("%1x%2").arg(QString::number(size.width()), QString::number(size.height()));
+            np->selectSubTab(QStringLiteral("overview"));
+            settle();
+            bad << checkOverview(at + QStringLiteral(" overview (page %1)").arg(o->width()));
+            for (const QString &view : networksViewNames()) {   // [27 Dec] three tabs: every view by its name
+                if (!np->selectSubTab(view))
+                    continue;
+                settle();
+                MxListView *list = nullptr;
+                for (MxListView *l : np->findChildren<MxListView *>())
+                    if (l->isVisible() && l != netList) list = l;
+                if (!list)
+                    continue;
+                ++tabs;
+                const int page = np->width();
+                const int want = qMin(S(kNetListMin), page - S(40));   // a page narrower than a list: nearly all of it
+                if (list->viewport()->width() < want)
+                    bad << at + QStringLiteral(" %1 (page %2): viewport %3, wanted %4").arg(list->objectName(), QString::number(page),
+                                                                                          QString::number(list->viewport()->width()), QString::number(want));
+            }
+        }
+        QVERIFY(tabs >= 3 * 10);
+        QVERIFY2(bad.isEmpty(), qPrintable(bad.join(QLatin1Char('\n'))));
+
+        // the page where the list first appears: the narrowest column (379 px from 8 + 1 px, or what the screen name or
+        // a radio needs) and 8 px before the list; one pixel less hides it. The Hotlist closed and no least size of the
+        // window: such a page lies below the smallest window at 150 % and would not fit a screen at 200 % with the Hotlist
+        m_app.mw->setHotlistVisible(false);
+        m_app.mw->setMinimumSize(0, 0);
+        np->selectSubTab(QStringLiteral("overview"));
+        settle();
+        const auto pageWidth = [&](int w) {
+            m_app.mw->resize(m_app.mw->width() - o->width() + w, m_app.mw->height());
+            QTRY_COMPARE_WITH_TIMEOUT(o->width(), w, 5000);
+            settle();
+        };
+        const QWidget *name = o->findChild<QWidget *>(QStringLiteral("screenName"));
+        auto *headline = o->findChild<QLabel *>(QStringLiteral("statusHeadline"));
+        auto *detail = o->findChild<StaticText *>(QStringLiteral("statusDetail"));
+        auto *i2p = o->findChild<StaticText *>(QStringLiteral("statusI2p"));
+        QVERIFY(headline && detail && i2p);
+        const auto widest = [](const QWidget *w, const QString &text) {
+            int px = 0;
+            for (const QString &line : text.split(QLatin1Char('\n')))
+                px = qMax(px, w->fontMetrics().horizontalAdvance(line));
+            return px;
+        };
+        // the status texts are whole: the headline and the detail, the I2P line before Connection Test (a text longer than
+        // its place in the classic column, 380 / 268 px, as wide as there)
+        const auto statusWhole = [&] {
+            const QWidget *test = o->findChild<QWidget *>(QStringLiteral("btnConnectionTest"));
+            return headline->width() >= qMin(S(380), widest(headline, headline->text())) && detail->width() >= qMin(S(380), widest(detail, detail->text()))
+                   && i2p->width() >= qMin(S(268), widest(i2p, i2p->text())) && i2p->mapTo(o, QPoint(i2p->width(), 0)).x() <= test->x();
+        };
+        const auto firstPage = [&] {
+            int colMin = S(379);
+            colMin = qMax(colMin, S(112 + 20 + 145) + name->fontMetrics().horizontalAdvance(m_app.core->network()->screenName()));
+            for (const char *r : {"radioSecondary", "radioPrimary"})
+                colMin = qMax(colMin, o->findChild<QWidget *>(QLatin1String(r))->sizeHint().width() + S(37));
+            colMin = qMax(colMin, S(476 + 1) - S(380) + qMax(widest(headline, headline->text()), widest(detail, detail->text())));
+            colMin = qMax(colMin, S(476 + 1) - S(268) + widest(i2p, i2p->text()));
+            return S(8) + S(476 + 2) + S(8) - (S(476 + 1) - qMin(colMin, S(476 + 1))) + netList->minimumListWidth();
+        };
+        const int first = firstPage();
+        pageWidth(first - 1);
+        QVERIFY(!netList->isVisible());
+        QVERIFY2(checkOverview(QStringLiteral("page %1").arg(first - 1)).isEmpty(), qPrintable(checkOverview(QStringLiteral("-")).join(QLatin1Char('\n'))));
+        pageWidth(first);
+        QVERIFY(netList->isVisible());
+        QVERIFY2(checkOverview(QStringLiteral("page %1").arg(first)).isEmpty(), qPrintable(checkOverview(QStringLiteral("-")).join(QLatin1Char('\n'))));
+        // nothing of the narrowest column cut: every part left of the list, the radios' and buttons' texts whole
+        for (QWidget *w : o->findChildren<QWidget *>(Qt::FindDirectChildrenOnly))
+            if (w != netList && w->isVisible())
+                QVERIFY2(w->geometry().right() < netList->x(), qPrintable(w->objectName()));
+        // (Connection Test and Change keep their widths of 6.16: in a wide font their texts may not fit there either)
+        for (QAbstractButton *b : o->findChildren<QAbstractButton *>())
+            if (qobject_cast<QRadioButton *>(b))
+                QVERIFY2(b->width() >= b->sizeHint().width(), qPrintable(b->objectName()));
+            else if (b->objectName() == QLatin1String("btnConnect") || b->objectName() == QLatin1String("btnDisconnect"))
+                QVERIFY2(b->width() >= b->fontMetrics().horizontalAdvance(b->text()) + S(6), qPrintable(b->objectName()));
+        QVERIFY(name->width() >= name->fontMetrics().horizontalAdvance(m_app.core->network()->screenName()));
+        QVERIFY2(statusWhole(), qPrintable(detail->text()));
+        // a longer status text set while the page is shown: the list appears only on a wider page, the text whole (not
+        // where the column is the classic one already: the detail in a wide font)
+        auto *tab = qobject_cast<OverviewTab *>(o);
+        const QString i2pBefore = i2p->text();
+        const bool narrowed = first < S(8) + S(476 + 2) + S(8) + netList->minimumListWidth();
+        if (narrowed) {
+            tab->setI2pText(QStringLiteral("I2P: a longer state for this row, eleven words or so"));
+            QVERIFY(firstPage() > first);
+            QVERIFY(!netList->isVisible());
+            QVERIFY2(checkOverview(QStringLiteral("longer I2P line")).isEmpty(), qPrintable(checkOverview(QStringLiteral("-")).join(QLatin1Char('\n'))));
+            pageWidth(firstPage());
+            QVERIFY(netList->isVisible());
+            QVERIFY(statusWhole());
+            tab->setI2pText(i2pBefore);
+            pageWidth(first);
+            QVERIFY(netList->isVisible());
+        }
+
+        // while the page is shown: a column hidden gives its least width back to the column of Overview, a wider font
+        // takes more than there is, and the list goes
+        const int before = netList->width();
+        netList->setColumnVisible(2, false);
+        if (narrowed)
+            QTRY_VERIFY2(netList->width() < before, qPrintable(widthsOf(netList)));
+        netList->setColumnVisible(2, true);
+        QTRY_COMPARE(netList->width(), before);
+        if (font.isEmpty()) {
+            m_app.core->settings()->setValue(keys::ui::FontNormal, QStringLiteral("Tahoma,11,bold"));
+            m_app.core->settings()->setValue(keys::ui::FontDynamic, QStringLiteral("Tahoma,11,bold"));
+            QTRY_VERIFY(!netList->isVisible());
+            QVERIFY2(checkOverview(QStringLiteral("wider font")).isEmpty(), qPrintable(checkOverview(QStringLiteral("-")).join(QLatin1Char('\n'))));
+        }
+    }
+
     void columnsAlwaysFillTheList_data()
     {
         QTest::addColumn<double>("scale");
@@ -798,7 +1012,8 @@ private slots:
             {"transfers", nullptr, {QStringLiteral("downloadList"), QStringLiteral("uploadList")}},
             {"shared", nullptr, {QStringLiteral("sharedList")}},
             {"chat", nullptr, {QStringLiteral("chatUserList")}},
-            {"networks", "other", {QStringLiteral("serverList")}},
+            {"networks", "overview", {QStringLiteral("networkList")}},
+            {"networks", "ed2k", {QStringLiteral("serverList_ed2k")}},
         };
         QRandomGenerator rnd(quint32(4242 + scale * 100));
         auto visibleLists = [this]() {
@@ -908,7 +1123,10 @@ private slots:
         }
         QVERIFY(checkedLists > 160);
         QVERIFY2(seen.size() >= 5, qPrintable(QStringList(seen.values()).join(QLatin1Char(','))));
-        // a restart keeps the layout of the lists the user touched
+        // a restart keeps the layout of the lists the user touched. [uig-617] In a window the screen holds: under wine
+        // at 200 % the steps left it 1638 x 1427 on a screen of 1604 x 1178, and the window of the restart was smaller
+        m_app.mw->resize(minSize);
+        QTRY_COMPARE(m_app.mw->size(), minSize);
         m_app.mw->showPage(QStringLiteral("transfers"));
         MxListView *down = list(QStringLiteral("downloadList"));
         dragBorder(down, visibleOf(down).first(), S(30));
@@ -921,7 +1139,8 @@ private slots:
         m_app.start(prof);
         m_app.mw->resize(winSize);
         m_app.mw->showPage(QStringLiteral("transfers"));
-        QTest::qWait(30);
+        QTRY_COMPARE(m_app.mw->size(), winSize);   // a window manager (wine) may apply it later
+        settle();
         down = list(QStringLiteral("downloadList"));
         QStringList after;
         for (int c = 0; c < down->header()->count(); ++c)

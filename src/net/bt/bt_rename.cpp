@@ -45,6 +45,30 @@ QString cleanRel(const QString &path)
     return p;
 }
 
+bool pathKeepsNameRules(const QString &rel, const QStringList &keep, QString *badPart)
+{
+    const QString p = cleanRel(rel);
+    if (p.isEmpty() || p == QLatin1String(".") || p == QLatin1String("..") || p.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(p))
+        return false;
+    QList<QStringList> kept;
+    for (const QString &k : keep)
+        if (!k.isEmpty())
+            kept << cleanRel(k).split(QLatin1Char('/'));
+    const QStringList parts = p.split(QLatin1Char('/'));
+    for (int j = 0; j < parts.size(); ++j) {
+        const QString &part = parts.at(j);
+        bool known = false;
+        for (const QStringList &k : std::as_const(kept))
+            known = known || (j < k.size() && k.at(j) == part);
+        if (!known && names::problem(part) != names::Problem::None) {
+            if (badPart)
+                *badPart = part;
+            return false;
+        }
+    }
+    return true;
+}
+
 QString namesNotice(const QStringList &told)
 {
     if (told.isEmpty())
@@ -328,7 +352,10 @@ void Worker::applyNamesAt(Torrent &t, lt::add_torrent_params &atp)
             durable::syncDir(save);
         }
         changed = changed || !t.rec.namesFrom.isEmpty();
-        t.rec.namesFrom.clear();
+        // [readd-617] r5 (F2): the names from before the rename stay while its removal is written down: the removal
+        // notes them for the add that follows (writeLeftNames), also after a stop right after this record
+        if (!(t.rec.afterRename & Record::kAfterRemove))
+            t.rec.namesFrom.clear();
     }
     if (changed) {
         writeRecordSynced(m_dataDir, t.id, t.rec);
@@ -353,10 +380,10 @@ void Worker::applyNamesAt(Torrent &t, lt::add_torrent_params &atp)
             } else if (x && x->inSession && x->rec.heldRun) {   // not started: the run state comes back now
                 const int run = std::exchange(x->rec.heldRun, 0);
                 writeRecordSynced(m_dataDir, x->id, x->rec);
-                if (run == 2) {
+                if (run == 2 && !x->leavingOnly) {   // [readd-617] r5: one that only leaves stays paused (quietToLeave)
                     x->h.set_flags(lt::torrent_flags::auto_managed);
                     x->h.resume();
-                } else if (run == 1) {
+                } else if (run == 1 && !x->leavingOnly) {
                     x->h.resume();
                 }
             }
@@ -375,6 +402,7 @@ QString Worker::torrentName(const Torrent &t) const
 void Worker::noteNames(const Torrent &t, TorrentSnapshot &s) const
 {
     s.renaming = bool(t.renaming) || t.renamePending;
+    s.namesUntold = t.rec.namesUntold && !t.removing && t.gen != kLeavingAtStart;   // [readd-617] r6: the engine confirms (namesTaken)
     if (t.ti && t.ti->is_valid())
         noteNamesIn(s, t.ti->layout(), QString::fromStdString(t.ti->name()), t.rec.names);
 }
@@ -390,7 +418,10 @@ void Worker::renameFiles(const QString &id, const QMap<int, QString> &paths, boo
         if (quiet)
             return;
         const TorrentSnapshot snap = t ? makeSnapshot(*t) : TorrentSnapshot();
-        post([sink = m_sink, id, why, snap] { sink->wRenamed(id, false, why, snap); });
+        if (t)
+            postFor(*t, [sink = m_sink, id, why, snap] { sink->wRenamed(id, false, why, snap); });   // [readd-617]
+        else
+            post([sink = m_sink, id, why, snap] { sink->wRenamed(id, false, why, snap); });
     };
     if (!t || t->removing)
         return fail(MX_TR("the torrent is not there any more"));
@@ -455,7 +486,7 @@ void Worker::renameFiles(const QString &id, const QMap<int, QString> &paths, boo
     if (r->todo.empty()) {
         if (!quiet) {
             const TorrentSnapshot snap = makeSnapshot(*t);
-            post([sink = m_sink, id, snap] { sink->wRenamed(id, true, QString(), snap); });
+            postFor(*t, [sink = m_sink, id, snap] { sink->wRenamed(id, true, QString(), snap); });
         }
         return;
     }
@@ -531,6 +562,12 @@ void Worker::renameNext(Torrent &t)
     }
     if (r.todo.empty())
         return finishRename(t);
+#ifdef MX_TEST_HOOKS
+    if (m_testStallRenameAfter >= 0 && int(r.done.size()) >= m_testStallRenameAfter && !r.undoing) {
+        qCWarning(lcBt) << "test hook: the rename stops after" << m_testStallRenameAfter << "files (MX_TEST_READD_STALL_RENAME_AFTER)";
+        return;   // [readd-617] r3 tests: as a rename whose next file libtorrent never gets to
+    }
+#endif
     if (!t.inSession || !t.ti || !t.ti->is_valid()) {
         // the session stops: what is renamed stays so, the record keeps the names it goes to, the next
         // start finishes the rename (applyNames)
@@ -545,8 +582,22 @@ void Worker::renameNext(Torrent &t)
     const QString save = t.haveStatus && !t.st.save_path.empty() ? QString::fromStdString(t.st.save_path) : t.rec.savePath;
     const QString oldRel = cleanRel(filePathOf(fs, t.rec.names, i));
     const QString oldAbs = QDir(save).filePath(oldRel), newAbs = QDir(save).filePath(np);
+#ifdef MX_TEST_HOOKS
+    if (m_testRenameFailAt >= 0 && int(r.done.size()) >= m_testRenameFailAt && !r.undoing) {   // [readd-617] r4 tests
+        qCWarning(lcBt) << "test hook: the rename fails at file" << m_testRenameFailAt << "(MX_TEST_READD_RENAME_FAIL_AT)";
+        return renameFailed(t, QStringLiteral("a test hook stops it (MX_TEST_READD_RENAME_FAIL_AT)"));
+    }
+#endif
     if (isFileThere(oldAbs)) {
+        // [readd-617] r4: the folders made here are the rename's own (an undo takes away only those, when empty)
+        QStringList made;
+        for (QString d = QFileInfo(newAbs).absolutePath(); !QFileInfo::exists(d) && d.startsWith(QDir::cleanPath(save) + QLatin1Char('/'));
+             d = QFileInfo(d).absolutePath())
+            made.prepend(QDir::cleanPath(d));
         QDir().mkpath(QFileInfo(newAbs).absolutePath());
+        for (const QString &d : std::as_const(made))
+            if (!r.madeDirs.contains(d))
+                r.madeDirs << d;
         QString sys;
         const names::MoveResult mr = names::renameNoReplace(oldAbs, newAbs, &sys);
         if (mr != names::MoveResult::Done)
@@ -652,13 +703,26 @@ void Worker::finishRename(Torrent &t)
     // [eng-1] the folders it emptied go first, then the record says it ended: a stop between the two left an empty
     // folder of the old name that no start removed (the record no longer named it)
     const QString save = t.haveStatus && !t.st.save_path.empty() ? QString::fromStdString(t.st.save_path) : t.rec.savePath;
-    pruneEmptyDirs(save, r->oldPaths + r->newPaths + t.rec.namesFrom.values());   // a folder made for a file that did not move goes too
+    if (r->undoing) {
+        // [readd-617] r4: an undo takes away only the folders the rename made (Renaming::madeDirs), when empty: an empty
+        // folder that was there before (the user's, also one a file was renamed into and back out of) stays; the
+        // folders the files came from have them back
+        for (auto d = r->madeDirs.crbegin(); d != r->madeDirs.crend(); ++d)
+            QDir().rmdir(*d);   // only an empty folder goes, the deepest first
+    } else {
+        pruneEmptyDirs(save, r->oldPaths + r->newPaths + t.rec.namesFrom.values());   // a folder made for a file that did not move goes too
+    }
     durable::syncDir(save);
     if (!r->cut) {
         t.rec.namesTo.clear();
-        t.rec.namesFrom.clear();
         t.rec.heldRun = 0;
-        t.rec.afterRename = 0;   // done below (r->after)
+        // done below (r->after). [readd-617] r4: a removal stays written down until the removal itself ends the record
+        // (a stop between the two then still removes it at the next start, told to nobody: restoreRecord), and with it
+        // where the files were before. r5 (F3): also after an undo (the files a cut rename moved before the stop stay
+        // under their new names: the removal notes where each file is, writeLeftNames)
+        t.rec.afterRename &= Record::kAfterRemove | Record::kAfterDeleteFiles | Record::kAfterQuiet;
+        if (!(t.rec.afterRename & Record::kAfterRemove))
+            t.rec.namesFrom.clear();
     }
     for (int i : t.rec.origins.keys())   // [frag-611] OctoMX renamed them: their change times again
         lookOrigin(t, i, Look::Ours);
@@ -669,7 +733,7 @@ void Worker::finishRename(Torrent &t)
     if (t.inSession) {
         t.resumeDirty = true;   // libtorrent's own copy of the names, in the resume data
         requestResume(t, true);
-        if (r->heldPause && !r->cut) {   // it runs again as before (or as the user asked meanwhile: run 3 = paused)
+        if (r->heldPause && !r->cut && !t.leavingOnly) {   // it runs again as before (or as the user asked meanwhile: run 3 = paused). [readd-617] r5: quietToLeave
             if (run == 2) {
                 t.h.set_flags(lt::torrent_flags::auto_managed);
                 t.h.resume();
@@ -689,7 +753,7 @@ void Worker::finishRename(Torrent &t)
                            << userValuesIn(text, r->logValues);
     // also the rest of a rename a stop cut (quiet): the engine takes the names from torrentRenamed
     const TorrentSnapshot snap = makeSnapshot(t);
-    post([sink = m_sink, id = t.id, ok, text, snap] { sink->wRenamed(id, ok, text, snap); });
+    postFor(t, [sink = m_sink, id = t.id, ok, text, snap] { sink->wRenamed(id, ok, text, snap); });
     // what was asked for while it ran (a removal last of all may end this torrent); a cut one keeps it in the
     // record for the next start instead
     if (!r->cut)
@@ -726,7 +790,7 @@ void Worker::followSeed(const QString &id, const QString &to)
     t->resumeDirty = true;
     qCInfo(lcBt) << "library seed" << id.left(8) << "follows its file to" << userText(to);
     const TorrentSnapshot snap = makeSnapshot(*t);
-    post([sink = m_sink, snap] { sink->wSnapshots({snap}); });
+    postFor(*t, [sink = m_sink, snap] { sink->wSnapshots({snap}); });
 }
 
 
@@ -1023,7 +1087,7 @@ void Worker::namingStep(Torrent &t, bool ok, const QString &why)
         removeStage(t);
         const QString save = QDir::toNativeSeparators(!t.rec.savePath.isEmpty() ? t.rec.savePath : QString::fromStdString(t.st.save_path));
         t.namingError = MX_TR("Cannot prepare the names in %1: %2").arg(outsideText(save), maybeProgramText(reason));
-        post([sink = m_sink, id = t.id, msg = t.namingError] { sink->wTorrentError(id, msg); });
+        postFor(t, [sink = m_sink, id = t.id, msg = t.namingError] { sink->wTorrentError(id, msg); });
         if (next > 0) {
             ++t.namingTries;
             QTimer::singleShot(next * 1000, this, [this, id = t.id] { retryNames(id, false); });
@@ -1087,7 +1151,7 @@ void Worker::namesApplied(Torrent &t)
     namesWaitEnds(t, false);   // [frag-611] not before libtorrent has the priorities
     if (!t.namingError.isEmpty()) {   // it waited after a failed step: the row's error goes
         t.namingError.clear();
-        post([sink = m_sink, id = t.id] { sink->wTorrentError(id, QString()); });
+        postFor(t, [sink = m_sink, id = t.id] { sink->wTorrentError(id, QString()); });
     }
     const QString text = std::exchange(t.namingText, QString());
     t.namesHeld = false;
@@ -1129,7 +1193,7 @@ void Worker::namesApplied(Torrent &t)
     if (!x || x->removing)
         return;
     const TorrentSnapshot snap = makeSnapshot(*x);
-    post([sink = m_sink, id, snap, text] { sink->wNamesDecided(id, snap, text); });
+    postFor(*x, [sink = m_sink, id, snap, text] { sink->wNamesDecided(id, snap, text); });
     requestResume(*x);
     applyStreamPeers();   // [str-1] the idle connections to seeds, as before when none waits any more
 }
@@ -1309,7 +1373,7 @@ void BtPlugin::decideGiven(const QString &id, const QMap<int, QString> &given)
     }
     qCInfo(lcBt) << "torrent" << id.left(8) << "names decided by the engine:" << given.size() << "given," << free.size() << "free names";
     Worker *w = m_worker;
-    toWorker([w, id, all, text] { w->decideNames(id, all, text); });
+    toAdd(id, [w, id, all, text] { w->decideNames(id, all, text); });
     noteChanged(id);
 }
 
@@ -1488,13 +1552,19 @@ bool BtPlugin::renameTorrentFiles(const QString &id, const QMap<int, QString> &p
         return fail(MX_TR("its file list is not known yet"));
     if (m_renaming.contains(id) || sn.renaming)
         return fail(MX_TR("a rename of it runs already"));
-    for (auto it = paths.cbegin(); it != paths.cend(); ++it)
+    for (auto it = paths.cbegin(); it != paths.cend(); ++it) {
         if (it.key() >= sn.files.size())
             return fail(MX_TR("no such file in the torrent"));
+        // [readd-617] r6: the Windows name rules for each part the rename gives (a part the torrent has stays as it is)
+        QString bad;
+        const QString now = QDir::fromNativeSeparators(sn.files.at(it.key()).path);
+        if (!pathKeepsNameRules(it.value(), {sn.origPaths.value(it.key(), now), now}, &bad))
+            return fail(bad.isEmpty() ? MX_TR("a path outside the torrent's folder") : names::problemText(names::problem(bad), bad));
+    }
     m_renaming.insert(id);
     m_snap[id].renaming = true;
     Worker *w = m_worker;
-    toWorker([w, id, paths] { w->renameFiles(id, paths, false); });
+    toAdd(id, [w, id, paths] { w->renameFiles(id, paths, false); });
     if (error)
         error->clear();
     return true;
@@ -1517,7 +1587,7 @@ bool BtPlugin::followRenamedFile(const QString &from, const QString &to)
     if (m_snap.contains(id))
         m_snap[id].seededPath = to;
     Worker *w = m_worker;
-    toWorker([w, id, to] { w->followSeed(id, to); });
+    toAdd(id, [w, id, to] { w->followSeed(id, to); });
     return true;
 }
 
@@ -1544,6 +1614,16 @@ void BtPlugin::wRenamed(const QString &id, bool ok, const QString &error, const 
         emit m_events->torrentChanged(id);
     }
     emit m_events->torrentRenamed(id, ok, error);
+}
+
+// [readd-617] r6 (review G3): the engine's row follows the names the add took (Download::syncTorrentNames after a snapshot
+// with namesUntold): the worker stops telling them once they are its own (Worker::namesTaken)
+void BtPlugin::torrentNamesTaken(const QString &id, const QMap<int, QString> &names)
+{
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->torrentNamesTaken(id, names);
+    Worker *w = m_worker;
+    toWorker([w, id, names] { w->namesTaken(id, names); });
 }
 
 } // namespace bt

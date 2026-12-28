@@ -84,13 +84,31 @@ void CoreBandwidth::logTraffic() const
     const auto [inAll, inPay, inAllBy, inPayBy] = part(0);
     const auto [outAll, outPay, outAllBy, outPayBy] = part(1);
     auto by = [](const QStringList &l) { return l.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(l.join(QLatin1String(", "))); };
+    // [limit-617] the I2P router (a program of its own) beside: its bytes are not in the networks' (theirs over I2P
+    // are the bytes to and from its bridge on this computer). [limit-617] r2 in and out only when the router reported
+    // them (an older octomx-i2p says passed= only: "in 0 bytes, out 0 bytes" was not true). [limit-617] r3 no bytes at
+    // all while no router counted ("passed on for others 0" read as a router that ran), and whether it runs now
+    const I2pRouterBytes i2p = m_i2pTraffic ? m_i2pTraffic() : I2pRouterBytes{};
+    const bool inOut = i2p.received >= 0 && i2p.sent >= 0;
+    QString i2pBytes;
+    if (!i2p.ran)
+        i2pBytes = i2p.running ? QStringLiteral("running, nothing counted yet") : QStringLiteral("did not run");
+    else if (inOut)
+        i2pBytes = (i2p.running ? QStringLiteral("running, in %1 bytes, out %2 bytes, passed on for others %3")
+                                : QStringLiteral("stopped, in %1 bytes, out %2 bytes, passed on for others %3"))
+                       .arg(QString::number(i2p.received), QString::number(i2p.sent), QString::number(i2p.passed));
+    else
+        i2pBytes = (i2p.running ? QStringLiteral("running, passed on for others %1") : QStringLiteral("stopped, passed on for others %1"))
+                       .arg(QString::number(i2p.passed));
     qCInfo(lcCore).noquote() << QStringLiteral("traffic since the start, %1 min: in %2 bytes, file data %3%4; out %5 bytes, file data %6%7; "
-                                               "all in: %8; all out: %9")
+                                               "all in: %8; all out: %9; I2P router: %10")
                                     .arg(QString::number((QDateTime::currentMSecsSinceEpoch() - m_startedMs) / 60000),
                                          QString::number(inAll), QString::number(inPay), by(inPayBy),
-                                         QString::number(outAll), QString::number(outPay), by(outPayBy))
-                                    .arg(inAllBy.isEmpty() ? QStringLiteral("none") : inAllBy.join(QLatin1String(", ")),
-                                         outAllBy.isEmpty() ? QStringLiteral("none") : outAllBy.join(QLatin1String(", ")));
+                                         QString::number(outAll), QString::number(outPay), by(outPayBy),
+                                         inAllBy.isEmpty() ? QStringLiteral("none") : inAllBy.join(QLatin1String(", ")),
+                                         outAllBy.isEmpty() ? QStringLiteral("none") : outAllBy.join(QLatin1String(", ")),
+                                         i2pBytes);
+    if (m_afterTrafficLine) m_afterTrafficLine();   // [ed3kcount-617]
 }
 
 void CoreBandwidth::persist()

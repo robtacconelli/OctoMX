@@ -100,6 +100,7 @@ QByteArray randomBytes(int n);
 // keys never wipe the count of one that is over, and the map holds only keys of the current minute.
 class RateCounter {
 public:
+    explicit RateCounter(qint64 windowMs = 60000) : m_window(windowMs) {}   // [ed3kidle-617] another window
     qint64 add(const QByteArray &key, qint64 nowMs, qint64 n = 1);   // the count of the current window, n included
     qint64 count(const QByteArray &key, qint64 nowMs) const;         // without adding
     void prune(qint64 nowMs);
@@ -108,6 +109,7 @@ private:
     struct W { qint64 start = 0; qint64 n = 0; };
     QHash<QByteArray, W> m_w;
     qint64 m_pruned = 0;
+    qint64 m_window = 60000;
 };
 
 } // namespace mx::ed3k

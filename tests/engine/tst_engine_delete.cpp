@@ -381,9 +381,12 @@ private slots:
         r.env.tuning.removeEventDelayMs = 4000;
         QVERIFY(r.up(2 * 1000 * 1000));
         QVERIFY(r.add(0));   // its file list (without it, it has no file a later look could take)
-        QTest::qWait(1000);
+        // [mac-617] until libtorrent has written into a file (was: 1 s, and on a loaded Mac nothing was written by then)
+        QElapsedTimer written;
+        written.start();
+        QVERIFY2(QTest::qWaitFor([&] { return !r.writtenFile().isEmpty(); }, 30000), "nothing written in 30 s");
+        qInfo("libtorrent wrote into a file %lld ms after the file list came", written.elapsed());
         const QString late = r.writtenFile();   // [own2-612]
-        QVERIFY2(!late.isEmpty(), "nothing written yet");
         QSignalSpy deleted(r.env.engine.get(), &TransferService::downloadFilesDeleted);
         r.env.engine->removeDownload(r.id, FileRemoval::Delete);
         QVERIFY2(QTest::qWaitFor([&] { return !deleted.isEmpty(); }, 30000), "no outcome of the first delete");
@@ -1629,9 +1632,12 @@ private slots:
         r.env.tuning.removeEventDelayMs = 4000;
         QVERIFY(r.up(2 * 1000 * 1000));
         QVERIFY(r.add(0));
-        QTest::qWait(1000);
+        // [mac-617] until libtorrent has written into a file (was: 1 s, and on a loaded Mac nothing was written by then)
+        QElapsedTimer written;
+        written.start();
+        QVERIFY2(QTest::qWaitFor([&] { return !r.writtenFile().isEmpty(); }, 30000), "nothing written in 30 s");
+        qInfo("libtorrent wrote into a file %lld ms after the file list came", written.elapsed());
         const QString late = r.writtenFile();   // [own2-612]
-        QVERIFY2(!late.isEmpty(), "nothing written yet");
         QSignalSpy deleted(r.env.engine.get(), &TransferService::downloadFilesDeleted);
         r.env.engine->removeDownload(r.id, FileRemoval::Delete);
         QVERIFY2(QTest::qWaitFor([&] { return !deleted.isEmpty(); }, 30000), "no outcome of the first delete");

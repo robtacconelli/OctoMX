@@ -22,12 +22,15 @@ QByteArray maskDatagram(const QByteArray &netId, const QByteArray &obfId, Direct
 bool unmaskDatagram(const QByteArray &netId, const QByteArray &obfId, Direction dir, QByteArrayView datagram, Dgram *out);
 
 // A long-header QUIC datagram as it goes on the wire: in pieces, or whole with padding.
-// msg_id: a random one not used towards that address in the last 3 s (4.4; third audit, round 2 item)
+// msg_id: a random one not used towards that address in the last 4 s ([ed3kidle-617] r4: 3 s + a margin over the
+// receiver's 3 s; 4.4; third audit, round 2 item)
 class MsgIds {
 public:
-    int pick(const QByteArray &to, qint64 nowMs);         // -1: all 256 used towards it within 3 s
+    int pick(const QByteArray &to, qint64 nowMs);         // -1: all 256 used towards it within 4 s
+    int addresses() const { return int(m_used.size()); }   // [ed3kidle-617] r3: tests
 private:
-    QHash<QByteArray, QList<QPair<qint64, int>>> m_used;   // address -> (when, msg_id), the last 3 s
+    QHash<QByteArray, QList<QPair<qint64, int>>> m_used;   // address -> (when, msg_id), the last 4 s
+    qint64 m_pruned = 0;                                   // [ed3kidle-617] r3
 };
 QList<QByteArray> maskHandshake(const QByteArray &netId, const QByteArray &obfId, Direction dir, QByteArrayView quic, bool split,
                                 int msgId = -1);

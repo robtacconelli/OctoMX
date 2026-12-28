@@ -2,6 +2,7 @@
 #include "core/network_manager.h"
 #include "core/net_library.h"   // [net-611]
 #include "core/log.h"
+#include "core/map_hub.h"   // [maps-1]
 #include "core/pinger.h"
 #include "core/server_list.h"
 
@@ -87,6 +88,10 @@ NetworkManager::NetworkManager(Settings *settings, const QList<NetworkPlugin *> 
     std::stable_sort(m_plugins.begin(), m_plugins.end(),
                      [](NetworkPlugin *a, NetworkPlugin *b) { return int(a->net()) < int(b->net()); });
 
+    m_maps = new MapHub(this);   // [maps-1]
+    connect(m_maps, &MapHub::changed, this, &NetworkManager::networkMapChanged);
+    connect(m_maps, &MapHub::historyChanged, this, &NetworkManager::networkMapHistoryChanged);   // [maps-618]
+
     // first run: WinMX-style default screen name
     if (m_settings->s(keys::identity::ScreenName).trimmed().isEmpty())
         m_settings->setValue(keys::identity::ScreenName, generateScreenName());
@@ -121,6 +126,41 @@ NetworkManager::~NetworkManager()
     if (m_i2p) m_i2p->endRouter();   // [i2p-3] a router that hangs: killed before the networks end their sessions
     qDeleteAll(m_plugins);
     m_plugins.clear();
+}
+
+// [maps-1]
+QList<MapId> NetworkManager::maps() const { return m_maps->maps(); }
+void NetworkManager::watchMaps(const QSet<MapId> &maps) { m_maps->watch(maps); }
+NetworkMap NetworkManager::networkMap(MapId m) const { return m_maps->map(m); }
+MapHistory NetworkManager::mapHistory(MapId m) const { return m_maps->history(m); }
+
+// [maps-2] the map of I2P: the router's, and the links inside I2P of every network that runs (NetworkPlugin::
+// mapI2pContacts), each from its own plugin; only addresses inside I2P, whoever hands them over
+NetworkMap NetworkManager::i2pMap() const
+{
+    NetworkMap map = m_i2p->networkMap();
+    for (NetworkPlugin *p : std::as_const(m_plugins)) {
+        if (!m_running.value(p)) continue;
+        for (MapNode n : p->mapI2pContacts()) {
+            if (!n.address.endsWith(QLatin1String(".i2p"), Qt::CaseInsensitive)) continue;
+            if (map.nodes.size() >= kMapMaxNodes) {
+                ++map.nodesLeftOut;
+                continue;
+            }
+            n.id = mapText(n.id);              // texts of the plugin, written by peers in parts: the rule of a map
+            n.name = mapText(n.name);
+            n.address = mapText(n.address);
+            map.nodes << n;
+        }
+    }
+    return map;
+}
+
+void NetworkManager::forgetMapRuns()
+{
+    for (NetworkPlugin *p : std::as_const(m_plugins)) p->forgetMapRuns();
+    m_maps->forget();   // [maps-2] and the maps the hub keeps
+    emit mapRunsForgotten();   // [maps-618] and the maps the interface holds (a paused tab reads no new map)
 }
 
 QString NetworkManager::generateScreenName()
@@ -160,7 +200,15 @@ void NetworkManager::initPlugins(const QString &profileDir, LibraryAccess *libra
         ctx.coreMapsPorts = true;   // [diag-1] the DiagnosticsManager's PortMapper forwards every listening port
         qCInfo(lcNet) << "init plugin" << netName(p->net());
         p->init(ctx);
+        if (p->hasMap()) {   // [maps-1]
+            m_maps->addSource(mapIdOf(p->net()), {[this, p] { return m_running.value(p); }, [p](bool on) { p->setMapWatched(on); },
+                                                  [p] { return p->networkMap(); }, [p] { return p->mapCounters(); }});
+            connect(p, &NetworkPlugin::mapReady, m_maps, [this, p] { m_maps->readNow(mapIdOf(p->net())); });
+        }
     }
+    if (m_i2p->hasMap())   // [maps-1] I2P, a service and no Net, has a MapId of its own
+        m_maps->addSource(MapId::I2p, {[this] { return m_i2p->status().state != I2pStatus::Off; }, {},
+                                       [this] { return i2pMap(); }, [this] { return m_i2p->mapCounters(); }});
     if (m_haveShared) setSharedFiles(m_lastShared);
     // [ovl-2] existing profiles: the stored name had a random suffix, the OctoMX network announced the
     // key-derived one; from now on both are the same

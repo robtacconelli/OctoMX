@@ -47,6 +47,7 @@ HttpConfig HttpConfig::load(const Settings *s)
     c.maxPerHost = si(s, keys::http::MaxConnectionsPerServer, 4, 1, 16);
     c.connectionsPerSource = si(s, QLatin1StringView(httpkeys::ConnectionsPerSource), 4, 1, 16);
     c.allowInsecureRedirect = sb(s, QLatin1StringView(httpkeys::AllowInsecureRedirect), false);
+    c.namesByProxy = netpolicy::namesByProxy(s);
     c.stallSec = si(s, QLatin1StringView(httpkeys::StallTimeoutSec), 30, 1, 600);
     c.maxRetries = si(s, QLatin1StringView(httpkeys::MaxRetries), 5, 0, 100);
     c.retryBaseMs = si(s, QLatin1StringView(httpkeys::RetryBaseMs), 1000, 10, 60000);
@@ -395,6 +396,11 @@ QUrl parseUrl(const QString &s)
     return QUrl(s.trimmed(), QUrl::TolerantMode);
 }
 
+TypedText redirectedHomeRefused()
+{
+    return MX_TT("Redirected from the internet to this computer or its network: refused");
+}
+
 bool isRedirectStatus(int status)
 {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -429,6 +435,10 @@ QUrl RedirectTracker::next(const QUrl &from, const QByteArray &loc, const HttpCo
     const QString sch = to.scheme().toLower();
     if (!to.isValid() || (sch != QLatin1String("http") && sch != QLatin1String("https"))) {
         *error = MX_TT("Unsupported redirect target: %1").user(QString::fromLatin1(loc.left(200)));
+        return {};
+    }
+    if (!netpolicy::redirectHopAllowed(from, to)) {   // [maps-618] from the internet into the user's own network: never
+        *error = redirectedHomeRefused();
         return {};
     }
     if (++hops > cfg.maxRedirects) {

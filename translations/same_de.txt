@@ -7,6 +7,7 @@
 # names of networks, protocols, programs and their states
 OctoMX
 BitTorrent
+WebTorrent
 BitTorrent (DHT)
 Kad
 Gnutella
@@ -168,3 +169,18 @@ Version %1
 ed3k (QUIC)
 # [ask-612] "name" in "folder": the same word in this language
 %1 in %2
+# the maps of the Networks page: names, units and words this language uses as they are
+Timeouts
+Push
+ID
+Bits
+Version
+ID: %1
+Version: %1
+Relay
+Peer
+Link:
+in %1 min
+in %1
+Ping: %1
+ID %1, %2

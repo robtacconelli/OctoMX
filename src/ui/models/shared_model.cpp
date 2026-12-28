@@ -2,6 +2,7 @@
 #include "ui/models/shared_model.h"
 
 #include <QtCore/QDir>
+#include <QtCore/QSet>
 #include <QtCore/QTimer>
 #include <algorithm>
 
@@ -9,6 +10,7 @@
 #include "ui/kit/format.h"
 #include "ui/kit/icons.h"
 #include "ui/kit/plain_text.h"
+#include "ui/kit/theme.h"
 #include "ui/models/roles.h"
 #include "ui/models/search_model.h"
 #include "ui/publish_texts.h"
@@ -59,16 +61,64 @@ SharedFilesModel::SharedFilesModel(QObject *parent) : QAbstractItemModel(parent)
     });
 }
 
-void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<SharedFile> &files)
+QString SharedFilesModel::showId(Show s)
+{
+    switch (s) {
+    case Show::Shared: return QStringLiteral("shared");
+    case Show::Unshared: return QStringLiteral("unshared");
+    case Show::All: break;
+    }
+    return QStringLiteral("all");
+}
+
+SharedFilesModel::Show SharedFilesModel::showFromId(const QString &id)
+{
+    if (id == QLatin1String("shared")) return Show::Shared;
+    if (id == QLatin1String("unshared")) return Show::Unshared;
+    return Show::All;
+}
+
+void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<SharedFile> &files,
+                                  const QList<UnsharedPath> &unshared, Show show)
 {
     beginResetModel();
     m_files = files;
+    m_grey.clear();
+    m_show = show;
     m_folders.clear();
     m_rowOfDir.clear();
     m_fileOfPath.clear();
     m_roots.clear();
     m_total = 0;
     m_hashed = 0;
+
+    // [unshared-617] shared again and not listed yet: a shared file waiting for its hashes (a folder: its row, its files
+    // come with the library's scan); the rest are greyed rows
+    QSet<QString> listed;
+    listed.reserve(m_files.size());
+    for (const SharedFile &f : std::as_const(m_files))
+        listed.insert(f.path);
+    QStringList againFolders;
+    for (const UnsharedPath &u : unshared) {
+        if (!u.again) {
+            if (!listed.contains(u.path))
+                m_grey << u;
+            continue;
+        }
+        if (u.folder) {
+            againFolders << dirKey(u.path);
+        } else if (!listed.contains(u.path)) {
+            SharedFile f;
+            f.path = u.path;
+            f.name = QDir::fromNativeSeparators(u.path).section(QLatin1Char('/'), -1).normalized(QString::NormalizationForm_C);
+            f.size = qMax<qint64>(0, u.size);
+            f.mtime = u.mtime;
+            f.type = mediaTypeForFileName(f.name);
+            f.hashed = false;
+            m_files << f;
+            listed.insert(u.path);
+        }
+    }
 
     QHash<QString, int> tmp;
     auto folderFor = [&](const QString &key) -> Folder & {
@@ -82,37 +132,84 @@ void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<
         m_folders.append(f);
         return m_folders.last();
     };
-    for (const SharedFolder &r : roots) {
-        const QString k = dirKey(r.path);
-        m_roots << k;
-        folderFor(k).root = true;
-        folderFor(k).offline = r.offline;   // [iss-47] B6
+    const bool showShared = show != Show::Unshared, showGrey = show != Show::Shared;
+    if (showShared) {
+        for (const SharedFolder &r : roots) {
+            const QString k = dirKey(r.path);
+            m_roots << k;
+            folderFor(k).root = true;
+            folderFor(k).offline = r.offline;   // [iss-47] B6
+        }
+        for (const QString &k : std::as_const(againFolders))
+            folderFor(k);
+    } else {
+        for (const SharedFolder &r : roots)
+            m_roots << dirKey(r.path);
     }
+    // the counts are of every shared file, whatever is shown
     for (int i = 0; i < m_files.size(); ++i) {
         const SharedFile &f = m_files.at(i);
-        Folder &fo = folderFor(parentKey(f.path));
-        fo.files << i;
-        fo.bytes += f.size;
         m_total += f.size;
         if (f.hashed)
             ++m_hashed;
+        if (!showShared)
+            continue;
+        Folder &fo = folderFor(parentKey(f.path));
+        fo.files << i;
+        fo.kids << i;
+        fo.bytes += f.size;
         m_fileOfPath.insert(f.path, i);
+    }
+    if (showGrey) {
+        for (int g = 0; g < m_grey.size(); ++g) {
+            const UnsharedPath &u = m_grey.at(g);
+            if (u.folder) {
+                Folder &fo = folderFor(dirKey(u.path));
+                if (fo.grey < 0)
+                    fo.grey = g;
+            } else {
+                folderFor(parentKey(u.path)).kids << (-1 - g);
+            }
+            m_fileOfPath.insert(u.path, -1 - g);
+        }
+        if (!showShared) {   // the folders of the greyed rows tell their shared files (tool tip), not shown
+            tmp.clear();
+            for (int i = 0; i < m_folders.size(); ++i)
+                tmp.insert(m_folders.at(i).key, i);
+            for (int i = 0; i < m_files.size(); ++i)
+                if (const auto it = tmp.constFind(parentKey(m_files.at(i).path)); it != tmp.constEnd()) {
+                    m_folders[it.value()].files << i;
+                    m_folders[it.value()].bytes += m_files.at(i).size;
+                }
+        }
+    }
+    for (Folder &fo : m_folders) {   // a folder that has shared files is a shared folder row (not greyed)
+        if (!fo.files.isEmpty() || fo.root)
+            fo.grey = -1;
+        if (!showShared)
+            fo.root = m_roots.contains(fo.key);
     }
     // folders sorted by path (case-insensitive), files by name inside each folder
     std::sort(m_folders.begin(), m_folders.end(), [](const Folder &a, const Folder &b) {
         const int c = a.key.compare(b.key, Qt::CaseInsensitive);
         return c != 0 ? c < 0 : a.key < b.key;
     });
+    auto nameOf = [this](int kid) -> QString {
+        if (kid >= 0)
+            return m_files.at(kid).name;
+        return QDir::fromNativeSeparators(m_grey.at(-1 - kid).path).section(QLatin1Char('/'), -1);
+    };
     for (Folder &fo : m_folders) {
-        std::sort(fo.files.begin(), fo.files.end(), [this](int a, int b) {
-            return m_files.at(a).name.compare(m_files.at(b).name, Qt::CaseInsensitive) < 0;
+        std::sort(fo.kids.begin(), fo.kids.end(), [&nameOf](int a, int b) {
+            const int c = nameOf(a).compare(nameOf(b), Qt::CaseInsensitive);
+            return c != 0 ? c < 0 : a < b;
         });
     }
     for (int i = 0; i < m_folders.size(); ++i)
         m_rowOfDir.insert(m_folders.at(i).key, i);
     // [pubview] answers of files that are gone are dropped; a fetch for sorting starts again on the new list
     for (auto it = m_pubFiles.begin(); it != m_pubFiles.end();)
-        it = m_fileOfPath.contains(it.key()) ? std::next(it) : m_pubFiles.erase(it);
+        it = m_fileOfPath.value(it.key(), -1) >= 0 ? std::next(it) : m_pubFiles.erase(it);
     for (auto it = m_pubFolders.begin(); it != m_pubFolders.end();)
         it = m_rowOfDir.contains(it.key()) ? std::next(it) : m_pubFolders.erase(it);
     if (m_sortNext >= 0)
@@ -128,7 +225,7 @@ QModelIndex SharedFilesModel::index(int row, int column, const QModelIndex &pare
         return row < m_folders.size() ? createIndex(row, column, quintptr(0)) : QModelIndex();
     if (parent.internalId() != 0 || parent.row() >= m_folders.size())
         return {};
-    if (row >= m_folders.at(parent.row()).files.size())
+    if (row >= m_folders.at(parent.row()).kids.size())
         return {};
     return createIndex(row, column, quintptr(parent.row() + 1));
 }
@@ -146,7 +243,7 @@ int SharedFilesModel::rowCount(const QModelIndex &parent) const
         return int(m_folders.size());
     if (parent.internalId() != 0 || parent.column() != 0)
         return 0;
-    return int(m_folders.at(parent.row()).files.size());
+    return int(m_folders.at(parent.row()).kids.size());
 }
 
 int SharedFilesModel::columnCount(const QModelIndex &) const
@@ -160,7 +257,7 @@ bool SharedFilesModel::hasChildren(const QModelIndex &parent) const
         return !m_folders.isEmpty();
     if (parent.internalId() != 0)
         return false;
-    return !m_folders.at(parent.row()).files.isEmpty();
+    return !m_folders.at(parent.row()).kids.isEmpty();
 }
 
 QVariant SharedFilesModel::headerData(int section, Qt::Orientation o, int role) const
@@ -189,11 +286,13 @@ QVariant SharedFilesModel::data(const QModelIndex &idx, int role) const
     if (!idx.isValid())
         return {};
     const int col = idx.column();
+    if (const UnsharedPath *u = greyAt(idx))   // [unshared-617]
+        return greyData(*u, idx.internalId() == 0, col, role);
     if (col == Published) {   // [pubview]
         if (idx.internalId() == 0)
             return publishData(m_folders.at(idx.row()).key, true, role);
         const Folder &fo = m_folders.at(int(idx.internalId() - 1));
-        const SharedFile &f = m_files.at(fo.files.at(idx.row()));
+        const SharedFile &f = m_files.at(fo.kids.at(idx.row()));
         if (role == Qt::ForegroundRole)
             return f.hashed ? color(keys::colors::ListText) : color(ckeys::ListInactive);
         return publishData(f.path, false, role);
@@ -237,7 +336,7 @@ QVariant SharedFilesModel::data(const QModelIndex &idx, int role) const
         return {};
     }
     const Folder &fo = m_folders.at(int(idx.internalId() - 1));
-    const SharedFile &f = m_files.at(fo.files.at(idx.row()));
+    const SharedFile &f = m_files.at(fo.kids.at(idx.row()));
     switch (role) {
     case Qt::DisplayRole:
         switch (col) {
@@ -298,7 +397,76 @@ const SharedFile *SharedFilesModel::fileAt(const QModelIndex &i) const
     if (!i.isValid() || i.internalId() == 0)
         return nullptr;
     const Folder &fo = m_folders.at(int(i.internalId() - 1));
-    return &m_files.at(fo.files.at(i.row()));
+    const int kid = fo.kids.at(i.row());
+    return kid >= 0 ? &m_files.at(kid) : nullptr;   // [unshared-617] a greyed row has no shared file
+}
+
+const UnsharedPath *SharedFilesModel::greyAt(const QModelIndex &i) const
+{
+    if (!i.isValid())
+        return nullptr;
+    if (i.internalId() == 0) {
+        const int g = m_folders.at(i.row()).grey;
+        return g >= 0 ? &m_grey.at(g) : nullptr;
+    }
+    const int kid = m_folders.at(int(i.internalId() - 1)).kids.at(i.row());
+    return kid < 0 ? &m_grey.at(-1 - kid) : nullptr;
+}
+
+bool SharedFilesModel::isUnsharedRow(const QModelIndex &i) const
+{
+    return greyAt(i) != nullptr;
+}
+
+QString SharedFilesModel::unsharedPath(const QModelIndex &i) const
+{
+    const UnsharedPath *u = greyAt(i);
+    return u ? u->path : QString();
+}
+
+// [unshared-617] a greyed row: the list's inactive colour (each theme sets it for its list), slanted so that it is not
+// taken for a file waiting for its hashes (also grey); name and size, nothing that needs the file's hashes
+QVariant SharedFilesModel::greyData(const UnsharedPath &u, bool folderRow, int col, int role) const
+{
+    switch (role) {
+    case Qt::DisplayRole:
+        if (col != Path)
+            return col == Size && !folderRow && u.size >= 0 ? QVariant(fmt::size(u.size)) : QVariant(QString());
+        return folderRow ? displayDir(dirKey(u.path))
+                         : QDir::fromNativeSeparators(u.path).section(QLatin1Char('/'), -1).normalized(QString::NormalizationForm_C);
+    case Qt::DecorationRole:
+        return folderRow && col == Path ? QVariant(iconPixmap(IconId::Folder)) : QVariant();
+    case Qt::ForegroundRole:
+        return color(ckeys::ListInactive);
+    case Qt::FontRole: {
+        QFont f = dynamicFont();
+        f.setItalic(true);
+        return f;
+    }
+    case Qt::TextAlignmentRole:
+        return int((col == Path ? Qt::AlignLeft : Qt::AlignRight) | Qt::AlignVCenter);
+    case Qt::ToolTipRole:
+        if (col != Path)
+            return QVariant();
+        //: [unshared-617] Shared Files, tool tip of a greyed folder row: a sub folder the user stopped sharing (Un-share Folder)
+        if (folderRow)
+            return tr("Not shared: other users do not see this folder or anything in it");
+        //: [unshared-617] Shared Files, tool tip of a greyed file row (below the file's path): a file the user stopped sharing
+        return mx::ui::oneLine(QDir::toNativeSeparators(u.path)) + QLatin1Char('\n') + tr("Not shared: other users do not see this file");
+    case SortRole:   // the same kinds of values as the shared rows: the order stays strict and weak
+        switch (col) {
+        case Path: return folderRow ? dirKey(u.path).toLower()
+                                    : QDir::fromNativeSeparators(u.path).section(QLatin1Char('/'), -1).toLower();
+        case Size: return folderRow ? qint64(0) : qMax<qint64>(-1, u.size);
+        case Published: return qint64(-1);
+        default: return -1;
+        }
+    case IdRole:
+        return folderRow ? dirKey(u.path) : u.path;
+    case KindRole:
+        return folderRow ? 0 : 1;
+    }
+    return {};
 }
 
 QModelIndex SharedFilesModel::folderIndex(const QString &key) const
@@ -309,13 +477,14 @@ QModelIndex SharedFilesModel::folderIndex(const QString &key) const
 
 QModelIndex SharedFilesModel::fileIndex(const QString &path) const
 {
-    const int fi = m_fileOfPath.value(path, -1);
-    if (fi < 0)
+    const auto it = m_fileOfPath.constFind(path);   // [unshared-617] < 0: a greyed file
+    if (it == m_fileOfPath.cend())
         return {};
+    const int fi = it.value();
     const int r = m_rowOfDir.value(parentKey(path), -1);
     if (r < 0)
         return {};
-    const int pos = int(m_folders.at(r).files.indexOf(fi));
+    const int pos = int(m_folders.at(r).kids.indexOf(fi));
     return pos < 0 ? QModelIndex() : index(pos, 0, index(r, 0));
 }
 

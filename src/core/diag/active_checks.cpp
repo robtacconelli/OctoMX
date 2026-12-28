@@ -218,15 +218,16 @@ void httpReach(QObject *ctx, QNetworkAccessManager *nam, const QString &url, int
     t->start();
     QNetworkRequest req{QUrl(url)};
     req.setTransferTimeout(timeoutMs);
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("OctoMX/" MX_VERSION_STRING));
-    QNetworkReply *r = nam->head(req);
+    QNetworkReply *r = netpolicy::sendLink(nam, req, g_policy, netpolicy::LinkVerb::Head);   // [maps-618]
     QObject::connect(r, &QNetworkReply::finished, ctx, [r, once, t] {
         r->deleteLater();
         CheckResult res;
         res.ms = t->elapsed();
         const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (status > 0) {
+        if (netpolicy::redirectedHome(r)) {   // [maps-618] the redirect's status is still on the reply: not an answer
+            res.error = netpolicy::redirectedHomeText();
+        } else if (status > 0) {
             res.ok = true;          // any HTTP answer: the server is reachable
             res.answered = true;
             res.detail = QStringLiteral("HTTP %1").arg(status);
@@ -246,13 +247,15 @@ void publicPortCheck(QObject *ctx, QNetworkAccessManager *nam, const QString &ur
     QNetworkRequest req{QUrl(QString(urlTemplate).replace(QLatin1String("%1"), QString::number(port)))};
     req.setTransferTimeout(timeoutMs);
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("OctoMX/" MX_VERSION_STRING));
-    QNetworkReply *r = nam->get(req);
+    QNetworkReply *r = netpolicy::sendLink(nam, req, g_policy);   // [maps-618]
     QObject::connect(r, &QNetworkReply::finished, ctx, [r, once, t] {
         r->deleteLater();
         CheckResult res;
         res.ms = t->elapsed();
         const QByteArray body = r->readAll().trimmed();
-        if (r->error() != QNetworkReply::NoError) {
+        if (netpolicy::redirectedHome(r)) {   // [maps-618]
+            res.error = netpolicy::redirectedHomeText();
+        } else if (r->error() != QNetworkReply::NoError) {
             res.error = r->errorString();
         } else if (body == "1") {
             res.ok = res.answered = true;

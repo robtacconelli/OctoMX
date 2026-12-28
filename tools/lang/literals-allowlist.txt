@@ -439,3 +439,26 @@ src/app/main.cpp	Use a theme: its id (classic = the classic look), or an .octoth
 src/ui/pages/shared_page.cpp	Delete Folder: linked folders below the chosen folders, not entered and left as they are:
 # [del-611] transfers_page.cpp: a log line (a download finished while the remove question was open), English like the log
 src/ui/pages/transfers_page.cpp	remove: a chosen download finished while the question was open: asked again, nothing deleted
+# the maps of the Networks page: texts of the lower layers, in core_texts_gen.h and shown through coreText()
+src/ui/pages/networks/network_tab.cpp	Ready
+src/ui/pages/maps/map_clock.cpp	%1 min ago
+src/ui/pages/maps/view_ed2k.cpp	No answer
+src/ui/pages/maps/view_kad.cpp	Bootstrap node
+src/ui/pages/maps/view_soulseek.cpp	Not logged in to Soulseek
+src/ui/pages/maps/view_web.cpp	No search indexes enabled
+# view_http.cpp: the states of a web server, the words the transfers' HTTP sources have (src/net/http/http_source.cpp), shown
+# through coreText() as the Transfers page shows them
+src/ui/pages/maps/view_http.cpp	Transferring (no range support)
+src/ui/pages/maps/view_http.cpp	Transferring
+src/ui/pages/maps/view_http.cpp	Server busy, retry in %1 s
+src/ui/pages/maps/view_http.cpp	Connecting...
+src/ui/pages/maps/view_http.cpp	Ready (no range support)
+src/ui/pages/maps/view_http.cpp	Ready
+# view_kad.cpp: the name of the network with its version ("Kad v9"), the same in every language
+src/ui/pages/maps/view_kad.cpp	Kad %1
+# the maps of the Networks page: assertion texts (Q_ASSERT_X, static_assert), for the programmer, never shown
+src/ui/pages/maps/map_draw.h	a counter is named by the Counter of its network
+src/ui/pages/maps/network_view.cpp	NetworkView::keepSplitter
+src/ui/pages/maps/network_view.cpp	a kept splitter needs its name
+src/ui/pages/maps/run_list_model.cpp	RunListModel::setRuns
+src/ui/pages/maps/run_list_model.cpp	two runs with one id

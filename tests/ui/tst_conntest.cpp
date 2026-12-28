@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [diag-1] Connection Test window with the demo core: rows and colours, the explanation box, Copy /
 // Save Report (addresses masked), Test Now progress and cancel, "Why Is This Slow?" selection, the
-// entry points (Networks page both tabs, Settings ▸ Internet Connection, Transfers menu and status
+// entry points (Networks page: Overview and a network's tab, Settings ▸ Internet Connection, Transfers menu and status
 // tooltip), and the layout at 100 % (fits 800 x 600) and 200 %.
 #include <QtCore/QTemporaryDir>
 #include <QtGui/QClipboard>
@@ -211,15 +211,21 @@ private slots:
         QVERIFY(!ConnectionTestDialog::instance());
         m_app.mw->showPage(QStringLiteral("networks"));
         auto *b1 = m_app.mw->findChild<QPushButton *>(QStringLiteral("btnConnectionTest"));
-        auto *b2 = m_app.mw->findChild<QPushButton *>(QStringLiteral("btnConnectionTest2"));
-        QVERIFY(b1 && b2);
+        QVERIFY(b1);
         QCOMPARE(b1->text(), QStringLiteral("Connection Test..."));
         b1->click();
         QVERIFY(ConnectionTestDialog::instance());
         delete ConnectionTestDialog::instance();
+        // [maps-1] the end of a network's button row, as on the Other Protocol Networks tab of 6.13
+        auto *np = qobject_cast<NetworksPage *>(m_app.mw->page(QStringLiteral("networks")));
+        QVERIFY(np->selectSubTab(QStringLiteral("ed2k")));
+        auto *b2 = m_app.mw->findChild<QPushButton *>(QStringLiteral("btnConnectionTest_ed2k"));
+        QVERIFY(b2 && b2->isVisible());
+        QCOMPARE(b2->text(), QStringLiteral("Connection Test..."));
         b2->click();
         QVERIFY(ConnectionTestDialog::instance());
         delete ConnectionTestDialog::instance();
+        np->selectSubTab(QStringLiteral("overview"));
         SettingsDialog sd(m_app.core, m_app.mw);
         sd.showPage(QStringLiteral("connection"));
         auto *b3 = sd.findChild<QPushButton *>(QStringLiteral("set_connectionTest"));

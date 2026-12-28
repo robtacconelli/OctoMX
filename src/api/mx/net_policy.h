@@ -28,11 +28,15 @@
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QNetworkProxy>
 
+class QUrl;
+
 #include <functional>
 
 #include "mx/types.h"
 
 class QNetworkAccessManager;
+class QNetworkReply;
+class QNetworkRequest;
 class QTcpServer;
 class QTimer;
 class QUdpSocket;
@@ -197,6 +201,56 @@ bool allowedTarget(const QString &host);    // the same for a name or an address
 // a TCP connection made as prepareTcp() sets it up: through the proxy of the settings the first hop is the
 // proxy (allowed when it is on this computer: a test's own), else the target itself
 bool allowedTcp(const Settings *s, const QString &target);
+
+// [maps-618] Where a host is: LOCAL (this computer or its network) or OUTSIDE (the internet). A Web index stays on
+// one side (src/net/web: its requests, its redirects, the links of its results).
+// LOCAL: the addresses of classifyAddress() (mx/diagnostics.h) that are not Public: loopback (127.0.0.0/8, ::1),
+// private (10/8, 172.16/12, 192.168/16, fc00::/7), link-local (169.254/16, fe80::/10), carrier NAT (100.64/10),
+// 0.0.0.0/8 and "::", multicast, broadcast and the old site-local fec0::/10; the IPv4-mapped (::ffff:a.b.c.d) and
+// IPv4-compatible (::a.b.c.d) forms of an IPv4 address count as that address. The names "localhost" and any name
+// ending ".localhost", ".local", ".lan", ".home.arpa" or ".internal", and every name of one label (no dot).
+// Everything else is OUTSIDE (NAT64 64:ff9b::/96 and 6to4 2002::/16 too: they lead to a gateway, not here).
+// The host is taken as QUrl::host() gives it and is read again as QUrl reads one: the odd IPv4 spellings
+// ("2130706433", "0x7f.0.0.1", "0177.0.0.1", "127.1") are 127.0.0.1 by then; a trailing dot ("localhost.",
+// "127.0.0.1.", "0x7f.1.", which QUrl keeps as they are) and brackets are dropped here, an IPv6 zone ("%eth0") is
+// read with the address, case is ignored.
+// A name is classed by its text; what it resolves to is checked where a request is sent (src/net/web).
+enum class HostClass : quint8 { Local, Outside };
+HostClass hostClass(const QString &host, int port = -1);   // port: for the test hook only
+HostClass hostClassOf(const QUrl &url);                          // its host (and its port, for the test hook)
+HostClass addressClass(const QHostAddress &a, int port = -1);
+#ifdef MX_HOST_CLASS_TEST_HOOKS
+// tests only (never in a release build): these hosts ("127.0.0.1", "localhost") or endpoints ("127.0.0.1:5000",
+// "[::1]:5000") count as OUTSIDE, so that a server of the test on this computer can stand for the internet
+void setOutsideForTest(const QStringList &hostsOrEndpoints);
+#endif
+
+// [maps-618] A hop of a redirect, for the downloaders of links (src/net/http, the .torrent fetch of BitTorrent): refused
+// when it goes from a host of the internet to one of this computer or its network (by the hosts' classes above). A
+// local service may send the user to the internet, and redirects inside one side are followed as before
+bool redirectHopAllowed(const QUrl &from, const QUrl &to);
+// The same for a name of the internet that resolves here: hopNeedsLookup() says whether `to` is looked up before the
+// hop (from the internet to a name of the internet, names resolved by this program: not when the proxy of the settings
+// looks them up, namesByProxy()). lookUpHop() calls back once (never during the call, never once ctx is gone): false
+// when any address of the name is on this computer or its network. A name without an address is followed: the
+// connection fails on its own. Qt's connection looks the name up a moment later through the same QHostInfo cache
+// (60 s); the chosen adapter's relay looks names up in this program as well
+bool namesByProxy(const Settings *s);
+bool hopNeedsLookup(const QUrl &from, const QUrl &to, bool namesByProxy);
+void lookUpHop(const QUrl &to, QObject *ctx, std::function<void(bool follow)> then);
+
+// [maps-618] The one way a link is requested outside src/net/http and src/net/web (which have their own gates with the
+// same rule: RedirectTracker::next() and sendWebRequest()): the .torrent of a link (BitTorrent's download and "Files Of
+// This Torrent..."), the lists of servers, nodes and caches, the update check, the Connection Test's HTTP checks.
+// The request is sent with Qt's QNetworkRequest::UserVerifiedRedirectPolicy and each redirect is followed only when it
+// goes to http(s), not from https to http (what Qt's NoLessSafeRedirectPolicy did) and redirectHopAllowed(); a hop from
+// the internet to a name of the internet first waits for lookUpHop() (unless namesByProxy(s)). A hop refused for its
+// side ends the reply (OperationCanceledError) and redirectedHome() says so; redirectedHomeText() is the reason to show
+enum class LinkVerb : quint8 { Get, Head, Post };
+QNetworkReply *sendLink(QNetworkAccessManager *nam, QNetworkRequest req, const Settings *s, LinkVerb verb = LinkVerb::Get,
+                        const QByteArray &body = QByteArray());
+bool redirectedHome(const QNetworkReply *reply);
+QString redirectedHomeText();
 
 } // namespace netpolicy
 } // namespace mx

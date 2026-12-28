@@ -6,6 +6,7 @@
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
+#include <QtCore/QLocale>
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QHostInfo>
 #include <QtNetwork/QNetworkAccessManager>
@@ -74,6 +75,7 @@ GnutellaPlugin::GnutellaPlugin(QObject *parent) : NetworkPlugin(parent)
 GnutellaPlugin::~GnutellaPlugin()
 {
     *m_alive = false;
+    *m_thexAlive = false;   // [upwin-617] a THEX job stops at its next chunk; m_thexPool's destructor waits for it
     if (m_started) stop();
 }
 
@@ -229,7 +231,11 @@ void GnutellaPlugin::stop()
     }
     m_conns.clear();
     for (auto it = m_searches.begin(); it != m_searches.end(); ++it)
-        if (!it->done) { it->done = true; emit searchDone(it.key()); }
+        if (!it->done) {
+            it->done = true;
+            m_mapSearches.ended(it.key(), QDateTime::currentMSecsSinceEpoch());   // [maps-1]
+            emit searchDone(it.key());
+        }
     const auto sessions = m_sessions;
     for (UploadSession *s : sessions) s->cancel();
     for (const QueueEntry &e : std::as_const(m_uploadQueue))   // [glue-3] drop the Queued rows
@@ -435,7 +441,8 @@ QList<mx::ServerEntry> GnutellaPlugin::servers() const
         const mx::TypedText okFailed = MX_TT("%1 / %2").arg(/*: Networks, a Gnutella host's Description: our connection attempts to this host that worked ("3 ok / 2 failed") */ MX_TN("%n ok", "%n ok", h.successes))
                                         .arg(/*: Networks, a Gnutella host's Description: our connection attempts to this host that failed ("3 ok / 2 failed") */ MX_TN("%n failed", "%n failed", h.totalFailures, "connections"));
         e.description = h.lastSuccess ? MX_TT("%1, last connected %2").arg(okFailed)
-                                            .user(QDateTime::fromSecsSinceEpoch(h.lastSuccess).toString(QStringLiteral("yyyy-MM-dd HH:mm")))
+                                            // [maps-618] in the system's regional format, as every date of the interface (fmt::dateTime)
+                                            .user(QLocale::system().toString(QDateTime::fromSecsSinceEpoch(h.lastSuccess).toLocalTime(), QLocale::ShortFormat))
                                       : okFailed;
         e.ownDescription = true;   // [lang-1]
         out << e;

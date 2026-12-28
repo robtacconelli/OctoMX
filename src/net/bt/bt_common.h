@@ -69,6 +69,9 @@ struct Config {
     // not (yet) in the settings schema: fixed defaults until keys for them are added
     bool allowMultipleConnectionsPerIp = false;
     bool validateHttpsTrackers = true;
+    // [wt-617] issue #72: WebTorrent (bt/webtorrent, off by default) and its STUN server (empty: none is asked)
+    bool webtorrent = false;
+    QString webtorrentStun;
     // [i2p-1] bt_i2p.h
     bool i2pOnly = false;           // this is the session of the "Only over I2P" torrents
     QString i2pHost;                // the SAM bridge (empty: none now)
@@ -81,6 +84,10 @@ struct Config {
 
     static Config fromSettings(const Settings *s);
 };
+
+// [wt-617] why the WebTorrent trackers (ws://, wss://) are not used now: 0 they are, else a Tracker::NotUsedWhy. Off in
+// the session of the "Only over I2P" torrents (which has no such tracker anyway)
+int webtorrentBlocked(const Config &c);
 
 // Persisted per-torrent record (<dataDir>/torrents/<id>.json); libtorrent's own state is in
 // <id>.fastresume, the metadata in <id>.torrent.
@@ -130,6 +137,17 @@ struct Record {
     int heldRun = 0;
     int afterRename = 0;
     static constexpr int kAfterRemove = 1, kAfterDeleteFiles = 2, kAfterQuiet = 4, kAfterRecheck = 8;
+    // [readd-617] r4: it took the names a removed add of the id left its files under (Worker::rebaseNames), and the
+    // engine has not taken them yet (it is told after its add, also after a stop in between; r5: cleared only once the
+    // engine has them, r6: Worker::namesTaken, called by the engine's row once it follows them: TorrentSnapshot::namesUntold)
+    bool namesUntold = false;
+    // [readd-617] r8: a key of its own for each add (Worker::persistAdd): the record of a later add of the id never has the
+    // bytes of a removed one (Worker::settleGone tells them apart by content)
+    QString addKey;
+    // [readd-617] r8: a resume file of an earlier add of the id could not be removed or replaced at this add (on Windows
+    // another program held it): the resume file beside the record is not this add's. A start never takes it (it checks
+    // the files); cleared once this add's own resume data is written (Worker::writeResume)
+    bool resumeForeign = false;
     // [iss-12] the names of its files are decided (BtPlugin::freeNames: a file another torrent, another download or
     // the library has gets a free name) before it can write a byte. A .torrent is decided before the add; a magnet
     // link downloads nothing (all files priority 0) until its metadata is decided, wantFiles are then the files it
@@ -214,6 +232,13 @@ bool writeFileAtomic(const QString &path, const QByteArray &data, QString *error
 // [small-611] test seam (tst_bt_record): the next n writes of a file whose name ends with `suffix` (".json", ".fastresume",
 // ".torrent") fail as a file held open by another program makes them fail on Windows; n = 0 ends it
 void failWritesForTest(const QString &suffix, int n);
+// [readd-617] r7: removes a file; true when it is not there afterwards (also when it never was). On Windows a file that
+// another program holds open without sharing its delete (a scanner, an indexer, a reader) is not removed: false, error
+// says why (on Linux and macOS a file is removed under its readers)
+bool removeFileChecked(const QString &path, QString *error = nullptr);
+// [readd-617] r7 test seam (tst_bt_record): the next n removals of a file whose name ends with `suffix` fail as a file held
+// open by another program makes them fail on Windows; n = 0 ends it
+void failRemovesForTest(const QString &suffix, int n);
 // [seed-611] a record that only lets a file seed may end when its file was away (mx::fileFate) for longer than this; one
 // that keeps a file from being shared never ends by time while the library lists the file as offline
 inline constexpr qint64 kAwayMaxMs = 90LL * 24 * 3600 * 1000;

@@ -32,6 +32,12 @@ cp "$cl/LGPL-3" "$L/LGPL-3.0.txt"; cp "$cl/GPL-3" "$L/GPL-3.0.txt"     # LGPLv3 
 fi
 cp "$TP/libtorrent-rasterbar-2.1.3/COPYING" "$L/libtorrent-rasterbar-COPYING.txt"
 cp "$TP/libtorrent-rasterbar-2.1.3/LICENSE" "$L/libtorrent-rasterbar-LICENSE.txt"
+# [wt-617] WebTorrent: libdatachannel and what it brings, inside the libtorrent source (deps/libdatachannel)
+DC=$TP/libtorrent-rasterbar-2.1.3/deps/libdatachannel
+cp "$DC/LICENSE" "$L/libdatachannel-MPL-2.0.txt"
+cp "$DC/deps/libjuice/LICENSE" "$L/libjuice-MPL-2.0.txt"
+cp "$DC/deps/usrsctp/LICENSE.md" "$L/usrsctp-BSD-3-Clause.txt"
+cp "$DC/deps/plog/LICENSE" "$L/plog-MIT.txt"
 cp "$TP/boost-1.92.0/LICENSE_1_0.txt" "$L/Boost-BSL-1.0.txt"
 cp "$TP/openssl-3.5.9/LICENSE.txt" "$L/OpenSSL-Apache-2.0.txt"
 cp "$TP/zlib-1.3.2/LICENSE" "$L/zlib-LICENSE.txt"
@@ -121,6 +127,17 @@ cat <<EOF
    ed25519: zlib licence, Orson Peters; SHA-1: public domain, Steve Reid; SHA-256: public
    domain, LibTomCrypt; others): all listed in licenses/libtorrent-rasterbar-LICENSE.txt.
    (route.h in that list, APSL/BSD, is only compiled for iOS, not in this build.)
+   Its WebTorrent part (WebRTC data channels, used only while WebTorrent is switched on) is built
+   with the libraries libtorrent brings in deps/libdatachannel of its source, statically linked:
+   - libdatachannel 0.24.8 (Copyright (c) 2019-2023 Paul-Louis Ageneau and contributors).
+     Licence: Mozilla Public License 2.0. licenses/libdatachannel-MPL-2.0.txt.
+   - libjuice 1.7.5 (Copyright (c) 2020-2022 Paul-Louis Ageneau). Licence: Mozilla Public
+     License 2.0. licenses/libjuice-MPL-2.0.txt. It contains picohash (public domain, Kazuho Oku).
+   - usrsctp 0.9.5.0 (Copyright (c) 2015, Randall Stewart and Michael Tuexen, and the other
+     authors named in its files). Licence: BSD-3-Clause. licenses/usrsctp-BSD-3-Clause.txt.
+   - plog 1.1.10 (Copyright (c) 2022 Sergey Podobry). Licence: MIT. licenses/plog-MIT.txt.
+   The source of the MPL-2.0 files, unmodified, is in the libtorrent-rasterbar 2.1.3 source
+   (deps/libdatachannel); where to get it is written in SOURCE.txt.
 
 3. Boost 1.92.0 (header-only libraries: Asio, System, ...)
    Licence: Boost Software License 1.0. licenses/Boost-BSL-1.0.txt.

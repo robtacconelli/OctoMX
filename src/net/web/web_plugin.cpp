@@ -103,6 +103,8 @@ void WebSearchPlugin::applyNetworkSettings()
 
     // [net-2] the proxy, or the chosen adapter (mx/net_policy.h); never direct when either is set
     mx::netpolicy::applyTo(m_nam, s);
+    // [maps-618] a proxy that looks names up: what a name resolves to is the proxy's (lookUpOutside())
+    m_env.namesByProxy = mx::netpolicy::namesByProxy(s);
 }
 
 QString WebSearchPlugin::providersDir() const
@@ -110,7 +112,7 @@ QString WebSearchPlugin::providersDir() const
     return m_ctx.dataDir.isEmpty() ? QString() : m_ctx.dataDir + QStringLiteral("/providers.d");
 }
 
-void WebSearchPlugin::reloadProviders()
+QStringList WebSearchPlugin::providerFiles() const
 {
     QStringList files;
     if (!m_ctx.dataDir.isEmpty()) {
@@ -118,6 +120,12 @@ void WebSearchPlugin::reloadProviders()
         const QDir d(providersDir());
         for (const QString &f : d.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name)) files << d.filePath(f);
     }
+    return files;
+}
+
+void WebSearchPlugin::reloadProviders()
+{
+    const QStringList files = providerFiles();
     const ProviderSet set = loadProviders(files, m_builtinOverride);
     for (const QString &m : set.messages)
         qCWarning(lcWeb).noquote() << userPathsIn(m);   // [iss-10] the program's sentence, the folders marked; [iss-6] once: logMessage would put it in the log a second time (NetworkManager)
@@ -142,9 +150,17 @@ void WebSearchPlugin::reloadProviders()
         if (!qobject_cast<HttpIndexProvider *>(b)) { keep << b; continue; }   // non-HTTP backends stay
         b->cancelAll();
         for (ActiveSearch *s : std::as_const(m_searches)) s->pending.remove(b);
+        noteGone(b);   // [maps-1]
         b->deleteLater();
     }
     m_backends = keep;
+    // [maps-3] where the list offers Remove: the one rule, asked now (removeServer() asks it again before it deletes)
+    m_removeStates.clear();
+    for (const SearchBackend *b : std::as_const(m_backends)) noteRemoveState(b->id());
+    // [maps-618] a hand-placed file may change a built-in index (an install may not): said at every load
+    for (const ProviderDef &def : set.providers)
+        if (!def.userDefined && def.origin != QLatin1String("builtin"))
+            emit logMessage(QStringLiteral("Web search: the built-in index %1 is changed by a file of yours").arg(userText(def.id)));
     // [audit-611] the on/off of a provider that no definition names any more goes (only when every file was read
     // without a fault: a file that could not be read may name it again)
     if (m_ctx.settings && set.messages.isEmpty()) {
@@ -178,8 +194,10 @@ void WebSearchPlugin::wireBackend(SearchBackend *b)
         SearchCut c = cut;
         c.net = Net::Web;
         if (c.source.isEmpty()) c.source = b->displayName();
+        noteMore(b, id);   // [maps-1]
         emit searchCut(id, c);
     });
+    connect(b, &SearchBackend::asked, this, [this, b](quint32 id) { noteAsked(b, id); });   // [maps-1]
 }
 
 void WebSearchPlugin::addBackend(SearchBackend *b)
@@ -312,7 +330,7 @@ void WebSearchPlugin::updateOffline(SearchBackend *changed)
     if (changed->isFailing() && h.lastKind == FailKind::Unreachable) return;
     m_offline = false;
     if (!m_running) return;
-    qCInfo(lcWeb) << changed->id() << "answers again: the other indexes are asked now";
+    qCInfo(lcWeb) << userText(changed->id()) << "answers again: the other indexes are asked now";
     for (SearchBackend *b : std::as_const(m_backends))
         if (b != changed && b->isEnabled() && b->isFailing() && b->canProbe()) b->probe();
 }
@@ -348,7 +366,7 @@ void WebSearchPlugin::probeRecovered()
     if (!m_running) return;
     for (SearchBackend *b : std::as_const(m_backends)) {
         if (!b->isEnabled() || !b->isFailing() || !b->canProbe() || b->isBackingOff()) continue;
-        qCInfo(lcWeb) << b->id() << "asked again after" << b->health().consecutiveFailures << "failures";
+        qCInfo(lcWeb) << userText(b->id()) << "asked again after" << b->health().consecutiveFailures << "failures";
         b->probe();
     }
 }
@@ -486,7 +504,12 @@ QList<ServerEntry> WebSearchPlugin::servers() const
         e.name = b->displayName();
         e.address = b->address();
         TypedText desc = TypedText::outside(b->description());   // the index's host name
-        e.isStatic = b->isUserDefined();
+        // [maps-3] Remove is offered where it removes (removableFile()); [maps-618] and the list says why not
+        const RemoveState rs = m_removeStates.value(b->id());
+        e.isStatic = rs.reason == RemoveReason::Removable;
+        e.removeReason = rs.reason;
+        e.removeFile = rs.file.isEmpty() ? QString() : QFileInfo(rs.file).fileName();
+        e.removeError = rs.error;
         const BackendHealth &h = b->health();
         e.pingMs = h.lastLatencyMs;
         // [core-5] the last answer's result count is no "files" figure of the index: description only
@@ -507,8 +530,16 @@ void WebSearchPlugin::connectServer(const QString &id)
 {
     SearchBackend *b = backend(id);
     if (!b) return;
+    // [maps-1] on already ("Try Now", a double click): it is asked once, and what is known of it stays until it answers
+    const bool askOnly = b->isEnabled() && b->canProbe();
+    if (askOnly) {   // [maps-618] at most once in kTryFloorMs: a press inside that time sends nothing
+        const qint64 now = tryNow();
+        const auto last = m_lastTry.constFind(id);
+        if (last != m_lastTry.constEnd() && now - last.value() < kTryFloorMs) return;
+        if (m_running) m_lastTry.insert(id, now);
+    }
     b->setEnabled(true);
-    b->resetHealth();
+    if (!askOnly) b->resetHealth();
     persistEnabled(id, true);
     if (m_running) b->probe();
     m_statusTimer.start();
@@ -520,6 +551,7 @@ void WebSearchPlugin::disconnectServer(const QString &id)
     if (!b) return;
     b->setEnabled(false);
     b->cancelAll();
+    noteGone(b);   // [maps-1]
     for (auto it = m_searches.begin(); it != m_searches.end(); ++it) {
         if (it.value()->pending.remove(b) && it.value()->pending.isEmpty()) {
             const quint32 sid = it.key();
@@ -530,32 +562,131 @@ void WebSearchPlugin::disconnectServer(const QString &id)
     m_statusTimer.start();
 }
 
+namespace {
+// [maps-618] a link or a Windows junction: never written through, never deleted through
+bool isLink(const QFileInfo &fi) { return fi.isSymLink() || fi.isJunction(); }
+// [maps-618] Windows: the longest path (MAX_PATH less its end) that every program there can open
+constexpr int kWindowsMaxPath = 259;
+}
+
 bool WebSearchPlugin::installProviderFile(const QByteArray &json, const QString &suggestedName, QString *error)
 {
+    // [maps-3] outside data: bounded before it is read (providerObjects() bounds the number of definitions)
+    if (json.size() > kMaxProviderFileBytes) { if (error) *error = MX_TR("larger than 1 MB"); return false; }
     QString err;
     const QList<QJsonObject> objs = providerObjects(json, &err);
     if (objs.isEmpty()) { if (error) *error = err; return false; }
-    // validate: each object must parse on its own or as an override of a known provider
+    // [maps-618] every definition is checked in full, whether an index of its id exists or not: an install never puts an
+    // object that is no working definition on the disk. A built-in's id is refused (a file from outside would send the
+    // built-in's searches to its own host); the same id twice in one file is refused (the reader would merge them)
+    const QSet<QString> builtin = builtinProviderIds(m_builtinOverride);
     QStringList ids;
     for (const QJsonObject &o : objs) {
         const QString id = o.value(QLatin1String("id")).toString().trimmed();
         if (id.isEmpty()) { if (error) *error = MX_TR("provider without id"); return false; }
+        if (ids.contains(id)) { if (error) *error = MX_TR("%1 is defined twice in this file").arg(outsideText(id)); return false; }
+        const SearchBackend *have = backend(id);
+        if (builtin.contains(id) || (have && !qobject_cast<const HttpIndexProvider *>(have))) {
+            if (error) *error = MX_TR("%1 is a built-in index: a file from outside cannot change it").arg(outsideText(id));
+            return false;
+        }
         ProviderDef d;
         QString perr;
-        if (!backend(id) && !parseProviderDef(o, &d, &perr)) { if (error) *error = perr; return false; }
+        if (!parseProviderDef(o, &d, &perr)) { if (error) *error = perr; return false; }
         ids << id;
     }
-    if (providersDir().isEmpty()) { if (error) *error = MX_TR("no data directory"); return false; }
-    QDir().mkpath(providersDir());
+    const QString dir = providersDir();
+    if (dir.isEmpty()) { if (error) *error = MX_TR("no data directory"); return false; }
+    QDir().mkpath(dir);
+    if (isLink(QFileInfo(dir))) { if (error) *error = MX_TR("the folder of your definitions is a link"); return false; }
+    // (not "cannot create the folder of your definitions": "cannot create the folder of %1" of the updates reads that
+    // as a value of someone else, and it stayed English; tst_lang everyCoreTextTranslatesInEveryLanguage)
+    if (!QFileInfo(dir).isDir()) { if (error) *error = MX_TR("cannot create \"%1\"").arg(outsideText(QDir::toNativeSeparators(dir))); return false; }
     QString base = ids.size() == 1 ? ids.first() : QFileInfo(suggestedName).completeBaseName();
     base.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9._-]")), QStringLiteral("_"));
-    if (base.isEmpty()) base = QStringLiteral("providers");
-    QSaveFile f(providersDir() + QLatin1Char('/') + base + QStringLiteral(".json"));
+    // [maps-618] a pack's name comes from a link or a file name of any length: at most 64 characters (an id has no more)
+    base.truncate(kMaxProviderIdLength);
+    // [maps-3] nothing of the id is left (another script: "торренты" is all "_"): a fixed name; the free name rule below
+    // keeps two such ids apart (index.json, index-2.json)
+    static const QRegularExpression letterOrDigit(QStringLiteral("[A-Za-z0-9]"));
+    if (!base.contains(letterOrDigit)) base = ids.size() == 1 ? QStringLiteral("index") : QStringLiteral("providers");
+    // [maps-3] Windows: a device name (CON, NUL, COM1 ...) is the device with any extension, never a file of the folder
+    static const QRegularExpression device(QStringLiteral("^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\.|$)"), QRegularExpression::CaseInsensitiveOption);
+    if (device.match(base).hasMatch()) base.prepend(QLatin1Char('_'));
+    if (base.startsWith(QLatin1Char('.'))) base.prepend(QLatin1Char('_'));   // a hidden file is never read (reloadProviders())
+    // [maps-3] never destroy a definition this file does not replace itself: a file of that name is replaced only when
+    // it is a regular file (no link) that defines no id but those coming in (an update of the user's own index) and
+    // [maps-618] holds nothing but definitions (readDefinitionFile()); else the first free name: <name>-2.json ...
+    const QSet<QString> incoming(ids.cbegin(), ids.cend());
+    QString target, kept;
+    for (int n = 1; n <= 100 && target.isEmpty(); ++n) {
+        const QString path = dir + QLatin1Char('/') + base + (n == 1 ? QString() : QStringLiteral("-%1").arg(n)) + QStringLiteral(".json");
+        const QFileInfo fi(path);
+        if (!fi.exists() && !isLink(fi)) { target = path; break; }   // free (a dangling link is not)
+        bool update = false;
+        QFile old(path);
+        if (!isLink(fi) && fi.isFile() && fi.size() <= kMaxProviderFileBytes && old.open(QIODevice::ReadOnly)) {
+            const DefinitionFile have = readDefinitionFile(old.readAll());
+            update = have.onlyDefinitions;
+            for (const QString &id : have.ids) update = update && incoming.contains(id);
+        }
+        if (update) target = path;
+        else if (kept.isEmpty()) kept = path;
+    }
+    if (target.isEmpty()) { if (error) *error = MX_TR("no free file name in the folder of your definitions"); return false; }
+#ifdef Q_OS_WIN
+    if (QDir::toNativeSeparators(target).size() > kWindowsMaxPath) {   // [maps-618] more than every program there opens
+        if (error) *error = MX_TR("%1: the path is longer than Windows allows (%2 characters)").arg(outsideText(QDir::toNativeSeparators(target)), QString::number(kWindowsMaxPath));
+        return false;
+    }
+#endif
     QJsonArray arr;
     for (const QJsonObject &o : objs) arr.append(o);
+    const QByteArray bytes = QJsonDocument(QJsonObject{{QStringLiteral("providers"), arr}}).toJson(QJsonDocument::Indented);
+    // [maps-618] what the reader would make of the files with this one written: each incoming index must come out of it
+    // as a working definition (merged with what other files of the user say of it), else nothing is written
+    {
+        QStringList paths = providerFiles();   // providers.json first, then providers.d by name (QDir::Name)
+        if (!paths.contains(target)) {
+            paths << target;
+            std::stable_sort(paths.begin() + 1, paths.end(), [](const QString &x, const QString &y) {
+                return QString::compare(QFileInfo(x).fileName(), QFileInfo(y).fileName(), Qt::CaseSensitive) < 0;
+            });
+        }
+        QList<ProviderFile> files;
+        for (const QString &path : std::as_const(paths)) {
+            if (path == target) files.append(ProviderFile{path, bytes, true});
+            else files.append(readProviderFiles({path}));
+        }
+        const ProviderSet after = loadProviderFiles(files, m_builtinOverride);
+        for (const QString &id : std::as_const(ids)) {
+            const bool works = std::any_of(after.providers.cbegin(), after.providers.cend(), [&id](const ProviderDef &d) { return d.id == id; });
+            if (!works) { if (error) *error = after.refused.value(id, MX_TR("no provider objects")); return false; }
+        }
+    }
+    // written whole or not at all: a temporary file in the same folder, renamed over the old one (never written directly)
+    const bool replacing = QFileInfo::exists(target);
+    QSaveFile f(target);
     if (!f.open(QIODevice::WriteOnly)) { if (error) *error = f.errorString(); return false; }
-    f.write(QJsonDocument(QJsonObject{{QStringLiteral("providers"), arr}}).toJson(QJsonDocument::Indented));
+    f.write(bytes);
     if (!f.commit()) { if (error) *error = f.errorString(); return false; }
+    if (!kept.isEmpty())
+        emit logMessage(QStringLiteral("Web search: %1 was kept (it holds other definitions, cannot be read, or is a link); the new definition is in %2")
+                            .arg(userText(kept), userText(target)));
+    else if (replacing) emit logMessage(QStringLiteral("Web search: provider definition %1 replaced").arg(userText(target)));
+    else emit logMessage(QStringLiteral("Web search: provider definition written to %1").arg(userText(target)));
+    // an index another file of the user defines too: both are read (in name order, the later one's fields win), and
+    // Remove is refused for it while both are there
+    const QStringList files = providerFiles();
+    for (const QString &other : files) {
+        if (other == target) continue;
+        QFile o(other);
+        if (o.size() > kMaxProviderFileBytes || !o.open(QIODevice::ReadOnly)) continue;
+        for (const QJsonObject &obj : providerObjects(o.readAll(), nullptr)) {
+            const QString id = obj.value(QLatin1String("id")).toString().trimmed();
+            if (incoming.contains(id)) emit logMessage(QStringLiteral("Web search: index %1 is also defined in %2").arg(userText(id), userText(other)));
+        }
+    }
     // a newly added provider starts enabled unless its definition says otherwise
     if (m_ctx.settings) {
         QVariantMap m = m_ctx.settings->value(wkeys::ProviderEnabled).toMap();
@@ -581,8 +712,8 @@ void WebSearchPlugin::addServer(const QString &addressIn, const QString &name)
         QNetworkRequest req{QUrl(address)};
         req.setTransferTimeout(15000);
         req.setHeader(QNetworkRequest::UserAgentHeader, m_env.userAgent);
-        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-        QNetworkReply *r = m_nam->get(req);
+        QNetworkReply *r = sendWebRequest(m_nam, req);   // [maps-618] its redirects stay on the web and on their side too
+        if (!r) { report(false, MX_TR("invalid URL")); return; }
         meterReply(r, m_env.limiter, address.size() + 300);   // [glue-3]
         connect(r, &QNetworkReply::downloadProgress, r, [r](qint64 got, qint64) { if (got > 1024 * 1024) r->abort(); });
         connect(r, &QNetworkReply::finished, this, [this, r, address, name, report] {
@@ -607,25 +738,117 @@ void WebSearchPlugin::addServer(const QString &addressIn, const QString &name)
     else report(false, err);
 }
 
+RemoveReason WebSearchPlugin::removableFile(const QString &id, QString *file) const
+{
+    if (file) file->clear();
+    const SearchBackend *b = backend(id);
+    if (!b) return RemoveReason::Gone;
+    const auto *index = qobject_cast<const HttpIndexProvider *>(b);
+    if (!index) return RemoveReason::BuiltIn;   // a backend of the program, no definition
+    if (!b->isUserDefined()) {                  // built in; a file of the user may change it, never removes it
+        const QString origin = index->def().origin;
+        if (origin.isEmpty() || origin == QLatin1String("builtin")) return RemoveReason::BuiltIn;
+        if (file) *file = origin;
+        return RemoveReason::BuiltInChangedByAFile;
+    }
+    const QString dir = providersDir();
+    const QFileInfo folder(dir);
+    if (dir.isEmpty()) return RemoveReason::Gone;
+    if (isLink(folder)) return RemoveReason::NotAPlainFile;
+    const QString canonicalDir = folder.canonicalFilePath();
+    // every file the definitions are read from, as reloadProviders() reads them: how many name this id, and the first
+    const QStringList files = providerFiles();
+    int naming = 0;
+    qsizetype at = -1;
+    DefinitionFile first;
+    for (qsizetype i = 0; i < files.size(); ++i) {
+        QFile f(files.at(i));
+        if (f.size() > kMaxProviderFileBytes || !f.open(QIODevice::ReadOnly)) continue;
+        const DefinitionFile df = readDefinitionFile(f.readAll());
+        if (!df.ids.contains(id)) continue;
+        if (++naming == 1) { at = i; first = df; }
+    }
+    if (naming == 0) return RemoveReason::Gone;
+    if (file) *file = files.at(at);
+    if (naming > 1) return RemoveReason::InTwoFiles;
+    if (at == 0) return RemoveReason::InMainFile;   // <dataDir>/providers.json, never deleted
+    if (first.ids.count(id) != first.ids.size()) return RemoveReason::SharesItsFile;
+    if (!first.onlyDefinitions || first.ids.size() != 1) return RemoveReason::FileHoldsMore;   // a note beside it, the id twice
+    const QFileInfo fi(files.at(at));
+    if (!fi.isFile() || isLink(fi) || fi.canonicalFilePath() != canonicalDir + QLatin1Char('/') + fi.fileName())
+        return RemoveReason::NotAPlainFile;
+    return RemoveReason::Removable;
+}
+
+void WebSearchPlugin::noteRemoveState(const QString &id)
+{
+    RemoveState st;
+    st.reason = removableFile(id, &st.file);
+    m_removeStates.insert(id, st);
+}
+
+qint64 WebSearchPlugin::tryNow() const
+{
+    if (m_tryClock) return m_tryClock();
+    static const QElapsedTimer mono = [] { QElapsedTimer t; t.start(); return t; }();
+    return mono.elapsed();
+}
+
 void WebSearchPlugin::removeServer(const QString &id)
 {
-    SearchBackend *b = backend(id);
-    if (!b) return;
-    // user-installed definition files that define only this provider are deleted; anything else is
-    // disabled (built-in providers cannot be removed, only switched off)
-    bool removed = false;
-    const QDir d(providersDir());
-    if (b->isUserDefined() && !providersDir().isEmpty()) {
-        for (const QString &fn : d.entryList({QStringLiteral("*.json")}, QDir::Files)) {
-            QFile f(d.filePath(fn));
-            if (!f.open(QIODevice::ReadOnly)) continue;
-            const QList<QJsonObject> objs = providerObjects(f.readAll(), nullptr);
-            f.close();
-            if (objs.size() == 1 && objs.first().value(QLatin1String("id")).toString() == id) removed |= f.remove();
-        }
+    if (!backend(id)) return;
+    // [maps-3] decided again now, never on what the list was built from: the file may have changed since. Refused:
+    // nothing changes, the index stays as it is, and the server messages say why; [maps-618] and the row says it
+    // (ServerEntry::removeReason) as soon as Remove returns
+    QString file;
+    const RemoveReason why = removableFile(id, &file);
+    if (why != RemoveReason::Removable) {
+        m_removeStates.insert(id, RemoveState{why, file, QString()});
+        m_statusTimer.start();
     }
-    if (removed) reloadProviders();
-    if (backend(id)) disconnectServer(id);
+    switch (why) {
+    case RemoveReason::Removable: break;
+    case RemoveReason::None:
+    case RemoveReason::BuiltIn:
+    case RemoveReason::BuiltInChangedByAFile:
+        emit logMessage(QStringLiteral("Web search: index %1 not removed: it is built in, or your file only changes a built-in index").arg(userText(id)));
+        return;
+    case RemoveReason::NotAPlainFile:
+        if (const QFileInfo folder(providersDir()); isLink(folder) || !folder.isDir()) {
+            emit logMessage(QStringLiteral("Web search: index %1 not removed: the folder of your definitions is missing or a link").arg(userText(id)));
+            return;
+        }
+        [[fallthrough]];
+    case RemoveReason::SharesItsFile:
+    case RemoveReason::FileHoldsMore:
+        emit logMessage(QStringLiteral("Web search: index %1 not removed: its file defines other indexes too, or is a link").arg(userText(id)));
+        return;
+    case RemoveReason::InMainFile:
+        emit logMessage(QStringLiteral("Web search: index %1 not removed: it is defined in providers.json, which is never deleted").arg(userText(id)));
+        return;
+    case RemoveReason::InTwoFiles:
+        emit logMessage(QStringLiteral("Web search: index %1 not removed: more than one of your files names it").arg(userText(id)));
+        return;
+    case RemoveReason::Gone:
+    case RemoveReason::DeleteFailed:
+        emit logMessage(QStringLiteral("Web search: index %1 not removed: no file of yours defines it now").arg(userText(id)));
+        return;
+    }
+    // deleted directly (no Recycle Bin): the user said yes to a question that names the index
+    QFile f(file);
+    if (!f.remove()) {
+        emit logMessage(QStringLiteral("Web search: cannot delete %1: %2").arg(userText(file), f.errorString()));
+        m_removeStates.insert(id, RemoveState{RemoveReason::DeleteFailed, file, f.errorString()});
+        m_statusTimer.start();
+        return;
+    }
+    emit logMessage(QStringLiteral("Web search: index %1 removed, %2 deleted").arg(userText(id), userText(file)));
+    // what was kept of it means nothing any more: its on/off goes (its health and day go with the index)
+    if (m_ctx.settings) {
+        QVariantMap m = m_ctx.settings->value(wkeys::ProviderEnabled).toMap();
+        if (m.remove(id) > 0) m_ctx.settings->setValue(wkeys::ProviderEnabled, m);
+    }
+    reloadProviders();
     m_statusTimer.start();
 }
 
@@ -657,6 +880,7 @@ void WebSearchPlugin::search(const SearchQuery &q)
         if (!searchable(b) || !b->accepts(bq)) continue;   // [small-604] #52 not one that is failing
         s->pending.insert(b);
     }
+    noteSearch(s);   // [maps-1] also when no index is asked: the map says why
     if (s->pending.isEmpty()) {
         delete s;
         emit logMessage(QStringLiteral("Web search: no index available (all disabled or not answering)"));
@@ -676,7 +900,7 @@ void WebSearchPlugin::search(const SearchQuery &q)
     connect(&s->deadline, &QTimer::timeout, this, [this, id] {
         if (ActiveSearch *as = m_searches.value(id)) {
             for (SearchBackend *b : std::as_const(as->pending)) {
-                qCInfo(lcWeb) << "search" << id << b->id() << "did not finish in time";
+                qCInfo(lcWeb) << "search" << id << userText(b->id()) << "did not finish in time";
                 b->cancel(id);
             }
         }
@@ -693,6 +917,7 @@ void WebSearchPlugin::onResults(SearchBackend *b, quint32 searchId, const QList<
 {
     ActiveSearch *s = m_searches.value(searchId);
     if (!s) return;
+    noteRows(b, searchId);   // [maps-1]
     const FilterOptions opt = filterFor(b);
     const QStringList tr = trackers();
     QList<int> changed;
@@ -726,13 +951,14 @@ void WebSearchPlugin::onResults(SearchBackend *b, quint32 searchId, const QList<
     if (dropped > 0) {
         // [iss-2] web/maxResults (or this index's share of it while others still answer) dropped rows
         s->dropped[b] += dropped;
+        noteMore(b, searchId);   // [maps-1]
         SearchCut c;
         c.net = Net::Web;
         c.source = b->displayName();
         c.reason = SearchCut::OurLimit;
         c.limit = s->merger->maxHits();
         c.delivered = s->newHits.value(b);
-        qCInfo(lcWeb) << "search" << searchId << b->id() << "rows over the limit:" << s->dropped.value(b);
+        qCInfo(lcWeb) << "search" << searchId << userText(b->id()) << "rows over the limit:" << s->dropped.value(b);
         emit searchCut(searchId, c);
         // the list is full: no further page of any index can add a row
         if (s->merger->isFull())
@@ -750,7 +976,8 @@ void WebSearchPlugin::onFinished(SearchBackend *b, quint32 searchId, bool ok, co
     ActiveSearch *s = m_searches.value(searchId);
     if (!s) return;
     s->pending.remove(b);
-    qCInfo(lcWeb) << "search" << searchId << b->id() << (ok ? "ok" : "failed") << error
+    noteFinished(b, searchId, ok, error);   // [maps-1]
+    qCInfo(lcWeb) << "search" << searchId << userText(b->id()) << (ok ? "ok" : "failed") << userText(error)   // [maps-618] it may quote a server
                   << s->perBackend.value(b->id()) << "hits" << s->started.elapsed() << "ms";
     if (s->pending.isEmpty()) finishSearch(searchId);
 }
@@ -760,6 +987,7 @@ void WebSearchPlugin::finishSearch(quint32 searchId)
     ActiveSearch *s = m_searches.take(searchId);
     if (!s) return;
     for (SearchBackend *b : std::as_const(s->pending)) b->cancel(searchId);
+    noteEnd(searchId, s, m_running);   // [maps-1] what is pending now ran out of time, unless the network stops
     delete s;
     emit searchDone(searchId);
 }
@@ -769,6 +997,7 @@ void WebSearchPlugin::cancelSearch(quint32 queryId)
     ActiveSearch *s = m_searches.take(queryId);
     if (!s) return;
     for (SearchBackend *b : std::as_const(m_backends)) b->cancel(queryId);
+    noteEnd(queryId, s, false);   // [maps-1]
     delete s;
 }
 

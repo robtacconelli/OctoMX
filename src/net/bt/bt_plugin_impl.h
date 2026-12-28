@@ -76,9 +76,56 @@ public:
     // [iss-47] audit point 4: what proves that the torrent is announced and reached (saved with it); empty if unknown
     TorrentTrace torrentTrace(const QString &id) const { return m_traces.value(id); }
     void setOwnIndexAgeForTests(qint64 ms) { m_ownMaxAgeMs = ms; }
+    // [readd-617] tests, builds with MX_TEST_HOOKS only (else nothing changes): while on, a worker's report that a torrent
+    // left the session is handed on only once its id was added again (queued behind that add), as when the report comes
+    // late on a loaded computer. lateRemovalsHeld(): reports held back now
+    void setLateRemovalsForTests(bool on) { m_testLateRemovals = on; }
+    int lateRemovalsHeld() const { return int(m_testLateHeld.size()); }
+    // [readd-617] tests: the worker's watchdog of m_leaving looks now (what is certain only: a torrent libtorrent has let
+    // go, a rename that has ended), and the alerts MX_TEST_READD_SWALLOW took away (both do something with MX_TEST_HOOKS only)
+    void lookAtLeavingNowForTests()
+    {
+        if (Worker *w = m_worker)
+            toWorker([w] { w->lookAtLeavingNowForTests(); });
+    }
+    int readdSwallowedForTests() const { return m_worker ? m_worker->m_testSwallowed.load() : 0; }
+    // [readd-617] r3 tests (MX_TEST_HOOKS): see Worker::replayHeldForTests, lookAsAtWatchTimeForTests, handleGoneForTests;
+    // commandsForTests sends the worker every command of the facade for torrent id (its add now), with harmless arguments
+    void replayHeldForTests(int n = -1)
+    {
+        if (Worker *w = m_worker)
+            toWorker([w, n] { w->replayHeldForTests(n); });
+    }
+    // [readd-617] r4 tests: what the worker says now (blocking): see Worker::frontGoneForTests, swapStepForTests, shownForTests
+    bool askWorkerForTests(const std::function<bool(Worker *)> &ask);
+    bool frontGoneForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->frontGoneForTests(id); }); }
+    bool swapStepIsForTests(const QString &id, int step)
+    {
+        return askWorkerForTests([id, step](Worker *w) { return w->swapStepForTests(id) == step; });
+    }
+    bool shownForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->shownForTests(id); }); }
+    bool knownForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->knownForTests(id); }); }
+    bool rowlessForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->rowlessForTests(id); }); }
+    bool quietForTests(const QString &id, bool noTrackers) { return askWorkerForTests([id, noTrackers](Worker *w) { return w->quietForTests(id, noTrackers); }); }
+    void lookAsAtWatchTimeForTests()
+    {
+        if (Worker *w = m_worker)
+            toWorker([w] { w->lookAsAtWatchTimeForTests(); });
+    }
+    int heldForTests() const { return m_worker ? m_worker->m_testHeldCount.load() : 0; }
+    bool handleGoneForTests(const QString &id);
+    int watchedForTests(const QString &id);
+    void commandsForTests(const QString &id, bool asNotRemoving = false);
+    void stateUpdateNowForTests(const QString &finishedId = QString())
+    {
+        if (Worker *w = m_worker)
+            toWorker([w, finishedId] { w->stateUpdateNowForTests(finishedId); });
+    }
     // [seed-611] bt_norow.cpp
     bool keepWithoutRow(const QString &id) override;
     bool takeRowBack(const QString &id) override;
+    void torrentsWithRows(const QStringList &ids) override;   // [readd-617] r5
+    void torrentNamesTaken(const QString &id, const QMap<int, QString> &names) override;   // [readd-617] r6
     QList<int> foreignFiles(const QString &id, const QList<int> &indexes) override;   // [seed-611]
     FileOrigins fileOrigins(const QString &id) override;   // [own2-612]
     void wantLeftWord(const QString &id) override;   // [own2-612]
@@ -86,6 +133,13 @@ public:
     bool holdsTorrent(const QString &id) const override;
     void removeLeftPartFiles(const QStringList &folders, const QStringList &infoHashes) override;
     DhtCounts dhtCounts() const override { return m_dhtCounts; }   // [iss-47] round 3
+    // [maps-1] bt_map.cpp
+    bool hasMap() const override { return true; }
+    void setMapWatched(bool on) override;
+    void forgetMapRuns() override;
+    NetworkMap networkMap() const override { return m_map; }
+    QList<MapCounter> mapCounters() const override { return m_mapCounters; }
+    void askMapForTests();   // now, instead of at the next second
     // [load-604] the snapshots of both sessions in place (the same torrents as torrents())
     void forEachTorrent(const std::function<void(const TorrentSnapshot &)> &fn) const override
     {
@@ -115,6 +169,15 @@ public:
     bool hasProbeMetadata(const QString &id) const { return m_meta.contains(id); }
     // [probe-604] tests: a fetch of the swarm also for a torrent of ours (the worker must then keep the two apart)
     void setProbeOwnTorrentsForTests(bool on) { m_probeOwnForTests = on; }
+#ifdef MX_TEST_HOOKS
+    // [limit-617] r3 tests, main thread only: libtorrent's counters of each peer of a torrent, asked now
+    // (Worker::peerBytesForTests())
+    QList<Worker::PeerBytes> peerBytesForTests(const QString &id) const { return m_worker ? m_worker->peerBytesForTests(id) : QList<Worker::PeerBytes>{}; }
+    // [limit-617] r3 tests: stop() waits this long on the session's thread before it saves the resume data (a slow disk)
+    void setStopHoldMsForTests(int ms) { m_stopHoldMsForTests = ms; }
+    // [limit-617] r4 tests: the worker's thread does nothing else for this long (a worker that hangs), from now
+    void hangWorkerForTests(int ms);
+#endif
     TorrentDiag torrentDiagnostics(const QString &id) const override { return (hiddenSide(id) ? m_hidden : this)->m_torrentDiag.value(id); }
 
     // TorrentBackend
@@ -204,7 +267,8 @@ public:
     void wPiecesOnDisk(const QString &id, const QList<int> &pieces) override;
     void wFlushed(const QString &id) override;
     void wTorrentFinished(const TorrentSnapshot &snap) override;
-    void wTorrentRemoved(const QString &id) override;
+    void wTorrentRemoved(const QString &id, quint64 gen) override;
+    bool wCurrent(const QString &id, quint64 gen) const override { return m_gen.value(id, 0) == gen; }   // [readd-617]
     void wNoRowSettled(const QString &id, quint64 seq) override;   // [mine-614e]
     void keepNoRowWord(TorrentSnapshot &s) const;   // [mine-614e]
     void wLeftWord(const QString &id, const FileOrigins &word) override { m_leftWords.insert(id, word); }   // [own2-612]
@@ -216,11 +280,21 @@ public:
     void wLog(const QString &text) override;
     void wTraces(const QHash<QString, TorrentTrace> &traces) override;   // [iss-47]
     void wDhtCounts(const DhtCounts &c) override { m_dhtCounts = c; }   // [iss-47] round 3
+    void wMap(const NetworkMap &m) override;   // [maps-1]
+    void wMapCounters(const QList<MapCounter> &c) override;
     void wAnnounced(const QString &id, const AnnounceResult &r) override;   // [iss-51]
     void wAccount(qint64 wireDown, qint64 wireUp, qint64 payloadDown, qint64 payloadUp) override;
     void wWaiting(qint64 down, qint64 up) override;   // [bw-2]
     void wFlows(int upPeers) override;                // [limit-616]
     int m_upFlows = 0;                                // [limit-616] its peers that take data (last report)
+    bool m_reportsEnded = true;                       // [limit-617] r2 the limiter was told that its reports ended
+    void endLimiterReports();                         // [limit-617] r2
+    int m_stopHoldMsForTests = 0;                     // [limit-617] r3 setStopHoldMsForTests()
+    // [limit-617] r4 the worker's reports (wFlows()), timed: none for kWorkerLostMs while they run is a worker that
+    // hangs; libtorrent's upload limit is then set from here (pollRates()), until the worker reports again
+    QElapsedTimer m_flowsClock;
+    bool m_uploadHeld = false;
+    static constexpr int kWorkerLostMs = 10000;       // as CoreRateLimiter::kBtLostMs: the limiter frees its part then
     void wAccountDiscovery(qint64 down, qint64 up) override;   // [bw-2]
     void wDiag(const QHash<QString, TorrentDiag> &torrents, const PluginDiagnostics &session) override;
     void wProbeDone(const QString &id, const std::shared_ptr<const lt::torrent_info> &ti, const QString &failure) override;   // [parent-files]
@@ -234,6 +308,15 @@ private:
             QMetaObject::invokeMethod(m_worker, std::forward<F>(fn), Qt::QueuedConnection);
     }
     template <typename F> void toWorkerBlocking(F &&fn);
+    // [readd-617] a command for the facade's add of torrent id: the worker gives it to that add, also while it waits as the
+    // readd of the one before (Worker::forAdd)
+    template <typename F> void toAdd(const QString &id, F &&fn, std::function<void()> ifWaiting = {})
+    {
+        if (Worker *w = m_worker)
+            toWorker([w, id, gen = m_gen.value(id, 0), fn = std::function<void()>(std::forward<F>(fn)), ifWaiting] {
+                w->forAdd(id, gen, fn, ifWaiting);
+            });
+    }
     QString addParams(std::shared_ptr<lt::add_torrent_params> atp, Record rec, const QByteArray &torrentBytes,
                       const QList<int> &wanted, QString *error);
     void fetchUrl(const QString &url, const QString &saveDir, bool paused, const QList<int> &wanted);
@@ -287,7 +370,17 @@ private:
     bool m_addAlso = false, m_addHeld = false;   // for the torrent being added now
     int m_switchMinMs = 10 * 60000, m_switchMaxMs = 30 * 60000;   // [i2p-1] a torrent moved to or from "only" starts this much later
     int m_sessionEndMs = Worker::kSessionEndMs;   // [i2p-3]
-    QSet<QString> m_also, m_moving;
+    QSet<QString> m_also;
+    // [i2p-1] torrents moving to the other session ([readd-617] -> each add that moves: moved back and forth before the
+    // worker's first report, every add of it is a quiet move of its own)
+    QMultiHash<QString, quint64> m_moving;
+    // [readd-617] the number of each add (AddRequest::gen): the newest add of an id, as long as it may still get reports
+    // (none: 0, restored at the start). A report of an earlier add of the id (removed, the id added again before the
+    // report came) is dropped (WorkerSink::wCurrent); its removal leaves the new one as it is
+    QHash<QString, quint64> m_gen;
+    quint64 m_genNext = 0;
+    bool m_testLateRemovals = false;                    // [readd-617] setLateRemovalsForTests
+    QList<QPair<QString, quint64>> m_testLateHeld;
     // [i2p-616] the open side: torrents that left the hidden session in this run (removed, or moved here): their hidden
     // record may still be on the disk a moment (its worker deletes it), they are no unread record
     QSet<QString> m_hiddenLeft;
@@ -392,6 +485,9 @@ private:
     QHash<QString, TorrentTrace> m_traces;        // [iss-47] the worker's, as it last told them
     QHash<QString, FileOrigins> m_leftWords;      // [own2-612] TorrentBackend::leftWord, until the engine takes it
     DhtCounts m_dhtCounts;                        // [iss-47] round 3
+    NetworkMap m_map;                             // [maps-1] the worker's last one, kept only while the tab is watched
+    bool m_mapWatched = false;                    // [maps-618]
+    QList<MapCounter> m_mapCounters;
     QHash<QString, QList<std::function<void(const AnnounceResult &)>>> m_announceAsked;   // [iss-51] id -> who waits
     bool m_haveShared = false;
     QHash<QString, QString> m_libraryDupes;       // [net-3] shared file -> the download torrent that is the same

@@ -234,6 +234,7 @@ bool RatsNode::Shared::build(quint16 listenPort, QString *error)
     nc.max_peers = static_cast<size_t>(qMax(0, cfg.maxPeers));
     nc.bind_address = cfg.bindAddress.toStdString();
     if (cfg.sendQueueLimit > 0) nc.send_queue_limit = static_cast<size_t>(cfg.sendQueueLimit);
+    nc.path_sample_ms = 1000;   // [ed2kslots-617] r2 linkStats(): what each peer took and has not got yet, once a second
     node = std::make_unique<librats::Node>(nc);
     librats::Node &n = *node;
 
@@ -628,6 +629,29 @@ bool RatsNode::isWritable(const QString &peerId) const
     if (!d || !d->node) return false;
     auto id = toId(peerId);
     return id && d->node->peer_writable(*id);
+}
+
+RatsNode::LinkStats RatsNode::linkStats(const QString &peerId) const
+{
+    LinkStats out;
+    if (!d || !d->node) return out;
+    const auto id = toId(peerId);
+    if (!id) return out;
+    const std::optional<librats::PathStats> p = d->node->path_stats(*id);
+    if (!p || !p->valid) return out;
+    out.backlog = static_cast<qint64>(p->queued_bytes + p->bytes_in_flight);
+    out.delivered = static_cast<qint64>(p->bytes_delivered);
+    return out;
+}
+
+void RatsNode::setSendCeilingForTests(const QString &peerId, qint64 bytesPerSecond)
+{
+#ifdef MX_TEST_HOOKS
+    if (!d || !d->node) return;
+    if (const auto id = toId(peerId)) d->node->set_send_ceiling(*id, static_cast<uint64_t>(qMax<qint64>(0, bytesPerSecond)) * 8);
+#else
+    Q_UNUSED(peerId) Q_UNUSED(bytesPerSecond)
+#endif
 }
 
 void RatsNode::subscribe(const QString &topic, Validator validator)

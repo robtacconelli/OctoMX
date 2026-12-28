@@ -31,6 +31,7 @@
 #include "mx/offline_files.h"
 #include "mx/settings_keys.h"
 #include "mx/upload_slots.h"
+#include "mx/i2p.h"   // [limit-617]
 
 #include <QtCore/QDir>
 #include <QtCore/QFileInfo>
@@ -127,6 +128,16 @@ RealCore::RealCore(const QString &profileDir, const QList<NetworkPlugin *> &plug
     m_users = new UserManager(m_settings, m_network, m_userDao, this);
     m_chat = new ChatManager(m_settings, m_network, m_users, m_userDao, this);
     m_bandwidth = new CoreBandwidth(m_limiter, m_db, this);
+    // [ed3kcount-617] each network that counts its traffic by kind writes its lines after the traffic line
+    m_bandwidth->setAfterTrafficLine([this] {
+        for (NetworkPlugin *p : m_network->plugins()) p->logTrafficKinds();
+    });
+    m_bandwidth->setI2pTraffic([this] {   // [limit-617] the router of the I2P networks, once they are made
+        const I2p *i = m_network->i2p();
+        const I2p::RouterTraffic t = i ? i->routerTraffic() : I2p::RouterTraffic{};
+        // r2 -1: not reported; r3 whether a router counted, runs now
+        return CoreBandwidth::I2pRouterBytes{t.inOut ? t.received : -1, t.inOut ? t.sent : -1, t.passed, t.ran, t.running};
+    });
 
     EngineContext ctx;
     ctx.settings = m_settings;

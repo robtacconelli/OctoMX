@@ -731,7 +731,7 @@ private slots:
         QCOMPARE(p.dirs, QStringList{share + QStringLiteral("/Album")});
         QVERIFY(p.roots.isEmpty());
         QVERIFY(says(shdel::texts({shdel::Item{share + QStringLiteral("/Album"), true}}, p).details,
-                     QStringLiteral("1 other file(S) in it that the list does not show")));
+                     QStringLiteral("1 other file(S) in it that (is|are) not shared or that the list does not show")));
         QVERIFY(shdel::plan({shdel::Item{share + QStringLiteral("/Incoming/done.iso"), false}}, ctx).refusal.isEmpty());
         // the selection: a folder and a file inside it count once
         p = shdel::plan({shdel::Item{share + QStringLiteral("/Album/b.mp3"), false}, shdel::Item{share + QStringLiteral("/Album"), true}}, ctx);
@@ -963,10 +963,10 @@ private slots:
         page->deleteSelected({QDir::fromNativeSeparators(share + QStringLiteral("/Old Album"))});
         QCOMPARE(asked.last().target, QStringLiteral("Old Album"));
         QVERIFY2(asked.last().details.contains(QStringLiteral(": 2 files, ")), qPrintable(asked.last().details));
-        QVERIFY2(says(asked.last().details, QStringLiteral("1 other file(S) in it that the list does not show")), qPrintable(asked.last().details));
+        QVERIFY2(says(asked.last().details, QStringLiteral("1 other file(S) in it that (is|are) not shared or that the list does not show")), qPrintable(asked.last().details));
         QVERIFY(!QFileInfo::exists(share + QStringLiteral("/Old Album/one.mp3")) && !QFileInfo::exists(share + QStringLiteral("/Old Album/two.mp3")));
         QCOMPARE(listing(share + QStringLiteral("/Old Album")), QStringList{QStringLiteral(".cover-cache")});
-        QVERIFY2(says(m_app.mw->statusBar()->fields().join(QLatin1Char(' ')), QStringLiteral("1 other file(S) that the list did not show")),
+        QVERIFY2(says(m_app.mw->statusBar()->fields().join(QLatin1Char(' ')), QStringLiteral("1 other file(S) that (is|are) not shared or that the list did not show")),
                  qPrintable(m_app.mw->statusBar()->fields().join(QLatin1Char(' '))));
         QCOMPARE(lib->files(share).size(), 1);
         QVERIFY(QFileInfo::exists(share + QStringLiteral("/keep.mp3")));

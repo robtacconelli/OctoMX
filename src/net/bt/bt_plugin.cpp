@@ -13,6 +13,7 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QHash>
 #include <QtCore/QScopeGuard>
+#include <QtCore/QThread>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtNetwork/QNetworkAccessManager>
@@ -96,12 +97,107 @@ BtPlugin::~BtPlugin()
         m_thread->wait();
         delete m_thread;
     }
+    endLimiterReports();   // [limit-617] r2 it goes away
+}
+
+// [limit-617] r2 the shared upload limit holds BitTorrent's last report of its uploads until the next one, however late
+// it comes (a loaded machine): it is told when there will be none (stopped, rates set by hand, gone), so that it never
+// has to guess from a timer. The I2P session never reports by itself (its peers are in this side's reports)
+void BtPlugin::endLimiterReports()
+{
+    if (!m_ctx.limiter || m_isHidden || std::exchange(m_reportsEnded, true)) return;
+    m_ctx.limiter->reportEnd(RateLimiter::Up, Net::BitTorrent);
 }
 
 template <typename F> void BtPlugin::toWorkerBlocking(F &&fn)
 {
     if (m_worker)
         QMetaObject::invokeMethod(m_worker, std::forward<F>(fn), Qt::BlockingQueuedConnection);
+}
+
+// [readd-617] r3 tests (MX_TEST_HOOKS; else nothing is sent)
+bool BtPlugin::handleGoneForTests(const QString &id)
+{
+    bool gone = false;
+#ifdef MX_TEST_HOOKS
+    if (Worker *w = m_worker)
+        toWorkerBlocking([w, id, &gone] { gone = w->handleGoneForTests(id); });
+#else
+    Q_UNUSED(id)
+#endif
+    return gone;
+}
+
+int BtPlugin::watchedForTests(const QString &id)
+{
+    int n = -1;
+#ifdef MX_TEST_HOOKS
+    if (Worker *w = m_worker)
+        toWorkerBlocking([w, id, &n] { n = w->watchedForTests(id); });
+#else
+    Q_UNUSED(id)
+#endif
+    return n;
+}
+
+void BtPlugin::commandsForTests(const QString &id, bool asNotRemoving)
+{
+#ifdef MX_TEST_HOOKS
+    Worker *w = m_worker;
+    if (!w)
+        return;
+    const QString dir = m_dataDir + QStringLiteral("/nowhere");
+    // [readd-617] r4: each as the worker runs a command of the facade for the add now (forAdd), in one go (nothing of the
+    // worker runs between them)
+    std::vector<std::function<void()>> ops;
+    ops.push_back([w, id] { w->setI2pAlso(id, false); });
+    ops.push_back([w, id] { w->mergeTrackers(id, {}, false); });
+    ops.push_back([w, id] { w->requestTrackers(id); });
+    ops.push_back([w, id] { w->editTrackers(id, TrackerEdit{}); });
+    ops.push_back([w, id] { w->pauseTorrent(id); });
+    ops.push_back([w, id] { w->resumeTorrent(id); });
+    ops.push_back([w, id] { w->setSeedingPaused(id, true); });
+    ops.push_back([w, id] { w->setWantedFiles(id, {0}); });
+    ops.push_back([w, id] { w->setPriority(id, 1); });
+    ops.push_back([w, id] { w->recheck(id); });
+    ops.push_back([w, id] { w->dropFiles(id, {0}); });
+    ops.push_back([w, id] { w->dropFilesDone(id, false); });
+    ops.push_back([w, id, dir] { w->moveStorage(id, dir); });
+    ops.push_back([w, id] { w->cutMoveSettled(id); });
+    ops.push_back([w, id] { w->renameFiles(id, {}, true); });
+    ops.push_back([w, id] { w->followSeed(id, QString()); });
+    ops.push_back([w, id] { w->decideNames(id, {}, QString()); });
+    ops.push_back([w, id] { w->reannounce(id); });
+    ops.push_back([w, id] { w->announceNow(id); });
+    ops.push_back([w, id] { w->reserve(id, {0}, true); });
+    ops.push_back([w, id] { w->setOrder(id, true, true); });
+    ops.push_back([w, id] { w->setStream(id, {{0, 1000}}, false, 0); });
+    ops.push_back([w, id] { w->confirmOnDisk(id, {0}); });
+    ops.push_back([w, id] { w->flush(id); });
+    ops.push_back([w, id] { w->inject(id, 0, QByteArray(16, 'x')); });
+    ops.push_back([w, id] { w->addPeer(id, QStringLiteral("127.0.0.1:9")); });
+    toWorker([w, id, ops, asNotRemoving] { w->runForTests(id, ops, asNotRemoving); });
+    toWorker([w, id] { w->keepWithoutRow(id); });
+    toWorker([w, id] { w->takeRowBack(id); });
+    toWorker([w, id] { w->wantLeftWord(id); });
+    toWorker([w, id] { w->endUploads(id, TypedText()); });
+    toWorker([w] { w->everyTorrentForTests(); });
+#else
+    Q_UNUSED(id)
+    Q_UNUSED(asNotRemoving)
+#endif
+}
+
+bool BtPlugin::askWorkerForTests(const std::function<bool(Worker *)> &ask)
+{
+    bool yes = false;
+#ifdef MX_TEST_HOOKS
+    if (Worker *w = m_worker)
+        toWorkerBlocking([w, &yes, &ask] { yes = ask(w); });
+#else
+    Q_UNUSED(ask)
+#endif
+    return yes;
 }
 
 // ------------------------------------------------------------------------------------------------ lifecycle
@@ -189,12 +285,35 @@ void BtPlugin::stop()
     failAllProbes(MX_TR("BitTorrent was stopped."));   // [parent-files]
     m_started = false;
     Worker *w = m_worker;
+    // [limit-617] r3 its reports end here (wFlows() takes none from now on), not after goOffline() below: that saves
+    // the resume data of every torrent (up to 2 minutes; 3 s after "Close now") while libtorrent is paused, and its part
+    // of the upload limit was held for nobody all that time. Its last bytes, posted meanwhile, are still counted.
+    // [limit-617] r4 libtorrent pauses first (a short wait for its thread): told before, it sent outside the limit
+    // until the worker got to its pause
+    toWorkerBlocking([w] { w->pauseNow(); });
+    endLimiterReports();
     // [safe-1] every torrent's resume data, as long as it takes (a last resort of 2 minutes for a
     // hung disk); 3 s after "Close now"
     const int wait = m_quitHurry ? 3000 : 120000;
+#ifdef MX_TEST_HOOKS
+    toWorkerBlocking([w, wait, hold = m_stopHoldMsForTests] {
+        if (hold > 0) QThread::msleep(hold);   // [limit-617] r3 tests: a goOffline() that takes long
+        w->goOffline(wait);
+    });
+#else
     toWorkerBlocking([w, wait] { w->goOffline(wait); });
+#endif
     QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);
+    m_map = NetworkMap();   // [maps-1]
+    m_mapCounters.clear();   // [maps-618] L3
 }
+
+#ifdef MX_TEST_HOOKS
+void BtPlugin::hangWorkerForTests(int ms)   // [limit-617] r4
+{
+    toWorker([ms] { QThread::msleep(ms); });
+}
+#endif
 
 void BtPlugin::prepareStop(bool closeNow)
 {
@@ -296,6 +415,24 @@ void BtPlugin::pollRates()
         d = d > 0 ? qMax(1024, d - m_hidden->m_appliedDown) : 0;
         u = u > 0 ? qMax(1024, u - m_hidden->m_appliedUp) : 0;
     }
+    // [limit-617] r4 its worker does not answer (no report for kWorkerLostMs while they run): the limiter frees
+    // BitTorrent's part then (its watchdog), and the budgets posted to the worker wait in its queue while libtorrent's
+    // own threads go on sending what they were last handed (at 480 KiB/s with 8 peers beside one eD2k upload, a hang of
+    // 60 s let through 19,613 KiB beyond the limit, about 1.9 times the limit for 50 s, never paid back). libtorrent's
+    // upload limit is set from here, without the worker: a twentieth of the limit (the lowest budget the limiter hands
+    // BitTorrent), so the part the others took is not spent twice; its peers keep a trickle. The worker's next
+    // report ends it (wFlows()), its next budget is applied again
+    if (m_ctx.limiter && m_worker && m_started && !m_reportsEnded && !m_uploadHeld && m_flowsClock.isValid()
+        && m_flowsClock.elapsed() > kWorkerLostMs) {
+        const int limit = m_ctx.limiter->limitBps(RateLimiter::Up);
+        if (limit > 0) {
+            m_uploadHeld = true;
+            const int held = qMax(1024, limit / 20);
+            m_worker->setUploadFromMainThread(held);
+            qCWarning(lcBt).noquote() << QStringLiteral("BitTorrent's worker sent no report for %1 s: libtorrent's uploads are held at %2 KiB/s until it answers")
+                                             .arg(QString::number(m_flowsClock.elapsed() / 1000), QString::number(held / 1024));
+        }
+    }
     if (d == m_appliedDown && u == m_appliedUp)
         return;
     m_appliedDown = d;
@@ -318,6 +455,7 @@ int BtPlugin::splitBudget(int budget, int dir) const
 
 void BtPlugin::setRateLimits(int downBps, int upBps)
 {
+    if (!m_manualRates) endLimiterReports();   // [limit-617] r2 it reports no more (wFlows())
     m_manualRates = true;
     downBps = qMax(0, downBps);
     upBps = qMax(0, upBps);
@@ -389,7 +527,7 @@ void BtPlugin::addServer(const QString &address, const QString &name)
     Q_UNUSED(name)
     const QString a = address.trimmed();
     if (a.startsWith(QLatin1String("udp://")) || a.startsWith(QLatin1String("http://"))
-        || a.startsWith(QLatin1String("https://"))) {
+        || a.startsWith(QLatin1String("https://")) || isWebTorrentTracker(a)) {   // [wt-617] ws://, wss:// (used while WebTorrent is on)
         if (m_userTrackers.contains(a))
             return;
         m_userTrackers << a;
@@ -816,11 +954,13 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
         if (!tr.empty()) {
             Worker *w = m_worker;
             const bool link = !atp->ti;   // [trk-1]
-            toWorker([w, id, tr, link] { w->mergeTrackers(id, tr, link); });
+            toAdd(id, [w, id, tr, link] { w->mergeTrackers(id, tr, link); });
         }
         return id;
     }
     rec.id = id;
+    const quint64 gen = ++m_genNext;   // [readd-617]
+    m_gen.insert(id, gen);
     m_pausedHere.remove(id);   // [i2p-2] a new add starts from what it is given (a move gives the pause after this)
     m_prioritySent.remove(id);
     m_wantedSent.remove(id);
@@ -925,8 +1065,24 @@ QString BtPlugin::addParams(std::shared_ptr<lt::add_torrent_params> atp, Record 
     req.wantedFiles = wanted;
     req.held = m_addHeld;
     req.namesText = namesText;
+    req.gen = gen;
     Worker *w = m_worker;
+    // [readd-617] the removal of a private torrent waits for the note of its files (flushPrivateOrigins): written now,
+    // so that the removal of an earlier add of this id reaches the worker before this add and what follows it
+    if (!m_afterPrivateSave.isEmpty())
+        flushPrivateOrigins();
     toWorker([w, req] { w->addTorrent(req); });
+#ifdef MX_TEST_HOOKS
+    for (auto it = m_testLateHeld.begin(); it != m_testLateHeld.end();) {   // [readd-617] setLateRemovalsForTests: now, late
+        if (it->first != id) {
+            ++it;
+            continue;
+        }
+        const quint64 late = it->second;
+        it = m_testLateHeld.erase(it);
+        QTimer::singleShot(0, this, [this, id, late] { wTorrentRemoved(id, late); });
+    }
+#endif
     if (error)
         error->clear();
     return id;
@@ -939,9 +1095,9 @@ void BtPlugin::fetchUrl(const QString &url, const QString &saveDir, bool paused,
     mx::netpolicy::applyTo(m_nam, m_ctx.settings);   // [net-2] .torrent files: through the proxy / the adapter
     QNetworkRequest req{QUrl(url)};
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("%1/%2").arg(m_cfg.clientName, m_cfg.clientVersion));
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(60000);
-    QNetworkReply *reply = m_nam->get(req);
+    // [maps-618] its redirects: never from the internet into this computer or its network (mx/net_policy.h)
+    QNetworkReply *reply = mx::netpolicy::sendLink(m_nam, req, m_ctx.settings);
     connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
         if (got > kMaxTorrentFile || total > kMaxTorrentFile)
             reply->abort();
@@ -949,7 +1105,9 @@ void BtPlugin::fetchUrl(const QString &url, const QString &saveDir, bool paused,
     connect(reply, &QNetworkReply::finished, this, [this, reply, url, saveDir, paused, wanted] {
         reply->deleteLater();
         QString err;
-        if (reply->error() != QNetworkReply::NoError) {
+        if (mx::netpolicy::redirectedHome(reply)) {
+            err = mx::netpolicy::redirectedHomeText();
+        } else if (reply->error() != QNetworkReply::NoError) {
             err = reply->errorString();
         } else {
             const QByteArray data = reply->readAll();
@@ -999,12 +1157,18 @@ void BtPlugin::removeTorrent(const QString &id, bool deleteFiles)
     m_namesGated.remove(id);   // [ask-612]
     m_namesGiven.remove(id);
     m_orphanSince.remove(id);
+    // [readd-617] also these now, not at the worker's report: an add of the id that comes before it starts without them
+    m_metaEmitted.remove(id);
+    m_namesOverlay.remove(id);
+    m_noRowWord.remove(id);
+    m_renaming.remove(id);   // its answer is of the add removed now (dropped when the id was added again meanwhile)
     Worker *w = m_worker;
-    const bool quiet = m_moving.contains(id);   // [i2p-1] to the other session: nobody is told that it stopped
+    const quint64 gen = m_gen.value(id, 0);   // [readd-617] this add of it, not one that may follow
+    const bool quiet = m_moving.contains(id, gen);   // [i2p-1] to the other session: nobody is told that it stopped
     if (afterNote)
-        m_afterPrivateSave << [this, w, id, deleteFiles, quiet] { toWorker([w, id, deleteFiles, quiet] { w->removeTorrent(id, deleteFiles, quiet); }); };
+        m_afterPrivateSave << [this, w, id, deleteFiles, quiet, gen] { toWorker([w, id, deleteFiles, quiet, gen] { w->removeTorrent(id, deleteFiles, quiet, gen); }); };
     else
-        toWorker([w, id, deleteFiles, quiet] { w->removeTorrent(id, deleteFiles, quiet); });
+        toWorker([w, id, deleteFiles, quiet, gen] { w->removeTorrent(id, deleteFiles, quiet, gen); });
 }
 
 void BtPlugin::pauseTorrent(const QString &id)
@@ -1023,7 +1187,7 @@ void BtPlugin::pauseTorrent(const QString &id)
     it->rateDownBps = it->rateUpBps = 0;
     noteChanged(id);
     Worker *w = m_worker;
-    toWorker([w, id] { w->pauseTorrent(id); });
+    toAdd(id, [w, id] { w->pauseTorrent(id); });
 }
 
 void BtPlugin::resumeTorrent(const QString &id)
@@ -1045,7 +1209,7 @@ void BtPlugin::resumeTorrent(const QString &id)
     }
     noteChanged(id);
     Worker *w = m_worker;
-    toWorker([w, id] { w->resumeTorrent(id); });
+    toAdd(id, [w, id] { w->resumeTorrent(id); });
 }
 
 // [iss-5] see TorrentBackend::setSeedingPaused (the snapshot shows it at once, the worker applies it)
@@ -1071,7 +1235,7 @@ bool BtPlugin::setSeedingPaused(const QString &id, bool paused)
     }
     noteChanged(id);
     Worker *w = m_worker;
-    toWorker([w, id, paused] { w->setSeedingPaused(id, paused); });
+    toAdd(id, [w, id, paused] { w->setSeedingPaused(id, paused); });
     return true;
 }
 
@@ -1083,7 +1247,7 @@ void BtPlugin::setWantedFiles(const QString &id, const QList<int> &indexes)
         return;
     m_wantedSent.insert(id, indexes);   // [i2p-2]
     Worker *w = m_worker;
-    toWorker([w, id, indexes] { w->setWantedFiles(id, indexes); });
+    toAdd(id, [w, id, indexes] { w->setWantedFiles(id, indexes); });
 }
 
 void BtPlugin::setTorrentPriority(const QString &id, int priority)
@@ -1094,7 +1258,7 @@ void BtPlugin::setTorrentPriority(const QString &id, int priority)
         return;
     m_prioritySent.insert(id, priority);   // [i2p-2]
     Worker *w = m_worker;
-    toWorker([w, id, priority] { w->setPriority(id, priority); });
+    toAdd(id, [w, id, priority] { w->setPriority(id, priority); });
 }
 
 void BtPlugin::recheck(const QString &id)
@@ -1104,7 +1268,7 @@ void BtPlugin::recheck(const QString &id)
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
-    toWorker([w, id] { w->recheck(id); });
+    toAdd(id, [w, id] { w->recheck(id); });
 }
 
 // [after-files]
@@ -1115,7 +1279,7 @@ void BtPlugin::dropFiles(const QString &id, const QList<int> &files)
     if (!m_snap.contains(id) || files.isEmpty())
         return;
     Worker *w = m_worker;
-    toWorker([w, id, files] { w->dropFiles(id, files); });
+    toAdd(id, [w, id, files] { w->dropFiles(id, files); });
 }
 
 void BtPlugin::dropFilesDone(const QString &id, bool removed)
@@ -1125,7 +1289,7 @@ void BtPlugin::dropFilesDone(const QString &id, bool removed)
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
-    toWorker([w, id, removed] { w->dropFilesDone(id, removed); });
+    toAdd(id, [w, id, removed] { w->dropFilesDone(id, removed); });
 }
 
 // [engine-3] libtorrent move_storage (never overwrites: fail_if_exist) → torrentStorageMoved
@@ -1141,7 +1305,7 @@ bool BtPlugin::moveStorage(const QString &id, const QString &newSaveDir)
     if (!QDir().mkpath(dir))
         return false;
     Worker *w = m_worker;
-    toWorker([w, id, dir] { w->moveStorage(id, dir); });
+    toAdd(id, [w, id, dir] { w->moveStorage(id, dir); });
     return true;
 }
 
@@ -1153,7 +1317,7 @@ void BtPlugin::cutMoveSettled(const QString &id)
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
-    toWorker([w, id] { w->cutMoveSettled(id); });
+    toAdd(id, [w, id] { w->cutMoveSettled(id); });
 }
 
 void BtPlugin::wStorageMoved(const QString &id, const QString &path, bool ok, const QString &error)
@@ -1172,7 +1336,7 @@ void BtPlugin::reannounce(const QString &id)
     if (!m_snap.contains(id))
         return;
     Worker *w = m_worker;
-    toWorker([w, id] { w->reannounce(id); });
+    toAdd(id, [w, id] { w->reannounce(id); });
 }
 
 // [iss-51] Force Reannounce
@@ -1184,7 +1348,7 @@ bool BtPlugin::announceNow(const QString &id, std::function<void(const AnnounceR
         return false;
     m_announceAsked[id] << std::move(done);
     Worker *w = m_worker;
-    toWorker([w, id] { w->announceNow(id); });
+    toAdd(id, [w, id] { w->announceNow(id); });
     return true;
 }
 
@@ -1203,7 +1367,7 @@ bool BtPlugin::requestTrackers(const QString &id)
     if (!m_snap.contains(id))
         return false;
     Worker *w = m_worker;
-    toWorker([w, id] { w->requestTrackers(id); });
+    toAdd(id, [w, id] { w->requestTrackers(id); });
     return true;
 }
 
@@ -1216,7 +1380,7 @@ bool BtPlugin::editTrackers(const QString &id, const TrackerEdit &edit)
         return true;
     }
     Worker *w = m_worker;
-    toWorker([w, id, edit] { w->editTrackers(id, edit); });
+    toAdd(id, [w, id, edit] { w->editTrackers(id, edit); });
     m_editsSent.insert(id, edit);   // [flaky-1]
     return true;
 }
@@ -1244,7 +1408,7 @@ void BtPlugin::reservePieces(const QString &id, const QList<int> &pieces, bool r
     if (!m_snap.contains(id) || pieces.isEmpty())
         return;
     Worker *w = m_worker;
-    toWorker([w, id, pieces, reserve] { w->reserve(id, pieces, reserve); });
+    toAdd(id, [w, id, pieces, reserve] { w->reserve(id, pieces, reserve); });
 }
 
 // [dl-1] libtorrent's sequential_download flag + top priority for the first / last band pieces
@@ -1255,7 +1419,7 @@ bool BtPlugin::setDownloadOrder(const QString &id, bool sequential, bool firstLa
     if (!m_snap.contains(id))
         return false;
     Worker *w = m_worker;
-    toWorker([w, id, sequential, firstLast] { w->setOrder(id, sequential, firstLast); });
+    toAdd(id, [w, id, sequential, firstLast] { w->setOrder(id, sequential, firstLast); });
     return true;
 }
 
@@ -1267,7 +1431,7 @@ bool BtPlugin::setStreamPieces(const QString &id, const QList<QPair<int, int>> &
     if (!m_snap.contains(id))
         return false;
     Worker *w = m_worker;
-    toWorker([w, id, pieceDeadlines, restrict, mode] { w->setStream(id, pieceDeadlines, restrict, mode); });
+    toAdd(id, [w, id, pieceDeadlines, restrict, mode] { w->setStream(id, pieceDeadlines, restrict, mode); });
     return true;
 }
 
@@ -1280,7 +1444,7 @@ bool BtPlugin::confirmPiecesOnDisk(const QString &id, const QList<int> &pieces)
     if (!m_worker)
         return true;
     Worker *w = m_worker;
-    toWorker([w, id, pieces] { w->confirmOnDisk(id, pieces); });
+    toAdd(id, [w, id, pieces] { w->confirmOnDisk(id, pieces); });
     return true;
 }
 
@@ -1307,7 +1471,7 @@ bool BtPlugin::flushTorrent(const QString &id)
         return false;
     ++flushSeamAsks()[id];
     Worker *w = m_worker;
-    toWorker([w, id] { w->flush(id); });
+    toAdd(id, [w, id] { w->flush(id); });
     return true;
 }
 
@@ -1326,7 +1490,7 @@ void BtPlugin::injectPiece(const QString &id, int piece, const QByteArray &data)
     if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
         return h->injectPiece(id, piece, data);
     Worker *w = m_worker;
-    toWorker([w, id, piece, data] { w->inject(id, piece, data); });
+    toAdd(id, [w, id, piece, data] { w->inject(id, piece, data); }, [w, id, piece] { w->injectNotNow(id, piece); });
 }
 
 void BtPlugin::addPeer(const QString &id, const QString &endpoint)
@@ -1334,7 +1498,7 @@ void BtPlugin::addPeer(const QString &id, const QString &endpoint)
     if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
         return h->addPeer(id, endpoint);
     Worker *w = m_worker;
-    toWorker([w, id, endpoint] { w->addPeer(id, endpoint); });
+    toAdd(id, [w, id, endpoint] { w->addPeer(id, endpoint); });
 }
 
 // ------------------------------------------------------------------------------------------------ seeding local files
@@ -1609,6 +1773,8 @@ void BtPlugin::wTorrentAdded(const TorrentSnapshot &snap, const QString &seededP
 void BtPlugin::wLibraryBatch(const QList<RestoredSeed> &seeds, const QList<QPair<QString, QString>> &notRestored)
 {
     for (const RestoredSeed &r : seeds) {
+        if (!wCurrent(r.snap.id, 0))   // [readd-617] removed and added again since: the add since is the torrent
+            continue;
         const bool replaced = r.recordId != r.snap.id && m_snap.contains(r.recordId);   // the record held another torrent
         if (!m_snap.contains(r.snap.id) && !replaced)
             continue;
@@ -1841,17 +2007,42 @@ void BtPlugin::wNoRowSettled(const QString &id, quint64 seq)
         m_noRowWord.erase(w);
 }
 
-void BtPlugin::wTorrentRemoved(const QString &id)
+void BtPlugin::wTorrentRemoved(const QString &id, quint64 gen)
 {
-    m_namesOverlay.remove(id);   // [iss-12]
-    m_noRowWord.remove(id);   // [mine-614e]
-    if (m_moving.remove(id)) {   // [i2p-1] its files are closed: the other session takes them
+#ifdef MX_TEST_HOOKS
+    if (m_testLateRemovals && !m_snap.contains(id)) {   // [readd-617] setLateRemovalsForTests: until the id is added again
+        qCInfo(lcBt) << "test hook: the report that torrent" << id.left(8) << "left is held until it is added again";
+        m_testLateHeld.append(qMakePair(id, gen));
+        return;
+    }
+#endif
+    if (m_moving.remove(id, gen) > 0) {   // [i2p-1] its files are closed: the other session takes them
+        if (wCurrent(id, gen)) {   // [readd-617] not when it came back here meanwhile (a move back: a new add)
+            m_namesOverlay.remove(id);   // [iss-12]
+            m_noRowWord.remove(id);   // [mine-614e]
+            m_gen.remove(id);
+        }
         BtPlugin *to = m_isHidden ? qobject_cast<BtPlugin *>(parent()) : m_hidden;
         Worker *w = to ? to->m_worker : nullptr;
-        if (w)
+        // [readd-617] not an add there that moves on again itself (moved back and forth): it never starts there, its own
+        // report releases the add that follows it here
+        if (w && !to->m_moving.contains(id, to->m_gen.value(id, 0)))
             to->toWorker([w, id] { w->releaseTorrent(id); });
         return;
     }
+    if (!wCurrent(id, gen)) {
+        // [readd-617] an earlier add of it left the session after the id was added again: what the plugin knows of the
+        // torrent belongs to the new add, nothing of it goes. The removal is told all the same: the engine waits for it to
+        // delete the files of the download it removed (whose rules keep what another download claims) and adds the
+        // torrent of a download that took it up meanwhile anew (engine.cpp torrentGone, Download::torrentReAdd); one it
+        // did not wait for leaves the download that holds the add since alone (holdsTorrent() is true for it)
+        qCInfo(lcBt) << "torrent" << id.left(8) << "an earlier add of it left the session; the add since stays";
+        emit m_events->torrentRemoved(id);
+        return;
+    }
+    m_gen.remove(id);   // [readd-617] its reports are over
+    m_namesOverlay.remove(id);   // [iss-12]
+    m_noRowWord.remove(id);   // [mine-614e]
     noteAlso(id, false);
     if (m_snap.contains(id))   // [seed-611] removed by the worker (its seed limit, a file of it deleted or changed)
         notePrivateOrigin(m_snap.value(id));
@@ -1916,7 +2107,15 @@ void BtPlugin::wAccountDiscovery(qint64 down, qint64 up)
 void BtPlugin::wFlows(int upPeers)
 {
     m_upFlows = upPeers;
-    if (!m_ctx.limiter || m_manualRates || m_isHidden) return;
+    // [limit-617] r2 not while stopped: the session's stats go on (paused), its end was told in stop()
+    if (!m_ctx.limiter || m_manualRates || m_isHidden || !m_started) return;
+    m_flowsClock.start();   // [limit-617] r4
+    if (std::exchange(m_uploadHeld, false)) {   // [limit-617] r4 the worker answers again: its budget once more
+        m_appliedDown = m_appliedUp = -1;
+        qCInfo(lcBt) << "BitTorrent's worker reports again: libtorrent's uploads follow the upload limit again";
+        pollRates();
+    }
+    m_reportsEnded = false;
     m_ctx.limiter->reportFlows(RateLimiter::Up, Net::BitTorrent, upPeers + (m_hidden ? m_hidden->m_upFlows : 0));
 }
 

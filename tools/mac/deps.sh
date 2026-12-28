@@ -159,7 +159,11 @@ do_boost() {
 }
 
 do_libtorrent() {
-    [ -f "$P/lib/libtorrent-rasterbar.a" ] && { say "libtorrent already built"; return; }
+    # [wt-617 r2] built again when OctoMX's patches or this step changed (the same patch level can hold other
+    # changes; a cache from before webtorrent=ON has no libdatachannel): their hashes are kept beside the library
+    local stamp=$P/lib/libtorrent-octomx.stamp want
+    want=$(cat "$R"/tools/patches/libtorrent-rasterbar-"$LIBTORRENT_VER"-*.patch "$R/tools/mac/deps.sh" | shasum -a 256 | cut -d' ' -f1)
+    [ -f "$P/lib/libtorrent-rasterbar.a" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$want" ] && { say "libtorrent already built"; return; }
     fetch "https://github.com/arvidn/libtorrent/releases/download/v$LIBTORRENT_VER/libtorrent-rasterbar-$LIBTORRENT_VER.tar.gz" "libtorrent-rasterbar-$LIBTORRENT_VER.tar.gz"
     unpack "libtorrent-rasterbar-$LIBTORRENT_VER.tar.gz" "libtorrent-rasterbar-$LIBTORRENT_VER"
     # [i2p-615] OctoMX's changes to libtorrent, as tools/build-third-party.sh applies them (a source with another
@@ -188,12 +192,15 @@ do_libtorrent() {
           -DCMAKE_CXX_STANDARD=17 -DCMAKE_POLICY_DEFAULT_CMP0167=NEW \
           -DOPENSSL_ROOT_DIR=$P -DOPENSSL_USE_STATIC_LIBS=ON -DBoost_ROOT=$P \
           -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF \
-          -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=OFF > "$bd.log" 2>&1 || { tail -n 40 "$bd.log"; exit 1; }
+          -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=ON > "$bd.log" 2>&1 || { tail -n 40 "$bd.log"; exit 1; }
     cmake --build "$bd" -j"$JOBS" >> "$bd.log" 2>&1 && cmake --install "$bd" >> "$bd.log" 2>&1 || { grep -m5 -E 'error' "$bd.log"; tail -n 20 "$bd.log"; exit 1; }
     # the same edit as tools/build-third-party.sh: no TORRENT_USE_ASSERTS for consumer Debug builds
     sed -i '' 's/\\\$<\\\$<CONFIG:Debug>:TORRENT_USE_ASSERTS>;//' "$P/lib/cmake/LibtorrentRasterbar/LibtorrentRasterbarTargets.cmake"
     lipo -info "$P/lib/libtorrent-rasterbar.a"
+    # [wt-617] WebTorrent: libdatachannel, libjuice and usrsctp (libtorrent's deps/libdatachannel) are installed beside it
+    for lib in libdatachannel-static.a libjuice-static.a libusrsctp.a; do lipo -info "$P/lib/$lib"; done
     rm -rf "$bd"
+    echo "$want" > "$stamp"
 }
 
 do_librats() {

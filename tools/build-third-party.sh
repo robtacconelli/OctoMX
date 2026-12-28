@@ -176,7 +176,9 @@ build_libtorrent() {
         -DCMAKE_CXX_STANDARD=17 \
         -DOPENSSL_ROOT_DIR=$P -DOPENSSL_USE_STATIC_LIBS=ON -DBoost_ROOT=$P \
         -Dencryption=ON -Ddht=ON -Dpython-bindings=OFF -Dbuild_examples=OFF \
-        -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=OFF
+        -Dbuild_tests=OFF -Dbuild_tools=OFF -Dstatic_runtime=OFF -Dwebtorrent=ON
+  # [wt-617] -Dwebtorrent=ON: libtorrent also builds its deps/libdatachannel (libdatachannel, libjuice, usrsctp, plog,
+  # with this OpenSSL) and installs the static archives beside it; the exported target links them
   rm -rf "$P/include/libtorrent"   # headers another version does not have any more must not stay
   cmake --build "$bd" -j"$JOBS"
   cmake --install "$bd"

@@ -322,6 +322,11 @@ QString dateTime(const QDateTime &t)
     return QLocale::system().toString(t.toLocalTime(), QLocale::ShortFormat);
 }
 
+QString timeOfDay(qint64 msSinceEpoch)
+{
+    return QLocale::system().toString(QDateTime::fromMSecsSinceEpoch(msSinceEpoch).toLocalTime().time(), QLocale::ShortFormat);
+}
+
 QString elide(const QString &text, const QFontMetrics &fm, int width)
 {
     if (width <= 0)

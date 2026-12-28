@@ -39,6 +39,13 @@
 //   does not (its client takes less, it waits for a request) keeps what it moves plus a margin; a network's share is
 //   the sum of its flows' parts (traffic of a network that names no flow is one flow). So one Gnutella upload beside
 //   three eD2k uploads gets a quarter, not half; each network spreads its share over its uploads in turns.
+// [limit-617] r2 BitTorrent's uploads (libtorrent limits itself and reports afterwards, every 100 ms):
+//   * a report that comes late (a loaded machine: up to 4 s seen) is waited for, however late: its rate, its parts, its
+//     "wants more" and its reservation are held as of its last report, because libtorrent goes on moving what it was
+//     handed meanwhile. Only reportEnd() (the plugin stops, its rates are set by hand, it goes away) ends that at once;
+//     with no report for kBtLostMs (a worker that hangs for good) it ends too, logged once;
+//   * everything it moved beyond its reservation is its own debt (btOwed): it is handed less until it is paid, out of
+//     its own reservation, so the other networks never pay for its late lumps.
 #pragma once
 
 #include <QtCore/QDateTime>
@@ -66,8 +73,10 @@ public:
     qint64 acquireFor(Dir d, Net net, qint64 bytes) override;   // [bw-2] fair share per network
     qint64 acquireFlow(Dir d, Net net, const void *flow, qint64 bytes) override;   // [limit-616] per upload
     void reportFlows(Dir d, Net net, int flows) override;                          // [limit-616]
+    void reportEnd(Dir d, Net net) override;                                       // [limit-617] r2
     int wantingFlows(Dir d, Net except) const override;                            // [limit-616] r2
     int flowShareBps(Dir d, Net net, const void *flow) const override;             // [limit-616] r2
+    int evenPartBps(Dir d) const override;                                         // [ed2kslots-617] r2
     void reportWaiting(Dir d, Net net, qint64 bytes) override;    // [bw-2] libtorrent's queued bytes
     void account(Dir d, Net net, qint64 bytes) override;
     void accountTraffic(Dir d, Net net, qint64 wireBytes, qint64 payloadBytes) override;
@@ -76,6 +85,7 @@ public:
     int uploadNetworks() const override;   // [limit-616] networks that moved upload data through the limit (last 10 s)
     bool exempt(const QHostAddress &peer) const override;
     void accountExempt(Dir d, Net net, qint64 wireBytes, qint64 payloadBytes) override;
+    void unaccount(Dir d, Net net, qint64 wireBytes, qint64 payloadBytes) override;   // [ed2kslots-617] r2
 
     void setLimits(int downBps, int upBps);       // 0 = unlimited (tests / manual override)
     void setLimitLan(bool on) { m_limitLan = on; }
@@ -102,6 +112,15 @@ public:
     // [bw-2] the share of every network now (bytes/s; tests, diagnostics); runs the slice first
     int shareBps(Dir d, Net net);
     int flowCount(Dir d, Net net);   // [limit-616] its flows that want more now (tests, diagnostics)
+    // [limit-617] r2 BitTorrent's upload reports may be late, never "ended" by a timer: its last report holds until the
+    // next one or reportEnd(). Only if none comes for this long (a worker that hangs for good) its part is freed, logged
+    // once. Tests may shorten it. [limit-617] r3 10 s (was 30): 2.5 times the longest stall of a loaded machine seen (4 s).
+    // A watchdog that fires falsely costs little: what libtorrent moved meanwhile comes in its next report and is its
+    // own debt (btLost). One that waits too long costs much: its part unused by anybody (at 480 KiB/s with 8 peers
+    // beside one eD2k upload: about 400 KiB every second)
+    static constexpr int kBtLostMs = 10000;
+    void setBtLostMs(int ms) { m_btLostNs = qint64(qMax(1, ms)) * 1000000; }
+    double btOwed() const;   // [limit-617] r2 what BitTorrent owes the upload limit now (bytes; tests)
 
 signals:
     void limitsChanged(int downBps, int upBps);
@@ -120,6 +139,8 @@ private:
         int hungryFlows = 0;      // [limit-616] its flows that wanted more in the last slice
         int reportedFlows = 0;    // [limit-616] reportFlows() (libtorrent's peers that take data)
         qint64 reportedNs = -(qint64(1) << 60);
+        int zeroReports = 0;      // [limit-617] reports of no peer with requests in a row
+        double lateSecs = 0;      // [limit-617] slices its reports were late for (its rate is held meanwhile)
         int heldFlows = 0;        // [limit-616] r2b its uploads when it last wanted more with two or more, for kBtHoldNs
         qint64 heldNs = -(qint64(1) << 60);
     };
@@ -142,6 +163,11 @@ private:
         double btPeak = 0;          // [bw-2] the highest budget of the last 500 ms (charged at that rate)
         qint64 btPeakNs = 0;
         double btReserved = 0;      // [bw-2] reserved for libtorrent's bytes, not yet reported
+        double btOwed = 0;          // [limit-617] uploads: what it moved beyond its reservation, paid back by itself
+        bool up = false;            // [limit-617] r2 the upload bucket: the hold, the debt, the small-limit floor are for uploads
+        bool btGone = true;         // [limit-617] r2 its upload reports ended (reportEnd(), lost) or never came: nothing held
+        bool btLostLogged = false;  // [limit-617] r2 the line of reports lost, once
+        bool btLost = false;        // [limit-617] r3 ended by the watchdog, not by the plugin: what still comes is its debt
         qint64 btActualSlice = 0;   // [bw-2] all of libtorrent's bytes in this slice (not capped)
         qint64 btActualTotal = 0;   // [limit-616] all of them, for the upload log line
         double btActualRate = 0;    //        averaged over about a second
@@ -161,12 +187,15 @@ private:
         std::array<NetState, kNets> nets{};
         std::array<QHash<quintptr, Flow>, kNets> flows;   // [limit-616]
         int hungryFlows = 0;                               // [limit-616] all networks' flows that want more
+        double evenPart = 0;                               // [ed2kslots-617] r2 evenPartBps()
+        std::array<QHash<quintptr, qint64>, kNets> members;   //                the flows' last turns (ns), for it
         double capacity() const { return qMax<double>(double(rate) * kSliceMs / 1000.0, 3000.0); }   // [bw-2] 100 ms
         double maxDebt() const { return 2.0 * qMax<double>(double(rate), 4096.0); }                 // two seconds
     };
     void refill(Bucket &b, qint64 nowNs);
     void slice(Bucket &b, qint64 nowNs) const;         // [bw-2] rates, hungry flags, shares
     static double handedBt(Bucket &b, qint64 nowNs);   // [limit-616] r2 the budget libtorrent is given
+    static void endBt(Bucket &b);                      // [limit-617] r2 its upload reports ended
     qint64 take(Bucket &b, int net, qint64 bytes, qint64 nowNs, quintptr flow = 0);
     void addTotals(Dir d, Net net, qint64 wireBytes, qint64 payloadBytes);
     void scheduleNextReload(const bwlimit::InForce &f);
@@ -189,6 +218,7 @@ private:
     qint64 m_logNs = 0, m_logDenied = 0, m_logBtSent = 0;
     std::array<qint64, kNets> m_logMoved{};
     int m_uploadNets = 0;
+    qint64 m_btLostNs = qint64(kBtLostMs) * 1000000;   // [limit-617] r2
 };
 
 } // namespace mx

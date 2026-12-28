@@ -115,6 +115,19 @@ public:
     virtual bool sendBytesUrgent(const QString &peerId, const QString &channel, const QByteArray &bytes);   // [up-1] ahead of queued data
     bool broadcastBytes(const QString &channel, const QByteArray &bytes);
     virtual bool isWritable(const QString &peerId) const;
+    // [ed2kslots-617] r2 the link to a peer as librats sampled it last (about once a second): `backlog` = the bytes sent to
+    // it that it has not got yet, waiting in librats' queue (and on TCP under Linux in the system's unsent queue) or sent
+    // and not acknowledged (UDP; TCP under Linux), -1 when not known (no sample yet, not connected); `delivered` = the
+    // bytes it acknowledged since the link opened, all its traffic (UDP: librats' own acknowledgements; TCP under Linux:
+    // the system's), 0 where nothing tells (TCP elsewhere)
+    struct LinkStats {
+        qint64 backlog = -1;
+        qint64 delivered = 0;
+    };
+    virtual LinkStats linkStats(const QString &peerId) const;
+    // tests (dev builds only, nothing elsewhere): send to the peer no faster than this (UDP links; 0: no ceiling), the way
+    // a slow line to it would
+    void setSendCeilingForTests(const QString &peerId, qint64 bytesPerSecond);
     // [glue-3] account every message (JSON, channel bytes, pubsub) for the bandwidth graph as
     // protocol traffic of `net` (librats has no byte counters; DHT/handshakes are not included)
     // [bw-2] only the bytes of `transferChannel` (file data) count against the transfer limits; JSON,

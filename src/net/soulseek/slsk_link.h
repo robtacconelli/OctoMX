@@ -46,13 +46,27 @@ public:
     qint64 quietMs() const { return m_whole.elapsed(); }
     bool answered = false;           // the last thing it brought was its answer to a search: nothing else comes
     qint64 ageMs() const { return m_born.elapsed(); }
+    // [maps-1] for the map of the network (slsk_map.cpp)
+    quint64 number() const { return m_number; }          // its own while the program runs
+    qint64 openedAt() const { return m_openedAt; }       // ms since 1970, 0 = not usable yet
+    bool isObfuscated() const { return m_frames.obfuscated(); }
+    bool throughServer() const { return pierced || m_byToken; }   // the server passed the wish for it on
 
     void send(quint32 code, const QByteArray &body);   // 'P'
     void sendRaw(const QByteArray &bytes);
     qint64 pendingBytes() const;
     qsizetype buffered() const { return m_frames.buffered(); }
-    // Raw connections: gives the socket and the bytes already read away; the link is then only a shell
-    QTcpSocket *takeSocket(QByteArray *rest);
+    // [maps-3] M2: what the map shows of a file connection that goes on without its link (slsk_map.cpp); kept by whom the
+    // socket goes to (SlskSource, the upload queue)
+    struct LinkNote {
+        QString id;                                       // "link-<number>": the link's, unique while the program runs
+        bool inbound = false;
+        qint64 since = 0;                                 // ms since 1970, 0 = not usable yet
+        bool throughServer = false;
+    };
+    // Raw connections: gives the socket and the bytes already read away; the link is then only a shell. `note`: what the
+    // map needs of the link (may be null)
+    QTcpSocket *takeSocket(QByteArray *rest, LinkNote *note);
     void setLimit(std::function<qint64(quint32)> f) { m_limit = std::move(f); }
     void close();   // what is written still goes out, when it is little; a lot that nobody reads does not
     void drop() { fail(QString()); }   // at once: bad input
@@ -76,6 +90,8 @@ private:
     void fail(const QString &why);
 
     QTcpSocket *m_sock;
+    void nowReady();                     // [maps-1] slsk_map.cpp: m_ready, and since when
+    LinkNote mapNote() const;            // [maps-3] slsk_map.cpp: a file connection goes on without its link
     bool m_out, m_ready = false, m_closed = false, m_waitInit = false;
     QByteArray m_init;
     QString m_user;
@@ -85,6 +101,10 @@ private:
     std::function<qint64(quint32)> m_limit;
     QElapsedTimer m_last, m_whole, m_born;
     QTimer m_initTimer;
+    static quint64 s_number;             // [maps-1]
+    quint64 m_number = ++s_number;
+    qint64 m_openedAt = 0;
+    bool m_byToken = false;              // it came with a token of ours
 };
 
 } // namespace mx::slsk

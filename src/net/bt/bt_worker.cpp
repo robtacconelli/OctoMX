@@ -12,6 +12,7 @@
 #include "mx/log_text.h"
 #include "mx/ui_text.h"
 
+#include <QtCore/QCryptographicHash>   // [readd-617] r8
 #include <QtCore/QDir>
 #include <cerrno>
 #include <climits>
@@ -22,14 +23,17 @@
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QtEndian>
+#include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QRandomGenerator>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QThread>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 
 #include "mx/file_identity.h"
+#include "mx/file_names.h"   // [readd-617] r3 renameBack
 
 #include <libtorrent/alert_types.hpp>
 #include <libtorrent/error_code.hpp>
@@ -46,6 +50,7 @@
 #include <libtorrent/peer_info.hpp>
 #include <libtorrent/read_resume_data.hpp>
 #include <libtorrent/session.hpp>
+#include <boost/asio/post.hpp>   // [readd-617] r4 tests (testLetKeptGo)
 #include <libtorrent/session_params.hpp>
 #include <libtorrent/session_stats.hpp>
 #include <libtorrent/torrent_info.hpp>
@@ -209,6 +214,7 @@ TorrentSnapshot snapshotFromParams(const lt::add_torrent_params &atp, const Reco
         }
         noteNamesIn(s, ti->layout(), qs(ti->name()), rec.names);   // [iss-12]
     }
+    s.namesUntold = rec.namesUntold;   // [readd-617] r6
     return s;
 }
 
@@ -220,11 +226,56 @@ Worker::Worker(QObject *sinkObject, WorkerSink *sink, const QString &dataDir)
 
 Worker::~Worker()
 {
+    m_sesMain = nullptr;   // [limit-617] r3
     if (m_ses) {
         m_ses->set_alert_notify([] {});
         lt::session_proxy proxy = m_ses->abort();
         m_ses.reset();
     }
+}
+
+#ifdef MX_TEST_HOOKS
+QList<Worker::PeerBytes> Worker::peerBytesForTests(const QString &id) const
+{
+    QList<PeerBytes> out;
+    lt::session *ses = m_sesMain.load();
+    const QByteArray h = QByteArray::fromHex(id.toLatin1());
+    if (!ses || h.size() != 20) return out;
+    try {
+        const lt::torrent_handle th = ses->find_torrent(lt::sha1_hash(h.constData()));
+        if (!th.is_valid()) return out;
+        std::vector<lt::peer_info> peers;
+        th.get_peer_info(peers);
+        auto ep = [](const lt::tcp::endpoint &e) { return endpointString(qs(e.address().to_string()), e.port()); };
+        for (const lt::peer_info &pi : peers)
+            if (!(pi.flags & (lt::peer_info::connecting | lt::peer_info::handshake)))
+                out << PeerBytes{ep(pi.remote_endpoint()), ep(pi.local_endpoint()), pi.total_upload, pi.total_download};
+    } catch (const std::exception &) {   // the torrent went away meanwhile
+    }
+    return out;
+}
+
+#endif
+
+void Worker::setUploadFromMainThread(int upBps)   // [limit-617] r4
+{
+    lt::session *ses = m_sesMain.load();
+    if (!ses) return;
+    try {
+        lt::settings_pack p;
+        p.set_int(lt::settings_pack::upload_rate_limit, qMax(0, upBps));
+        ses->apply_settings(std::move(p));
+    } catch (const std::exception &) {   // the session's own part already ended (it is going away)
+        return;
+    }
+    m_ratesStale = true;   // after the post: a setRateLimits() that runs meanwhile still applies its limits after this one
+}
+
+void Worker::pauseNow()   // [limit-617] r4
+{
+    if (!m_ses) return;
+    m_ses->pause();
+    (void)m_ses->is_paused();   // a call that waits for libtorrent's thread: the pause above ran there before it
 }
 
 void Worker::post(std::function<void()> fn)
@@ -270,6 +321,24 @@ int Worker::listenPortFor(const Config &cfg)
 void Worker::init(const Config &cfg, const QStringList &userNodes, const QStringList &userTrackers)
 {
     m_clock.start();
+#ifdef MX_TEST_HOOKS
+    // [readd-617] tests: the watchdog of m_leaving sooner, and libtorrent's alerts it waits for taken away (each once)
+    if (const int ms = qEnvironmentVariableIntValue("MX_TEST_READD_WATCH_MS"); ms > 0)
+        m_leavingWatchMs = ms;
+    m_testSwallow = qEnvironmentVariable("MX_TEST_READD_SWALLOW").split(QLatin1Char(','), Qt::SkipEmptyParts);
+    // [readd-617] r3: alerts held back until replayHeldForTests (a disk that hangs), a rename that stops after n files.
+    // r4: with a held removed alert, libtorrent's torrent kept as a job that never ends would (its handle stays valid); a
+    // rename that fails at file n; the end's wait for the steps re-adds wait for, in ms
+    m_testHold = qEnvironmentVariable("MX_TEST_READD_HOLD").split(QLatin1Char(','), Qt::SkipEmptyParts);
+    m_testKeep = qEnvironmentVariableIsSet("MX_TEST_READD_KEEP");
+    if (qEnvironmentVariableIsSet("MX_TEST_READD_STALL_RENAME_AFTER"))
+        m_testStallRenameAfter = qEnvironmentVariableIntValue("MX_TEST_READD_STALL_RENAME_AFTER");
+    if (qEnvironmentVariableIsSet("MX_TEST_READD_RENAME_FAIL_AT"))
+        m_testRenameFailAt = qEnvironmentVariableIntValue("MX_TEST_READD_RENAME_FAIL_AT");
+    m_testEndUnsettled = qEnvironmentVariableIsSet("MX_TEST_READD_END_UNSETTLED");
+    if (qEnvironmentVariableIsSet("MX_TEST_READD_END_WAIT_MS"))
+        m_testEndWaitMs = qEnvironmentVariableIntValue("MX_TEST_READD_END_WAIT_MS");
+#endif
     m_cfg = cfg;
     m_userNodes = userNodes;
     m_userTrackers = userTrackers;
@@ -293,9 +362,11 @@ void Worker::init(const Config &cfg, const QStringList &userNodes, const QString
     sp.settings = makeSettingsPack(m_cfg, false, m_port, m_userNodes, m_downBps, m_upBps);
     sp.flags = lt::session::paused;
     m_ses = std::make_unique<lt::session>(std::move(sp));
+    m_sesMain = m_ses.get();   // [limit-617] r3
     // [i2p-615] the library with OctoMX's changes (tools/patches): without them this does not link
-    // [i2p-615] the level of tools/patches this source needs: another library does not compile or link. [i2p-616] 2
-    static_assert(OCTOMX_LT_PATCH_LEVEL == 2, "libtorrent must be built with OctoMX's patches of level 2 (tools/build-third-party.sh)");
+    // [i2p-615] the level of tools/patches this source needs: another library does not compile or link. [i2p-616] 2,
+    // [wt-617] 3 (-webtorrent-bind)
+    static_assert(OCTOMX_LT_PATCH_LEVEL == 3, "libtorrent must be built with OctoMX's patches of level 3 (tools/build-third-party.sh)");
     qCInfo(lcBt).noquote() << "libtorrent" << QString::fromLatin1(lt::version()) << "with OctoMX's changes, level" << lt::octomx_lt_patch_level();
     m_streamPeersKept = false;   // [str-1] a new session starts with the defaults
     m_heldDialsOff = false;      // [frag-611]
@@ -359,7 +430,9 @@ void Worker::loadPersisted()
     // [seed-611] the records only: <info hash>.json. The notes (rowless.json, unrestorable.json) and any file of another
     // kind are no record (taken for one, a record that "cannot be restored" for 30 days, rowless.json was removed)
     static const QRegularExpression recordName(QStringLiteral("^([0-9a-f]{40}|[0-9a-f]{64})\\.json$"));
-    const QStringList recs = d.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name).filter(recordName);
+    QStringList recs = d.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name).filter(recordName);
+    if (const QSet<QString> gone = settleGone(); !gone.isEmpty())   // [readd-617] r7
+        recs.erase(std::remove_if(recs.begin(), recs.end(), [&gone](const QString &fn) { return gone.contains(QFileInfo(fn).completeBaseName()); }), recs.end());
     QList<TorrentSnapshot> snaps;
     int loaded = 0;
     const QVariantMap sent = QJsonDocument::fromJson(readFile(seedUploadsFile(m_dataDir))).object().toVariantMap();   // [lt-1]
@@ -496,7 +569,15 @@ bool Worker::restoreRecord(Record rec, bool haveRecord, QList<TorrentSnapshot> *
     // [seed-611] a file that is there and cannot be opened or read is not a file that is gone: such a record is kept (unreadable)
     const QSet<QString> *names = m_recordsListed ? &m_recordNames : nullptr;
     ReadState resumeState = ReadState::Read, torrentState = ReadState::Absent;
-    const QByteArray fr = files ? files->resume : readWhole(resumeFile(m_dataDir, rec.id), &resumeState, names);
+    QByteArray fr = files ? files->resume : readWhole(resumeFile(m_dataDir, rec.id), &resumeState, names);
+    // [readd-617] r8: the resume file is an earlier add's (Record::resumeForeign): never taken, the files are checked. It
+    // goes when it can (the add's own replaces it anyway)
+    if (rec.resumeForeign && haveRecord) {
+        qCInfo(lcBt) << "torrent" << rec.id.left(8) << "the resume data there is of an earlier add: not used, the files are checked";
+        fr.clear();
+        resumeState = ReadState::Absent;
+        removeFileChecked(resumeFile(m_dataDir, rec.id));
+    }
     const bool unreadable = files ? files->unreadable : resumeState == ReadState::Unreadable;
     if (!fr.isEmpty()) {
         lt::error_code ec;
@@ -696,17 +777,30 @@ bool Worker::restoreRecord(Record rec, bool haveRecord, QList<TorrentSnapshot> *
     if (rec.seededPath.isEmpty())
         restoreNamesState(t, atp);   // [iss-12]
     settleCutMove(t, atp);   // [del-611] before its snapshot: the folder it is in
-    {
+    if (t.rec.afterRename & Record::kAfterRemove) {
+        // [readd-617] r4: its removal was asked before the stop and waited for a step (a rename, a drop): it ends the step
+        // and leaves (pendingOps), told to nobody: the facade never has this add (kLeavingAtStart), an add of the id
+        // meanwhile waits for it as at run time (addTorrent)
+        t.gen = kLeavingAtStart;
+        quietToLeave(t, &atp);   // [readd-617] r5 (F4): never announced, nobody connects
+        qCInfo(lcBt) << "torrent" << id.left(8) << "was being removed at the stop: it ends what it was doing and leaves";
+    } else {
         TorrentSnapshot first = snapshotFromParams(atp, t.rec);
         putCut(t, first);   // [net-611] what the engine is to do about a cut move, at once with the row
         snaps->append(first);
+        // [readd-617] r5: the note of left names of an add of the id that left before (rebaseNames) was used by this add
+        // (a stop came before it went) or is of no use: this add has its own names
+        if (const QString ln = leftNamesFile(id); !m_recordsListed || m_recordNames.contains(QFileInfo(ln).fileName()))
+            QFile::remove(ln);
     }
     if (atp.ti)
         t.ti = atp.ti;
     checkOriginsAtStart(t, atp.save_path);   // [frag-611] before libtorrent can write
     if (!t.rec.drop.isEmpty() && !t.rec.drop.value(QStringLiteral("check")).toBool() && t.rec.namesDecided)
         swapHoldInParams(atp, t.rec.drop.value(QStringLiteral("touch")));   // [frag-611] a drop taken up: held from the add on
-    if (const qint64 wait = rec.startAfter - QDateTime::currentMSecsSinceEpoch(); wait > 0) {   // [i2p-1] see releaseTorrent()
+    if (t.leavingOnly) {   // [readd-617] r5 (F6): one that only leaves never waits to start (its removal and an add since wait for it)
+        sessionAdd(t, std::move(atp), false);
+    } else if (const qint64 wait = rec.startAfter - QDateTime::currentMSecsSinceEpoch(); wait > 0) {   // [i2p-1] see releaseTorrent()
         t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
         QTimer::singleShot(int(qMin<qint64>(wait, 24 * 3600000LL)), this, [this, id] { releaseTorrent(id); });
     } else if (rec.notShared && (!rec.seededPath.isEmpty() || rec.noRow)) {   // [seed-611] noRow: its files are not shared
@@ -935,9 +1029,12 @@ void Worker::retryUnwritten(bool closing)
             } else if (!u.resume.isEmpty()) {   // the close: the last one taken (by saveAllResume) is the newest
                 QString err;
                 if (writeFileAtomic(resumeFile(m_dataDir, id), u.resume, &err, u.resumeSynced)) {
+                    const bool vouch = std::exchange(t->rec.resumeForeign, false);   // [readd-617] r8 as writeResume()
                     if (u.resumeClearsNames && (!t->rec.wantFiles.isEmpty() || t->rec.namesRun)) {   // as writeResume()
                         t->rec.wantFiles.clear();
                         t->rec.namesRun = 0;
+                        persistRecord(*t);
+                    } else if (vouch) {
                         persistRecord(*t);
                     }
                     writtenNow(id, kUnwrittenResume);
@@ -956,11 +1053,149 @@ void Worker::retryUnwritten(bool closing)
     }
 }
 
-void Worker::deletePersisted(const QString &id)
+// [readd-617] r7: see m_unremoved
+QString Worker::goneFile(const QString &id) const
 {
-    QFile::remove(recordFile(m_dataDir, id));
-    QFile::remove(resumeFile(m_dataDir, id));
-    QFile::remove(torrentFile(m_dataDir, id));
+    return torrentsDir(m_dataDir) + QLatin1Char('/') + id + QStringLiteral(".gone");
+}
+
+void Worker::removeOrLater(const QString &id, const QString &path)
+{
+    QString err;
+    if (removeFileChecked(path, &err))
+        return;
+    auto it = m_unremoved.find(id);
+    if (it != m_unremoved.end()) {
+        if (!it->paths.contains(path))
+            it->paths << path;
+        return;
+    }
+    Unremoved u;
+    u.paths << path;
+    u.dueMs = m_clock.elapsed() + 1000;
+    m_unremoved.insert(id, u);
+    // a stop before it is removed must not bring the torrent back: the mark (a new file, which a held one does not stop).
+    // [readd-617] r8: it holds what the record being removed is (settleGone decides by it, never by a file's time): the
+    // SHA-1 of its bytes, "none" when it is gone already (the removal takes the record first), nothing when it is there
+    // and cannot be read (a holder that shares no reading)
+    QByteArray mark("removed\n");
+    const QString record = recordFile(m_dataDir, id);
+    ReadState rs = ReadState::Read;
+    const QByteArray bytes = readWhole(record, &rs);
+    if (rs == ReadState::Absent)
+        mark += "record none\n";
+    else if (rs == ReadState::Read)
+        mark += "record " + QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex() + '\n';
+    if (!writeFileAtomic(goneFile(id), mark, nullptr, true))
+        qCWarning(lcBt) << "torrent" << id << "the mark that it was removed cannot be written: a stop before its files go may restore it";
+    qCWarning(lcBt) << "cannot remove what is left of the removed torrent" << id << userPathsIn(err) << ": tried again in 1 s, 5 s, then every 30 s, never restored meanwhile";
+}
+
+void Worker::forgetGone(const QString &id)
+{
+    m_unremoved.remove(id);
+    // [readd-617] r8: a mark that stays changes nothing: the record of this add has other bytes than the one it names
+    // (Record::addKey), settleGone keeps it, its resume data and its .torrent
+    removeFileChecked(goneFile(id));
+}
+
+void Worker::retryUnremoved(bool closing)
+{
+    if (m_unremoved.isEmpty())
+        return;
+    const qint64 now = m_clock.elapsed();
+    const QStringList ids = m_unremoved.keys();
+    for (const QString &id : ids) {
+        if (const Torrent *t = find(id); t && !t->removing) {   // added again: the files under its name are the add's
+            forgetGone(id);
+            continue;
+        }
+        auto it = m_unremoved.find(id);
+        if (!closing && now < it->dueMs)
+            continue;
+        it->dueMs = now + (it->rounds == 0 ? 5000 : 30000);
+        ++it->rounds;
+        QStringList left;
+        for (const QString &p : std::as_const(it->paths))
+            if (!removeFileChecked(p))
+                left << p;
+        if (left.isEmpty()) {
+            removeFileChecked(goneFile(id));
+            qCInfo(lcBt) << "torrent" << id << "what was left of it is removed now; failed removals before:" << it->failed;
+            m_unremoved.erase(it);
+        } else {
+            it->paths = left;
+            ++it->failed;
+        }
+    }
+    if (closing && !m_unremoved.isEmpty()) {
+        const int left = int(m_unremoved.size());
+        qCWarning(lcBt) << "at the close," << left << "removed torrents still have files that cannot be removed: they go at the next start";
+        m_unremoved.clear();
+    }
+}
+
+// [readd-617] r7: at the start, before the records are read: a torrent removed in an earlier session whose files could
+// not all be removed then (its <id>.gone): what is left goes now (else later, removeOrLater), and its record is not
+// restored. r8: decided by content, never by the time of a file (a file system that keeps times to 1 or 2 s, a clock set
+// back): the record is the removed one only when its bytes have the SHA-1 the mark holds. Any other record is a later
+// add's (an add of the id whose removal of the mark failed, forgetGone): it, its resume data and its .torrent stay, the
+// mark goes. No record: its resume data and .torrent go. A mark that cannot be read or holds no SHA-1 (the record could
+// not be read at the removal): the record is restored. A removed torrent that comes back is seen and can be removed
+// again (a removal of a torrent whose rename runs is in its record, the start removes it again); a later add whose
+// record were taken would be lost without a word. Only names of a torrent (40 or 64 hex digits, as the records)
+QSet<QString> Worker::settleGone()
+{
+    static const QRegularExpression goneName(QStringLiteral("^([0-9a-f]{40}|[0-9a-f]{64})\\.gone$"));
+    QSet<QString> gone;
+    const QDir d(torrentsDir(m_dataDir));
+    for (const QString &fn : d.entryList({QStringLiteral("*.gone")}, QDir::Files).filter(goneName)) {
+        const QString id = QFileInfo(fn).completeBaseName();
+        const QString markPath = d.filePath(fn);
+        ReadState ms = ReadState::Read, rs = ReadState::Read;
+        const QByteArray mark = readWhole(markPath, &ms);
+        QByteArray named;   // the SHA-1 (hex) of the removed record, "none", or empty: not known
+        for (const QByteArray &line : mark.split('\n'))
+            if (line.startsWith("record "))
+                named = line.mid(7).trimmed();
+        const QByteArray rec = readWhole(recordFile(m_dataDir, id), &rs);
+        if (rs == ReadState::Unreadable) {   // not restored now either (loadPersisted): decided at the next start
+            gone.insert(id);
+            qCWarning(lcBt) << "torrent" << id << "was removed before and its record cannot be read now: it stays with its mark, decided at the next start";
+            continue;
+        }
+        if (rs == ReadState::Read) {
+            const bool theRemoved = !named.isEmpty() && named != "none" && named == QCryptographicHash::hash(rec, QCryptographicHash::Sha1).toHex();
+            if (!theRemoved) {
+                if (named.isEmpty())
+                    qCWarning(lcBt) << "torrent" << id << "was removed before, and what its record was then is not known: it is restored";
+                else
+                    qCInfo(lcBt) << "torrent" << id << "was removed before and added again since: the add stays";
+                removeFileChecked(markPath);
+                continue;
+            }
+        }
+        gone.insert(id);
+        qCInfo(lcBt) << "torrent" << id << "was removed before and its files could not all go then: they go now";
+        removeOrLater(id, recordFile(m_dataDir, id));
+        removeOrLater(id, resumeFile(m_dataDir, id));
+        removeOrLater(id, torrentFile(m_dataDir, id));
+        if (!m_unremoved.contains(id))
+            removeFileChecked(markPath);
+    }
+    return gone;
+}
+
+void Worker::deletePersisted(const QString &id, bool keepRecord, bool keepLeftNames)
+{
+    if (!keepRecord) {   // [readd-617] r4: kept for an add that writes its own over it (removeTorrent)
+        // [readd-617] r7: each removal checked (removeOrLater): on Windows one that another program holds is removed later
+        removeOrLater(id, recordFile(m_dataDir, id));
+        removeOrLater(id, resumeFile(m_dataDir, id));
+        removeOrLater(id, torrentFile(m_dataDir, id));
+        if (!keepLeftNames)   // [readd-617] r5: written by this removal for the next add of the id (writeLeftNames)
+            removeOrLater(id, leftNamesFile(id));
+    }
     const bool stamped = m_rowStamps.remove(id) > 0, pending = m_rowlessPending.remove(id);
     if (stamped || pending)   // [seed-611] its note goes with the next write
         rowlessChanged();
@@ -1123,9 +1358,12 @@ void Worker::writeResume(const lt::add_torrent_params &p0)
         return;
     }
     writtenNow(id, kUnwrittenResume);
+    const bool vouch = std::exchange(t->rec.resumeForeign, false);   // [readd-617] r8: its own is there now
     if (p.ti && t->rec.namesDecided && (!t->rec.wantFiles.isEmpty() || t->rec.namesRun)) {
         t->rec.wantFiles.clear();   // [iss-12] its priorities are in the resume data now (see restoreRecord())
         t->rec.namesRun = 0;        // and its run state
+        persistRecord(*t);
+    } else if (vouch) {
         persistRecord(*t);
     }
     t->resumeDirty = again;
@@ -1331,6 +1569,8 @@ void Worker::goOffline(int timeoutMs, bool ending)
 
 bool Worker::teardown(int timeoutMs, int endLimitMs)
 {
+    QElapsedTimer spent;   // [readd-617] r3: the waits for the resume data and for the steps re-adds wait for share it
+    spent.start();
     flushRowless();   // [seed-611]
     accountUnrestorable();
     if (!m_ses)
@@ -1341,6 +1581,8 @@ bool Worker::teardown(int timeoutMs, int endLimitMs)
         saveAllResume(timeoutMs, false);
         saveSessionState();
     }
+    waitForReaddSteps(m_testEndWaitMs >= 0 ? m_testEndWaitMs : timeoutMs, spent);   // [readd-617] r3: a rename or drop a re-add waits for ends first
+    persistWaitingReadds();   // [readd-617] after the last resume data of the one before
     markForEnd();   // [frag-611] the files to look at once the session has ended
     if (m_tick)
         m_tick->stop();
@@ -1350,11 +1592,13 @@ bool Worker::teardown(int timeoutMs, int endLimitMs)
         m_writtenTimer->stop();
     if (m_stateTimer)
         m_stateTimer->stop();
+    testLetKeptGo();   // [readd-617] r4 tests
     m_ses->set_alert_notify([] {});
     QElapsedTimer el;
     el.start();
     // [i2p-3] the session's threads end in a thread of their own, waited for up to endLimitMs. Nothing of the
     // session points into this worker any more (the alert notification is empty, the pacing state is shared)
+    m_sesMain = nullptr;   // [limit-617] r3
     auto proxy = std::make_unique<lt::session_proxy>(m_ses->abort());
     m_ses.reset();   // does not wait while the proxy lives
     std::promise<void> ended;
@@ -1371,6 +1615,7 @@ bool Worker::teardown(int timeoutMs, int endLimitMs)
     if (inTime)
         settleAfterEnd();   // [frag-611] nothing of libtorrent writes any more
     retryUnwritten(true);   // [small-611] what could not be written, once more (at most 1 s)
+    retryUnremoved(true);   // [readd-617] r7
     m_sinkObj = nullptr;
     return inTime;
 }
@@ -1407,7 +1652,7 @@ void Worker::applyConfig(const Config &cfg)
         releaseSeedLimits();   // [iss-47]
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
-        if (!t.inSession)
+        if (!t.inSession || t.removing)   // [readd-617] r3: libtorrent may have destroyed a removed one (its handle throws)
             continue;
         if (old.maxConnectionsPerTorrent != cfg.maxConnectionsPerTorrent)
             t.h.set_max_connections(cfg.maxConnectionsPerTorrent);
@@ -1427,7 +1672,8 @@ void Worker::setRateLimits(int downBps, int upBps)
     downBps = qMax(0, downBps);
     upBps = qMax(0, upBps);
     m_pacing->downBps.store(downBps);   // [bw-2] the pacing plugin applies it with the next block
-    if (downBps == m_downBps && upBps == m_upBps)
+    // [limit-617] r4 also the same limits once the main thread set libtorrent's upload limit (setUploadFromMainThread())
+    if (!m_ratesStale.exchange(false) && downBps == m_downBps && upBps == m_upBps)
         return;
     m_downBps = downBps;
     m_upBps = upBps;
@@ -1496,7 +1742,7 @@ void Worker::setUserNodes(const QStringList &nodes, const QStringList &trackers)
     m_ses->apply_settings(std::move(p));
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
-        if (!t.inSession || (t.ti && t.ti->priv()))
+        if (!t.inSession || t.removing || (t.ti && t.ti->priv()))   // [readd-617] r3: as applyConfig
             continue;
         for (const QString &u : newTrackers)
             if (t.rec.trackers.allows(u))   // [trk-1]
@@ -1517,22 +1763,61 @@ void Worker::addTorrent(const AddRequest &req)
         return;
     qint64 sentBefore = 0, atStart = 0;
     if (Torrent *old = find(req.id)) {
-        if (!old->removing)
+        if (old->gen == req.gen)
             return;   // duplicate: the facade already merged trackers
-        // re-added while the old instance is still being removed: forget the old one now
-        // [lt-1] nobody is told of that removal: the count goes on
+        if (!old->removing) {   // [readd-617] its removal waits (a rename, a drop): this add follows it (removeTorrent())
+            if (old->readd)   // removed meanwhile (not told yet: forAdd and removeTorrent keep the order)
+                old->goneAfter << old->readd->gen;
+            old->readd = std::make_shared<AddRequest>(req);
+            old->readdOps.clear();
+            old->waitSinceMs = m_clock.elapsed();
+            old->waitLogged = false;
+            qCInfo(lcBt) << "torrent" << req.id.left(8) << "added again: waits until the removal of the one before is done";
+            return;
+        }
+        // re-added while the old instance is still being removed. [readd-617] It waits in m_leaving until libtorrent has
+        // let it go (its files deleted when they go), and is told then; this one goes to libtorrent after it
+        // [lt-1] the count goes on
         sentBefore = qMax<qint64>(old->st.all_time_upload, old->uploadedAtStart);
         atStart = old->uploadedAtStart;
-        m_byHandle.erase(old->h);
-        m_t.erase(req.id);
+        leave(*old);
     }
     if (m_droppedSeeds.remove(req.id))
         sentBefore = atStart = m_seedUploads.value(req.id);
     Torrent &t = m_t[req.id];
     t.uploadedAtStart = atStart;
+    lt::add_torrent_params atp = persistAdd(t, req, sentBefore);
+    if (req.held) {
+        t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
+    } else if (stillLeaving(req.id)) {   // [readd-617] after the earlier add (leavingNext())
+        t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
+        t.afterLeaving = true;
+        qCInfo(lcBt) << "torrent" << req.id.left(8) << "added again: waits until libtorrent has let the one before go";
+    } else {
+        sessionAdd(t, std::move(atp));   // [probe-604] (a fetch of its file list leaves first)
+    }
+}
+
+// the add's record, .torrent and first resume data on the disk, and the parameters it goes to libtorrent with
+// ([readd-617] also for a readd that waits at the end: persistWaitingReadds)
+lt::add_torrent_params Worker::persistAdd(Torrent &t, const AddRequest &req, qint64 sentBefore)
+{
     t.id = req.id;
+    t.gen = req.gen;   // [readd-617]
     t.rec = req.rec;
     t.ti = req.atp->ti;
+    keepNameRules(t);   // [readd-617] r6
+    forgetGone(req.id);   // [readd-617] r7: an earlier add of the id whose files could not all be removed: they are this add's
+    t.rec.addKey = QString::number(QRandomGenerator::system()->generate64(), 16);   // [readd-617] r8 (settleGone)
+    // [readd-617] r8: a resume file there now is an earlier add's (its pieces, its names, its save path): never this add's.
+    // One that cannot be removed (on Windows another program holds it) is named in the record before anything of the add
+    // is written, so a start, also after a quit in between, never takes it (restoreRecord); the add's own resume data
+    // ends that (writeResume). A retry of the removal (removeOrLater) would not hold across a quit: the mark of a removed
+    // torrent keeps the files of a later add
+    t.rec.resumeForeign = !removeFileChecked(resumeFile(m_dataDir, req.id));
+    if (t.rec.resumeForeign)
+        qCWarning(lcBt) << "torrent" << req.id.left(8) << "the resume data of an earlier add cannot be removed: never used, the files are checked at the next start";
+    rebaseNames(t, req);   // [readd-617] r4
     // persist first so that a crash right now still restores the torrent ([str-1] a stream's torrent
     // too: it survives a restart of the plugin; the stream service removes it at the next start)
     const bool streamCache = inStreamCache(t.rec.savePath);
@@ -1546,8 +1831,12 @@ void Worker::addTorrent(const AddRequest &req)
     }
     persistRecord(t);
     if (!req.torrentFile.isEmpty()) {
-        writeFileAtomic(torrentFile(m_dataDir, req.id), req.torrentFile, nullptr, !librarySeed(t));
-        t.torrentFileWritten = true;
+        // [readd-617] r8: only when it is on the disk; else written again from the session (writeTorrentFileNow) or with the
+        // first resume data, which carries the metadata (a start takes it from there)
+        QString err;
+        t.torrentFileWritten = writeFileAtomic(torrentFile(m_dataDir, req.id), req.torrentFile, &err, !librarySeed(t));
+        if (!t.torrentFileWritten)
+            unwritten(req.id, kUnwrittenTorrent, err);
     }
     lt::add_torrent_params atp = *req.atp;
     applyNamesAt(t, atp);   // [iss-12] the names the user gave its files, and the free names the facade decided
@@ -1567,16 +1856,808 @@ void Worker::addTorrent(const AddRequest &req)
     }
     applyTrackerEdit(atp, req.rec.trackers);   // [trk-1]
     prepareI2p(atp, m_cfg, t.rec);   // [i2p-1] after the edit: the hidden session keeps only trackers inside I2P
+    bool resumeWritten = false;
+    // [readd-617] r4: one that took the names a removed add ended with has its files on the disk under them: no resume
+    // data (its pieces: none) until libtorrent's own; a stop before that checks the files at the next start
+    // (the one there before was removed above, or is named in the record as not this add's: [readd-617] r8)
+    if (!t.rec.namesUntold) {
+        try {
+            resumeWritten = writeFileAtomic(resumeFile(m_dataDir, req.id), toBytes(lt::write_resume_data_buf(atp)), nullptr, !librarySeed(t));
+        } catch (const std::exception &e) {
+            qCWarning(lcBt) << "cannot write initial resume data" << e.what();
+        }
+    }
+    // [readd-617] r3: not the resume data of an earlier add under this record (its pieces, its names): none is better (the
+    // start then has the record and the .torrent: it checks the files). r8: removed before the record was written, or
+    // named in it as not this add's (resumeForeign): a failed write leaves nothing of an earlier add that a start takes
+    if (resumeWritten && t.rec.resumeForeign) {   // the add's own replaced it: the record vouches for it again
+        t.rec.resumeForeign = false;
+        persistRecord(t);
+    }
+    // [readd-617] r5: the note of left names is used (the record has the names) or of another folder (rebaseNames): it goes
+    // once the add can be restored (its record and .torrent there; restoreRecord ends a note a stop left before this)
+    crashSeam(6);
+    QFile::remove(leftNamesFile(req.id));
+    return atp;
+}
+
+// [readd-617] see m_leaving
+Worker::Torrent *Worker::leavingFront(const QString &id)
+{
+    auto it = m_leaving.find(id);
+    return it == m_leaving.end() || it->second.empty() ? nullptr : &it->second.front();
+}
+
+void Worker::leave(Torrent &t)
+{
+    const QString id = t.id;
+    m_byHandle.erase(t.h);   // its alerts by handle are nobody's from now on
+    t.waitSinceMs = 0;   // from when it is the front (leavingNext)
+    m_leaving[id].push_back(std::move(t));
+    m_t.erase(id);
+    leavingNext(id);
+}
+
+// [readd-617] the removal of t is told, then those of the adds removed while they waited behind it: in the order of the
+// adds, each once (the engine deletes the files of a download it removed at the first word that the torrent left)
+void Worker::tellRemoved(const Torrent &t)
+{
+    const QString id = t.id;
+    QList<quint64> gens{t.gen};
+    gens << t.goneAfter;
+    post([sink = m_sink, id, gens] {
+        for (quint64 g : gens)
+            sink->wTorrentRemoved(id, g);
+    });
+}
+
+void Worker::leavingGone(const QString &id)
+{
+    auto it = m_leaving.find(id);
+    if (it == m_leaving.end() || it->second.empty())
+        return;
+    Torrent &f = it->second.front();
+    // [iss-12] the empty folder of a names step it was in (as for a removal without a new add, see torrent_removed_alert)
+    if (const QString stage = f.stage; !stage.isEmpty() && f.naming > 0)
+        QTimer::singleShot(3000, this, [stage] { QDir().rmdir(stage); });
+    removeStage(f);
+    qCInfo(lcBt) << "torrent" << id.left(8) << "an earlier add of it has left libtorrent";
+    tellRemoved(f);
+    it->second.pop_front();
+    leavingNext(id);
+}
+
+// the front of m_leaving[id] that never was in libtorrent goes there now (removed with its files: they go at its add
+// alert); once none is left, the newest add of the id goes to libtorrent
+// [readd-617] one removed before it reached libtorrent (neverIn) is told when it is the front: after the adds before it
+void Worker::leavingNext(const QString &id)
+{
+    auto it = m_leaving.find(id);
+    while (it != m_leaving.end() && !it->second.empty()) {
+        Torrent &f = it->second.front();
+        if (f.neverIn) {
+            tellRemoved(f);
+            it->second.pop_front();
+            continue;
+        }
+        if (f.waitSinceMs == 0)
+            f.waitSinceMs = m_clock.elapsed();   // the watchdog (watchLeaving) counts from here
+        if (f.later && !f.behindProbe && m_ses) {
+            auto atp = std::exchange(f.later, nullptr);
+            sessionAdd(f, std::move(*atp), false);
+        }
+        return;   // in libtorrent, or its add on the way: its alerts move it on
+    }
+    if (it != m_leaving.end())
+        m_leaving.erase(it);
+    Torrent *t = find(id);
+    if (!t || !t->afterLeaving || !t->later || t->behindProbe || !m_ses)
+        return;
+    t->afterLeaving = false;
+    auto atp = std::exchange(t->later, nullptr);
+    qCInfo(lcBt) << "torrent" << id.left(8) << "added again: goes to libtorrent now";
+    sessionAdd(*t, std::move(*atp), !t->removing);   // removing: added paused to delete its files
+}
+
+// [readd-617] the watchdog. What waits for libtorrent here: the front of m_leaving (its torrent_removed_alert, its
+// torrent_deleted_alert or torrent_delete_failed_alert, or its add_torrent_alert), and a readd whose add before waits
+// for a rename (file_renamed_alert, not a critical alert: dropped when the queue is full). Such an alert may be lost
+// (alerts_dropped_alert), so after m_leavingWatchMs without it, or at once after alerts_dropped_alert (now), what
+// libtorrent says now decides. Nothing here deletes, moves or writes a file, and the next add goes to libtorrent only
+// when no file of the earlier one is being deleted any more (see leavingStuck)
+void Worker::watchLeaving(bool now)
+{
+    const qint64 at = m_clock.elapsed();
+    QStringList ids;
+    for (const auto &kv : m_leaving)
+        if (!kv.second.empty() && (now || at - kv.second.front().waitSinceMs >= m_leavingWatchMs))
+            ids << kv.first;
+    for (const QString &id : std::as_const(ids))
+        leavingStuck(id, now);
+    ids.clear();
+    for (const auto &kv : m_t)
+        if (kv.second.readd && kv.second.renaming && (now || at - kv.second.waitSinceMs >= m_leavingWatchMs))
+            ids << kv.first;
+    for (const QString &id : std::as_const(ids))   // the rename's end may remove it from m_t (its removal follows)
+        if (Torrent *t = find(id); t && t->readd && t->renaming)
+            renameStuck(*t, now);
+}
+
+void Worker::leavingStuck(const QString &id, bool now)
+{
+    Torrent *f = leavingFront(id);
+    if (!f || f->neverIn || f->behindProbe || !m_ses)   // a fetch of its file list leaves first: its own alerts
+        return;
+    if (!f->inSession) {   // its add_torrent_alert is awaited: removed at it (handleAlert)
+        const QByteArray raw = QByteArray::fromHex(id.toLatin1());
+        lt::torrent_handle h;
+        if (raw.size() == int(lt::sha1_hash::size()))
+            h = m_ses->find_torrent(lt::sha1_hash(raw.constData()));
+        if (h.is_valid()) {   // libtorrent has it (its add alert was lost): out now, as at the alert
+            qCWarning(lcBt) << "torrent" << id.left(8) << "an earlier add of it is in libtorrent without its add alert: removed now";
+            f->h = h;
+            f->inSession = true;
+            f->waitSinceMs = m_clock.elapsed();
+            if (f->quiet)
+                f->h.replace_trackers({});
+            const lt::remove_flags_t how = removeHow(*f);
+            f->deleting = bool(how);
+            m_ses->remove_torrent(f->h, how);
+        } else if (!now) {   // libtorrent added nothing of it in all that time (its add failed, the alert lost)
+            qCWarning(lcBt) << "torrent" << id.left(8) << "an earlier add of it never reached libtorrent:" << m_leavingWatchMs / 1000
+                            << "s without its add alert, the next add goes on";
+            leavingGone(id);
+        }
+        return;
+    }
+    // a torrent libtorrent has let go of entirely (the object is destroyed: its stop and its delete have run, each holds
+    // it while it runs): gone, whatever alert of it was lost
+    if (!f->h.is_valid() && !testDeleteRuns(id, *f)) {
+        qCWarning(lcBt) << "torrent" << id.left(8) << "an earlier add of it has left libtorrent without its alerts, the next add goes on";
+        leavingGone(id);
+        return;
+    }
+    if (now)
+        return;   // still there: its alerts may come yet
+    // [readd-617] r4: still in libtorrent (a job of it has not ended: its stop, its delete, a write): the next add waits as
+    // long as that takes, also when nothing of its files goes. Before, one whose files stayed went after the watch time:
+    // its part file (.<id>.parts, the same name for every add of the id) could still be written by its end, over the new
+    // add's (part_file.cpp flush_metadata_impl: its slot map, or the file deleted when that map is empty). Looked at again
+    // each period, it goes on once libtorrent has let it go (the handle above)
+    if (!std::exchange(f->waitLogged, true))
+        qCWarning(lcBt) << "torrent" << id.left(8) << "an earlier add of it is still in libtorrent after" << m_leavingWatchMs / 1000
+                        << "s: the next add waits for it";
+    f->waitSinceMs = m_clock.elapsed();
+}
+
+// a readd waits for the rename of the add before (whose removal follows it): the file libtorrent is renaming may have
+// lost its file_renamed_alert. libtorrent's own names say whether it is renamed (its mapping changes with the alert)
+void Worker::renameStuck(Torrent &t, bool now)
+{
+    const std::shared_ptr<Torrent::Renaming> r = t.renaming;
+    if (!r || r->inFlight < 0 || r->todo.empty() || r->todo.front().first != r->inFlight || !t.inSession || !t.ti
+        || !t.h.is_valid())
+        return;
+    const int i = r->inFlight;
+    std::string have;
     try {
-        writeFileAtomic(resumeFile(m_dataDir, req.id), toBytes(lt::write_resume_data_buf(atp)), nullptr, !librarySeed(t));
-    } catch (const std::exception &e) {
-        qCWarning(lcBt) << "cannot write initial resume data" << e.what();
+        const lt::renamed_files renamed = t.h.get_renamed_files();
+        const lt::filenames names(t.ti->layout(), renamed);
+        have = names.file_path(lt::file_index_t(i));
+    } catch (const std::exception &) {
+        return;
     }
-    if (req.held) {
-        t.later = std::make_shared<lt::add_torrent_params>(std::move(atp));
+    if (cleanRel(QString::fromStdString(have)) == cleanRel(r->todo.front().second)) {
+        qCWarning(lcBt) << "torrent" << t.id.left(8) << "a file renamed without its alert: the rename goes on";
+        onFileRenamed(t.h, i, r->todo.front().second, nullptr);
+        return;
+    }
+    if (!now && !std::exchange(t.waitLogged, true))   // libtorrent's job for it has not run yet: it waits on
+        qCWarning(lcBt) << "torrent" << t.id.left(8) << "a rename waits for libtorrent for" << m_leavingWatchMs / 1000
+                        << "s: the add of it since waits for it";
+}
+
+bool Worker::testSwallow(const char *kind)
+{
+#ifdef MX_TEST_HOOKS
+    if (m_testSwallow.removeOne(QLatin1String(kind))) {
+        ++m_testSwallowed;
+        qCWarning(lcBt) << "test hook: an alert of libtorrent was taken away (MX_TEST_READD_SWALLOW)" << m_testSwallowed.load();
+        return true;
+    }
+#else
+    Q_UNUSED(kind)
+#endif
+    return false;
+}
+
+void Worker::lookAtLeavingNowForTests()
+{
+#ifdef MX_TEST_HOOKS
+    watchLeaving(true);
+#endif
+}
+
+void Worker::stateUpdateNowForTests(const QString &finishedId)
+{
+#ifdef MX_TEST_HOOKS
+    if (!m_ses)
+        return;
+    const int before = m_testStateUpdates;
+    for (int i = 0; i < 300; ++i) {
+        m_ses->post_torrent_updates(kStatusFlags);
+        m_ses->wait_for_alert(lt::milliseconds(100));
+        drainAlerts();
+        const Torrent *t = finishedId.isEmpty() ? nullptr : find(finishedId);
+        if (m_testStateUpdates != before && (!t || t->finishedReported))
+            return;
+    }
+#else
+    Q_UNUSED(finishedId)
+#endif
+}
+
+// [readd-617] at the end of the session: an add that still waits behind the removal of the one before (a rename, a drop)
+// lived only in memory, and the record on the disk was the one before, marked to be removed after its rename: the next
+// start restored the one removed and then removed it. Now the waiting add's record, .torrent and resume data take the
+// place of the one before (as its add would have written them), and nothing of the one before is written any more. Its
+// removal does not run (its files stay, also when they were to be deleted: nothing is lost); a rename or drop it cut
+// leaves its files under the names they have now, and the add finds what is its own there
+// [readd-617] r4: a readd that still waits at the end (its predecessor's rename or drop did not end in the end's wait) is
+// not kept by BitTorrent, and nothing moves a file now: libtorrent's session still runs (a rename job of it may still
+// come), and the step is the user's. The predecessor's record stays as it is, with its step's plan and its removal
+// (Record::kAfterRemove, written when the removal began to wait): the next start finishes the step and runs the removal
+// (restoreRecord: told to nobody), and the add comes again from where it was asked (the engine's row: it adds a torrent
+// its row has and the backend has not); it waits for the predecessor as at run time (addTorrent). A crash at any moment
+// leaves the same: this end is that case too
+void Worker::persistWaitingReadds()
+{
+    for (auto &kv : m_t) {
+        Torrent &old = kv.second;
+        if (!old.readd || old.removing)
+            continue;
+        old.readd.reset();
+        old.readdOps.clear();
+        crashSeam(1);
+        qCWarning(lcBt) << "torrent" << kv.first.left(8)
+                        << "added again while its removal waited, at the end: the one before stays with what it was doing, the next start ends it and"
+                           " removes it, then the add comes again";
+    }
+}
+
+void Worker::crashSeam(int at)
+{
+#ifdef MX_TEST_HOOKS
+    if (Q_UNLIKELY(qEnvironmentVariableIntValue("MX_TEST_READD_CRASH_AT") == at)) {
+        qCWarning(lcBt) << "test hook: the process ends at re-add step" << at << "(MX_TEST_READD_CRASH_AT)";
+        std::_Exit(3);
+    }
+#else
+    Q_UNUSED(at)
+#endif
+}
+
+namespace {
+// [readd-617] r6 (review G1): an identity that can prove later that the file is the same and unchanged: one that proves
+// (a birth time on POSIX, the file ID on Windows), with a change time, on a file system whose change time no program can
+// set back (FileIdentity::ctimeTrusted: every write, truncation, rename or change of times moves it)
+bool provesUnchanged(const mx::FileIdentity &f)
+{
+    return f.known && f.proves() && f.ctimeTrusted && f.changed != 0;
+}
+// the file there now is the one noted, unchanged since
+bool sameUnchanged(const mx::FileIdentity &noted, const mx::FileIdentity &now)
+{
+    return noted.known && provesUnchanged(now) && noted.sameFile(now) && noted.size == now.size && noted.changed == now.changed;
+}
+} // namespace
+
+// [readd-617] r5: <torrents>/<id>.leftnames (writeLeftNames)
+QString Worker::leftNamesFile(const QString &id) const
+{
+    return torrentsDir(m_dataDir) + QLatin1Char('/') + id + QStringLiteral(".leftnames");
+}
+
+// [readd-617] r5 (review F1-F3): an add removed without its files while the id is added again, or at the start (told to
+// nobody, kLeavingAtStart). The add of the id that follows comes from the engine's row, which never heard of a rename
+// this add ran (the reports of a removed add go to nobody), and may come in a later session (a queued row adds its
+// torrent when it is activated). So before the record goes, beside it: for each file whose name is not its own one or
+// not the one it had before its last rename, where it is now (Record::names: what is on the disk) and the names an add
+// may ask for it (its own one, Record::namesFrom). One note per id (written again over it), a few hundred bytes per such
+// file. It goes with the next add of the id (used, or of another folder: rebaseNames, persistAdd), with any other removal
+// of the id (deletePersisted), when a record of the id that is not leaving is restored (it was used and a stop came
+// before it went: a second use cannot happen), and at the start for an id no row has (torrentsWithRows; after that the
+// removal writes none for such an id). false: no note (nothing to note, or not written: the next add downloads what it misses)
+// r6 (review G1): with the identity of the file at each name (mx::fileIdentityOf, taken now: the add is paused and its
+// step on the disk has ended, nothing of it writes after this), or that there is none ("file": "none") or none that
+// proves it ("unproven": no birth time, or a file system whose change time is not real: FAT, exFAT, network, FUSE): the
+// add that follows takes a name only for the very file (rebaseNames)
+bool Worker::writeLeftNames(const Torrent &t)
+{
+    if (!t.ti || !t.ti->is_valid())
+        return false;
+    const lt::file_storage &fs = t.ti->layout();
+    const QString save = t.haveStatus && !t.st.save_path.empty() ? QString::fromStdString(t.st.save_path) : t.rec.savePath;
+    QList<int> indexes = t.rec.names.keys();
+    for (int i : t.rec.namesFrom.keys())
+        if (!indexes.contains(i))
+            indexes << i;
+    QJsonObject files;
+    for (int i : std::as_const(indexes)) {
+        if (i < 0 || i >= fs.num_files())
+            continue;
+        const QString now = cleanRel(filePathOf(fs, t.rec.names, i));
+        QJsonArray from;
+        for (const QString &f : {cleanRel(QString::fromStdString(fs.file_path(lt::file_index_t(i)))), cleanRel(t.rec.namesFrom.value(i))})
+            if (!f.isEmpty() && f != QLatin1String(".") && f != now && !from.contains(f))
+                from.append(f);
+        if (from.isEmpty())
+            continue;
+        QJsonObject entry{{QStringLiteral("now"), now}, {QStringLiteral("from"), from}};
+        const mx::FileIdentity at = mx::fileIdentityOf(QDir(save).filePath(now));
+        if (provesUnchanged(at))
+            entry.insert(QStringLiteral("ident"), QJsonObject::fromVariantMap(at.toVariant()));
+        else
+            entry.insert(QStringLiteral("file"), at.known ? QStringLiteral("unproven") : QStringLiteral("none"));
+        files.insert(QString::number(i), entry);
+    }
+    if (files.isEmpty())
+        return false;
+    const QJsonObject note{{QStringLiteral("savePath"), QDir::cleanPath(save)}, {QStringLiteral("files"), files}};
+    if (!writeFileAtomic(leftNamesFile(t.id), QJsonDocument(note).toJson(QJsonDocument::Compact))) {
+        qCWarning(lcBt) << "torrent" << t.id.left(8) << "the names its files are left under cannot be written: an add of it again downloads what it misses";
+        return false;
+    }
+    return true;
+}
+
+// [readd-617] r4, r5: an add of an id that an add removed without its files left a note for (writeLeftNames), in the same
+// folder: for each file it asks to be where that file was before (its own name, or the one before the rename of the one
+// before), the name the file is under now. The files are found where they are, nothing is downloaded again and nothing
+// stays under a name nobody tracks. A name of its own (given before the add) is kept. The engine is told the names after
+// the add (Record::namesUntold). In another folder nothing is taken (the files there are not its own); the note goes with
+// the add either way (persistAdd)
+// r6 (review G1): the note is no proof that the file under a name is the torrent's: the user may have put a file of
+// their own there since (or another download took the name), and the add would write into it, and a delete with files
+// remove it. A name is taken only when the file there now is the one noted, unchanged: the same file (volume, inode or
+// file ID, birth time: FileIdentity::sameFile, proves()), the same size and the same change time, on a file system whose
+// change time no program can set back (ctimeTrusted). Elsewhere (FAT, exFAT, a network share, FUSE, no birth time) no
+// name is taken. Nor a name two files would get, nor one that breaks the name rules (pathKeepsNameRules: a note is
+// ours, but it is read from the disk). A name not taken: the file keeps the name the add asks for and downloads what it
+// misses there (as without a note), and the file under the left name is not touched
+void Worker::rebaseNames(Torrent &t, const AddRequest &req)
+{
+    if (m_recordsListed && !QFileInfo::exists(leftNamesFile(req.id)))
+        return;
+    const QJsonObject note = QJsonDocument::fromJson(readFile(leftNamesFile(req.id), 4 * 1024 * 1024)).object();
+    if (note.isEmpty() || !req.atp->ti || !req.atp->ti->is_valid()
+        || QDir::cleanPath(note.value(QStringLiteral("savePath")).toString()) != QDir::cleanPath(t.rec.savePath))
+        return;
+    const lt::file_storage &fs = req.atp->ti->layout();
+    const QString save = QDir::cleanPath(t.rec.savePath);
+    const QJsonObject files = note.value(QStringLiteral("files")).toObject();
+    QMap<int, QString> take;   // index -> the name it takes
+    int notTaken = 0;
+    for (auto it = files.constBegin(); it != files.constEnd(); ++it) {
+        bool ok = false;
+        const int i = it.key().toInt(&ok);
+        if (!ok || i < 0 || i >= fs.num_files())
+            continue;
+        const QJsonObject f = it.value().toObject();
+        const QString now = cleanRel(f.value(QStringLiteral("now")).toString()), asked = cleanRel(filePathOf(fs, t.rec.names, i));
+        if (now.isEmpty() || now == asked || !f.value(QStringLiteral("from")).toArray().contains(asked))
+            continue;
+        const QString own = cleanRel(QString::fromStdString(fs.file_path(lt::file_index_t(i))));
+        const mx::FileIdentity noted = mx::FileIdentity::fromVariant(f.value(QStringLiteral("ident")).toObject().toVariantMap());
+        if (!pathKeepsNameRules(now, {own, asked}) || !sameUnchanged(noted, mx::fileIdentityOf(QDir(save).filePath(now)))) {
+            ++notTaken;
+            continue;
+        }
+        take.insert(i, now);
+    }
+    // never two files under one name (with the names the others keep): such names are not taken, until none is left
+    if (!take.isEmpty()) {
+        const bool cs = names::caseSensitiveAt(save);
+        for (bool again = true; again && !take.isEmpty();) {
+            again = false;
+            QHash<QString, int> uses;
+            const auto pathOf = [&](int i) { return names::sameNameKey(take.contains(i) ? take.value(i) : cleanRel(filePathOf(fs, t.rec.names, i)), cs); };
+            for (int i = 0; i < fs.num_files(); ++i)
+                ++uses[pathOf(i)];
+            for (auto it = take.begin(); it != take.end();) {
+                if (uses.value(pathOf(it.key())) > 1) {
+                    it = take.erase(it);
+                    ++notTaken;
+                    again = true;
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+    for (auto it = take.cbegin(); it != take.cend(); ++it) {
+        if (it.value() == cleanRel(QString::fromStdString(fs.file_path(lt::file_index_t(it.key())))))
+            t.rec.names.remove(it.key());
+        else
+            t.rec.names.insert(it.key(), it.value());
+    }
+    if (notTaken > 0)
+        qCInfo(lcBt) << "torrent" << req.id.left(8) << notTaken
+                     << "names the one before left files under are not taken: not the file it left there, unchanged, or a name of two files or against the name rules";
+    if (!take.isEmpty()) {
+        const int n = int(take.size());
+        t.rec.namesUntold = true;   // written with the record (persistAdd)
+        qCInfo(lcBt) << "torrent" << req.id.left(8) << "added again where the one before renamed" << n << "files: it takes their names";
+    }
+}
+
+// [readd-617] r6: the names an add comes with (the engine's row: TorrentBackend::renameTorrentFiles before the add, where
+// the facade cannot know the torrent's own paths yet) keep the name rules (pathKeepsNameRules, against its own paths): a
+// name that does not is not taken (the file comes under its own name)
+void Worker::keepNameRules(Torrent &t)
+{
+    if (!t.ti || !t.ti->is_valid() || t.rec.names.isEmpty())
+        return;
+    const lt::file_storage &fs = t.ti->layout();
+    int refused = 0;
+    for (auto it = t.rec.names.begin(); it != t.rec.names.end();) {
+        if (it.key() < 0 || it.key() >= fs.num_files() || !pathKeepsNameRules(it.value(), {QString::fromStdString(fs.file_path(lt::file_index_t(it.key())))})) {
+            it = t.rec.names.erase(it);
+            ++refused;
+        } else {
+            ++it;
+        }
+    }
+    if (refused > 0)
+        qCWarning(lcBt) << "torrent" << t.id.left(8) << refused << "names asked for its files break the name rules: those files keep their own names";
+}
+
+// [readd-617] r5 (F5), r6 (review G3): the engine's row has these names now (Download::syncTorrentNames, after a
+// snapshot that said namesUntold). Record::namesUntold goes only when they are the names of the record: each file the
+// row names (or does not: its own path) is where the record has it. Otherwise (the row did not follow: it was renaming,
+// removing or completing, or names changed meanwhile) it stays, and the next snapshot asks again
+void Worker::namesTaken(const QString &id, const QMap<int, QString> &names)
+{
+    Torrent *t = find(id);
+    if (!t || !t->rec.namesUntold || t->removing || t->gen == kLeavingAtStart || !t->ti || !t->ti->is_valid())
+        return;
+    const lt::file_storage &fs = t->ti->layout();
+    QSet<int> indexes(t->rec.names.keyBegin(), t->rec.names.keyEnd());
+    for (auto it = names.cbegin(); it != names.cend(); ++it)
+        indexes.insert(it.key());
+    for (int i : std::as_const(indexes)) {
+        if (i < 0 || i >= fs.num_files())
+            return;
+        const QString own = cleanRel(QString::fromStdString(fs.file_path(lt::file_index_t(i))));
+        if (cleanRel(filePathOf(fs, t->rec.names, i)) != (names.contains(i) ? cleanRel(names.value(i)) : own))
+            return;
+    }
+    t->rec.namesUntold = false;
+    persistRecord(*t);
+}
+
+// [readd-617] r5: at the start, once the engine knows its rows (reconcileTorrents): a note of left names of an id no row
+// has is of no use (no row adds that torrent again), it goes, and none is written for such an id after this. So there is
+// at most one note per torrent a row has; rows that went while OctoMX did not run (a database put back, lost) take theirs
+// at the next start. Without an engine (tests) notes go only by the other ways (writeLeftNames)
+void Worker::torrentsWithRows(const QStringList &ids)
+{
+    m_rowIds = QSet<QString>(ids.cbegin(), ids.cend());
+    m_rowsKnown = true;
+    const QDir d(torrentsDir(m_dataDir));
+    int gone = 0;
+    for (const QString &fn : d.entryList({QStringLiteral("*.leftnames")}, QDir::Files))
+        if (!m_rowIds.contains(QFileInfo(fn).completeBaseName()) && QFile::remove(d.filePath(fn)))
+            ++gone;
+    if (gone > 0)
+        qCInfo(lcBt) << gone << "notes of the names files were left under, of torrents no row has: removed";
+}
+
+// [readd-617] r5 (review F4): an add that is in libtorrent only to leave (restored at the start with its removal written
+// down, or removed while a rename or a drop of it runs): it ends its step on the disk (a rename, the files of a drop put
+// back) and goes, and nobody learns of it meanwhile: paused (no peer in or out, nothing uploaded, no tracker, DHT or LSD
+// announce), and no tracker (a quiet removal's way, [i2p-1]), DHT, LSD or PEX should anything run it. Nothing runs it again
+// (leavingOnly: the end of a rename, runAgain). A torrent running now is paused as the user's pause does (its trackers
+// are told it stopped, unless the removal is quiet: told nothing)
+void Worker::quietToLeave(Torrent &t, lt::add_torrent_params *atp)
+{
+    const lt::torrent_flags_t off = lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex;
+    const auto quiet = [off](lt::add_torrent_params &p) {
+        p.flags = (p.flags | lt::torrent_flags::paused | off) & ~lt::torrent_flags::auto_managed;
+        p.trackers.clear();
+        p.tracker_tiers.clear();
+        p.url_seeds.clear();
+        p.dht_nodes.clear();
+        p.peers.clear();
+    };
+    if (atp)
+        quiet(*atp);
+    if (t.later)   // not in libtorrent yet (behind a fetch of its file list): it comes as quiet
+        quiet(*t.later);
+    if (t.inSession) {   // also again (its add alert): the same
+        if (t.rec.afterRename & Record::kAfterQuiet)
+            t.h.replace_trackers({});
+        t.h.unset_flags(lt::torrent_flags::auto_managed);
+        t.h.set_flags(off);
+        t.h.pause();
+    }
+    t.leavingOnly = true;
+}
+
+// [readd-617] r3: what goes with a removal: its files when asked, the part file of one without a row ([seed-611] nothing of
+// it stays), else nothing. The same for every way a removal reaches libtorrent (removeTorrent, at its add alert, the
+// watchdog)
+lt::remove_flags_t Worker::removeHow(const Torrent &t) const
+{
+    return t.deleteFiles ? lt::session::delete_files : t.rec.noRow ? lt::session::delete_partfile : lt::remove_flags_t{};
+}
+
+// [readd-617] r3: libtorrent's torrent_removed_alert. Each add of an id is its own torrent in libtorrent, with its own
+// handle: an alert is taken only by the add whose handle it names (an earlier add the watchdog let go while libtorrent
+// still held it says "removed" later, with its own handle). An add whose add alert has not come is not in libtorrent:
+// no removed alert is its own (before, the removing branch took any handle: the add was erased and told early, and its
+// add alert then dropped its delete; the drop's branch ended a swap early)
+void Worker::onRemovedAlert(const QString &id, const lt::torrent_handle &h)
+{
+    if (Torrent *f = leavingFront(id); f && f->inSession && f->h == h) {   // an earlier add of the id (see m_leaving)
+        f->removedSeen = true;
+        if (!f->deleting || f->deletedSeen)
+            leavingGone(id);
+        return;
+    }
+    m_byHandle.erase(h);
+    auto it = m_t.find(id);
+    if (it == m_t.end())
+        return;
+    Torrent &t = it->second;
+    if (t.swap.step == Torrent::Swap::Removing) {   // [frag-611] back at once (out of the session since the swap began)
+        if (t.swap.removeAsked && t.h == h)
+            swapRemoved(t);
+        return;
+    }
+    // (inSession: no row: an add in flight has no handle of libtorrent yet, so the handle check already refuses it)
+    if (!t.removing || !t.inSession || !(t.h == h))
+        return;   // not this add's (an earlier add of the id that the watchdog let go before, leavingStuck)
+    if (t.deleting && !t.deletedSeen) {
+        t.removedSeen = true;   // [readd-617] its files are still being deleted: gone once they are
+        leave(t);
+        return;
+    }
+    // [iss-12] the empty folder of a names step it was in; a move of that step still queued in libtorrent may make it again
+    // a moment later: looked at once more then (only an empty folder goes)
+    if (const QString stage = t.stage; !stage.isEmpty() && t.naming > 0)
+        QTimer::singleShot(3000, this, [stage] { QDir().rmdir(stage); });
+    removeStage(t);
+    tellRemoved(t);
+    m_t.erase(it);
+}
+
+void Worker::onDeletedAlert(const QString &id, const lt::torrent_handle &h)
+{
+    if (Torrent *f = leavingFront(id); f && f->inSession && f->deleting && f->h == h) {
+        f->deletedSeen = true;
+        if (f->removedSeen)
+            leavingGone(id);
+    } else if (Torrent *t = find(id); t && t->removing && t->deleting && t->h == h) {
+        // (r4: no inSession here: deleting is set only where remove_torrent is called for a torrent in the session, and
+        // nothing takes a torrent being removed out of it)
+        t->deletedSeen = true;
+    }
+}
+
+// [readd-617] r3 tests: MX_TEST_READD_HOLD=removed,deleted holds back the first alert of each kind of an id the worker
+// knows (a leaving front, or one of m_t), as a disk that hangs would; replayHeldForTests gives them to the worker then.
+// r5: leave holds the removal of the first add that only leaves (quietToLeave) once its step is done
+bool Worker::testHold(const char *kind, const QString &id, const lt::torrent_handle &h)
+{
+#ifdef MX_TEST_HOOKS
+    if (!m_testHold.isEmpty() && (leavingFront(id) || find(id)) && m_testHold.removeOne(QLatin1String(kind))) {
+        m_testHeld.push_back({QLatin1String(kind), id, h});
+        ++m_testHeldCount;
+        qCWarning(lcBt) << "test hook: an alert of libtorrent is held back (MX_TEST_READD_HOLD)" << m_testHeldCount.load();
+        return true;
+    }
+#else
+    Q_UNUSED(kind)
+    Q_UNUSED(id)
+    Q_UNUSED(h)
+#endif
+    return false;
+}
+
+// [readd-617] r4 tests: libtorrent's torrent object of a removal kept (MX_TEST_READD_KEEP), as a job of it that never ends
+// would keep it: its handle stays valid. Let go on libtorrent's own thread (replayHeldForTests, the end)
+void Worker::testKeep(const lt::torrent_handle &h)
+{
+#ifdef MX_TEST_HOOKS
+    if (m_testKeep)
+        if (auto p = h.native_handle())
+            m_testKept.push_back(std::move(p));
+#else
+    Q_UNUSED(h)
+#endif
+}
+
+void Worker::testLetKeptGo()
+{
+    if (m_testKept.empty() || !m_ses)
+        return;
+    boost::asio::post(m_ses->get_context(), [kept = std::exchange(m_testKept, {})]() mutable { kept.clear(); });
+}
+
+void Worker::replayHeldForTests(int n)
+{
+#ifdef MX_TEST_HOOKS
+    testLetKeptGo();
+    std::vector<HeldAlert> held;
+    if (n < 0 || n >= int(m_testHeld.size())) {
+        held = std::exchange(m_testHeld, {});
     } else {
-        sessionAdd(t, std::move(atp));   // [probe-604] (a fetch of its file list leaves first)
+        held.assign(m_testHeld.begin(), m_testHeld.begin() + n);
+        m_testHeld.erase(m_testHeld.begin(), m_testHeld.begin() + n);
     }
+    for (const HeldAlert &x : held) {
+        if (x.kind == QLatin1String("removed")) {
+            onRemovedAlert(x.id, x.h);
+        } else if (x.kind == QLatin1String("leave")) {   // [readd-617] r5: the removal of one that only leaves
+            if (const Torrent *t = find(x.id))
+                removeTorrent(x.id, t->rec.afterRename & Record::kAfterDeleteFiles, t->rec.afterRename & Record::kAfterQuiet);
+        } else {
+            onDeletedAlert(x.id, x.h);
+        }
+    }
+#endif
+}
+
+void Worker::lookAsAtWatchTimeForTests()
+{
+#ifdef MX_TEST_HOOKS
+    QStringList ids;
+    for (const auto &kv : m_leaving)
+        if (!kv.second.empty())
+            ids << kv.first;
+    for (const QString &id : std::as_const(ids))
+        leavingStuck(id, false);
+#endif
+}
+
+void Worker::everyTorrentForTests()
+{
+#ifdef MX_TEST_HOOKS
+    Config c = m_cfg;
+    c.maxConnectionsPerTorrent += 1;
+    c.maxUploadsPerTorrent += 1;
+    c.pex = !c.pex;
+    applyConfig(c);
+    setUserNodes(m_userNodes, m_userTrackers + QStringList{QStringLiteral("http://127.0.0.1:9/announce")});
+#endif
+}
+
+int Worker::watchedForTests(const QString &id)
+{
+    const Torrent *t = find(id);
+    return t ? int(t->watch.size()) : -1;
+}
+
+// [readd-617] r3 tests: a deleted alert held back (MX_TEST_READD_HOLD) is a delete that runs
+bool Worker::testDeleteRuns(const QString &id, const Torrent &f) const
+{
+#ifdef MX_TEST_HOOKS
+    for (const HeldAlert &x : m_testHeld)
+        if (x.kind == QLatin1String("deleted") && x.id == id && f.deleting)
+            return true;
+#else
+    Q_UNUSED(id)
+    Q_UNUSED(f)
+#endif
+    return false;
+}
+
+bool Worker::frontGoneForTests(const QString &id)
+{
+    const auto it = m_leaving.find(id);
+    return it != m_leaving.end() && !it->second.empty() && it->second.front().inSession && !it->second.front().h.is_valid();
+}
+
+int Worker::swapStepForTests(const QString &id)
+{
+    const Torrent *t = find(id);
+    return t ? int(t->swap.step) : -1;
+}
+
+bool Worker::rowlessForTests(const QString &id)
+{
+    const Torrent *t = find(id);
+    return t && t->rec.noRow;
+}
+
+bool Worker::quietForTests(const QString &id, bool noTrackers)
+{
+    Torrent *t = find(id);
+    if (!t || !t->inSession || !t->leavingOnly)
+        return false;
+    const lt::torrent_status st = t->h.status({});
+    const lt::torrent_flags_t off = lt::torrent_flags::disable_dht | lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_pex;
+    return (st.flags & lt::torrent_flags::paused) && !(st.flags & lt::torrent_flags::auto_managed) && (st.flags & off) == off
+           && (!noTrackers || t->h.trackers().empty());
+}
+
+bool Worker::knownForTests(const QString &id)
+{
+    return find(id) != nullptr;
+}
+
+bool Worker::shownForTests(const QString &id)
+{
+    const Torrent *t = find(id);
+    return t && t->gen != kLeavingAtStart;
+}
+
+void Worker::runForTests(const QString &id, const std::vector<std::function<void()>> &ops, bool asNotRemoving)
+{
+#ifdef MX_TEST_HOOKS
+    for (const auto &op : ops) {
+        Torrent *t = find(id);
+        const bool was = t && t->removing;
+        if (t && asNotRemoving)
+            t->removing = false;
+        forAdd(id, t ? t->gen : 0, op);
+        if (Torrent *x = find(id); x && asNotRemoving)
+            x->removing = was;
+    }
+#else
+    Q_UNUSED(id)
+    Q_UNUSED(ops)
+    Q_UNUSED(asNotRemoving)
+#endif
+}
+
+bool Worker::handleGoneForTests(const QString &id)
+{
+    const Torrent *t = find(id);
+    return t && t->inSession && !t->h.is_valid();
+}
+
+// [readd-617] r3: a step that the removal of an add with a re-add waits for (a rename, a drop: removeTorrent defers it)
+bool Worker::readdStepRuns(const Torrent &t) const
+{
+    return t.readd && (t.renaming || t.renamePending || t.swap.step != Torrent::Swap::None);
+}
+
+// [readd-617] r3: at the end, the renames and drops that re-adds wait for are given the time left of the end's wait
+// (spent on the resume data first): libtorrent's alerts are taken until they end, and the removal and the re-add follow
+// as in the session (the re-add's record is then written by its add). What is left after it is cut
+// (persistWaitingReadds)
+void Worker::waitForReaddSteps(qint64 untilMs, const QElapsedTimer &clock)
+{
+    auto running = [this] {
+        int n = 0;
+        for (const auto &kv : m_t)
+            n += readdStepRuns(kv.second) ? 1 : 0;
+        return n;
+    };
+    if (!m_ses || running() == 0)
+        return;
+    while (running() > 0 && clock.elapsed() < untilMs) {
+        m_ses->wait_for_alert(lt::milliseconds(qBound(qint64(1), untilMs - clock.elapsed(), qint64(100))));
+        drainAlerts();
+        watchLeaving(true);   // a rename whose alert is lost
+    }
+    if (const int left = running(); left > 0)
+        qCWarning(lcBt) << "end:" << left << "renames or drops that re-adds wait for did not end in" << untilMs << "ms: they are cut";
+}
+
+void Worker::postSnapshots(const QList<TorrentSnapshot> &snaps, const QList<quint64> &gens)
+{
+    post([sink = m_sink, snaps, gens] {
+        QList<TorrentSnapshot> now;
+        now.reserve(snaps.size());
+        for (int i = 0; i < snaps.size(); ++i)
+            if (sink->wCurrent(snaps.at(i).id, gens.value(i)))
+                now.append(snaps.at(i));
+        if (!now.isEmpty())
+            sink->wSnapshots(now);
+    });
 }
 
 void Worker::releaseTorrent(const QString &id)
@@ -1594,10 +2675,14 @@ void Worker::releaseTorrent(const QString &id)
         t->rec.startAfter = 0;
         persistRecord(*t);
     }
+    if (stillLeaving(id)) {   // [readd-617] an earlier add of it is still in libtorrent: after it (leavingNext())
+        t->afterLeaving = true;
+        return;
+    }
     const auto atp = std::exchange(t->later, nullptr);
     if (t->removing) {   // removed meanwhile
+        tellRemoved(*t);
         m_t.erase(id);
-        post([sink = m_sink, id] { sink->wTorrentRemoved(id); });
     } else {
         sessionAdd(*t, std::move(*atp));   // [probe-604]
     }
@@ -1943,31 +3028,94 @@ void Worker::saveTraces(bool all)
 void Worker::tellTraces()
 {
     QHash<QString, TorrentTrace> changed;
+    QHash<QString, quint64> gens;   // [readd-617]
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
         if (t.traceTold || t.removing)
             continue;
         t.traceTold = true;
         changed.insert(kv.first, t.rec.trace);
+        gens.insert(kv.first, t.gen);
     }
     if (!changed.isEmpty())
-        post([sink = m_sink, changed] { sink->wTraces(changed); });
+        post([sink = m_sink, changed, gens] {
+            QHash<QString, TorrentTrace> now;
+            for (auto it = changed.cbegin(); it != changed.cend(); ++it)
+                if (sink->wCurrent(it.key(), gens.value(it.key())))
+                    now.insert(it.key(), it.value());
+            if (!now.isEmpty())
+                sink->wTraces(now);
+        });
 }
 
-void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet)
+// [readd-617] the facade's commands come in its order: one for an add that waits as the readd of the add here (whose
+// removal waits for a rename or a drop) is that add's, it runs once that add is here (removeTorrent); before, a request
+// was answered by the add here and its answer dropped as stale (the caller waited for ever), and a change went to it
+void Worker::injectNotNow(const QString &id, int piece)
+{
+    post([sink = m_sink, id, piece] { sink->wPieces(id, {}, {piece}); });
+}
+
+// [readd-617] r3: they wait as long as the rename or drop step of the add before runs. A command with data of its own
+// (inject: a piece) is not kept: it is told failed at once (ifWaiting), as for any torrent that is not in libtorrent;
+// the others carry piece numbers at most, and at most kReaddOpsMax are kept (a step that takes minutes while the engine
+// gives a command a second keeps a few hundred); one more is dropped (logged once)
+// A command for an add that is being removed is not run: it is of a download that went, and libtorrent may have destroyed
+// the torrent already (its handle then throws, before an uncaught exception that ended the program). No exception of a
+// command leaves the worker's event loop
+void Worker::forAdd(const QString &id, quint64 gen, std::function<void()> op, std::function<void()> ifWaiting)
+{
+    Torrent *t = find(id);
+    if (t && t->gen != gen && t->readd && t->readd->gen == gen) {
+        if (ifWaiting) {
+            ifWaiting();
+        } else if (t->readdOps.size() < kReaddOpsMax) {
+            t->readdOps.push_back(std::move(op));
+        } else if (t->readdOps.size() == kReaddOpsMax) {
+            t->readdOps.push_back([] {});   // the mark that it was logged
+            qCWarning(lcBt) << "torrent" << id.left(8) << "more than" << int(kReaddOpsMax) << "commands for its add since: those are dropped";
+        }
+        return;
+    }
+    // [readd-617] r4: nor for the one leaving at the start (no row: the facade sends no command for an id it does not
+    // have, and none has that add; the guard for one that would)
+    if (t && (t->removing || t->gen == kLeavingAtStart)) {
+        qCDebug(lcBt) << "torrent" << id.left(8) << "a command for an add that is being removed is not run";
+        return;
+    }
+    try {
+        op();
+    } catch (const lt::system_error &e) {   // [readd-617] r4: libtorrent's (an invalid handle); anything else ends the program
+        qCWarning(lcBt) << "torrent" << id.left(8) << "a command failed:" << e.what();
+    }
+}
+
+void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet, quint64 gen)
 {
     Torrent *t = find(id);
     if (!t && m_libPendingIds.remove(id)) {   // [iss-9] a library seed still to come: it never will
         if (m_seedUploads.remove(id))
             m_seedUploadsDirty = true;
         deletePersisted(id);
-        post([sink = m_sink, id] { sink->wTorrentRemoved(id); });
+        post([sink = m_sink, id] { sink->wTorrentRemoved(id, 0); });
         return;
     }
     if (!t)
         return;
+    if (gen != kAnyAdd && t->gen != gen) {   // [readd-617] not the add here: the one that waits for its removal, or gone
+        if (t->readd && t->readd->gen == gen) {   // told right after the one here (it has its files open in libtorrent)
+            t->readd.reset();
+            t->readdOps.clear();
+            t->goneAfter << gen;
+        }
+        return;
+    }
     if (t->swap.step == Torrent::Swap::Removing) {   // [frag-611] D4: libtorrent is taking it out for the drop: after the put back
         t->putBackOps.push_back([this, id, deleteFiles, quiet] { removeTorrent(id, deleteFiles, quiet); });
+        // [readd-617] r4: written down as for a rename: a stop meanwhile takes the drop up at the next start and removes it
+        t->rec.afterRename |= Record::kAfterRemove | (deleteFiles ? Record::kAfterDeleteFiles : 0) | (quiet ? Record::kAfterQuiet : 0);
+        persistRecord(*t);
+        quietToLeave(*t, nullptr);   // [readd-617] r5 (F4): it comes back into libtorrent only to leave (swapRemoved)
         return;
     }
     if (t->swap.step != Torrent::Swap::None || !t->rec.drop.isEmpty())   // [frag-611] D4: its files under their names first, the drop ends here
@@ -1976,22 +3124,54 @@ void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet)
         t->pendingOps.push_back([this, id, deleteFiles, quiet] { removeTorrent(id, deleteFiles, quiet); });
         t->rec.afterRename |= Record::kAfterRemove | (deleteFiles ? Record::kAfterDeleteFiles : 0) | (quiet ? Record::kAfterQuiet : 0);
         persistRecord(*t);
+        quietToLeave(*t, nullptr);   // [readd-617] r5 (F4)
         return;
     }
     if (afterRename(t, [this, id, deleteFiles, quiet] { removeTorrent(id, deleteFiles, quiet); })) {   // [iss-12] then, under the new names
         t->rec.afterRename |= Record::kAfterRemove | (deleteFiles ? Record::kAfterDeleteFiles : 0) | (quiet ? Record::kAfterQuiet : 0);
         persistRecord(*t);   // a stop before the rename ends does not lose it
+        quietToLeave(*t, nullptr);   // [readd-617] r5 (F4): the rename goes on paused, the end of it does not run it again
         return;
     }
+    if (t->leavingOnly && testHold("leave", id, t->h))   // [readd-617] r5 tests: MX_TEST_READD_HOLD=leave, its step is done
+        return;
     t->removing = true;
     t->quiet = quiet;
     t->deleteFiles = deleteFiles;
+    const bool readdFollows = bool(t->readd);
+    // [readd-617] the id was added again while this removal waited: that add follows now (the one here goes to m_leaving),
+    // and the commands given to it meanwhile (forAdd)
+    const auto readdAfter = qScopeGuard([this, readd = std::exchange(t->readd, nullptr), ops = std::exchange(t->readdOps, {})] {
+        if (!readd)
+            return;
+        crashSeam(2);   // the record of the one here (its removal written down) is not yet the add's
+        addTorrent(*readd);
+        crashSeam(3);
+        for (const auto &op : ops)
+            op();
+    });
+    // [readd-617] r5 (F1-F3): the names its files are left under, for the add that follows (now or in a later session),
+    // on the disk before its record goes; not for an id no row has (the start's torrentsWithRows)
+    const bool noted = !deleteFiles && (readdFollows || (t->gen == kLeavingAtStart && (!m_rowsKnown || m_rowIds.contains(id)))) && writeLeftNames(*t);
+    if (noted)
+        crashSeam(4);   // the note written, the record not yet gone (the next start removes it again: the note is written again)
     leaveNamesWait(*t);   // [iss-12]
     if (m_seedUploads.remove(id))   // [lt-1] whoever is told of the removal keeps the count
         m_seedUploadsDirty = true;
     if (std::exchange(t->saveAfterFlush, false) && m_resumePending > 0)
         --m_resumePending;
-    deletePersisted(id);
+    if (readdFollows) {
+        // [readd-617] r4: the add that follows writes its record over this one (persistAdd): a stop at any moment leaves
+        // this record (its removal written down: the next start removes it, and the add comes again) or the add's, never
+        // none. Its resume data goes first (never the one of this add under the add's record). [readd-617] r8: checked, and
+        // checked again by the add (persistAdd: one that stays is named in the add's record as not its own)
+        removeFileChecked(resumeFile(m_dataDir, id));
+        deletePersisted(id, true);
+    } else {
+        deletePersisted(id, false, noted);
+        if (noted)
+            crashSeam(5);   // [readd-617] r5: the record gone, the note there (the row's add takes it in a later session)
+    }
     for (auto it = m_up.begin(); it != m_up.end();) {
         if (it->second.info.hashes.btih.toHex() == id.toLatin1()) {
             const QString uid = it->second.info.id;
@@ -2011,10 +3191,20 @@ void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet)
             atp->dht_nodes.clear();
             atp->peers.clear();
             t->behindProbe = false;
+            if (stillLeaving(id)) {   // [readd-617] to libtorrent (for its files) once the earlier add has left (leavingNext())
+                t->later = atp;
+                t->afterLeaving = false;
+                leave(*t);
+                return;
+            }
             sessionAdd(*t, std::move(*atp), false);   // [probe-604] behind a fetch of its file list: after it
+        } else if (stillLeaving(id)) {
+            // [readd-617] never in libtorrent, but the add before it still is (its files open): told after it (leavingNext())
+            t->neverIn = true;
+            leave(*t);
         } else {
+            tellRemoved(*t);
             m_t.erase(id);
-            post([sink = m_sink, id] { sink->wTorrentRemoved(id); });
         }
         return;
     }
@@ -2022,10 +3212,12 @@ void Worker::removeTorrent(const QString &id, bool deleteFiles, bool quiet)
         t->h.replace_trackers({});   // [i2p-1] nobody is told that it stopped
     if (t->inSession && t->wantWord)
         takeLeftWord(*t);   // [own2-612]
-    if (t->inSession)
-        m_ses->remove_torrent(t->h, deleteFiles ? lt::session::delete_files
-                                    : t->rec.noRow ? lt::session::delete_partfile   // [seed-611] nothing of it stays
-                                                   : lt::remove_flags_t{});
+    if (t->inSession) {
+        const lt::remove_flags_t how = removeHow(*t);
+        t->deleting = bool(how);   // [readd-617]
+        testKeep(t->h);
+        m_ses->remove_torrent(t->h, how);
+    }
     // else: removed when its add_torrent_alert arrives
     applyStreamPeers();   // [str-1]
 }
@@ -2162,7 +3354,7 @@ void Worker::resumeTorrent(const QString &id)
 // (Active seeds and Active downloads), now without 1,176 others in it
 void Worker::runAgain(Torrent &t)
 {
-    if (t.cut && t.cut->waiting)   // [net-611] see resumeTorrent()
+    if ((t.cut && t.cut->waiting) || t.leavingOnly)   // [net-611] see resumeTorrent(). [readd-617] r5: quietToLeave
         return;
     if (!quietSeed(t))   // [seed-611]
         t.h.set_flags(lt::torrent_flags::auto_managed);
@@ -2549,6 +3741,13 @@ void Worker::markForEnd()
             continue;
         t.settleAskedMs = m_clock.elapsed();
         takeGrowth(t);
+#ifdef MX_TEST_HOOKS
+        if (m_testEndUnsettled)   // [readd-617] r3 tests: as if libtorrent had written every file of it just now
+            for (auto &w : t.watch) {
+                w.second.settled = false;
+                w.second.grewMs = 0;
+            }
+#endif
         for (const auto &w : t.watch)
             if (!w.second.settled)
                 t.endLook.insert(w.first);
@@ -2959,7 +4158,7 @@ void Worker::recheck(const QString &id)
         // paused again as soon as the check has ended (torrent_checked_alert), before it fetches anything
         const lt::torrent_status st = t->h.status({});
         t->recheckOfFinished = st.is_finished;
-        if ((st.flags & lt::torrent_flags::paused) && !(st.flags & lt::torrent_flags::auto_managed)) {
+        if ((st.flags & lt::torrent_flags::paused) && !(st.flags & lt::torrent_flags::auto_managed) && !t->leavingOnly) {   // [readd-617] r5
             t->pauseAfterCheck = true;
             t->h.force_recheck();
             t->h.resume();
@@ -2987,12 +4186,15 @@ void Worker::dropFiles(const QString &id, const QList<int> &files)
     if (!t || !t->inSession || !t->ti || t->removing || t->renaming || t->naming > 0 || !t->rec.seededPath.isEmpty())
         return;
     if (t->drop.step == Torrent::Drop::Released) {   // the engine asks again (it started again): the same files
-        post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
+        postFor(*t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
         return;
     }
     if (t->drop.step != Torrent::Drop::None || t->swap.step != Torrent::Swap::None) {   // [frag-611] or a drop while it runs
         qCInfo(lcBt).noquote() << "torrent" << id.left(8) << "drops files already: asked again later";
-        QTimer::singleShot(5000, this, [this, id, files] { dropFiles(id, files); });
+        QTimer::singleShot(5000, this, [this, id, files, gen = t->gen] {
+            if (Torrent *x = find(id); x && x->gen == gen)   // [readd-617] not a new add of the id
+                dropFiles(id, files);
+        });
         return;
     }
     // [drop-616] test seam: the worker takes the ask up this much later (busy), and no snapshot shows it until then
@@ -3019,7 +4221,7 @@ void Worker::dropFiles(const QString &id, const QList<int> &files)
             if (!no.isEmpty())
                 qCInfo(lcBt).noquote() << "torrent" << id.left(8) << "unwanted files not dropped while it runs:" << no;
             t->lastDropSerial = newDropSerial();
-            post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
+            postFor(*t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
         }
         return;
     }
@@ -3031,7 +4233,7 @@ void Worker::dropFiles(const QString &id, const QList<int> &files)
     if (going.isEmpty()) {   // [drop-612] answered "nothing now": the engine would wait for this drop for 10 minutes
         qCInfo(lcBt).noquote() << "torrent" << id.left(8) << "unwanted files not dropped: no such file on the disk";
         t->lastDropSerial = newDropSerial();
-        post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
+        postFor(*t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
         return;
     }
     auto had = [&](int p) { return p >= 0 && p < int(st.pieces.size()) && st.pieces[lt::piece_index_t(p)]; };
@@ -3183,7 +4385,7 @@ void Worker::dropReleased(Torrent &t)
     }
     qCInfo(lcBt).noquote() << "torrent" << t.id.left(8) << "unwanted files closed for the engine to delete:" << t.drop.files.size()
                            << "(" << withOrigin << "made by libtorrent," << blockBytes << "bytes in blocks of pieces it does not have )";
-    post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
+    postFor(t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
 }
 
 // the engine has deleted what it may: a check if anything of them went that libtorrent had, then the kept pieces
@@ -3199,7 +4401,7 @@ void Worker::dropFilesDone(const QString &id, bool removed)
     qCInfo(lcBt).noquote() << "torrent" << id.left(8) << "unwanted files" << (removed ? "went:" : "stay:") << t->drop.files.size();
     if (!removed || !t->drop.recheck) {
         t->drop = {};
-        post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
+        postFor(*t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(*t)}] { sink->wSnapshots(snaps); });
         return;
     }
     t->drop.step = Torrent::Drop::Checking;
@@ -3216,7 +4418,7 @@ void Worker::moveStorage(const QString &id, const QString &dir)
     if (deferNames(t, [this, id, dir] { moveStorage(id, dir); }))   // [iss-12] once its names are decided
         return;
     if (t && t->renaming) {   // [iss-12] refused while its files move (the facade refuses it too)
-        post([sink = m_sink, id, dir] {
+        postFor(*t, [sink = m_sink, id, dir] {
             sink->wStorageMoved(id, dir, false, MX_TR("its files are being renamed now; move it in a moment"));
         });
         return;
@@ -3227,7 +4429,7 @@ void Worker::moveStorage(const QString &id, const QString &dir)
     }
     if (t->cut && t->cut->waiting) {   // [net-611] a cut move waits for the drive it left (the engine refuses it too)
         qCInfo(lcBt) << "torrent" << id.left(8) << "not moved: a move a stop cut waits for the drive it left";
-        post([sink = m_sink, id, why = t->cut->why] { sink->wStorageMoved(id, QString(), false, why); });
+        postFor(*t, [sink = m_sink, id, why = t->cut->why] { sink->wStorageMoved(id, QString(), false, why); });
         return;
     }
     for (int i : t->rec.origins.keys())   // [frag-611] before OctoMX moves them (the move changes them too)
@@ -3451,7 +4653,7 @@ void Worker::settleCutMove(Torrent &t, lt::add_torrent_params &atp)
         t.rec.fullCheck = true;
         qCInfo(lcBt) << "torrent" << id.left(8) << "a stop came at the end of a move of its files: it is in" << userText(to)
                      << "now, checked in full there";
-        post([sink = m_sink, id, to] { sink->wStorageMoved(id, to, true, QString()); });
+        postFor(t, [sink = m_sink, id, to] { sink->wStorageMoved(id, to, true, QString()); });
         settleCutMove(t, atp);   // the full check (movingTo is clear now)
     } else if (ownAtNew == atNew && both == 0) {
         qCInfo(lcBt) << "torrent" << id.left(8) << "a stop cut a move of its files:" << atNew << "are in" << userText(to) << "," << atOld
@@ -3487,7 +4689,11 @@ void Worker::flush(const QString &id)
     Torrent *t = find(id);
     if (defer(t, [this, id] { flush(id); }))
         return;
-    if (!t || !t->inSession) {
+    if (t && !t->inSession) {
+        postFor(*t, [sink = m_sink, id] { sink->wFlushed(id); });   // [readd-617]
+        return;
+    }
+    if (!t) {
         post([sink = m_sink, id] { sink->wFlushed(id); });
         return;
     }
@@ -3997,7 +5203,7 @@ void Worker::refreshSoon(const QString &id)
             }
             checkFinished(*t);
             const QList<TorrentSnapshot> snaps{makeSnapshot(*t)};
-            post([sink = m_sink, snaps] { sink->wSnapshots(snaps); });
+            postFor(*t, [sink = m_sink, snaps] { sink->wSnapshots(snaps); });
         });
     }
 }
@@ -4035,10 +5241,12 @@ void Worker::drainAlerts()
         return;
     std::vector<lt::alert *> alerts;
     m_ses->pop_alerts(&alerts);
+    bool dropped = false;
     // [lt-1] the queue was full: a finished piece may be among the lost ones, the next resume data syncs
     // every file (this alert is the last of its batch, so it is looked for first)
     for (const lt::alert *a : alerts)
         if (a->type() == lt::alerts_dropped_alert::alert_type) {
+            dropped = true;
             qCWarning(lcBt).noquote() << userText(qs(a->message()));
             for (auto &kv : m_t) {
                 Torrent &t = kv.second;
@@ -4060,6 +5268,10 @@ void Worker::drainAlerts()
         }
     }
     flushPieceEvents();
+    // [readd-617] an alert m_leaving or a readd behind a rename waits for may be among the lost ones (file_renamed_alert
+    // is not critical): what libtorrent says now, once this batch is done
+    if (dropped)
+        watchLeaving(true);
 }
 
 // [lt-1] flush_cache() is a job that runs after every write asked for before it; cache_flushed_alert
@@ -4139,7 +5351,7 @@ void Worker::partPadFlushed(Torrent &t)
         t.partPadding = false;
         t.partPadTries = 3;
         const QString msg = partPadText(t, why);
-        post([sink = m_sink, id = t.id, msg] { sink->wTorrentError(id, msg); });
+        postFor(t, [sink = m_sink, id = t.id, msg] { sink->wTorrentError(id, msg); });
         return;
     }
     qCInfo(lcBt) << "torrent" << t.id.left(8) << "part file made whole:" << added << "bytes of zeros at its end (blocks not had);"
@@ -4285,11 +5497,11 @@ void Worker::flushPieceEvents()
         if (!t.pieceDone.isEmpty() || !t.pieceFail.isEmpty()) {
             const QList<int> done = std::exchange(t.pieceDone, {});
             const QList<int> fail = std::exchange(t.pieceFail, {});
-            post([sink = m_sink, id = t.id, done, fail] { sink->wPieces(id, done, fail); });
+            postFor(t, [sink = m_sink, id = t.id, done, fail] { sink->wPieces(id, done, fail); });
         }
         if (!t.pieceOnDisk.isEmpty()) {   // [str-1] after the finished pieces
             const QList<int> onDisk = std::exchange(t.pieceOnDisk, {});
-            post([sink = m_sink, id = t.id, onDisk] { sink->wPiecesOnDisk(id, onDisk); });
+            postFor(t, [sink = m_sink, id = t.id, onDisk] { sink->wPiecesOnDisk(id, onDisk); });
         }
     }
 }
@@ -4331,7 +5543,7 @@ void Worker::onMetadata(Torrent &t)
     const std::shared_ptr<const lt::torrent_info> shared = lib ? ti : nullptr;
     const TorrentSnapshot snap = makeSnapshot(t);
     const bool engine = decide && t.rec.engineNames;   // [ask-612]
-    post([sink = m_sink, id = t.id, hashes, snap, shared, decide, engine] { sink->wTorrentMetadata(id, hashes, snap, shared, decide, engine); });
+    postFor(t, [sink = m_sink, id = t.id, hashes, snap, shared, decide, engine] { sink->wTorrentMetadata(id, hashes, snap, shared, decide, engine); });
 }
 
 void Worker::metadataPriorities(Torrent &t, const std::vector<lt::download_priority_t> *given)
@@ -4393,7 +5605,7 @@ void Worker::checkFinished(Torrent &t)
     const bool fin = reallyFinished(t);
     if (fin && !t.finishedReported) {
         t.finishedReported = true;
-        post([sink = m_sink, snap = makeSnapshot(t)] { sink->wTorrentFinished(snap); });
+        postFor(t, [sink = m_sink, snap = makeSnapshot(t)] { sink->wTorrentFinished(snap); });
         requestResume(t);
         if (!m_cfg.seedCompleted && t.rec.seededPath.isEmpty())   // [seed-611] its "completed" is on its way now
             pauseTellingTrackers(t, [this](const Torrent &x) { return !m_cfg.seedCompleted && reallyFinished(x); });
@@ -4414,17 +5626,38 @@ void Worker::handleAlert(lt::alert *a)
         const QString id = hexId(aa->params.ti ? aa->params.ti->info_hashes() : aa->params.info_hashes);
         if (m_libInFlight.remove(id) && m_libInFlight.isEmpty())   // [iss-9] the batch is in: the next one
             libraryBatchLanded();
+        // [readd-617] the add of an earlier one of the id, removed (and the id added again) before libtorrent had it
+        if (Torrent *f = leavingFront(id); f && !f->inSession && !f->later) {
+            if (aa->error) {
+                const QString msg = qs(aa->error.message());
+                qCInfo(lcBt) << "torrent" << id.left(8) << "an earlier add of it failed:" << msg;
+                leavingGone(id);
+                break;
+            }
+            f->h = aa->handle;
+            f->inSession = true;
+            if (f->quiet)
+                f->h.replace_trackers({});
+            const lt::remove_flags_t how = removeHow(*f);
+            f->deleting = bool(how);
+            testKeep(f->h);
+            m_ses->remove_torrent(f->h, how);
+            break;
+        }
         Torrent *t = find(id);
         if (aa->error) {
             const QString msg = qs(aa->error.message());
             qCWarning(lcBt) << "add failed" << id << msg;
+            const quint64 gen = t ? t->gen : 0;   // [readd-617]
             if (t && !t->inSession) {
                 deletePersisted(id);
                 m_t.erase(id);
             }
-            post([sink = m_sink, id, msg] {
+            post([sink = m_sink, id, msg, gen] {
+                if (!sink->wCurrent(id, gen))
+                    return;
                 sink->wTorrentError(id, msg);
-                sink->wTorrentRemoved(id);
+                sink->wTorrentRemoved(id, gen);
             });
             break;
         }
@@ -4438,11 +5671,16 @@ void Worker::handleAlert(lt::alert *a)
         if (t->removing) {
             if (t->quiet)
                 t->h.replace_trackers({});
-            m_ses->remove_torrent(t->h, t->deleteFiles ? lt::session::delete_files : lt::remove_flags_t{});
+            const lt::remove_flags_t how = removeHow(*t);
+            t->deleting = bool(how);   // [readd-617]
+            testKeep(t->h);
+            m_ses->remove_torrent(t->h, how);
             break;
         }
         if (t->rec.i2p == 1)   // [i2p-1] "also": the .torrent or the resume data may have set it
             t->h.unset_flags(lt::torrent_flags::i2p_torrent);
+        if (t->leavingOnly)   // [readd-617] r5 (F4): made so while its add was on its way
+            quietToLeave(*t, nullptr);
         // [bt-2] a shared file offered as a torrent is not announced on the LAN (Local Service Discovery): libtorrent
         // announces the running torrents in turn, all of them every 5 minutes, one packet each, so 5,000 shared
         // files sent 17 multicast packets a second to every machine of the LAN (measured), for info hashes nobody
@@ -4455,7 +5693,7 @@ void Worker::handleAlert(lt::alert *a)
         // them. They take turns at a bounded rate instead (libDhtTick)
         if (quietSeed(*t)) {   // [seed-611] also a torrent without its row; a private one is never announced by us
             t->h.set_flags(lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_dht);
-            if (!(t->ti && t->ti->priv()))
+            if (!(t->ti && t->ti->priv()) && !t->leavingOnly)   // [readd-617] r5: not one that only leaves
                 libDhtJoin(*t);
         }
         t->st = t->h.status(kStatusFlags);
@@ -4470,9 +5708,17 @@ void Worker::handleAlert(lt::alert *a)
                 t->ti = ti;
         } else {
             const TorrentSnapshot snap = makeSnapshot(*t);
-            post([sink = m_sink, snap, seeded = t->rec.seededPath] { sink->wTorrentAdded(snap, seeded); });
-            if (const QString told = m_namesText.take(t->id); !told.isEmpty())   // [iss-12] its files got free names: the engine follows
-                post([sink = m_sink, id = t->id, told, snap] { sink->wRenamed(id, true, told, snap); });
+            postFor(*t, [sink = m_sink, snap, seeded = t->rec.seededPath] { sink->wTorrentAdded(snap, seeded); });
+            // [iss-12] its files got free names: the engine follows. [readd-617] r4: also the names it took (rebaseNames)
+            // r5 (F5): Record::namesUntold stays until the engine has taken them: r6, its row confirms the names it follows
+            // (namesTaken; the snapshot says namesUntold, every snapshot of the torrent asks again until then). A stop
+            // before that tells them again from here at the next start (a restored add comes this way too; the same names
+            // again are no change)
+            if (const QString told = m_namesText.take(t->id); !told.isEmpty() || t->rec.namesUntold) {
+                postFor(*t, [sink = m_sink, id = t->id, told, snap] { sink->wRenamed(id, true, told, snap); });
+                if (t->rec.namesUntold)
+                    crashSeam(7);   // posted, not yet taken (the record still says untold)
+            }
         }
         if (t->st.has_metadata)
             onMetadata(*t);
@@ -4518,7 +5764,9 @@ void Worker::handleAlert(lt::alert *a)
     }
     case lt::state_update_alert::alert_type: {
         auto *su = static_cast<lt::state_update_alert *>(a);
+        ++m_testStateUpdates;   // [readd-617] stateUpdateNowForTests
         QList<TorrentSnapshot> snaps;
+        QList<quint64> gens;   // [readd-617]
         QList<TransferInfo> upChanged;
         QSet<QString> refreshed, seenUp;
         const qint64 now = m_clock.elapsed();
@@ -4545,10 +5793,11 @@ void Worker::handleAlert(lt::alert *a)
             refreshed.insert(t->id);
             checkFinished(*t);
             snaps.append(makeSnapshot(*t));
+            gens.append(t->gen);
         }
         sweepUploads(now, refreshed, seenUp, upChanged);
         if (!snaps.isEmpty())
-            post([sink = m_sink, snaps] { sink->wSnapshots(snaps); });
+            postSnapshots(snaps, gens);
         postDiag();   // [diag-1]
         break;
     }
@@ -4854,7 +6103,11 @@ void Worker::handleAlert(lt::alert *a)
     }
     case lt::save_resume_data_alert::alert_type: {
         auto *ra = static_cast<lt::save_resume_data_alert *>(a);
-        writeResume(ra->params);
+        // [readd-617] by info hash: the answer to an earlier add of the id (removed, the id added again) is not written over
+        // the record of the new one
+        const QString rid = hexId(ra->params.ti ? ra->params.ti->info_hashes() : ra->params.info_hashes);
+        if (const Torrent *cur = find(rid); !cur || (cur->inSession && cur->h == ra->handle))
+            writeResume(ra->params);
         if (Torrent *t = find(ra->handle)) {   // [frag-611] the answer to the drop's own ask: edited
             ++t->resumeGot;
             if (t->swap.step == Torrent::Swap::Saving && t->resumeGot >= t->swap.saveAt)
@@ -4892,32 +6145,34 @@ void Worker::handleAlert(lt::alert *a)
     case lt::torrent_removed_alert::alert_type: {
         auto *ra = static_cast<lt::torrent_removed_alert *>(a);
         const QString id = hexId(ra->info_hashes);
-        m_byHandle.erase(ra->handle);
-        auto it = m_t.find(id);
-        if (it != m_t.end() && it->second.removing) {
-            // [iss-12] the empty folder of a names step it was in; a move of that step still queued in libtorrent may make
-            // it again a moment later: looked at once more then (only an empty folder goes)
-            if (const QString stage = it->second.stage; !stage.isEmpty() && it->second.naming > 0)
-                QTimer::singleShot(3000, this, [stage] { QDir().rmdir(stage); });
-            removeStage(it->second);
-            m_t.erase(it);
-            post([sink = m_sink, id] { sink->wTorrentRemoved(id); });
-        } else if (it != m_t.end() && it->second.swap.step == Torrent::Swap::Removing) {   // [frag-611] back at once
-            swapRemoved(it->second);
-        }
+        if (leavingFront(id) && testSwallow("removed"))
+            break;
+        if (testHold("removed", id, ra->handle))
+            break;
+        onRemovedAlert(id, ra->handle);
         break;
     }
-    case lt::torrent_delete_failed_alert::alert_type: {
-        auto *da = static_cast<lt::torrent_delete_failed_alert *>(a);
-        if (da->error)   // libtorrent also posts this (with no error) for torrents without metadata
+    case lt::torrent_delete_failed_alert::alert_type:
+    case lt::torrent_deleted_alert::alert_type: {
+        // [readd-617] the files of a removed torrent are deleted (or not): a new add of the id may go to libtorrent now
+        const bool failed = a->type() == lt::torrent_delete_failed_alert::alert_type;
+        const auto *da = failed ? static_cast<lt::torrent_delete_failed_alert *>(a) : nullptr;
+        if (da && da->error)   // libtorrent also posts this (with no error) for torrents without metadata
             qCWarning(lcBt) << "deleting files failed:" << qs(da->error.message());
+        const QString id = hexId(da ? da->info_hashes : static_cast<lt::torrent_deleted_alert *>(a)->info_hashes);
+        const lt::torrent_handle dh = static_cast<lt::torrent_alert *>(a)->handle;
+        if ((leavingFront(id) || find(id)) && testSwallow("deleted"))
+            break;
+        if (testHold("deleted", id, dh))
+            break;
+        onDeletedAlert(id, dh);
         break;
     }
     case lt::torrent_error_alert::alert_type: {
         auto *ea = static_cast<lt::torrent_error_alert *>(a);
         if (Torrent *t = find(ea->handle); t && !t->partPadding) {   // [part-612] not while it is repaired
             const QString msg = qs(ea->error.message()) + (ea->filename() && *ea->filename() ? QStringLiteral(" (%1)").arg(QString::fromUtf8(ea->filename())) : QString());
-            post([sink = m_sink, id = t->id, msg] { sink->wTorrentError(id, msg); });
+            postFor(*t, [sink = m_sink, id = t->id, msg] { sink->wTorrentError(id, msg); });
             t->resumeDirty = true;
         }
         break;
@@ -4953,7 +6208,7 @@ void Worker::handleAlert(lt::alert *a)
             }
             if (t->engineFlushAt > 0 && t->flushesDone >= t->engineFlushAt) {   // [flush-1] the answer to the engine's ask
                 t->engineFlushAt = 0;
-                post([sink = m_sink, id = t->id] { sink->wFlushed(id); });
+                postFor(*t, [sink = m_sink, id = t->id] { sink->wFlushed(id); });
             }
         }
         break;
@@ -4986,7 +6241,7 @@ void Worker::handleAlert(lt::alert *a)
                 recheck(t->id);
                 t->fullCheckRunning = true;
             }
-            post([sink = m_sink, id = t->id, path] { sink->wStorageMoved(id, path, true, QString()); });
+            postFor(*t, [sink = m_sink, id = t->id, path] { sink->wStorageMoved(id, path, true, QString()); });
         }
         break;
     }
@@ -5007,12 +6262,14 @@ void Worker::handleAlert(lt::alert *a)
             t->cut.reset();
             QString msg = !ma->error ? MX_TR("a file of that name already exists at the target") : qs(ma->error.message());
             if (ma->file_path() && *ma->file_path()) msg += QStringLiteral(" (%1)").arg(QString::fromUtf8(ma->file_path()));
-            post([sink = m_sink, id = t->id, msg] { sink->wStorageMoved(id, QString(), false, msg); });
+            postFor(*t, [sink = m_sink, id = t->id, msg] { sink->wStorageMoved(id, QString(), false, msg); });
         }
         break;
     }
     case lt::file_renamed_alert::alert_type: {   // [iss-12]
         auto *ra = static_cast<lt::file_renamed_alert *>(a);
+        if (Torrent *t = find(ra->handle); t && t->readd && t->renaming && testSwallow("renamed"))
+            break;
         onFileRenamed(ra->handle, static_cast<int>(ra->index), QString::fromUtf8(ra->new_name()), nullptr);
         break;
     }
@@ -5030,7 +6287,7 @@ void Worker::handleAlert(lt::alert *a)
             QString msg = QStringLiteral("%1: %2").arg(QString::fromUtf8(ea->filename()), qs(ea->error.message()));
             if (t->partPadTries >= 3 && ea->op == lt::operation_t::partfile_write)   // [part-612] repaired 3 times
                 msg = partPadText(*t, msg);
-            post([sink = m_sink, id = t->id, msg] { sink->wTorrentError(id, msg); });
+            postFor(*t, [sink = m_sink, id = t->id, msg] { sink->wTorrentError(id, msg); });
         }
         break;
     }
@@ -5044,6 +6301,13 @@ void Worker::handleAlert(lt::alert *a)
             t->resumeTrusted = false;
             t->syncAll = true;
             t->syncedInCheck.clear();
+            // [readd-617] r5: one that only leaves is paused, libtorrent checks nothing (no torrent_checked_alert): the
+            // files of its drop go back under their names now, then it leaves (swapSettled)
+            if (t->leavingOnly && t->swap.step == Torrent::Swap::Settling)
+                QTimer::singleShot(0, this, [this, id = t->id] {
+                    if (Torrent *x = find(id); x && x->swap.step == Torrent::Swap::Settling)
+                        swapSettled(*x);
+                });
         }
         break;
     }
@@ -5143,6 +6407,10 @@ void Worker::handleAlert(lt::alert *a)
     case lt::dht_reply_alert::alert_type:
         diagAlert(a);
         break;
+    case lt::dht_stats_alert::alert_type:   // [maps-1]
+    case lt::dht_live_nodes_alert::alert_type:
+        mapAlert(a);
+        break;
     case lt::session_stats_alert::alert_type: {
         auto *sa = static_cast<lt::session_stats_alert *>(a);
         const auto c = sa->counters();
@@ -5208,6 +6476,7 @@ void Worker::handleAlert(lt::alert *a)
             m_lastRecv = recv;
             m_lastSent = sent;
             m_lastStatsMs = now;
+            tellMapCounters(c);   // [maps-1]
             updateStatus();
         }
         break;
@@ -5226,6 +6495,7 @@ void Worker::tick()
     tellTraces();   // [iss-47]
     const qint64 now = m_clock.elapsed();
     retryUnwritten(false);   // [small-611]
+    retryUnremoved(false);   // [readd-617] r7
     checkListening(now);   // [lt-1]
     checkI2pListening(now);   // [i2p-615]
     // [iss-9] an add alert of the library batch that never came (the alert queue was full): go on
@@ -5236,6 +6506,7 @@ void Worker::tick()
     }
     libDhtTick(now);     // [iss-47] round 3
     applyDhtBudget();
+    watchLeaving(false);   // [readd-617]
     QStringList toRemove;
     for (auto &kv : m_t) {
         Torrent &t = kv.second;
@@ -5558,11 +6829,24 @@ void Worker::refreshChannels(Torrent &t, qint64 nowMs, const std::vector<lt::pee
                 t.webSeeds << qs(w);
         t.diag.trackers.clear();   // [diag-1]
         int n = 0;
+        const int wtBlocked = webtorrentBlocked(m_cfg);   // [wt-617]
         for (const lt::announce_entry &ae : t.h.trackers()) {
             if (++n > 12) break;
             const QString url = qs(ae.url);
             QString host = QUrl(url).host();
             if (host.isEmpty()) host = url.left(40);
+            // [wt-617] a WebTorrent tracker while WebTorrent cannot be used: its row says so; it is no tracker the
+            // Connection Test looks at (nor looks up)
+            if (wtBlocked && isWebTorrentTracker(url)) {
+                t.trackerRows << row(host, MX_TR("Tracker"),
+                                     wtBlocked == Tracker::ProxySet
+                                         //: Transfers, a torrent's tracker row: a WebTorrent tracker (ws://, wss://) is not asked while a proxy is set
+                                         ? MX_TT("Not used while a proxy is set")
+                                         //: Transfers, a torrent's tracker row: a WebTorrent tracker (ws://, wss://) is not asked, WebTorrent is switched off in Settings
+                                         : MX_TT("Not used: WebTorrent is off"),
+                                     Net::BitTorrent, true);
+                continue;
+            }
             bool updating = false, working = false, contacted = false;
             int seeds = -1, leechers = -1, fails = 0;
             QString err;
@@ -5637,7 +6921,8 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         t.encPeers = t.plainPeers = t.utpPeers = 0;
         for (const lt::peer_info &pi : peers) {
             if (pi.flags & (lt::peer_info::connecting | lt::peer_info::handshake)) continue;
-            if (pi.connection_type == lt::peer_info::standard_bittorrent) {   // [enc-1] web seeds are HTTP
+            // [enc-1] web seeds are HTTP; [wt-617] a WebRTC peer is neither: its data channel is always encrypted (DTLS)
+            if (pi.connection_type == lt::peer_info::standard_bittorrent && !(pi.flags & lt::peer_info::rtc_socket)) {
                 if (pi.flags & (lt::peer_info::rc4_encrypted | lt::peer_info::plaintext_encrypted)) ++t.encPeers;
                 else ++t.plainPeers;
                 if (pi.flags & lt::peer_info::utp_socket) ++t.utpPeers;
@@ -5675,7 +6960,9 @@ void Worker::refreshPeers(Torrent &t, qint64 nowMs, QList<TransferInfo> &upChang
         }
         src.bytes = pi.total_download;
         src.rateBps = pi.down_speed;
-        QString conn = overI2p ? QStringLiteral("I2P") : (pi.flags & lt::peer_info::utp_socket) ? QStringLiteral("uTP") : QStringLiteral("TCP");
+        // [wt-617] a WebTorrent peer (a browser or another client over WebRTC): its address is the one of the ICE candidate in use
+        QString conn = overI2p ? QStringLiteral("I2P") : (pi.flags & lt::peer_info::rtc_socket) ? QStringLiteral("WebRTC")
+                       : (pi.flags & lt::peer_info::utp_socket) ? QStringLiteral("uTP") : QStringLiteral("TCP");
         if (pi.flags & (lt::peer_info::rc4_encrypted | lt::peer_info::plaintext_encrypted))
             conn = MX_TR("%1 (encrypted)").arg(conn);   // [lang-1] review 2: one text
         src.connection = conn;

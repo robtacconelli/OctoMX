@@ -163,6 +163,11 @@ void migrateLegacySettings(Settings *s)
     if (aeq.isValid())
         s->setValue(keys::search::AutoEnterQueue, aeq.toInt());
     take("ui/suppressDangerWarning");   // was "this session only" anyway: never carried over
+    // [maps-1] the number of the sub-tab of the Networks page of 6.16 and before (0: OctoMX Peer Network, whose place is
+    // Overview; 1: Other Protocol Networks, which is Protocol Networks now) becomes its name. The columns of that tree
+    // (ui/columns/servers) are the tree's still. A profile of 6.17 has no number any more (it was taken at its start)
+    if (const QVariant subTab = take("ui/networksSubTab"); subTab.isValid())
+        s->setValue(keys::ui::NetworksTab, subTab.toInt() == 1 ? QStringLiteral("protocol") : QStringLiteral("overview"));
     // the connection filter used to be stored as a rank in ui/searchConnectionFilter (schema key)
     const QString conn = s->s(keys::ui::SearchConnectionFilter);
     if (!conn.isEmpty()) {
@@ -195,13 +200,17 @@ void migrateLegacySettings(Settings *s)
 
 QVariantMap connectionDefaults(const QString &type)
 {
-    // upload slots by typical upstream: DSL ~1 Mbit, VDSL ~10-40, cable / fibre 50-1000, multi-gigabit
+    // upload slots by typical upstream: DSL ~1 Mbit, VDSL ~10-40, cable / fibre 50-1000, multi-gigabit.
+    // [slots-617] owner, issue 69: more upload slots up to FTTH (they were 3, 3, 4, 6, 4, 8, 10, 8, 12, 16): with few
+    // slots a limit stays unused whenever some of the clients are slow. A profile keeps the number it has: the table
+    // is applied when the connection type changes (applyConnectionDefaults), and a small limit is kept whole by the
+    // minimum rate per slot (Ed2kCore::rateAllowsSlot)
     struct Row { const char *type; int up, perUser, down, sources, queue; };
     static const Row rows[] = {
-        {"Unknown", 3, 4, 40, 200, 200},   {"DSL", 3, 4, 40, 200, 200},       {"4G", 4, 4, 50, 250, 250},
-        {"VDSL", 6, 4, 60, 300, 300},      {"Satellite", 4, 4, 50, 250, 250}, {"FTTC", 8, 4, 80, 400, 400},
-        {"Cable", 10, 4, 100, 500, 500},   {"5G", 8, 4, 80, 400, 400},        {"FTTB", 12, 5, 120, 600, 600},
-        {"FTTH", 16, 6, 150, 800, 800},    {"2.5 Gbit", 24, 8, 200, 1000, 1000},
+        {"Unknown", 8, 4, 40, 200, 200},   {"DSL", 6, 4, 40, 200, 200},       {"4G", 8, 4, 50, 250, 250},
+        {"VDSL", 10, 4, 60, 300, 300},     {"Satellite", 6, 4, 50, 250, 250}, {"FTTC", 12, 4, 80, 400, 400},
+        {"Cable", 16, 4, 100, 500, 500},   {"5G", 12, 4, 80, 400, 400},       {"FTTB", 16, 5, 120, 600, 600},
+        {"FTTH", 24, 6, 150, 800, 800},    {"2.5 Gbit", 24, 8, 200, 1000, 1000},
         {"5 Gbit", 32, 8, 250, 1500, 1500}, {"10 Gbit+", 48, 10, 300, 2000, 2000},
     };
     const Row *r = &rows[0];
@@ -215,6 +224,19 @@ QVariantMap connectionDefaults(const QString &type)
     m.insert(QString(keys::transfers::MaxSourcesPerDownload), r->sources);
     m.insert(QString(keys::queue::MaxLength), r->queue);
     return m;
+}
+
+// [slots-617] the upload slots the table gave up to 6.16: a profile that still has that number for its type never
+// chose it, so it follows the table when the type changes (it was kept as "the user's" otherwise, for ever)
+static int uploadSlotsBefore617(const QString &type)
+{
+    struct Row { const char *type; int up; };
+    static const Row rows[] = {{"Unknown", 3}, {"DSL", 3}, {"4G", 4}, {"VDSL", 6}, {"Satellite", 4}, {"FTTC", 8},
+                               {"Cable", 10},  {"5G", 8},  {"FTTB", 12}, {"FTTH", 16}};
+    for (const Row &x : rows)
+        if (type == QLatin1String(x.type))
+            return x.up;
+    return -1;
 }
 
 QStringList applyConnectionDefaults(Settings *s)
@@ -231,7 +253,9 @@ QStringList applyConnectionDefaults(Settings *s)
     for (auto it = now.constBegin(); it != now.constEnd(); ++it) {
         const qint64 cur = s->value(it.key()).toLongLong();
         const bool untouched = cur == s->defaultValue(it.key()).toLongLong() ||
-                               (old.contains(it.key()) && cur == old.value(it.key()).toLongLong());
+                               (old.contains(it.key()) && cur == old.value(it.key()).toLongLong()) ||
+                               (it.key() == QString(keys::transfers::MaxUploads) && !before.isEmpty() &&
+                                cur == uploadSlotsBefore617(before));
         if (untouched && cur != it.value().toLongLong()) {
             s->setValue(it.key(), it.value());
             changed << it.key();

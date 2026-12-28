@@ -5,7 +5,7 @@
 #
 #   tools/shots-demo-1.sh <out-dir> [build-dir]          (build-dir default: build/linux)
 #
-# Pictures: networks, search (the artist search, its group opened, Linux, the open films, a free
+# Pictures: networks (Overview, Protocol Networks with eD2k open, Network Maps with eD2k), search (the artist search, its group opened, Linux, the open films, a free
 # text search), transfers, shared files, chat (channel list, help room, a busy room), hotlist,
 # bandwidth, a browse window and a whois window (saved next to the main picture as
 # <name>.<window>.png).
@@ -46,6 +46,8 @@ shot() {
 NW='{"ui/chatWarningDisabled":true,"ui/settingsMigrated":1}'
 MP3='{"search/defaultType":"MP3 Audio - Any Bitrate","ui/settingsMigrated":1,"ui/chatWarningDisabled":true}'
 shot networks        1024x689 "$NW"  "page networks" "subtab wpn" "wait 200"
+shot networks_protocol 1024x689 "$NW" "page networks" "subtab protocol" "expand-text serverList eD2k" "wait 200"
+shot networks_maps   1024x689 "$NW"  "page networks" "subtab ed2k" "wait 400"
 shot search_artist   1024x714 "$MP3" "page search" "type searchText velorine" "key searchText Return" "wait 600"
 shot search_artist2  1024x714 "$MP3" "page search" "type searchText velorine" "key searchText Return" "wait 600" \
                                      "sort searchResults 0 asc" "wait 100"

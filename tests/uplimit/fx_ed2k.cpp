@@ -5,13 +5,16 @@
 #include "ed2k_core.h"
 #include "ed2k_io.h"
 #include "ed2k_opcodes.h"
+#include "ed2k_peer.h"
 #include "ed2k_plugin_impl.h"
 #include "ed2k_tags.h"
+#include "ed2k_upload.h"
 #include "ed2k_util.h"
 #include "../ed2k/test_support.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
+#include <QtCore/QHash>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSet>
 #include <QtCore/QTimer>
@@ -37,6 +40,25 @@ public:
     QList<std::pair<qint64, qint64>> pending;   // asked: block start, bytes still to come
     qint64 slowBps = 0, allowance = 0;
     QTimer slowTick;
+    // [ed2kslots-617] stops reading / reads again / stops asking, that many ms after its first data (-1: never)
+    qint64 stopReadAfterMs = -1, readAgainAfterMs = -1, stopAskAfterMs = -1;
+    qint64 fastAfterMs = -1;   // [ed2kslots-617] r2 slow, then from that many ms after its first data it reads all
+    qint64 askEveryMs = -1;    // [ed2kslots-617] r2 one block at a time, asked that often
+    DownOpts::Ask habit = DownOpts::Ask::EachBlock;   // [upwin-617]
+    qint64 askBytes = 0;          // [rev-upwin]
+    QByteArray lastAskPayload;    // [rev-upwin]
+    int askBlocks = 0, askedBlocks = 0;   // [upwin-617] r2
+    QHash<qint64, qint64> askedEnd;      // [upwin-617] r2 the end of each block asked, by its start (Ask::Padded)
+    QTimer reaskTick;             // [rev-upwin]
+    QElapsedTimer lastAsk;
+    QTimer askTick;
+    QElapsedTimer since;   // from its first data
+    bool paused = false;
+    // [ed2kslots-617] r2 the OP_OUTOFPARTREQS it read, the queue ranks it was told (it waits in the queue), whether the
+    // uploader closed its connection, and the uploader's port (askAgain)
+    int outOfParts = 0, ranks = 0;
+    bool closedByPeer = false;
+    quint16 port = 0;
 
     SlotPeer(char seed, const QByteArray &hash, qint64 size, qint64 start) : fileHash(hash), fileSize(size), next(start)
     {
@@ -44,8 +66,11 @@ public:
         userHash[5] = 0x0e;    // eMule's mark
         userHash[14] = 0x6f;
         connect(&sock, &QTcpSocket::readyRead, this, &SlotPeer::take);
+        connect(&sock, &QTcpSocket::disconnected, this, [this] { closedByPeer = true; });
     }
     qint64 got() override { return received; }
+    // what came and was not read: its socket's buffers and the part packet it read in part (its file bytes are counted)
+    qint64 unread() override { return sock.bytesAvailable() + kernelUnread(sock.socketDescriptor()); }
     void send(quint8 proto, quint8 opcode, const QByteArray &payload)
     {
         QByteArray d;
@@ -56,13 +81,46 @@ public:
         d.append(payload);
         sock.write(d);
     }
-    bool open(quint16 port, const DownOpts &o)
+    bool open(quint16 uploaderPort, const DownOpts &o)
     {
+        port = uploaderPort;
         slowBps = o.slowBps;
+        stopReadAfterMs = o.stopReadAfterMs;
+        readAgainAfterMs = o.readAgainAfterMs;
+        stopAskAfterMs = o.stopAskAfterMs;
+        fastAfterMs = o.fastAfterMs;
+        askEveryMs = o.askEveryMs;
+        habit = o.ask;   // [upwin-617]
+        askBytes = o.askBytes;   // [rev-upwin]
+        askBlocks = o.askBlocks;   // [upwin-617] r2
+        if (o.reaskEveryMs > 0) {   // [rev-upwin]
+            QObject::connect(&reaskTick, &QTimer::timeout, this, [this] {
+                if (accepted && !lastAskPayload.isEmpty()) send(e::PROT_EDONKEY, e::OP_REQUESTPARTS, lastAskPayload);
+            });
+            reaskTick.start(int(o.reaskEveryMs));
+        }
+        if (askEveryMs > 0) {
+            QObject::connect(&askTick, &QTimer::timeout, this, [this] { if (accepted) ask(); });
+            askTick.start(250);
+        }
+        const bool small = slowBps > 0 || stopReadAfterMs >= 0;   // [ed2kslots-617] what it does not read stays with the uploader
         if (o.exempt && !sock.bind(exemptAddress(), 0)) return false;
-        if (slowBps > 0) {
+        if (small) {
             sock.setReadBufferSize(4096);
+            // [ed2kslots-617] r2 what such a downloader leaves with the uploader is what an internet line leaves
+            if (!o.exempt && !sock.bind(QHostAddress::LocalHost, 0)) return false;
+            internetSegments(sock);
+        }
+        if (slowBps > 0) {
             QObject::connect(&slowTick, &QTimer::timeout, this, [this] {
+                if (fastAfterMs >= 0 && since.isValid() && since.elapsed() >= fastAfterMs) {   // [ed2kslots-617] r2
+                    slowBps = 0;
+                    slowTick.stop();
+                    sock.setReadBufferSize(0);
+                    sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 1 << 20);
+                    take();
+                    return;
+                }
                 allowance = qMin(allowance + slowBps / 20, slowBps / 10);
                 take();
             });
@@ -70,7 +128,30 @@ public:
         }
         sock.connectToHost(QHostAddress::LocalHost, port);
         if (!sock.waitForConnected(5000)) return false;
-        if (slowBps > 0) sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
+        // [ed2kslots-617] one that stops reading: 128 KiB, above the loopback's segment of 64 KiB (with 16 KiB the
+        // system sent nothing more after it read again: a window under a segment is not worth announcing)
+        if (small) sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, slowBps > 0 ? 16384 : 131072);
+        if (stopReadAfterMs >= 0 || stopAskAfterMs >= 0) {   // [ed2kslots-617]
+            QObject::connect(&phaseTick, &QTimer::timeout, this, [this] {
+                if (!since.isValid()) return;
+                const bool stop = stopReadAfterMs >= 0 && since.elapsed() >= stopReadAfterMs &&
+                                  (readAgainAfterMs < 0 || since.elapsed() < readAgainAfterMs);
+                if (paused && !stop) {
+                    paused = false;
+                    // its read buffer was full: Qt reads from the system again only when told there is room (a read
+                    // of what is buffered does not tell it)
+                    sock.setReadBufferSize(0);
+                    take();
+                }
+                paused = stop;
+            });
+            phaseTick.start(20);
+        }
+        hello();
+        return true;
+    }
+    void hello()
+    {
         e::Writer w;
         w.u8(16).hash16(userHash).u32(e::ipFromString(QStringLiteral("127.0.0.1"))).u16(4662);
         e::TagList tags;
@@ -83,27 +164,67 @@ public:
         e::Writer q;
         q.hash16(fileHash);
         send(e::PROT_EDONKEY, e::OP_STARTUPLOADREQ, q.data());
-        return true;
+    }
+    // [ed2kslots-617] r2 a new connection and the same request at once (it reads all now): 1 when it is told a queue
+    // rank (queued), 0 when its upload starts, -1 neither within 5 s
+    int askAgain()
+    {
+        sock.abort();
+        phaseTick.stop();
+        paused = false;
+        stopReadAfterMs = -1;
+        sock.setReadBufferSize(0);
+        m_buf.clear();
+        m_counted = 0;
+        pending.clear();
+        accepted = false;
+        closedByPeer = false;
+        const int ranks0 = ranks;
+        sock.connectToHost(QHostAddress::LocalHost, port);
+        if (!sock.waitForConnected(5000)) return -1;
+        hello();
+        if (!QTest::qWaitFor([&] { return accepted || ranks > ranks0; }, 5000)) return -1;
+        return accepted ? 0 : 1;
     }
     void ask()
     {
+        if (stopAskAfterMs >= 0 && since.isValid() && since.elapsed() >= stopAskAfterMs) return;   // [ed2kslots-617]
+        if (askEveryMs > 0) {   // [ed2kslots-617] r2
+            if (!pending.isEmpty() || (lastAsk.isValid() && lastAsk.elapsed() < askEveryMs)) return;
+            lastAsk.start();
+        }
+        // [upwin-617] its habit (DownOpts::Ask)
+        if (habit == DownOpts::Ask::TwoOfThree && pending.size() >= 2) return;
+        if ((habit == DownOpts::Ask::AllEnded || habit == DownOpts::Ask::OneAtATime) && !pending.isEmpty()) return;
+        const int ahead = askEveryMs > 0 || habit == DownOpts::Ask::OneAtATime ? 1 : 3;
         QList<std::pair<qint64, qint64>> fresh;
-        while (pending.size() < 3) {
+        while (pending.size() < ahead && (askBlocks <= 0 || askedBlocks < askBlocks)) {   // [upwin-617] r2 askBlocks
             if (next >= fileSize) next = 0;
-            const qint64 end = qMin(fileSize, next + e::EMBLOCKSIZE);
+            const qint64 end = qMin(fileSize, next + (askBytes > 0 ? askBytes : e::EMBLOCKSIZE));   // [rev-upwin] askBytes
             pending.append({next, end - next});
             fresh.append({next, end});
+            askedEnd.insert(next, end);
+            ++askedBlocks;
             next = end;
         }
-        if (fresh.isEmpty()) return;
+        // [upwin-617] r2 Ask::Padded: the blocks still on their way fill the request up to 3; with none new, only those
+        QList<std::pair<qint64, qint64>> list = fresh;
+        if (habit == DownOpts::Ask::Padded)
+            for (const auto &p : std::as_const(pending)) {
+                const auto b = std::make_pair(p.first, askedEnd.value(p.first));
+                if (list.size() < 3 && !list.contains(b)) list.append(b);
+            }
+        if (list.isEmpty()) return;   // (eMule and aMule send OP_CANCELTRANSFER when nothing is left: not needed here)
         e::Writer w;
         w.hash16(fileHash);
-        for (int i = 0; i < 3; ++i) w.u32(i < fresh.size() ? quint32(fresh[i].first) : 0u);
-        for (int i = 0; i < 3; ++i) w.u32(i < fresh.size() ? quint32(fresh[i].second) : 0u);
+        for (int i = 0; i < 3; ++i) w.u32(i < list.size() ? quint32(list[i].first) : 0u);
+        for (int i = 0; i < 3; ++i) w.u32(i < list.size() ? quint32(list[i].second) : 0u);
+        lastAskPayload = w.data();   // [rev-upwin]
         send(e::PROT_EDONKEY, e::OP_REQUESTPARTS, w.data());
     }
     void take()
     {
+        if (paused) return;   // [ed2kslots-617] the socket stays open, nothing is read
         if (slowBps > 0) {
             const qint64 n = qMin<qint64>(allowance, sock.bytesAvailable());
             if (n > 0) { m_buf += sock.read(n); allowance -= n; }
@@ -120,11 +241,18 @@ public:
                 const qint64 have = qMin<qint64>(m_buf.size() - 30, qint64(len) - 25);
                 received += have - m_counted;
                 m_counted = have;
+                if (received > 0 && !since.isValid()) since.start();   // [ed2kslots-617]
             }
             if (m_buf.size() < 5 + qsizetype(len)) break;
             if (proto == e::PROT_EDONKEY && op == e::OP_ACCEPTUPLOADREQ) {
                 accepted = true;
                 more = true;
+            } else if (proto == e::PROT_EDONKEY && op == e::OP_OUTOFPARTREQS) {   // [ed2kslots-617] r2
+                ++outOfParts;
+                pending.clear();
+                accepted = false;
+            } else if ((proto == e::PROT_EMULE && op == e::OP_QUEUERANKING) || (proto == e::PROT_EDONKEY && op == e::OP_QUEUERANK)) {
+                ++ranks;
             } else if (proto == e::PROT_EDONKEY && op == e::OP_SENDINGPART && len > 25) {
                 const QByteArray head = m_buf.mid(6, 24);
                 e::Reader r(head);
@@ -143,6 +271,7 @@ public:
     }
 
 private:
+    QTimer phaseTick;   // [ed2kslots-617]
     QByteArray m_buf;
     qint64 m_counted = 0;   // file bytes of the packet at the head of m_buf already counted
 };
@@ -208,6 +337,8 @@ public:
         const bool all = qEnvironmentVariableIsSet("MX_UPLIMIT_ED2K_LOG");
         clock.start();
         QObject::connect(p, &mx::NetworkPlugin::logMessage, p, [this, all](const QString &t) {
+            log.append({qint64(clock.elapsed()), t});   // [ed2kslots-617]
+            if (onLog) onLog(t);
             if (all) qInfo("ED2KLOG %lld %s", qint64(clock.elapsed()), qPrintable(t));
             else if (t.contains(QLatin1String("uploads under the shared limit"))) qInfo("%s", qPrintable(t));
         });
@@ -248,6 +379,19 @@ public:
         if (!peers.back()->open(p->core()->tcpPort(), o)) return nullptr;
         return peers.back().get();
     }
+    int askAgain(Down *d) override   // [ed2kslots-617] r2
+    {
+        for (const auto &x : peers)
+            if (x.get() == d) return x->askAgain();
+        return -1;
+    }
+    // [ed2kslots-617] r2 the uploader's connection to that downloader
+    e::PeerConnection *connectionOf(Down *d) const
+    {
+        for (const auto &x : peers)
+            if (x.get() == d) return p->core()->connectedPeer(x->userHash, e::ipFromString(QStringLiteral("127.0.0.1")), 0);
+        return nullptr;
+    }
 
     mxtest::MemSettings s;
     mxtest::FileLibrary lib;
@@ -263,5 +407,79 @@ public:
 } // namespace
 
 std::unique_ptr<Side> makeEd2k() { return std::make_unique<Ed2kSide>(); }
+
+qint64 ed2kSocketBacklog(Side *side, Down *d)
+{
+    auto *s = dynamic_cast<Ed2kSide *>(side);
+    e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
+    return pc && pc->conn() ? pc->conn()->socketBacklog() : -1;
+}
+
+void ed2kReadDelay(Side *side, int ms)
+{
+    if (auto *s = dynamic_cast<Ed2kSide *>(side)) s->lib.setReadDelayMs(ms);
+}
+
+qint64 ed2kTaken(Side *side, Down *d)
+{
+    auto *s = dynamic_cast<Ed2kSide *>(side);
+    e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
+    return pc && pc->conn() ? pc->conn()->bytesTaken() : -1;
+}
+
+qint64 ed2kBookedMs(Side *side, Down *d)
+{
+    auto *s = dynamic_cast<Ed2kSide *>(side);
+    e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
+    if (!pc || !pc->conn()) return -1;
+    const e::Ed2kConnection::UpWaits w = pc->conn()->upWaits();
+    return w.limitMs + w.socketMs + w.dataMs;
+}
+
+qint64 ed2kUnsent(Side *side, Down *d)
+{
+    auto *s = dynamic_cast<Ed2kSide *>(side);
+    e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
+    return pc && pc->conn() ? pc->conn()->unsentBytes() : -1;
+}
+
+bool ed2kKeepOpen(Side *side, Down *d)
+{
+    auto *s = dynamic_cast<Ed2kSide *>(side);
+    e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
+    if (!pc) return false;
+    pc->keepOpen(600000);
+    return true;
+}
+
+int ed2kOutOfParts(Down *d)
+{
+    auto *x = dynamic_cast<SlotPeer *>(d);
+    return x ? x->outOfParts : -1;
+}
+
+bool ed2kUploaderOpen(Side *side, Down *d)
+{
+    auto *s = dynamic_cast<Ed2kSide *>(side);
+    e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
+    return pc && pc->isOpen();
+}
+
+bool ed2kConnected(Down *d)
+{
+    auto *x = dynamic_cast<SlotPeer *>(d);
+    return x && !x->closedByPeer && x->sock.state() == QAbstractSocket::ConnectedState;
+}
+
+void ed2kUploadTimes(qint64 noRequestMs, qint64 noRequestHoldMs, qint64 stallMs, qint64 stallHoldMs)
+{
+    if (noRequestMs < 0) {   // the program's
+        e::UploadManager::setNoRequestTimesForTests(45000, 90000);
+        e::UploadManager::setStallTimesForTests(-1, -1);
+        return;
+    }
+    e::UploadManager::setNoRequestTimesForTests(noRequestMs, noRequestHoldMs);
+    e::UploadManager::setStallTimesForTests(stallMs, stallHoldMs);
+}
 
 } // namespace uplimit

@@ -147,6 +147,15 @@ instruções gerais para tradutores estão em [docs/TRANSLATING.md](../docs/TRAN
 | not offered (numa rede) | não oferecido | fragmento depois de "Rede:", em minúscula e sem ponto final |
 | share list (Soulseek), search table (Gnutella QRP) | lista de compartilhamento, tabela de pesquisa | |
 | push proxy, announce (BitTorrent) | push proxy, anúncio | "anunciado a %1 de %2 rastreadores" |
+| lookup (DHT, Kad) | consulta | "Consultas DHT em andamento", "Pesquisa", "Procurar fontes" como tipos de consulta |
+| routing table, bucket, zone (Kad) | tabela de roteamento, bucket, zona | "Nós DHT por bucket" |
+| contact (Kad) | contato | um nó da tabela de roteamento do Kad |
+| hop (Gnutella) | salto | "Saltos: %1", como na I2P |
+| slot (tabela de pesquisa Gnutella, upload) | slot | "%1 de %2 slots usados", "slot livre", como "slots de upload" |
+| link, linked (rede OctoMX, Rats) | ligação, ligado | "Ligado há", "ligação aberta por outros"; o link de um arquivo continua "link" |
+| parent (árvore de pesquisa do Soulseek) | pai | "Você não tem um pai agora" |
+| seen for, known for, open for (duração) | visto por, conhecido há, aberta há | "visto há" seria "visto ... atrás" |
+| files that fit (uma pesquisa) | arquivos correspondentes | |
 
 ## Gênero dos nomes
 

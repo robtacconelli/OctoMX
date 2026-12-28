@@ -20,6 +20,12 @@ target_link_libraries(tst_ed3k_router PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
 add_test(NAME ed3k_router COMMAND tst_ed3k_router)
 set_tests_properties(ed3k_router PROPERTIES TIMEOUT 900)
 
+# [ed3kidle-617] idle traffic: QUIC's own frames, connections kept for nodes that come back, dial-backs
+add_executable(tst_ed3k_idle tst_ed3k_idle.cpp ed3k_test_util.h)
+target_link_libraries(tst_ed3k_idle PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
+add_test(NAME ed3k_idle COMMAND tst_ed3k_idle)
+set_tests_properties(ed3k_idle PROPERTIES TIMEOUT 1200)
+
 # [hot-603] stopped, deleted or restarted while it works (issue 54); freed memory is filled (glibc), so a use after
 # free does not pass by chance
 add_executable(tst_ed3k_stop tst_ed3k_stop.cpp ed3k_test_util.h)
@@ -73,25 +79,38 @@ if(TARGET mxcore)
         slowLookupsSideBySide rev2FailedPass rev2GapJitter)
     set(mx_ed3k_publish_links relayChangeIsNoOtherAddress keptIndexLinkHolds keptIndexLinkComesBack deadIndexNodeDials
         rev2IdleLinkNewFile rev2BothRelaysGo rev2BatchOverAfterOwnStore)
-    set(mx_ed3k_publish_env "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share")
+    # [ed3kidle-617] r3: each entry its own home and its own ports (freePort in tst_ed3k_publish.cpp), so the entries
+    # can run side by side
+    function(mx_ed3k_publish_env out home portBase)
+        set(${out} "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/${home};XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/${home}/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/${home}/.local/share;MX_TEST_PORT_BASE=${portBase}" PARENT_SCOPE)
+    endfunction()
+    mx_ed3k_publish_env(mx_env_a test-home-publish 21000)
+    mx_ed3k_publish_env(mx_env_63 test-home-publish-63 23000)
+    mx_ed3k_publish_env(mx_env_links test-home-publish-links 25000)
+    mx_ed3k_publish_env(mx_env_many test-home-publish-many 27000)
     add_test(NAME ed3k_publish COMMAND tst_ed3k_publish ${mx_ed3k_publish_a})
-    set_tests_properties(ed3k_publish PROPERTIES TIMEOUT 500 ENVIRONMENT "${mx_ed3k_publish_env}")
+    set_tests_properties(ed3k_publish PROPERTIES TIMEOUT 500 ENVIRONMENT "${mx_env_a}")
     add_test(NAME ed3k_publish_63 COMMAND tst_ed3k_publish ${mx_ed3k_publish_63})
-    set_tests_properties(ed3k_publish_63 PROPERTIES TIMEOUT 420 ENVIRONMENT "${mx_ed3k_publish_env}")
+    set_tests_properties(ed3k_publish_63 PROPERTIES TIMEOUT 420 ENVIRONMENT "${mx_env_63}")
     add_test(NAME ed3k_publish_links COMMAND tst_ed3k_publish ${mx_ed3k_publish_links})
-    set_tests_properties(ed3k_publish_links PROPERTIES TIMEOUT 320 ENVIRONMENT "${mx_ed3k_publish_env}")
+    set_tests_properties(ed3k_publish_links PROPERTIES TIMEOUT 320 ENVIRONMENT "${mx_env_links}")
     string(REPLACE ";" "," mx_parts_a "${mx_ed3k_publish_a}")
     string(REPLACE ";" "," mx_parts_63 "${mx_ed3k_publish_63}")
     string(REPLACE ";" "," mx_parts_links "${mx_ed3k_publish_links}")
     add_test(NAME ed3k_publish_parts COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:tst_ed3k_publish>
         "-DPARTS=${mx_parts_a}|${mx_parts_63}|${mx_parts_links}" -P ${CMAKE_CURRENT_SOURCE_DIR}/publish_parts.cmake)
     set_tests_properties(ed3k_publish_parts PROPERTIES TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    # [maps-1] the map of the Networks page (SimpleSettings: mxcore)
+    add_executable(tst_ed3k_map tst_ed3k_map.cpp ed3k_test_util.h)
+    target_link_libraries(tst_ed3k_map PRIVATE mxnet_ed3k mxcore Qt6::Test Qt6::Network)
+    add_test(NAME ed3k_map COMMAND tst_ed3k_map)
+    set_tests_properties(ed3k_map PROPERTIES TIMEOUT 300
+        ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share")
     # [net-612] issue 61: 5,000 files on a fast clock, none left waiting, also through the troubles of a store
     add_executable(tst_ed3k_publish_many tst_ed3k_publish_many.cpp ed3k_test_util.h)
     target_link_libraries(tst_ed3k_publish_many PRIVATE mxnet_ed3k mxcore Qt6::Test Qt6::Network)
     add_test(NAME ed3k_publish_many COMMAND tst_ed3k_publish_many)
-    set_tests_properties(ed3k_publish_many PROPERTIES TIMEOUT 1800
-        ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share")
+    set_tests_properties(ed3k_publish_many PROPERTIES TIMEOUT 1800 ENVIRONMENT "${mx_env_many}")
     set_tests_properties(ed3k_join PROPERTIES TIMEOUT 300
         ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root")
     add_executable(tst_ed3k_core tst_ed3k_core.cpp ed3k_fake_up.h ${CMAKE_SOURCE_DIR}/tests/engine/engine_fakes.h
@@ -106,6 +125,12 @@ if(TARGET mxcore)
     add_test(NAME ed3k_sources COMMAND tst_ed3k_sources)
     set_tests_properties(ed3k_sources PROPERTIES TIMEOUT 300
         ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_DOWNLOAD_DIR=${CMAKE_BINARY_DIR}/test-home/Downloads;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root")
+    # [ed3kcount-617] traffic by kind of message: both sides of an exchange, the sum, the log lines after the traffic line
+    add_executable(tst_ed3k_count tst_ed3k_count.cpp ed3k_test_util.h)
+    target_link_libraries(tst_ed3k_count PRIVATE mxnet_ed3k mxcore Qt6::Test Qt6::Network)
+    add_test(NAME ed3k_count COMMAND tst_ed3k_count)
+    set_tests_properties(ed3k_count PROPERTIES TIMEOUT 300
+        ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share")
     add_test(NAME ed3k_core COMMAND tst_ed3k_core)
     # 39 functions, most of them engine downloads that wait out a size trial: 330 s alone on a loaded machine
     set_tests_properties(ed3k_core PROPERTIES TIMEOUT 900

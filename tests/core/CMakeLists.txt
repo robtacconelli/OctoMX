@@ -27,6 +27,11 @@ mx_core_test(tst_file_fate)       # [seed-611] deleted, changed, or only away
 mx_core_test(tst_safe_tree)       # [del-611] the safe walk: no link, junction, mount or other drive entered
 mx_core_test(tst_profile_clock)   # [audit-611] the clock of a profile: only forward, at most 7 days a start
 mx_core_test(tst_database)
+mx_core_test(tst_map_hub)          # [maps-1] the networks' maps: read while watched, the last hour of counters
+mx_core_test(tst_network_map)      # [maps-2] the parts of a map: typed, compared member by member, cut to the limits
+if(TARGET tst_network_map)
+    target_link_libraries(tst_network_map PRIVATE mxmock)   # parts made in another library
+endif()
 mx_core_test(tst_library)
 if(TEST core_library)
     # [mine-614i] the rows of files a download lets go of wait for scans, slowed readings and thousands of files: 318 s
@@ -43,6 +48,7 @@ if(TARGET tst_library)
             TIMEOUT 60)
     endforeach()
 endif()
+mx_core_test(tst_library_unshared)   # [unshared-617] issue 76: the unshared files listed, shared again, kept out by OctoMX
 mx_core_test(tst_folder_nets)    # [net-611] networks switched off for a folder: the rule, the views, when a choice goes
 mx_core_test(tst_profile_sweep)   # [audit-611] what no longer means anything goes; a profile of 6.10 cleaned
 if(TEST core_profile_sweep)
@@ -88,6 +94,7 @@ endif()
 mx_core_test(tst_glue3)
 # diag-1: Connection Test (rules, masking, report text, port mapper against a fake router, manager)
 mx_core_test(tst_diag)
+mx_core_test(tst_host_class)   # [maps-618] LOCAL or OUTSIDE: the host classes of the Web index rule
 mx_core_test(tst_mac_core)   # [mac-1] macOS firewall answers, default route, NFD names
 if(TARGET tst_diag)
     target_link_libraries(tst_diag PRIVATE Qt6::Network)

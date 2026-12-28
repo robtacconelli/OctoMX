@@ -118,6 +118,8 @@ private slots:
     void finishedKeepAndDeleteNothingElse();
     void finishedChangedOrAdoptedIsKept();
     void torrentKeepThenDownloadAgain();
+    void rowOfATorrentTheBackendLacksTellsItsRows();     // [readd-617] r6 (review G2)
+    void namesUntoldConfirmedOnlyOnceTheRowHasThem();    // [readd-617] r6 (review G3)
     void torrentDeleteFileAndPartsFile();
     void folderTorrentDelete();
     void preexistingTorrentFileKept();
@@ -443,6 +445,68 @@ void TstEngineRemove::torrentKeepThenDownloadAgain()
     QTRY_VERIFY_WITH_TIMEOUT(env.info(again).done >= had, 5000);
     QVERIFY2(env.waitDone(again, 30000), qPrintable(env.info(again).statusText));
     QCOMPARE(readFile(file), data);
+}
+
+// [readd-617] r6 (review G2): a row whose torrent the backend does not have goes (the backend is not asked to remove it):
+// the backend is told the torrents the rows have now (TorrentBackend::torrentsWithRows), without that one, so what it
+// kept for the torrent's next add (the names an earlier add left its files under) goes in this session
+void TstEngineRemove::rowOfATorrentTheBackendLacksTellsItsRows()
+{
+    Env env(QStringLiteral("rm-t-rows"));
+    FakeTorrentBackend be;
+    const QString tid = be.makeTorrent(QStringLiteral("Sample Show - Episode 7.bin"),
+                                       {{QStringLiteral("Sample Show - Episode 7.bin"), randomBytes(256 * 1024, 41)}}, 64 * 1024);
+    const QString other = be.makeTorrent(QStringLiteral("Sample Show - Episode 8.bin"),
+                                         {{QStringLiteral("Sample Show - Episode 8.bin"), randomBytes(256 * 1024, 42)}}, 64 * 1024);
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(magnetFor(tid, QStringLiteral("Sample Show - Episode 7.bin")));
+    const QString keep = env.engine->downloadUri(magnetFor(other, QStringLiteral("Sample Show - Episode 8.bin")));
+    QTRY_VERIFY_WITH_TIMEOUT(be.active.contains(tid) && be.active.contains(other), 10000);
+    be.active.remove(tid);   // the backend does not have it (as a torrent its add left, or one never added in this session)
+    const int before = int(be.rowsTold.size());
+    env.engine->removeDownload(id, FileRemoval::Keep);
+    QTRY_VERIFY_WITH_TIMEOUT(be.rowsTold.size() > before, 5000);
+    QVERIFY2(!be.rowsTold.last().contains(tid), "the rows told still have the torrent of the row that went");
+    QVERIFY2(be.rowsTold.last().contains(other), "the rows told lack the torrent of a row that stays");
+    // a row whose torrent the backend has: the backend's removal handles it, nothing more is told
+    const int after = int(be.rowsTold.size());
+    env.engine->removeDownload(keep, FileRemoval::Keep);
+    QCoreApplication::processEvents();
+    QCOMPARE(int(be.rowsTold.size()), after);
+}
+
+// [readd-617] r6 (review G3): the backend took names at the add of a torrent (where an earlier add left its files) and says
+// so in its snapshot (namesUntold): the row confirms them (TorrentBackend::torrentNamesTaken) only once it has them. While
+// the backend renames the torrent (sn.renaming: the row does not follow now) nothing is confirmed; the next report after
+// that confirms the names the row then has
+void TstEngineRemove::namesUntoldConfirmedOnlyOnceTheRowHasThem()
+{
+    Env env(QStringLiteral("rm-t-untold"));
+    FakeTorrentBackend be;
+    const QString tid = be.makeTorrent(QStringLiteral("Sample Show"),
+                                       {{QStringLiteral("Sample Show - Episode 7.bin"), randomBytes(128 * 1024, 43)},
+                                        {QStringLiteral("Sample Show - Episode 8.bin"), randomBytes(128 * 1024, 44)}}, 64 * 1024);
+    be.known[tid].metadata = true;
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(magnetFor(tid, QStringLiteral("Sample Show")));
+    QTRY_VERIFY_WITH_TIMEOUT(be.active.contains(tid) && be.active.value(tid).metadata && env.info(id).size > 0, 10000);
+    FakeTorrent &t = be.active[tid];
+    t.origPaths = {{0, t.files.at(0).path}};
+    t.files[0].path = QStringLiteral("Sample Show/Sample Show - Episode 21.bin");
+    t.namesUntold = true;
+    t.renaming = true;
+    emit be.events->torrentChanged(tid);   // handled at once (the engine's connection is direct)
+    QVERIFY2(be.namesConfirmed.isEmpty(), "names confirmed while the row could not follow them");
+    be.active[tid].renaming = false;
+    emit be.events->torrentChanged(tid);
+    QCOMPARE(int(be.namesConfirmed.size()), 1);
+    QCOMPARE(be.namesConfirmed.first().first, tid);
+    const QMap<int, QString> want{{0, QStringLiteral("Sample Show/Sample Show - Episode 21.bin")}};
+    QCOMPARE(be.namesConfirmed.first().second, want);
+    // the backend stopped saying so: no more confirmations
+    be.active[tid].namesUntold = false;
+    emit be.events->torrentChanged(tid);
+    QCOMPARE(int(be.namesConfirmed.size()), 1);
 }
 
 void TstEngineRemove::torrentDeleteFileAndPartsFile()

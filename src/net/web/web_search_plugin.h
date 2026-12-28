@@ -8,12 +8,15 @@
 #include <QtCore/QSet>
 #include <QtCore/QTimer>
 
+#include <functional>
 #include <memory>
 
 #include "hit_builder.h"
 #include "http_index_provider.h"
 #include "mx/plugin.h"
+#include "mx/profile_clock.h"
 #include "search_backend.h"
+#include "web_map.h"
 
 class QNetworkAccessManager;
 
@@ -56,6 +59,11 @@ public:
     void cancelSearch(quint32 queryId) override;
     void searchFull(quint32 queryId) override;   // [search-1]
 
+    // [maps-1] the map of the Networks page (web_map.cpp)
+    bool hasMap() const override { return true; }
+    NetworkMap networkMap() const override;
+    void forgetMapRuns() override { m_mapRuns.forget(); }
+
     // --- module-internal API (tests, future backends)
     QList<SearchBackend *> backends() const { return m_backends; }
     SearchBackend *backend(const QString &id) const;
@@ -65,6 +73,18 @@ public:
     void setBuiltinProviders(const QByteArray &json) { m_builtinOverride = json; }
     bool installProviderFile(const QByteArray &json, const QString &suggestedName, QString *error);
     QString providersDir() const;
+    // [maps-3] Remove deletes a file of the user, so ONE rule says which: a regular file of this profile's providers.d
+    // (not a link nor a junction, its canonical path in the canonical folder, the folder no link nor junction) that
+    // holds exactly this one definition and nothing else ([maps-618] readDefinitionFile(): one definition object, an
+    // array of just it, or {"providers":[it]} with no other key, decided on the file's bytes now), which no other file
+    // names, and that is no built-in index nor a change of one. The list asks it when it is built (ServerEntry::isStatic
+    // offers Remove, ServerEntry::removeReason says why not) and removeServer() asks it again before it deletes.
+    // *file: the file the reason is about (full path), if there is one
+    RemoveReason removableFile(const QString &id, QString *file = nullptr) const;
+    // [maps-618] Try Now asks an index at most once in kTryFloorMs, whatever its minIntervalMs: a press inside that time
+    // sends nothing. Counted on a monotonic clock; tests give one of their own (ms that only move forward)
+    static constexpr qint64 kTryFloorMs = 5000;
+    void setTryClockForTest(std::function<qint64()> clock) { m_tryClock = std::move(clock); }
 
 private:
     struct ActiveSearch {
@@ -98,6 +118,14 @@ private:
     void probeFailingNow(const QStringList &ids);
     bool persistedEnabled(const QString &id, bool def) const;
     void persistEnabled(const QString &id, bool on);
+    // [maps-1] notes for the map (web_map.cpp)
+    void noteSearch(const ActiveSearch *s);
+    void noteAsked(SearchBackend *b, quint32 searchId);
+    void noteRows(SearchBackend *b, quint32 searchId);
+    void noteMore(SearchBackend *b, quint32 searchId);
+    void noteFinished(SearchBackend *b, quint32 searchId, bool ok, const QString &error);
+    void noteGone(SearchBackend *b);
+    void noteEnd(quint32 searchId, const ActiveSearch *s, bool outOfTime);
     QStringList trackers() const;
     FilterOptions filterFor(SearchBackend *b) const;
 
@@ -114,6 +142,21 @@ private:
     bool m_running = false;
     bool m_probing = false;
     NetworkStatus m_lastStatus;
+    MapRunLog m_mapRuns;       // [maps-1] the user's last searches
+    qint64 m_countsSince = ProfileClock::wallMs();   // [maps-618] the clock of the day fields (markOk(), markFailed())
+    QStringList providerFiles() const;   // the files the definitions are read from, in that order
+    // [maps-3] removableFile() when the list was last built, [maps-618] or when Remove was pressed last: the reason and
+    // the file (full path) per index; the system's words of a failed delete
+    struct RemoveState {
+        RemoveReason reason = RemoveReason::None;
+        QString file;
+        QString error;
+    };
+    QHash<QString, RemoveState> m_removeStates;
+    void noteRemoveState(const QString &id);
+    std::function<qint64()> m_tryClock;          // [maps-618] Try Now's floor; empty: the monotonic clock
+    QHash<QString, qint64> m_lastTry;           // [maps-618] id -> when Try Now last asked it (m_tryClock)
+    qint64 tryNow() const;
 };
 
 } // namespace mx::web

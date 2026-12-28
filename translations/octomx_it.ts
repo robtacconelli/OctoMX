@@ -705,10 +705,6 @@
         <translation>Un torrent lo sta prendendo in carico ora; riprova tra un momento.</translation>
     </message>
     <message>
-        <source>A tracker address starts with http://, https:// or udp://.</source>
-        <translation>L&apos;indirizzo di un tracker inizia con http://, https:// o udp://.</translation>
-    </message>
-    <message>
         <source>A udp:// address needs a port, for example udp://tracker.example.org:1337.</source>
         <translation>Un indirizzo udp:// richiede una porta, per esempio udp://tracker.example.org:1337.</translation>
     </message>
@@ -985,6 +981,39 @@
         <source>&quot;%1&quot; could not go back to &quot;Only Over I2P&quot;, so it is no longer limited to I2P. You can choose Only Over I2P for it again.</source>
         <extracomment>[i2p-616] Transfers status line, at the start: a torrent that was &quot;Only Over I2P&quot; could not be moved back there (its files were being moved or renamed, it is a shared file seeded as a torrent, or its record could not be written). %1 the torrent&apos;s name</extracomment>
         <translation>&quot;%1&quot; non è potuto tornare a &quot;Solo su I2P&quot;, quindi non è più limitato a I2P. Puoi scegliere di nuovo Solo su I2P per questo torrent.</translation>
+    </message>
+    <message>
+        <source>%1 is a built-in index: a file from outside cannot change it</source>
+        <translation>%1 è un indice incluso: un file esterno non può modificarlo</translation>
+    </message>
+    <message>
+        <source>%1 is defined twice in this file</source>
+        <translation>%1 è definito due volte in questo file</translation>
+    </message>
+    <message>
+        <source>%1: an index cannot mix addresses of this computer or its network with addresses on the internet</source>
+        <translation>%1: un indice non può mescolare indirizzi di questo computer o della sua rete con indirizzi su Internet</translation>
+    </message>
+    <message>
+        <source>%1: details.url must be http(s)</source>
+        <translation>%1: details.url deve essere http(s)</translation>
+    </message>
+    <message>
+        <source>%1: homepage must be http(s)</source>
+        <translation>%1: homepage deve essere http(s)</translation>
+    </message>
+    <message>
+        <source>%1: the host of %2 cannot be a template</source>
+        <translation>%1: l&apos;host di %2 non può essere un modello</translation>
+    </message>
+    <message>
+        <source>%1: the path is longer than Windows allows (%2 characters)</source>
+        <translation>%1: il percorso è più lungo di quanto consente Windows (%2 caratteri)</translation>
+    </message>
+    <message>
+        <source>A tracker address starts with http://, https://, udp://, ws:// or wss://.</source>
+        <extracomment>A tracker address the user typed has another beginning. ws:// and wss:// are WebTorrent trackers</extracomment>
+        <translation>L&apos;indirizzo di un tracker inizia con http://, https://, udp://, ws:// o wss://.</translation>
     </message>
     <message>
         <source>Cannot read the downloaded file</source>
@@ -1456,6 +1485,10 @@
         <translation>File non corrispondente: le parti inviate e il suo set di hash delle parti descrivono un altro file</translation>
     </message>
     <message>
+        <source>File changed on the server</source>
+        <translation>File cambiato sul server</translation>
+    </message>
+    <message>
         <source>File not found</source>
         <translation>File non trovato</translation>
     </message>
@@ -1615,6 +1648,10 @@
     <message>
         <source>Hashing %1 of %2: %3</source>
         <translation>Calcolo hash %1 di %2: %3</translation>
+    </message>
+    <message>
+        <source>Host not found</source>
+        <translation>Host non trovato</translation>
     </message>
     <message>
         <source>I2P is not supported</source>
@@ -2182,12 +2219,22 @@
         <translation>Non usato (nessun file corrispondente nel torrent)</translation>
     </message>
     <message>
+        <source>Not used while a proxy is set</source>
+        <extracomment>Transfers, a torrent&apos;s tracker row: a WebTorrent tracker (ws://, wss://) is not asked while a proxy is set</extracomment>
+        <translation>Non usato mentre è impostato un proxy</translation>
+    </message>
+    <message>
         <source>Not used yet: unverified (needs a part hash set)</source>
         <translation>Non ancora usato: non verificato (serve un set di hash delle parti)</translation>
     </message>
     <message>
         <source>Not used yet: unverified (waiting for the torrent&apos;s file list to check it)</source>
         <translation>Non ancora usato: non verificato (in attesa dell&apos;elenco dei file del torrent per controllarlo)</translation>
+    </message>
+    <message>
+        <source>Not used: WebTorrent is off</source>
+        <extracomment>Transfers, a torrent&apos;s tracker row: a WebTorrent tracker (ws://, wss://) is not asked, WebTorrent is switched off in Settings</extracomment>
+        <translation>Non usato: WebTorrent è disattivato</translation>
     </message>
     <message>
         <source>Not used: claims a different file</source>
@@ -2559,10 +2606,6 @@
         <translation>Pronto (%1)</translation>
     </message>
     <message>
-        <source>Ready (%1, %2)</source>
-        <translation>Pronto (%1, %2)</translation>
-    </message>
-    <message>
         <source>Ready (%1, %2) High ID</source>
         <translation>Pronto (%1, %2) High ID</translation>
     </message>
@@ -2577,6 +2620,10 @@
     <message>
         <source>Received</source>
         <translation>Ricevuto</translation>
+    </message>
+    <message>
+        <source>Redirect not followed</source>
+        <translation>Reindirizzamento non seguito</translation>
     </message>
     <message>
         <source>Refused</source>
@@ -2617,6 +2664,10 @@
     <message>
         <source>Removed</source>
         <translation>Rimosso</translation>
+    </message>
+    <message>
+        <source>Request failed</source>
+        <translation>Richiesta non riuscita</translation>
     </message>
     <message>
         <source>Requesting</source>
@@ -3805,14 +3856,6 @@
         </translation>
     </message>
     <message numerus="yes">
-        <source>%n incoming</source>
-        <extracomment>Networks, the OctoMX network&apos;s status: incoming links (the demo)</extracomment>
-        <translation>
-            <numerusform>%n in entrata</numerusform>
-            <numerusform>%n in entrata</numerusform>
-        </translation>
-    </message>
-    <message numerus="yes">
         <source>%n incoming TLS</source>
         <extracomment>Connection Test, Gnutella, Encryption (TLS): incoming connections with TLS</extracomment>
         <translation>
@@ -4342,6 +4385,14 @@
         <translation>Verifica...</translation>
     </message>
     <message>
+        <source>%1: a provider id has no control or invisible characters, no unassigned ones, no &quot;/&quot; and no &quot;\&quot;</source>
+        <translation>%1: l&apos;ID di un fornitore non può avere caratteri di controllo o invisibili, caratteri non assegnati, &quot;/&quot; o &quot;\&quot;</translation>
+    </message>
+    <message>
+        <source>%1: name longer than %2 characters</source>
+        <translation>%1: nome più lungo di %2 caratteri</translation>
+    </message>
+    <message>
         <source>WMV/ASF &quot;release&quot; (classic DRM/codec fake)</source>
         <translation>&quot;Release&quot; WMV/ASF (classico falso con DRM/codec)</translation>
     </message>
@@ -4490,10 +4541,6 @@
         <translation>Funziona, non raggiungibile da Internet</translation>
     </message>
     <message>
-        <source>Works, one index does not answer</source>
-        <translation>Funziona, un indice non risponde</translation>
-    </message>
-    <message>
         <source>Works, reachability unknown</source>
         <translation>Funziona, raggiungibilità sconosciuta</translation>
     </message>
@@ -4504,6 +4551,10 @@
     <message>
         <source>Works, some checks need attention: %1 (yellow rows).</source>
         <translation>Funziona, alcuni controlli richiedono attenzione: %1 (righe gialle).</translation>
+    </message>
+    <message>
+        <source>Works, two indexes do not answer</source>
+        <translation>Funziona, due indici non rispondono</translation>
     </message>
     <message>
         <source>Wrong file (URN mismatch)</source>
@@ -4955,6 +5006,10 @@
         <translation>i suoi pezzi non corrispondono ai dati</translation>
     </message>
     <message>
+        <source>larger than 1 MB</source>
+        <translation>più grande di 1 MB</translation>
+    </message>
+    <message>
         <source>last 15 min</source>
         <translation>ultimi 15 min</translation>
     </message>
@@ -5009,6 +5064,10 @@
     <message>
         <source>more data than requested</source>
         <translation>più dati di quelli richiesti</translation>
+    </message>
+    <message>
+        <source>more than %1 definitions in one file</source>
+        <translation>più di %1 definizioni in un file</translation>
     </message>
     <message>
         <source>move failed</source>
@@ -5070,6 +5129,10 @@
     <message>
         <source>no files</source>
         <translation>nessun file</translation>
+    </message>
+    <message>
+        <source>no free file name in the folder of your definitions</source>
+        <translation>nessun nome di file libero nella cartella delle tue definizioni</translation>
     </message>
     <message>
         <source>no incoming peer connection in 15 min while downloading</source>
@@ -5196,6 +5259,11 @@
         <translation>non serve, lì solo torrent</translation>
     </message>
     <message>
+        <source>not sent: too many requests to this site are waiting</source>
+        <extracomment>Networks page and Connection Test, a web torrent index: OctoMX did not send this request because too many requests of the user&apos;s indexes already wait for the same site (more than 256)</extracomment>
+        <translation>non inviata: troppe richieste a questo sito sono in attesa</translation>
+    </message>
+    <message>
         <source>not tested: %1</source>
         <translation>non testato: %1</translation>
     </message>
@@ -5294,6 +5362,10 @@
     <message>
         <source>port mapping is switched off (Settings, Internet Connection)</source>
         <translation>la mappatura delle porte è disattivata (Impostazioni, Connessione Internet)</translation>
+    </message>
+    <message>
+        <source>provider id longer than %1 characters</source>
+        <translation>ID del fornitore più lungo di %1 caratteri</translation>
     </message>
     <message>
         <source>push timeout (no GIV)</source>
@@ -5445,6 +5517,11 @@
         <translation>l&apos;API UPnP NAT di Windows non è disponibile (%1)</translation>
     </message>
     <message>
+        <source>the answer took too long to read</source>
+        <extracomment>Networks page and Connection Test, a web torrent index: its answer was not read because reading it took longer than OctoMX allows (a pattern of the index&apos;s definition that is too slow for what the site sent)</extracomment>
+        <translation>la lettura della risposta ha richiesto troppo tempo</translation>
+    </message>
+    <message>
         <source>the archive contains a symbolic link: %1</source>
         <translation>l&apos;archivio contiene un collegamento simbolico: %1</translation>
     </message>
@@ -5515,6 +5592,10 @@
     <message>
         <source>the folder is taken</source>
         <translation>la cartella è occupata</translation>
+    </message>
+    <message>
+        <source>the folder of your definitions is a link</source>
+        <translation>la cartella delle tue definizioni è un collegamento</translation>
     </message>
     <message>
         <source>the gateway is not reached through the chosen adapter</source>
@@ -6697,6 +6778,10 @@
     <message>
         <source>Redirect without a Location header</source>
         <translation>Reindirizzamento senza intestazione Location</translation>
+    </message>
+    <message>
+        <source>Redirected from the internet to this computer or its network: refused</source>
+        <translation>Reindirizzato da Internet a questo computer o alla sua rete: rifiutato</translation>
     </message>
     <message>
         <source>Refused by the user</source>
@@ -8207,13 +8292,6 @@
         </translation>
     </message>
     <message numerus="yes">
-        <source>%n index source(s)</source>
-        <translation>
-            <numerusform>%n fonte indice</numerusform>
-            <numerusform>%n fonti indice</numerusform>
-        </translation>
-    </message>
-    <message numerus="yes">
         <source>%n incoming peer connection(s)</source>
         <translation>
             <numerusform>%n connessione peer in entrata</numerusform>
@@ -8729,6 +8807,2659 @@
     </message>
 </context>
 <context>
+    <name>NetworkMaps</name>
+    <message>
+        <source>just now</source>
+        <extracomment>Networks page, a map: something happened less than 5 seconds ago</extracomment>
+        <translation>proprio ora</translation>
+    </message>
+    <message>
+        <source>%1 d ago</source>
+        <extracomment>Networks page, a map: how many days ago something happened. %1: a number</extracomment>
+        <translation>%1 g fa</translation>
+    </message>
+    <message>
+        <source>Name</source>
+        <extracomment>Networks page, a column of a network&apos;s list: the name of the row</extracomment>
+        <translation>Nome</translation>
+    </message>
+    <message>
+        <source>Address</source>
+        <extracomment>Networks page, a column of a network&apos;s list: the address of the row</extracomment>
+        <translation>Indirizzo</translation>
+    </message>
+    <message>
+        <source>State</source>
+        <extracomment>Networks page, a column of a network&apos;s list: what the row does now
+----------
+Networks page, Kad: the state of a lookup</extracomment>
+        <translation>Stato</translation>
+    </message>
+    <message>
+        <source>You</source>
+        <extracomment>Networks page, a map: the dot of this computer</extracomment>
+        <translation>Tu</translation>
+    </message>
+    <message>
+        <source>%1 ms</source>
+        <extracomment>Networks page, a map: a time in milliseconds</extracomment>
+        <translation>%1 ms</translation>
+    </message>
+    <message>
+        <source>%1 s</source>
+        <extracomment>Networks page, a map: a time in seconds. %1: a number, &quot;2&quot; or &quot;1.5&quot;</extracomment>
+        <translation>%1 s</translation>
+    </message>
+    <message>
+        <source>Search for something: the map shows who answers.</source>
+        <extracomment>Networks page, a map of searches before the first search</extracomment>
+        <translation>Cerca qualcosa: la mappa mostra chi risponde.</translation>
+    </message>
+    <message>
+        <source>The first numbers come a few seconds after the start.</source>
+        <extracomment>Networks page, in place of a chart of counters that has no numbers yet</extracomment>
+        <translation>I primi numeri arrivano pochi secondi dopo l&apos;avvio.</translation>
+    </message>
+    <message>
+        <source>60 min ago</source>
+        <extracomment>Networks page, a chart of the last hour: its left end</extracomment>
+        <translation>60 min fa</translation>
+    </message>
+    <message>
+        <source>now</source>
+        <comment>the right end of a chart</comment>
+        <extracomment>Networks page, a chart: its right end, the present moment</extracomment>
+        <translation>ora</translation>
+    </message>
+    <message>
+        <source>No node is known yet.</source>
+        <extracomment>Networks page, in place of a picture of nodes: the network runs and knows no node yet</extracomment>
+        <translation>Non si conosce ancora nessun nodo.</translation>
+    </message>
+    <message>
+        <source>waiting</source>
+        <extracomment>Networks page, the legend of a map: a node that was asked and has not answered yet
+----------
+Networks page, Kad, the state of a lookup (beside &quot;running&quot; and &quot;ended&quot;): a search of the user that has not started yet, because a lookup of the same word runs or 64 lookups run</extracomment>
+        <translation>in attesa</translation>
+    </message>
+    <message>
+        <source>no answer</source>
+        <extracomment>Networks page, the legend of a map: a node that was asked and did not answer</extracomment>
+        <translation>nessuna risposta</translation>
+    </message>
+    <message>
+        <source>you called</source>
+        <extracomment>Networks page, a map: who opened the link to this peer: we</extracomment>
+        <translation>da te</translation>
+    </message>
+    <message>
+        <source>they called</source>
+        <extracomment>Networks page, a map: who opened the link to this peer: the peer</extracomment>
+        <translation>dall&apos;altro</translation>
+    </message>
+    <message>
+        <source>relayed</source>
+        <extracomment>Networks page, a map: a link that goes through another user</extracomment>
+        <translation>tramite relay</translation>
+    </message>
+    <message>
+        <source>through another user</source>
+        <extracomment>Networks page, a map: the address of a peer reached through another user</extracomment>
+        <translation>tramite un altro utente</translation>
+    </message>
+    <message>
+        <source>Copy ID</source>
+        <extracomment>Networks page, the menu of a network&apos;s list: copies the IDs of the rows</extracomment>
+        <translation>Copia ID</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n shown</source>
+        <extracomment>Networks page, a map: some of the nodes are drawn. %1: how many are drawn; %n: how many there are</extracomment>
+        <translation>
+            <numerusform>%1 di %n mostrato</numerusform>
+            <numerusform>%1 di %n mostrati</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>%1, %2</source>
+        <extracomment>Networks page, a map: two parts of one line, as &quot;Connected for 2 h, takes no searches now&quot;. Keep the order if you can</extracomment>
+        <translation>%1, %2</translation>
+    </message>
+    <message>
+        <source>%1: %2</source>
+        <extracomment>Networks page, a map: a thing and what is said of it, as &quot;eMule: 40 results&quot;. %1: the thing; %2: what is said</extracomment>
+        <translation>%1: %2</translation>
+    </message>
+    <message>
+        <source>%1 (%2)</source>
+        <extracomment>Networks page, a map: a text and a remark on it, as &quot;Connections (40 of 2 000 shown)&quot;. %1: the text; %2: the remark</extracomment>
+        <translation>%1 (%2)</translation>
+    </message>
+    <message>
+        <source>seen for 15 min</source>
+        <extracomment>Networks page, BitTorrent, the legend of the ring: a node the map has seen for at least 15 minutes</extracomment>
+        <translation>visto da 15 min</translation>
+    </message>
+    <message>
+        <source>newer</source>
+        <translation>più recente</translation>
+    </message>
+    <message>
+        <source>in use</source>
+        <extracomment>Networks page, BitTorrent, the legend of the buckets: places of the routing table that have a node</extracomment>
+        <translation>in uso</translation>
+    </message>
+    <message>
+        <source>spare</source>
+        <translation>di riserva</translation>
+    </message>
+    <message>
+        <source>find peers</source>
+        <translation>trova peer</translation>
+    </message>
+    <message>
+        <source>find node</source>
+        <translation>trova nodo</translation>
+    </message>
+    <message>
+        <source>announce</source>
+        <translation>annuncio</translation>
+    </message>
+    <message>
+        <source>ping</source>
+        <translation>ping</translation>
+    </message>
+    <message>
+        <source>Find peers</source>
+        <extracomment>Networks page, BitTorrent, the list of DHT lookups: looks for the computers that have a torrent</extracomment>
+        <translation>Trova peer</translation>
+    </message>
+    <message>
+        <source>Refresh</source>
+        <extracomment>Networks page, BitTorrent, the list of DHT lookups: looks for nodes near the own ID</extracomment>
+        <translation>Aggiorna</translation>
+    </message>
+    <message>
+        <source>Other</source>
+        <translation>Altro</translation>
+    </message>
+    <message>
+        <source>your torrent</source>
+        <extracomment>Networks page, BitTorrent, a lookup&apos;s subject under Hide Addresses: in place of the name of one of the user&apos;s torrents</extracomment>
+        <translation>il tuo torrent</translation>
+    </message>
+    <message>
+        <source>nodes near your ID</source>
+        <translation>nodi vicini al tuo ID</translation>
+    </message>
+    <message>
+        <source>Bits shared with your ID: %1</source>
+        <translation>Bit in comune con il tuo ID: %1</translation>
+    </message>
+    <message>
+        <source>Bits shared with your ID: %1 or more</source>
+        <extracomment>Networks page, BitTorrent, the tool tip of the last bucket: it holds every node that shares more bits</extracomment>
+        <translation>Bit in comune con il tuo ID: %1 o più</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n place(s) in use</source>
+        <extracomment>Networks page, BitTorrent, the tool tip of a bucket. %1: nodes in it; %n: how many it can hold</extracomment>
+        <translation>
+            <numerusform>%1 di %n posto in uso</numerusform>
+            <numerusform>%1 di %n posti in uso</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Spare nodes: %1</source>
+        <translation>Nodi di riserva: %1</translation>
+    </message>
+    <message>
+        <source>Name or ID</source>
+        <translation>Nome o ID</translation>
+    </message>
+    <message>
+        <source>Kind</source>
+        <translation>Tipo</translation>
+    </message>
+    <message>
+        <source>DHT node</source>
+        <translation>Nodo DHT</translation>
+    </message>
+    <message>
+        <source>Tracker</source>
+        <translation>Tracker</translation>
+    </message>
+    <message>
+        <source>DHT node (added)</source>
+        <extracomment>Networks page, BitTorrent: a DHT node the user added by hand in the settings</extracomment>
+        <translation>Nodo DHT (aggiunto)</translation>
+    </message>
+    <message>
+        <source>Bootstrap router</source>
+        <extracomment>Networks page, BitTorrent: a computer that gives a new DHT node its first addresses</extracomment>
+        <translation>Router di avvio</translation>
+    </message>
+    <message>
+        <source>Shared Bits</source>
+        <extracomment>Networks page, a column: how many bits at the start of a node&apos;s ID are the same as in our own</extracomment>
+        <translation>Bit in comune</translation>
+    </message>
+    <message>
+        <source>Seen For</source>
+        <extracomment>Networks page, a column: for how long the map has seen this node (&quot;4 min 12 s&quot;)</extracomment>
+        <translation>Visto da</translation>
+    </message>
+    <message numerus="yes">
+        <source>keeps the peers of %n torrent(s) of others</source>
+        <extracomment>Networks page, after the state of BitTorrent: for how many torrents of other people the DHT keeps the list of who has them on this computer</extracomment>
+        <translation>
+            <numerusform>tiene i peer di %n torrent di altri</numerusform>
+            <numerusform>tiene i peer di %n torrent di altri</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>In use</source>
+        <extracomment>Networks page, BitTorrent: the state of a node that is in the table of DHT nodes</extracomment>
+        <translation>In uso</translation>
+    </message>
+    <message>
+        <source>DHT nodes by ID (middle = closest to yours)</source>
+        <translation>Nodi DHT per ID (centro = più vicini al tuo)</translation>
+    </message>
+    <message>
+        <source>lookup</source>
+        <extracomment>legend of a picture: the place of what a search in the network looks for</extracomment>
+        <translation>ricerca</translation>
+    </message>
+    <message>
+        <source>DHT nodes per bucket (bits shared)</source>
+        <translation>Nodi DHT per bucket (bit in comune)</translation>
+    </message>
+    <message>
+        <source>DHT messages, last hour</source>
+        <translation>Messaggi DHT, ultima ora</translation>
+    </message>
+    <message>
+        <source>No.</source>
+        <extracomment>Networks page, the list of lookups: the number a lookup has in the picture</extracomment>
+        <translation>N.</translation>
+    </message>
+    <message>
+        <source>For</source>
+        <extracomment>Networks page, the list of lookups: what it looks for (a torrent)
+----------
+Networks page, Kad, a column: what a lookup looks for (a word, a file)</extracomment>
+        <translation>Cosa cerca</translation>
+    </message>
+    <message>
+        <source>Waiting</source>
+        <extracomment>Networks page, the list of lookups: nodes that were asked and have not answered yet</extracomment>
+        <translation>In attesa</translation>
+    </message>
+    <message>
+        <source>Answers</source>
+        <extracomment>Networks page, Kad, a column: how many nodes answered a lookup</extracomment>
+        <translation>Risposte</translation>
+    </message>
+    <message>
+        <source>Timeouts</source>
+        <translation>Timeout</translation>
+    </message>
+    <message>
+        <source>Left</source>
+        <extracomment>Networks page, the list of lookups: nodes that can still be asked</extracomment>
+        <translation>Rimasti</translation>
+    </message>
+    <message>
+        <source>The DHT is off.</source>
+        <extracomment>Networks page, BitTorrent, on the pictures of the DHT when BitTorrent runs without it (a proxy, I2P only, or switched off in Settings)</extracomment>
+        <translation>La DHT è spenta.</translation>
+    </message>
+    <message>
+        <source>Show the DHT nodes known through this computer&apos;s address %1</source>
+        <translation>Mostra i nodi DHT conosciuti tramite l&apos;indirizzo %1 di questo computer</translation>
+    </message>
+    <message>
+        <source>DHT lookups running now (%1 of %2)</source>
+        <translation>Ricerche DHT in corso ora (%1 di %2)</translation>
+    </message>
+    <message>
+        <source>DHT lookups running now (%1)</source>
+        <translation>Ricerche DHT in corso ora (%1)</translation>
+    </message>
+    <message>
+        <source>Address: %1</source>
+        <translation>Indirizzo: %1</translation>
+    </message>
+    <message>
+        <source>ID: %1</source>
+        <translation>ID: %1</translation>
+    </message>
+    <message>
+        <source>Seen by this map for: %1</source>
+        <translation>Visto su questa mappa da: %1</translation>
+    </message>
+    <message>
+        <source>You, with the ID %1</source>
+        <translation>Tu, con l&apos;ID %1</translation>
+    </message>
+    <message>
+        <source>Lookup %1: %2, %3</source>
+        <extracomment>Networks page, BitTorrent, the tool tip of a lookup. %1: its number; %2: its kind; %3: what it looks for</extracomment>
+        <translation>Ricerca %1: %2, %3</translation>
+    </message>
+    <message>
+        <source>received per minute</source>
+        <translation>ricevuti al minuto</translation>
+    </message>
+    <message>
+        <source>What other nodes asked this computer</source>
+        <translation>Che cosa hanno chiesto altri nodi a questo computer</translation>
+    </message>
+    <message>
+        <source>sent per minute</source>
+        <translation>inviati al minuto</translation>
+    </message>
+    <message>
+        <source>What this computer asked other nodes. It asks for nodes with &quot;find peers&quot; messages too</source>
+        <translation>Che cosa ha chiesto questo computer ad altri nodi. Chiede nodi anche con i messaggi &quot;trova peer&quot;</translation>
+    </message>
+    <message>
+        <source>logged in (TCP)</source>
+        <translation>accesso eseguito (TCP)</translation>
+    </message>
+    <message>
+        <source>asked over UDP</source>
+        <translation>interpellato via UDP</translation>
+    </message>
+    <message>
+        <source>obfuscation</source>
+        <extracomment>what an eD2k server can do: connections that are scrambled against filtering</extracomment>
+        <translation>offuscamento</translation>
+    </message>
+    <message>
+        <source>over 4 GB</source>
+        <translation>oltre 4 GB</translation>
+    </message>
+    <message>
+        <source>compression</source>
+        <translation>compressione</translation>
+    </message>
+    <message>
+        <source>Logged in, LowID</source>
+        <translation>Accesso eseguito, LowID</translation>
+    </message>
+    <message>
+        <source>Logged in, HighID</source>
+        <translation>Accesso eseguito, HighID</translation>
+    </message>
+    <message>
+        <source>Logged in for %1, LowID</source>
+        <extracomment>the eD2k server we are logged in to. %1: a time, &quot;3 h 12 min&quot;</extracomment>
+        <translation>Accesso eseguito da %1, LowID</translation>
+    </message>
+    <message>
+        <source>Logged in for %1, HighID</source>
+        <translation>Accesso eseguito da %1, HighID</translation>
+    </message>
+    <message>
+        <source>Connecting...</source>
+        <translation>Connessione in corso...</translation>
+    </message>
+    <message>
+        <source>Answers</source>
+        <comment>state of a server</comment>
+        <extracomment>Networks page, eD2k: the state of a server that is not ours and answers our questions (&quot;it answers&quot;); not a count</extracomment>
+        <translation>Risponde</translation>
+    </message>
+    <message>
+        <source>Not asked yet</source>
+        <translation>Non ancora interpellato</translation>
+    </message>
+    <message>
+        <source>Ping</source>
+        <translation>Ping</translation>
+    </message>
+    <message>
+        <source>Users</source>
+        <translation>Utenti</translation>
+    </message>
+    <message>
+        <source>Files</source>
+        <translation>File</translation>
+    </message>
+    <message>
+        <source>Features</source>
+        <extracomment>a column: what the server can do (&quot;obfuscation, over 4 GB&quot;)</extracomment>
+        <translation>Funzioni</translation>
+    </message>
+    <message>
+        <source>Servers by answer time and users (size = files)</source>
+        <translation>Server per tempo di risposta e utenti (dimensione = file)</translation>
+    </message>
+    <message>
+        <source>Your files on this server</source>
+        <translation>I tuoi file su questo server</translation>
+    </message>
+    <message>
+        <source>offered</source>
+        <translation>offerti</translation>
+    </message>
+    <message>
+        <source>not possible</source>
+        <translation>impossibili</translation>
+    </message>
+    <message>
+        <source>Found for the last search</source>
+        <translation>Trovati con l&apos;ultima ricerca</translation>
+    </message>
+    <message>
+        <source>logged in</source>
+        <translation>accesso eseguito</translation>
+    </message>
+    <message>
+        <source>answers</source>
+        <translation>risponde</translation>
+    </message>
+    <message>
+        <source>not asked yet</source>
+        <translation>non ancora interpellato</translation>
+    </message>
+    <message>
+        <source>Found for &quot;%1&quot;</source>
+        <extracomment>eD2k map, above the bars. %1: the words of the user&apos;s last search</extracomment>
+        <translation>Trovati per &quot;%1&quot;</translation>
+    </message>
+    <message>
+        <source>The list of servers is empty.</source>
+        <translation>La lista dei server è vuota.</translation>
+    </message>
+    <message>
+        <source>Not logged in to a server: your files are offered after the login.</source>
+        <translation>Accesso a un server non eseguito: i tuoi file vengono offerti dopo l&apos;accesso.</translation>
+    </message>
+    <message>
+        <source>You share no files that eD2k could offer.</source>
+        <translation>Non condividi file che eD2k possa offrire.</translation>
+    </message>
+    <message>
+        <source>No server was asked.</source>
+        <translation>Nessun server è stato interpellato.</translation>
+    </message>
+    <message>
+        <source>Waiting for a server...</source>
+        <translation>In attesa di un server...</translation>
+    </message>
+    <message>
+        <source>others cannot reach you directly</source>
+        <translation>gli altri non possono raggiungerti direttamente</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n server(s) answer</source>
+        <extracomment>after the state of eD2k. %1: servers that answer, %n: all servers of the list</extracomment>
+        <translation>
+            <numerusform>%1 di %n server risponde</numerusform>
+            <numerusform>%1 di %n server rispondono</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Answer time: %1 ms, measured %2</source>
+        <extracomment>a server&apos;s tool tip; the time is that of its answer to our question over UDP. %2: &quot;9 min 12 s ago&quot;</extracomment>
+        <translation>Tempo di risposta: %1 ms, misurato %2</translation>
+    </message>
+    <message>
+        <source>Answer time: not measured</source>
+        <translation>Tempo di risposta: non misurato</translation>
+    </message>
+    <message numerus="yes">
+        <source>It says it has %1 user(s)</source>
+        <extracomment>numbers a server claims about itself. %1: a number, or &quot;?&quot; when it does not say</extracomment>
+        <translation>
+            <numerusform>Dice di avere %1 utente</numerusform>
+            <numerusform>Dice di avere %1 utenti</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 file(s)</source>
+        <translation>
+            <numerusform>%1 file</numerusform>
+            <numerusform>%1 file</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Users with a LowID: %1</source>
+        <translation>Utenti con LowID: %1</translation>
+    </message>
+    <message>
+        <source>Most files of one user: %1</source>
+        <translation>Massimo di file per utente: %1</translation>
+    </message>
+    <message>
+        <source>Failed logins in a row: %1</source>
+        <translation>Accessi falliti di fila: %1</translation>
+    </message>
+    <message>
+        <source>Version: %1</source>
+        <translation>Versione: %1</translation>
+    </message>
+    <message>
+        <source>It looks like one of the known fake servers.</source>
+        <translation>Sembra uno dei falsi server conosciuti.</translation>
+    </message>
+    <message>
+        <source>not measured</source>
+        <translation>non misurato</translation>
+    </message>
+    <message>
+        <source>users</source>
+        <extracomment>the upward axis of the servers&apos; picture</extracomment>
+        <translation>utenti</translation>
+    </message>
+    <message>
+        <source>%1 offered</source>
+        <extracomment>the user&apos;s shared files on the eD2k server</extracomment>
+        <translation>%1 offerti</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 waiting (all offered in about %n minute(s))</source>
+        <extracomment>%1: files, %n: the minutes until the last of them is offered</extracomment>
+        <translation>
+            <numerusform>%1 in attesa (tutti offerti tra circa %n minuto)</numerusform>
+            <numerusform>%1 in attesa (tutti offerti tra circa %n minuti)</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>One packet a minute with at most %1 file(s)</source>
+        <extracomment>%1: files</extracomment>
+        <translation>
+            <numerusform>Un pacchetto al minuto con al massimo %1 file</numerusform>
+            <numerusform>Un pacchetto al minuto con al massimo %1 file</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>the next at %1</source>
+        <extracomment>%1: a time of day</extracomment>
+        <translation>il prossimo alle %1</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 over the server&apos;s limit of %2 file(s)</source>
+        <translation>
+            <numerusform>%1 oltre il limite del server di %2 file</numerusform>
+            <numerusform>%1 oltre il limite del server di %2 file</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>%1 too large for this server</source>
+        <translation>%1 troppo grandi per questo server</translation>
+    </message>
+    <message numerus="yes">
+        <source>Asked by the server to connect to somebody: %1 time(s) in this session</source>
+        <extracomment>with a LowID the server passes on that somebody wants a file</extracomment>
+        <translation>
+            <numerusform>Il server ti ha chiesto di connetterti a qualcuno: %1 volta in questa sessione</numerusform>
+            <numerusform>Il server ti ha chiesto di connetterti a qualcuno: %1 volte in questa sessione</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>One square = %1 file(s)</source>
+        <extracomment>%1: a number. Under the squares that stand for the user&apos;s files</extracomment>
+        <translation>
+            <numerusform>Un quadrato = %1 file</numerusform>
+            <numerusform>Un quadrato = %1 file</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>not asked</source>
+        <extracomment>a server and the user&apos;s last search
+----------
+Networks page, Rats: a peer that got no search yet</extracomment>
+        <translation>non interpellato</translation>
+    </message>
+    <message>
+        <source>its turn comes</source>
+        <translation>arriverà il suo turno</translation>
+    </message>
+    <message>
+        <source>nothing or no answer</source>
+        <translation>niente o nessuna risposta</translation>
+    </message>
+    <message>
+        <source>asked</source>
+        <translation>interpellato</translation>
+    </message>
+    <message>
+        <source>nothing found</source>
+        <translation>niente trovato</translation>
+    </message>
+    <message>
+        <source>nothing new</source>
+        <extracomment>Networks page, the last search: a Rats peer or an eD2k server brought only results that others had brought already</extracomment>
+        <translation>niente di nuovo</translation>
+    </message>
+    <message>
+        <source>Not asked: the search was full or ended before its turn</source>
+        <translation>Non interpellato: la ricerca era piena o finita prima del suo turno</translation>
+    </message>
+    <message>
+        <source>Not asked yet: one server a second</source>
+        <translation>Non ancora interpellato: un server al secondo</translation>
+    </message>
+    <message>
+        <source>Asked, no answer yet</source>
+        <extracomment>a server that has nothing for a search over UDP does not say so</extracomment>
+        <translation>Interpellato, ancora nessuna risposta</translation>
+    </message>
+    <message>
+        <source>Nothing found or no answer: over UDP a server that has nothing may stay silent</source>
+        <translation>Niente trovato o nessuna risposta: via UDP un server che non ha nulla può restare in silenzio</translation>
+    </message>
+    <message>
+        <source>It answered that it has nothing</source>
+        <translation>Ha risposto che non ha nulla</translation>
+    </message>
+    <message numerus="yes">
+        <source>It sent %1 result(s)</source>
+        <extracomment>%1: a number of results of one server</extracomment>
+        <translation>
+            <numerusform>Ha inviato %1 risultato</numerusform>
+            <numerusform>Ha inviato %1 risultati</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of them no server had sent before</source>
+        <extracomment>%1: how many of the results of one server no server had sent before</extracomment>
+        <translation>
+            <numerusform>%1 non inviato prima da nessun server</numerusform>
+            <numerusform>%1 non inviati prima da nessun server</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>It has more than was asked for</source>
+        <translation>Ne ha più di quanti ne siano stati chiesti</translation>
+    </message>
+    <message numerus="yes">
+        <source>and %n more server(s)</source>
+        <translation>
+            <numerusform>e %n altro server</numerusform>
+            <numerusform>e altri %n server</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Relay</source>
+        <translation>Relay</translation>
+    </message>
+    <message>
+        <source>Index node</source>
+        <translation>Nodo indice</translation>
+    </message>
+    <message>
+        <source>User</source>
+        <translation>Utente</translation>
+    </message>
+    <message>
+        <source>Relayed user</source>
+        <translation>Utente tramite relay</translation>
+    </message>
+    <message>
+        <source>Node</source>
+        <translation>Nodo</translation>
+    </message>
+    <message>
+        <source>Visitor</source>
+        <translation>Visitatore</translation>
+    </message>
+    <message>
+        <source>checked</source>
+        <extracomment>Networks page, ed3k, a contact of the routing table: it answered its last check</extracomment>
+        <translation>verificato</translation>
+    </message>
+    <message>
+        <source>check due</source>
+        <extracomment>Networks page, ed3k, a contact of the routing table: it is time to check it again</extracomment>
+        <translation>da verificare</translation>
+    </message>
+    <message>
+        <source>check failed</source>
+        <extracomment>Networks page, ed3k, a contact of the routing table: its last check failed</extracomment>
+        <translation>verifica fallita</translation>
+    </message>
+    <message>
+        <source>added by you, not connected</source>
+        <translation>aggiunto da te, non connesso</translation>
+    </message>
+    <message>
+        <source>ID</source>
+        <translation>ID</translation>
+    </message>
+    <message>
+        <source>Program</source>
+        <translation>Programma</translation>
+    </message>
+    <message>
+        <source>Role</source>
+        <translation>Ruolo</translation>
+    </message>
+    <message>
+        <source>Added node</source>
+        <translation>Nodo aggiunto</translation>
+    </message>
+    <message>
+        <source>Open connections by what they are for</source>
+        <translation>Connessioni aperte per scopo</translation>
+    </message>
+    <message>
+        <source>Routing table, by bits shared</source>
+        <translation>Tabella di routing, per bit in comune</translation>
+    </message>
+    <message>
+        <source>Your files on the network</source>
+        <translation>I tuoi file nella rete</translation>
+    </message>
+    <message>
+        <source>done</source>
+        <translation>fatto</translation>
+    </message>
+    <message>
+        <source>failed</source>
+        <translation>non riuscito</translation>
+    </message>
+    <message>
+        <source>no room</source>
+        <translation>senza posto</translation>
+    </message>
+    <message>
+        <source>Not connected</source>
+        <translation>Non connesso</translation>
+    </message>
+    <message>
+        <source>You share no files on ed3k.</source>
+        <translation>Non condividi file su ed3k.</translation>
+    </message>
+    <message>
+        <source>others can reach you</source>
+        <translation>gli altri possono raggiungerti</translation>
+    </message>
+    <message numerus="yes">
+        <source>reached through %n relay(s)</source>
+        <translation>
+            <numerusform>raggiungibile tramite %n relay</numerusform>
+            <numerusform>raggiungibile tramite %n relay</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>no relay yet</source>
+        <translation>ancora nessun relay</translation>
+    </message>
+    <message>
+        <source>others cannot reach you</source>
+        <translation>gli altri non possono raggiungerti</translation>
+    </message>
+    <message>
+        <source>introduced by relay %1</source>
+        <translation>presentato dal relay %1</translation>
+    </message>
+    <message>
+        <source>introduced by a relay of its own</source>
+        <translation>presentato da un suo relay</translation>
+    </message>
+    <message>
+        <source>a file</source>
+        <translation>un file</translation>
+    </message>
+    <message>
+        <source>holds a place for you</source>
+        <translation>ti tiene un posto</translation>
+    </message>
+    <message>
+        <source>for searches and your records</source>
+        <translation>per le ricerche e le tue voci</translation>
+    </message>
+    <message>
+        <source>you download %1</source>
+        <extracomment>ed3k, the list of connections. %1: file names</extracomment>
+        <translation>scarichi %1</translation>
+    </message>
+    <message>
+        <source>you wait for %1</source>
+        <translation>attendi %1</translation>
+    </message>
+    <message>
+        <source>downloads %1 from you</source>
+        <translation>scarica %1 da te</translation>
+    </message>
+    <message>
+        <source>waits for %1</source>
+        <translation>attende %1</translation>
+    </message>
+    <message>
+        <source>you hold a place for it</source>
+        <translation>gli tieni un posto</translation>
+    </message>
+    <message>
+        <source>for lookups</source>
+        <translation>per le ricerche nella rete</translation>
+    </message>
+    <message>
+        <source>asked for nodes</source>
+        <translation>gli sono stati chiesti nodi</translation>
+    </message>
+    <message>
+        <source>What For</source>
+        <translation>Scopo</translation>
+    </message>
+    <message>
+        <source>Open For</source>
+        <translation>Aperta da</translation>
+    </message>
+    <message>
+        <source>Answers in %1</source>
+        <translation>Risponde in %1</translation>
+    </message>
+    <message numerus="yes">
+        <source>Routing table: %n bit(s) shared</source>
+        <translation>
+            <numerusform>Tabella di routing: %n bit in comune</numerusform>
+            <numerusform>Tabella di routing: %n bit in comune</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>last check %1</source>
+        <extracomment>Networks page, ed3k, the tool tip of a contact of the routing table. %1: &quot;12 min ago&quot;</extracomment>
+        <translation>ultima verifica %1</translation>
+    </message>
+    <message>
+        <source>Others can reach you.</source>
+        <translation>Gli altri possono raggiungerti.</translation>
+    </message>
+    <message>
+        <source>Your router lets nobody in. Others reach you through the relays.</source>
+        <translation>Il tuo router non fa entrare nessuno. Gli altri ti raggiungono tramite i relay.</translation>
+    </message>
+    <message>
+        <source>Nobody has come in from outside yet. Until then others reach you through the relays.</source>
+        <translation>Nessuno è ancora entrato da fuori. Fino ad allora gli altri ti raggiungono tramite i relay.</translation>
+    </message>
+    <message>
+        <source>Whether others can reach you is not known yet.</source>
+        <translation>Non si sa ancora se gli altri possono raggiungerti.</translation>
+    </message>
+    <message>
+        <source>node</source>
+        <translation>nodo</translation>
+    </message>
+    <message>
+        <source>relay for you</source>
+        <translation>relay per te</translation>
+    </message>
+    <message>
+        <source>index node</source>
+        <translation>nodo indice</translation>
+    </message>
+    <message>
+        <source>file transfer</source>
+        <translation>trasferimento di file</translation>
+    </message>
+    <message>
+        <source>introduced by a relay</source>
+        <translation>presentato da un relay</translation>
+    </message>
+    <message>
+        <source>you are its relay</source>
+        <translation>sei il suo relay</translation>
+    </message>
+    <message>
+        <source>visitor</source>
+        <translation>visitatore</translation>
+    </message>
+    <message>
+        <source>You (leaf)</source>
+        <extracomment>Gnutella, the middle of the picture</extracomment>
+        <translation>Tu (leaf)</translation>
+    </message>
+    <message>
+        <source>your router lets nobody in</source>
+        <translation>il tuo router non fa entrare nessuno</translation>
+    </message>
+    <message>
+        <source>nobody has come in from outside yet</source>
+        <translation>nessuno è ancora entrato da fuori</translation>
+    </message>
+    <message>
+        <source>relay %1</source>
+        <translation>relay %1</translation>
+    </message>
+    <message>
+        <source>nodes</source>
+        <extracomment>Networks page, ed3k, the routing table: the title of the axis up (how many nodes of one distance)</extracomment>
+        <translation>nodi</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n more at this distance, not shown</source>
+        <extracomment>Networks page, ed3k, the routing table: contacts of one distance the picture has no room for</extracomment>
+        <translation>
+            <numerusform>%n altro a questa distanza, non mostrato</numerusform>
+            <numerusform>altri %n a questa distanza, non mostrati</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 done</source>
+        <extracomment>Networks page, ed3k, the bars of the user&apos;s files: how many places or words. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 fatto</numerusform>
+            <numerusform>%1 fatti</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 waiting</source>
+        <translation>
+            <numerusform>%1 in attesa</numerusform>
+            <numerusform>%1 in attesa</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 failed</source>
+        <translation>
+            <numerusform>%1 non riuscito</numerusform>
+            <numerusform>%1 non riusciti</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 no room</source>
+        <translation>
+            <numerusform>%1 senza posto</numerusform>
+            <numerusform>%1 senza posto</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>too few nodes are known yet</source>
+        <translation>si conoscono ancora troppo pochi nodi</translation>
+    </message>
+    <message>
+        <source>Files hashed</source>
+        <translation>File con hash calcolato</translation>
+    </message>
+    <message>
+        <source>Sources published</source>
+        <translation>Fonti pubblicate</translation>
+    </message>
+    <message>
+        <source>Name words published</source>
+        <translation>Parole dei nomi pubblicate</translation>
+    </message>
+    <message>
+        <source>Records kept for others</source>
+        <translation>Voci tenute per altri</translation>
+    </message>
+    <message>
+        <source>Users relayed</source>
+        <translation>Utenti per cui fai da relay</translation>
+    </message>
+    <message>
+        <source>%1 of %2</source>
+        <extracomment>Networks page, HTTP: connections open to a web server, of the most the settings allow: &quot;3 of 4&quot;</extracomment>
+        <translation>%1 di %2</translation>
+    </message>
+    <message>
+        <source>Requests answered in the last minute</source>
+        <extracomment>Networks page, ed3k: requests of other nodes this one answered, routing ones too</extracomment>
+        <translation>Richieste con risposta nell&apos;ultimo minuto</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 user(s)</source>
+        <translation>
+            <numerusform>%1 utente</numerusform>
+            <numerusform>%1 utenti</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>firewalled</source>
+        <translation>dietro firewall</translation>
+    </message>
+    <message>
+        <source>busy</source>
+        <extracomment>Gnutella: a user without a free upload slot</extracomment>
+        <translation>occupato</translation>
+    </message>
+    <message>
+        <source>direct</source>
+        <extracomment>Gnutella: a user others can connect to</extracomment>
+        <translation>diretto</translation>
+    </message>
+    <message>
+        <source>no longer connected</source>
+        <translation>non più connesso</translation>
+    </message>
+    <message>
+        <source>ultrapeer</source>
+        <translation>ultrapeer</translation>
+    </message>
+    <message>
+        <source>sent</source>
+        <extracomment>Gnutella, the search table at an ultrapeer: it has the table as it is now</extracomment>
+        <translation>inviata</translation>
+    </message>
+    <message>
+        <source>old, sent again soon</source>
+        <extracomment>Gnutella, the search table at an ultrapeer: the shared files changed since it was sent</extracomment>
+        <translation>vecchia, presto inviata di nuovo</translation>
+    </message>
+    <message>
+        <source>not sent</source>
+        <extracomment>Gnutella, the search table at an ultrapeer</extracomment>
+        <translation>non inviata</translation>
+    </message>
+    <message>
+        <source>%1 or more</source>
+        <translation>%1 o più</translation>
+    </message>
+    <message>
+        <source>Connected, waiting for its answer</source>
+        <extracomment>Networks, a Gnutella ultrapeer: the connection is open, the two programs introduce themselves</extracomment>
+        <translation>Connesso, in attesa della sua risposta</translation>
+    </message>
+    <message>
+        <source>Connected</source>
+        <extracomment>Networks page, the state of a Gnutella ultrapeer: the connection is open (since when is not known)</extracomment>
+        <translation>Connesso</translation>
+    </message>
+    <message>
+        <source>Connected for %1</source>
+        <extracomment>Networks page, the state of a Gnutella ultrapeer: the connection is open. %1: &quot;2 h 14 min&quot;</extracomment>
+        <translation>Connesso da %1</translation>
+    </message>
+    <message>
+        <source>takes no searches now</source>
+        <extracomment>added to the state of a Gnutella ultrapeer, after &quot;Connected for 2 h 14 min, &quot;</extracomment>
+        <translation>ora non accetta ricerche</translation>
+    </message>
+    <message>
+        <source>Received</source>
+        <translation>Ricevuto</translation>
+    </message>
+    <message>
+        <source>Sent</source>
+        <translation>Inviato</translation>
+    </message>
+    <message>
+        <source>Link</source>
+        <extracomment>Networks, column of the Gnutella ultrapeers: how the connection is made (&quot;TLS, deflate&quot;)</extracomment>
+        <translation>Collegamento</translation>
+    </message>
+    <message>
+        <source>Search Table</source>
+        <extracomment>Networks, column of the Gnutella ultrapeers: whether it has our search table (QRP)</extracomment>
+        <translation>Tabella di ricerca</translation>
+    </message>
+    <message>
+        <source>Users Found</source>
+        <extracomment>Networks, column of the Gnutella ultrapeers: users who answered the last search through it</extracomment>
+        <translation>Utenti trovati</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 known</source>
+        <extracomment>Networks, the header of the Gnutella tab, after &quot;Connected to 3 ultrapeers, &quot;: how many others it remembers</extracomment>
+        <translation>
+            <numerusform>%1 conosciuto</numerusform>
+            <numerusform>%1 conosciuti</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Who answered your last search</source>
+        <translation>Chi ha risposto alla tua ultima ricerca</translation>
+    </message>
+    <message>
+        <source>Messages in the last minute</source>
+        <translation>Messaggi nell&apos;ultimo minuto</translation>
+    </message>
+    <message>
+        <source>received</source>
+        <translation>ricevuti</translation>
+    </message>
+    <message>
+        <source>sent</source>
+        <comment>messages</comment>
+        <translation>inviati</translation>
+    </message>
+    <message>
+        <source>Search table for the ultrapeers</source>
+        <extracomment>Gnutella: the part of the search table that is used</extracomment>
+        <translation>Tabella di ricerca per gli ultrapeer</translation>
+    </message>
+    <message>
+        <source>used</source>
+        <translation>usata</translation>
+    </message>
+    <message>
+        <source>Who answered &quot;%1&quot;: %2</source>
+        <extracomment>Networks, the Gnutella tab. %1: the words of the user&apos;s search, %2: &quot;74 users&quot;</extracomment>
+        <translation>Chi ha risposto a &quot;%1&quot;: %2</translation>
+    </message>
+    <message>
+        <source>No ultrapeer is connected yet.</source>
+        <translation>Nessun ultrapeer è ancora connesso.</translation>
+    </message>
+    <message>
+        <source>The search table is empty: no file is shared here, so the ultrapeers pass no searches on to you.</source>
+        <translation>La tabella di ricerca è vuota: qui non è condiviso nessun file, quindi gli ultrapeer non ti passano ricerche.</translation>
+    </message>
+    <message>
+        <source>The search table is not made yet: your shared files come into it once they are read.</source>
+        <extracomment>Networks page, Gnutella: files are shared, the table that tells the ultrapeers about them is not made yet</extracomment>
+        <translation>La tabella di ricerca non è ancora pronta: i tuoi file condivisi ci entrano appena sono stati letti.</translation>
+    </message>
+    <message>
+        <source>Ultrapeer, no longer connected</source>
+        <translation>Ultrapeer, non più connesso</translation>
+    </message>
+    <message>
+        <source>Ping: %1</source>
+        <translation>Ping: %1</translation>
+    </message>
+    <message>
+        <source>Received %1, sent %2</source>
+        <translation>Ricevuti %1, inviati %2</translation>
+    </message>
+    <message>
+        <source>Messages received: %1, sent: %2</source>
+        <translation>Messaggi ricevuti: %1, inviati: %2</translation>
+    </message>
+    <message>
+        <source>Search table: %1</source>
+        <translation>Tabella di ricerca: %1</translation>
+    </message>
+    <message>
+        <source>Passes requests on to you (push proxy)</source>
+        <translation>Ti passa le richieste (push proxy)</translation>
+    </message>
+    <message>
+        <source>Users found through it: %1</source>
+        <translation>Utenti trovati tramite lui: %1</translation>
+    </message>
+    <message>
+        <source>It answered the search itself: %1</source>
+        <extracomment>Gnutella: the ultrapeer has matching files too. %1: &quot;3 files&quot;</extracomment>
+        <translation>Ha risposto lui stesso alla ricerca: %1</translation>
+    </message>
+    <message>
+        <source>Says it is at %1</source>
+        <extracomment>the address a Gnutella user&apos;s answer names; %1: &quot;192.0.2.18:6346&quot;</extracomment>
+        <translation>Dice di essere a %1</translation>
+    </message>
+    <message>
+        <source>Matching files: %1</source>
+        <translation>File corrispondenti: %1</translation>
+    </message>
+    <message>
+        <source>Hops: %1, through %2</source>
+        <extracomment>Gnutella: how far the user is behind the ultrapeer %2. %1: a number, or &quot;7 or more&quot;</extracomment>
+        <translation>Salti: %1, tramite %2</translation>
+    </message>
+    <message>
+        <source>Answered after %1 s</source>
+        <extracomment>Networks page, Soulseek: a user who answered a search. %1: seconds, &quot;2.3&quot;</extracomment>
+        <translation>Ha risposto dopo %1 s</translation>
+    </message>
+    <message>
+        <source>You: a leaf of the ultrapeers around you</source>
+        <translation>Tu: un leaf degli ultrapeer intorno a te</translation>
+    </message>
+    <message>
+        <source>Nobody answered this search.</source>
+        <translation>Nessuno ha risposto a questa ricerca.</translation>
+    </message>
+    <message>
+        <source>No ultrapeer has this search yet.</source>
+        <translation>Nessun ultrapeer ha ancora questa ricerca.</translation>
+    </message>
+    <message numerus="yes">
+        <source>Sent to %n ultrapeer(s), waiting for answers</source>
+        <extracomment>Networks page, Gnutella, under the picture of a search no user has answered yet. %n: the ultrapeers it went to</extracomment>
+        <translation>
+            <numerusform>Inviata a %n ultrapeer, in attesa di risposte</numerusform>
+            <numerusform>Inviata a %n ultrapeer, in attesa di risposte</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>hops: %1</source>
+        <extracomment>Gnutella, a ring of the picture: users that many hops behind the ultrapeers</extracomment>
+        <translation>salti: %1</translation>
+    </message>
+    <message>
+        <source>Queries</source>
+        <translation>Ricerche</translation>
+    </message>
+    <message>
+        <source>Queries: searches. Those received are from others, those sent are yours.</source>
+        <translation>Ricerche: quelle ricevute sono di altri, quelle inviate sono tue.</translation>
+    </message>
+    <message>
+        <source>Query hits</source>
+        <translation>Risposte</translation>
+    </message>
+    <message>
+        <source>Query hits: answers to searches. Those sent name files you share.</source>
+        <translation>Risposte: risposte alle ricerche. Quelle inviate indicano file che condividi.</translation>
+    </message>
+    <message>
+        <source>Push</source>
+        <translation>Push</translation>
+    </message>
+    <message>
+        <source>Push: a user who cannot reach the other side asks it to connect instead.</source>
+        <translation>Push: un utente che non riesce a raggiungere l&apos;altro gli chiede di connettersi al suo posto.</translation>
+    </message>
+    <message>
+        <source>Ping, pong</source>
+        <translation>Ping, pong</translation>
+    </message>
+    <message>
+        <source>Ping and pong: is the other side there, and which ultrapeers does it know.</source>
+        <translation>Ping e pong: se l&apos;altro è presente e quali ultrapeer conosce.</translation>
+    </message>
+    <message>
+        <source>Search table</source>
+        <translation>Tabella di ricerca</translation>
+    </message>
+    <message>
+        <source>Search table: tells the ultrapeers which searches your files may match.</source>
+        <translation>Tabella di ricerca: dice agli ultrapeer a quali ricerche possono corrispondere i tuoi file.</translation>
+    </message>
+    <message>
+        <source>Other: messages about the connection itself.</source>
+        <translation>Altro: messaggi sulla connessione stessa.</translation>
+    </message>
+    <message>
+        <source>In the last minute: %1 received, %2 sent</source>
+        <translation>Nell&apos;ultimo minuto: %1 ricevuti, %2 inviati</translation>
+    </message>
+    <message>
+        <source>In the last hour: %1 received, %2 sent</source>
+        <translation>Nell&apos;ultima ora: %1 ricevuti, %2 inviati</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %2 slot(s) used (%3)</source>
+        <extracomment>Gnutella, the search table: %1 of %2 slots; %3: &quot;187 files&quot;</extracomment>
+        <translation>
+            <numerusform>%1 di %2 slot in uso (%3)</numerusform>
+            <numerusform>%1 di %2 slot in uso (%3)</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Ultrapeers that have it: %1 of %2</source>
+        <extracomment>Gnutella: how many of the connected ultrapeers have the search table as it is now</extracomment>
+        <translation>Ultrapeer che ce l&apos;hanno: %1 di %2</translation>
+    </message>
+    <message numerus="yes">
+        <source>One square is %1 slot(s); the brighter, the more of them are used.</source>
+        <translation>
+            <numerusform>Un quadrato è %1 slot; più è chiaro, più è usato.</numerusform>
+            <numerusform>Un quadrato è %1 slot; più è chiaro, più ne sono in uso.</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Every word of a shared file&apos;s name fills a slot. An ultrapeer passes a search on to you only when all its words are in the table.</source>
+        <translation>Ogni parola del nome di un file condiviso riempie uno slot. Un ultrapeer ti passa una ricerca solo quando tutte le sue parole sono nella tabella.</translation>
+    </message>
+    <message>
+        <source>Server</source>
+        <translation>Server</translation>
+    </message>
+    <message>
+        <source>Connections</source>
+        <translation>Connessioni</translation>
+    </message>
+    <message>
+        <source>Errors</source>
+        <translation>Errori</translation>
+    </message>
+    <message>
+        <source>trying again</source>
+        <extracomment>Networks page, HTTP, State: after the reason a request to this server failed (&quot;Connection timed out, trying again&quot;)</extracomment>
+        <translation>nuovo tentativo</translation>
+    </message>
+    <message>
+        <source>Passed on to another server</source>
+        <extracomment>Networks page, HTTP, State: this server sent the download on to another one (a redirect)</extracomment>
+        <translation>Passato a un altro server</translation>
+    </message>
+    <message>
+        <source>Not used now</source>
+        <extracomment>Networks page, HTTP, State: no download uses this server now, and its last request did not fail</extracomment>
+        <translation>Non in uso ora</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n requests wait for a free connection (your limit per server)</source>
+        <extracomment>Networks page, HTTP, State: requests to this server held back by the user&apos;s own limit of connections per server</extracomment>
+        <translation>
+            <numerusform>%n richiesta attende una connessione libera (il tuo limite per server)</numerusform>
+            <numerusform>%n richieste attendono una connessione libera (il tuo limite per server)</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>the server allows no more connections</source>
+        <extracomment>Networks page, HTTP, State: the server refused another connection (it allows no more from you)</extracomment>
+        <translation>il server non consente altre connessioni</translation>
+    </message>
+    <message numerus="yes">
+        <source>Now: %1 tunnel(s) to you</source>
+        <extracomment>I2P tab, the tool tip of the chart of tunnels: how many there are now, the first of three parts. %1: a number, or &quot;?&quot; when the router does not tell it</extracomment>
+        <translation>
+            <numerusform>Ora: %1 tunnel verso di te</numerusform>
+            <numerusform>Ora: %1 tunnel verso di te</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 from you</source>
+        <extracomment>I2P tab, the tool tip of the chart of tunnels, the second part: the tunnels from you. %1: a number, or &quot;?&quot;</extracomment>
+        <translation>
+            <numerusform>%1 da te</numerusform>
+            <numerusform>%1 da te</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 passed on for others</source>
+        <extracomment>I2P tab, the tool tip of the chart of tunnels, the third part: the tunnels of others through your router. %1: a number, or &quot;?&quot;</extracomment>
+        <translation>
+            <numerusform>%1 inoltrato per altri</numerusform>
+            <numerusform>%1 inoltrati per altri</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>A tunnel is a way through several other routers. Those the router keeps for itself are counted too.</source>
+        <translation>Un tunnel è un percorso attraverso diversi altri router. Sono contati anche quelli che il router tiene per sé.</translation>
+    </message>
+    <message>
+        <source>Passed on is the traffic of others through your router. That is normal in I2P: it is encrypted, and nobody can read it here.</source>
+        <translation>&quot;Inoltrato&quot; è il traffico di altri che passa dal tuo router. In I2P è normale: è cifrato e qui nessuno può leggerlo.</translation>
+    </message>
+    <message>
+        <source>Passed on since the router started: %1</source>
+        <translation>Inoltrato dall&apos;avvio del router: %1</translation>
+    </message>
+    <message numerus="yes">
+        <source>Now: %n router(s)</source>
+        <extracomment>I2P tab, the tool tip of the chart of known routers. %n: how many the router knows now</extracomment>
+        <translation>
+            <numerusform>Ora: %n router</numerusform>
+            <numerusform>Ora: %n router</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Now: %1 routers</source>
+        <translation>Ora: %1 router</translation>
+    </message>
+    <message>
+        <source>The other computers of the I2P network your router has heard of. It needs some to build tunnels; above some hundreds more of them make nothing better.</source>
+        <translation>Gli altri computer della rete I2P di cui il tuo router ha notizia. Gliene servono alcuni per costruire i tunnel; oltre qualche centinaio, averne di più non migliora nulla.</translation>
+    </message>
+    <message>
+        <source>OctoMX user</source>
+        <translation>Utente OctoMX</translation>
+    </message>
+    <message>
+        <source>Direction</source>
+        <translation>Direzione</translation>
+    </message>
+    <message>
+        <source>Incoming</source>
+        <translation>In entrata</translation>
+    </message>
+    <message>
+        <source>Outgoing</source>
+        <translation>In uscita</translation>
+    </message>
+    <message>
+        <source>Named in Settings, for torrents over I2P</source>
+        <translation>Indicato nelle impostazioni, per i torrent su I2P</translation>
+    </message>
+    <message>
+        <source>Linked since %1</source>
+        <extracomment>I2P tab: a user of the OctoMX network linked over I2P. %1: date and time</extracomment>
+        <translation>Collegato dal %1</translation>
+    </message>
+    <message>
+        <source>Linked</source>
+        <translation>Collegato</translation>
+    </message>
+    <message>
+        <source>Tunnels, last hour</source>
+        <translation>Tunnel, ultima ora</translation>
+    </message>
+    <message>
+        <source>to you</source>
+        <translation>verso di te</translation>
+    </message>
+    <message>
+        <source>from you</source>
+        <translation>da te</translation>
+    </message>
+    <message>
+        <source>passed on for others</source>
+        <translation>inoltrati per altri</translation>
+    </message>
+    <message>
+        <source>Known routers, last hour</source>
+        <translation>Router conosciuti, ultima ora</translation>
+    </message>
+    <message>
+        <source>You use your own I2P router: it does not tell OctoMX these numbers, its own pages show them.</source>
+        <extracomment>I2P tab, in place of the charts when the user&apos;s own router is used: it does not tell OctoMX these numbers</extracomment>
+        <translation>Usi un tuo router I2P: non comunica questi numeri a OctoMX, li mostrano le sue pagine.</translation>
+    </message>
+    <message>
+        <source>The charts fill while the I2P router runs.</source>
+        <translation>I grafici si riempiono mentre il router I2P è in funzione.</translation>
+    </message>
+    <message>
+        <source>routers known: %1</source>
+        <translation>router conosciuti: %1</translation>
+    </message>
+    <message>
+        <source>through a proxy</source>
+        <translation>tramite un proxy</translation>
+    </message>
+    <message>
+        <source>%1 in, %2 out</source>
+        <extracomment>I2P tab, the traffic of the router: &quot;9.2 KB/s in, 8.1 KB/s out&quot;</extracomment>
+        <translation>%1 in entrata, %2 in uscita</translation>
+    </message>
+    <message>
+        <source>over 2 h</source>
+        <extracomment>Networks page, Kad, a contact of the routing table: how long it is known and answers</extracomment>
+        <translation>oltre 2 h</translation>
+    </message>
+    <message>
+        <source>over 1 h</source>
+        <extracomment>Networks page, Kad, a contact of the routing table: how long it is known and answers</extracomment>
+        <translation>oltre 1 h</translation>
+    </message>
+    <message>
+        <source>under 1 h</source>
+        <extracomment>Networks page, Kad, a contact of the routing table: how long it is known and answers</extracomment>
+        <translation>meno di 1 h</translation>
+    </message>
+    <message>
+        <source>not checked</source>
+        <extracomment>Networks page, Kad: a contact others named; it was not asked yet whether it is there</extracomment>
+        <translation>non verificato</translation>
+    </message>
+    <message>
+        <source>Search</source>
+        <extracomment>Networks page, Kad, the kind of a lookup: it searches files by a word. Said like its neighbours &quot;Find sources&quot; and &quot;Publish file&quot;</extracomment>
+        <translation>Cerca</translation>
+    </message>
+    <message>
+        <source>Find sources</source>
+        <translation>Trova fonti</translation>
+    </message>
+    <message>
+        <source>Publish file</source>
+        <translation>Pubblica file</translation>
+    </message>
+    <message>
+        <source>Publish word</source>
+        <translation>Pubblica parola</translation>
+    </message>
+    <message>
+        <source>Find buddy</source>
+        <translation>Trova buddy</translation>
+    </message>
+    <message>
+        <source>Firewall test</source>
+        <translation>Test del firewall</translation>
+    </message>
+    <message>
+        <source>Look around</source>
+        <extracomment>Networks page, Kad: a lookup that only finds new contacts</extracomment>
+        <translation>Esplora</translation>
+    </message>
+    <message>
+        <source>your own ID</source>
+        <translation>il tuo ID</translation>
+    </message>
+    <message>
+        <source>a random ID</source>
+        <translation>un ID casuale</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n bit(s) shared with your ID</source>
+        <translation>
+            <numerusform>%n bit in comune con il tuo ID</numerusform>
+            <numerusform>%n bit in comune con il tuo ID</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%n bit(s) shared with the target</source>
+        <translation>
+            <numerusform>%n bit in comune con l&apos;obiettivo</numerusform>
+            <numerusform>%n bit in comune con l&apos;obiettivo</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>ID %1, %2</source>
+        <extracomment>Networks page, Kad, the tool tip of a contact. %1: its ID (8 hex digits); %2: &quot;12 bits shared with your ID&quot;</extracomment>
+        <translation>ID %1, %2</translation>
+    </message>
+    <message>
+        <source>Known and answering for %1</source>
+        <translation>Conosciuto e risponde da %1</translation>
+    </message>
+    <message>
+        <source>Not checked yet whether it is there</source>
+        <translation>Non ancora verificato se è presente</translation>
+    </message>
+    <message>
+        <source>Asked whether it is there, no answer yet</source>
+        <translation>Gli è stato chiesto se è presente, ancora nessuna risposta</translation>
+    </message>
+    <message>
+        <source>Last answer: %1</source>
+        <translation>Ultima risposta: %1</translation>
+    </message>
+    <message>
+        <source>Its address is not proven, so lookups do not start with it</source>
+        <translation>Il suo indirizzo non è confermato, quindi le ricerche non partono da lui</translation>
+    </message>
+    <message numerus="yes">
+        <source>Zones at bit %1 and deeper: %n contact(s)</source>
+        <extracomment>Networks page, Kad, the tool tip of the deepest zones of the routing table, shown as one. %1: the bit they begin at; %n: their contacts</extracomment>
+        <translation>
+            <numerusform>Zone dal bit %1 in poi: %n contatto</numerusform>
+            <numerusform>Zone dal bit %1 in poi: %n contatti</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>Zone at bit %1: %2 of %n contact(s)</source>
+        <extracomment>Networks page, Kad, the tool tip of a zone of the routing table. %1: its bit; %2: its contacts; %n: room for so many</extracomment>
+        <translation>
+            <numerusform>Zona al bit %1: %2 di %n contatto</numerusform>
+            <numerusform>Zona al bit %1: %2 di %n contatti</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%n of them known for over 2 hours</source>
+        <translation>
+            <numerusform>%n di loro conosciuto da oltre 2 ore</numerusform>
+            <numerusform>%n di loro conosciuti da oltre 2 ore</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Next lookup of a random ID in it: not before %1</source>
+        <extracomment>Networks page, Kad, the tool tip of a zone of the routing table. %1: a time of day (&quot;14:05&quot;)</extracomment>
+        <translation>Prossima ricerca di un ID casuale al suo interno: non prima delle %1</translation>
+    </message>
+    <message>
+        <source>From your own routing table</source>
+        <translation>Dalla tua tabella di routing</translation>
+    </message>
+    <message>
+        <source>Named by %1</source>
+        <translation>Indicato da %1</translation>
+    </message>
+    <message>
+        <source>Answered in %1 ms</source>
+        <translation>Ha risposto in %1 ms</translation>
+    </message>
+    <message>
+        <source>Asked, no answer</source>
+        <translation>Interpellato, nessuna risposta</translation>
+    </message>
+    <message>
+        <source>Not asked</source>
+        <translation>Non interpellato</translation>
+    </message>
+    <message>
+        <source>Stored it</source>
+        <translation>L&apos;ha memorizzato</translation>
+    </message>
+    <message>
+        <source>Got it to store, did not confirm</source>
+        <translation>L&apos;ha ricevuto da memorizzare, non ha confermato</translation>
+    </message>
+    <message>
+        <source>Offered itself as a buddy</source>
+        <translation>Si è offerto come buddy</translation>
+    </message>
+    <message>
+        <source>Asked to be a buddy, no offer</source>
+        <translation>Gli è stato chiesto di fare da buddy, nessuna offerta</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n result(s)</source>
+        <translation>
+            <numerusform>%n risultato</numerusform>
+            <numerusform>%n risultati</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Asked for results, gave none</source>
+        <translation>Gli sono stati chiesti risultati, non ne ha dati</translation>
+    </message>
+    <message>
+        <source>Contact</source>
+        <extracomment>Networks page, Kad: the kind of a row, a node of the routing table</extracomment>
+        <translation>Contatto</translation>
+    </message>
+    <message>
+        <source>Bits</source>
+        <translation>Bit</translation>
+    </message>
+    <message>
+        <source>Version</source>
+        <translation>Versione</translation>
+    </message>
+    <message>
+        <source>Since</source>
+        <extracomment>Networks page, Kad, a column: when a contact came into the routing table</extracomment>
+        <translation>Da quando</translation>
+    </message>
+    <message>
+        <source>Asked</source>
+        <extracomment>Networks page, Kad, a column: how many nodes a lookup asked</extracomment>
+        <translation>Interpellati</translation>
+    </message>
+    <message>
+        <source>Results</source>
+        <translation>Risultati</translation>
+    </message>
+    <message>
+        <source>ended</source>
+        <translation>finita</translation>
+    </message>
+    <message>
+        <source>Known For</source>
+        <translation>Conosciuto da</translation>
+    </message>
+    <message>
+        <source>running</source>
+        <translation>in corso</translation>
+    </message>
+    <message numerus="yes">
+        <source>Routing table: %n zone(s), one column each</source>
+        <translation>
+            <numerusform>Tabella di routing: %n zona, una colonna ciascuna</numerusform>
+            <numerusform>Tabella di routing: %n zone, una colonna ciascuna</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>Lookups of this computer (%n running)</source>
+        <extracomment>Networks page, Kad, over the list of lookups. %n: how many run now</extracomment>
+        <translation>
+            <numerusform>Ricerche di questo computer (%n in corso)</numerusform>
+            <numerusform>Ricerche di questo computer (%n in corso)</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>No contacts yet.</source>
+        <translation>Ancora nessun contatto.</translation>
+    </message>
+    <message>
+        <source>The path of a lookup</source>
+        <translation>Il percorso di una ricerca nella rete</translation>
+    </message>
+    <message>
+        <source>%1: bits shared with the target, over time</source>
+        <extracomment>Networks page, Kad, over a picture. %1: the kind (&quot;Search&quot;)</extracomment>
+        <translation>%1: bit in comune con l&apos;obiettivo, nel tempo</translation>
+    </message>
+    <message>
+        <source>%1 %2: bits shared with the target, over time</source>
+        <extracomment>Networks page, Kad, over a picture. %1: the kind (&quot;Search&quot;); %2: what it looks for</extracomment>
+        <translation>%1 %2: bit in comune con l&apos;obiettivo, nel tempo</translation>
+    </message>
+    <message>
+        <source>answered</source>
+        <translation>ha risposto</translation>
+    </message>
+    <message>
+        <source>stored it</source>
+        <extracomment>Networks page, Kad, the legend of a lookup: nodes that gave results / that stored our entry</extracomment>
+        <translation>ha memorizzato</translation>
+    </message>
+    <message>
+        <source>made an offer</source>
+        <translation>si è offerto</translation>
+    </message>
+    <message>
+        <source>gave results</source>
+        <extracomment>Networks page, Rats: what a peer did for the last search</extracomment>
+        <translation>ha dato risultati</translation>
+    </message>
+    <message>
+        <source>only named</source>
+        <extracomment>Networks page, Kad, the legend of a lookup: a node another one named, which was not asked</extracomment>
+        <translation>solo indicato</translation>
+    </message>
+    <message>
+        <source>This search waits for its turn: a lookup of the same word runs, or 64 lookups run at once. Its path begins when its lookup starts.</source>
+        <extracomment>Networks page, Kad, in place of the path of a search that has not started yet</extracomment>
+        <translation>Questa ricerca attende il suo turno: è in corso una ricerca nella rete della stessa parola, oppure ne sono in corso 64 insieme. Il suo percorso comincia quando parte la sua ricerca nella rete.</translation>
+    </message>
+    <message>
+        <source>The path of this lookup was not recorded: it began before this page was opened.</source>
+        <translation>Il percorso di questa ricerca non è stato registrato: è iniziata prima che questa pagina fosse aperta.</translation>
+    </message>
+    <message>
+        <source>about %1 users</source>
+        <extracomment>Networks page, Kad: an estimate. %1: a number</extracomment>
+        <translation>circa %1 utenti</translation>
+    </message>
+    <message>
+        <source>stores %1 entries</source>
+        <extracomment>Networks page, Kad: what this computer keeps for the others of the network. %1: a number</extracomment>
+        <translation>memorizza %1 voci</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n contact(s) listed</source>
+        <extracomment>Networks page, Kad: some contacts are not in the list. %1: how many are; %n: how many there are</extracomment>
+        <translation>
+            <numerusform>%1 di %n contatto in lista</numerusform>
+            <numerusform>%1 di %n contatti in lista</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>&lt; nearest to your ID</source>
+        <extracomment>Networks page, Kad, under the routing table: its left end (the arrow points to the left)</extracomment>
+        <translation>&lt; più vicini al tuo ID</translation>
+    </message>
+    <message>
+        <source>the far half of the network &gt;</source>
+        <extracomment>Networks page, Kad, under the routing table: its right end (the arrow points to the right)</extracomment>
+        <translation>la metà lontana della rete &gt;</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n more node(s) not shown</source>
+        <translation>
+            <numerusform>%n altro nodo non mostrato</numerusform>
+            <numerusform>%n altri nodi non mostrati</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>above: close enough to store it</source>
+        <translation>sopra: abbastanza vicino per memorizzare</translation>
+    </message>
+    <message>
+        <source>above: close enough to be asked</source>
+        <translation>sopra: abbastanza vicino per essere interpellato</translation>
+    </message>
+    <message>
+        <source>above: close enough to be asked for results</source>
+        <translation>sopra: abbastanza vicino per chiedergli risultati</translation>
+    </message>
+    <message>
+        <source>Connecting: not known yet who it is</source>
+        <translation>Connessione in corso: non si sa ancora chi è</translation>
+    </message>
+    <message>
+        <source>Through others</source>
+        <translation>Tramite altri</translation>
+    </message>
+    <message>
+        <source>Hotlist</source>
+        <translation>Hotlist</translation>
+    </message>
+    <message>
+        <source>linked</source>
+        <translation>collegato</translation>
+    </message>
+    <message>
+        <source>through others</source>
+        <translation>tramite altri</translation>
+    </message>
+    <message>
+        <source>On your Hotlist</source>
+        <translation>Nella tua Hotlist</translation>
+    </message>
+    <message>
+        <source>You ignore this user</source>
+        <translation>Ignori questo utente</translation>
+    </message>
+    <message>
+        <source>Linked to you through another user (relayed)</source>
+        <translation>Collegato a te tramite un altro utente (tramite relay)</translation>
+    </message>
+    <message>
+        <source>Linked to you: they called your computer</source>
+        <translation>Collegato a te: ha chiamato il tuo computer</translation>
+    </message>
+    <message>
+        <source>Linked to you: your computer called</source>
+        <translation>Collegato a te: l&apos;ha chiamato il tuo computer</translation>
+    </message>
+    <message>
+        <source>Link up for: %1</source>
+        <translation>Collegato da: %1</translation>
+    </message>
+    <message>
+        <source>Online, known through other users. How far away is not known</source>
+        <translation>Online, conosciuto tramite altri utenti. Non si sa quanto è lontano</translation>
+    </message>
+    <message>
+        <source>Address: %1 (%2)</source>
+        <extracomment>Networks page, OctoMX, the tool tip of a user. %1: an address; %2: &quot;TCP&quot;, &quot;UDP&quot; or &quot;I2P&quot;, how the link goes</extracomment>
+        <translation>Indirizzo: %1 (%2)</translation>
+    </message>
+    <message>
+        <source>Shared files, as the user says: %1</source>
+        <translation>File condivisi, secondo l&apos;utente: %1</translation>
+    </message>
+    <message>
+        <source>Program: %1</source>
+        <translation>Programma: %1</translation>
+    </message>
+    <message>
+        <source>Connection: %1</source>
+        <translation>Connessione: %1</translation>
+    </message>
+    <message>
+        <source>Online for, as the user says: %1</source>
+        <translation>Online da, secondo l&apos;utente: %1</translation>
+    </message>
+    <message>
+        <source>Last heard: %1</source>
+        <translation>Ultimo segnale: %1</translation>
+    </message>
+    <message>
+        <source>You: %1</source>
+        <translation>Tu: %1</translation>
+    </message>
+    <message>
+        <source>Hidden: this network runs only over I2P</source>
+        <translation>Nascosto: questa rete funziona solo su I2P</translation>
+    </message>
+    <message>
+        <source>Files you share here: %1</source>
+        <translation>File che condividi qui: %1</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n link(s) opened by others</source>
+        <extracomment>header of the OctoMX tab: how many links other computers opened to this one. %1: those opened by others, %n: all links</extracomment>
+        <translation>
+            <numerusform>%1 di %n collegamento aperto da altri</numerusform>
+            <numerusform>%1 di %n collegamenti aperti da altri</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>List</source>
+        <extracomment>column of the list of users: &quot;Hotlist&quot; or &quot;Ignored&quot;</extracomment>
+        <translation>Lista</translation>
+    </message>
+    <message>
+        <source>Ignored</source>
+        <translation>Ignorato</translation>
+    </message>
+    <message>
+        <source>Opened</source>
+        <translation>Aperto</translation>
+    </message>
+    <message>
+        <source>Online For</source>
+        <translation>Online da</translation>
+    </message>
+    <message>
+        <source>Last Heard</source>
+        <translation>Ultimo segnale</translation>
+    </message>
+    <message>
+        <source>Users online (size = shared files)</source>
+        <translation>Utenti online (dimensione = file condivisi)</translation>
+    </message>
+    <message>
+        <source>Messages per minute</source>
+        <translation>Messaggi al minuto</translation>
+    </message>
+    <message>
+        <source>Chat rooms by users</source>
+        <translation>Stanze per numero di utenti</translation>
+    </message>
+    <message>
+        <source>you are in</source>
+        <translation>ci sei</translation>
+    </message>
+    <message>
+        <source>others</source>
+        <translation>altre</translation>
+    </message>
+    <message>
+        <source>No chat room is known yet.</source>
+        <extracomment>Networks page, OctoMX, in place of the picture of the chat rooms: no room list has come yet</extracomment>
+        <translation>Non si conosce ancora nessuna stanza.</translation>
+    </message>
+    <message>
+        <source>linked to you</source>
+        <translation>collegati a te</translation>
+    </message>
+    <message>
+        <source>outside the line: online, known through other users</source>
+        <translation>fuori dalla linea: online, conosciuti tramite altri utenti</translation>
+    </message>
+    <message>
+        <source>outside the line: online, known through other users (%1)</source>
+        <extracomment>Networks page, OctoMX, under the picture of the users. %1: &quot;40 of 2,412 shown&quot;</extracomment>
+        <translation>fuori dalla linea: online, conosciuti tramite altri utenti (%1)</translation>
+    </message>
+    <message>
+        <source>no other user yet</source>
+        <translation>ancora nessun altro utente</translation>
+    </message>
+    <message>
+        <source>Presence</source>
+        <translation>Presenza</translation>
+    </message>
+    <message>
+        <source>Room list</source>
+        <translation>Lista delle stanze</translation>
+    </message>
+    <message>
+        <source>Rooms</source>
+        <translation>Stanze</translation>
+    </message>
+    <message>
+        <source>Searches</source>
+        <translation>Ricerche</translation>
+    </message>
+    <message>
+        <source>Relayed</source>
+        <translation>Tramite relay</translation>
+    </message>
+    <message>
+        <source>Hash links</source>
+        <translation>Legami tra hash</translation>
+    </message>
+    <message>
+        <source>Every user says about once a minute that they are online</source>
+        <translation>Ogni utente dice circa una volta al minuto che è online</translation>
+    </message>
+    <message>
+        <source>The members of a chat room tell the others that it is there</source>
+        <translation>I membri di una stanza dicono agli altri che la stanza esiste</translation>
+    </message>
+    <message>
+        <source>Chat, and who is in a room; also of rooms you are not in and only pass on</source>
+        <translation>Chat e chi c&apos;è in una stanza; anche delle stanze in cui non sei e che inoltri soltanto</translation>
+    </message>
+    <message>
+        <source>Searches for files, by words or for more sources</source>
+        <translation>Ricerche di file, per parole o per trovare altre fonti</translation>
+    </message>
+    <message>
+        <source>Private messages and calls for users without a direct link, passed on by others</source>
+        <translation>Messaggi privati e richieste per utenti senza un collegamento diretto, inoltrati da altri</translation>
+    </message>
+    <message>
+        <source>Which hashes of different networks belong to the same file</source>
+        <translation>Quali hash di reti diverse appartengono allo stesso file</translation>
+    </message>
+    <message>
+        <source>Last 5 minutes: %1 received, %2 sent</source>
+        <translation>Ultimi 5 minuti: %1 ricevuti, %2 inviati</translation>
+    </message>
+    <message>
+        <source>Last hour: %1 received, %2 sent</source>
+        <translation>Ultima ora: %1 ricevuti, %2 inviati</translation>
+    </message>
+    <message>
+        <source>Users: %1. The number can be a few minutes old</source>
+        <translation>Utenti: %1. Il numero può essere vecchio di qualche minuto</translation>
+    </message>
+    <message>
+        <source>You are in this room. Double click: show it</source>
+        <translation>Sei in questa stanza. Doppio clic: mostrala</translation>
+    </message>
+    <message>
+        <source>Double click: enter this room</source>
+        <translation>Doppio clic: entra in questa stanza</translation>
+    </message>
+    <message>
+        <source>nothing yet</source>
+        <extracomment>Networks page, Rats: a peer was asked, no result came until now</extracomment>
+        <translation>ancora niente</translation>
+    </message>
+    <message>
+        <source>gave nothing</source>
+        <extracomment>Networks page, Rats: the search is over and this peer sent no result</extracomment>
+        <translation>non ha dato niente</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 repeated</source>
+        <extracomment>Networks page, Rats: torrents a peer brought that another peer had brought already. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 ripetuto</numerusform>
+            <numerusform>%1 ripetuti</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 new</source>
+        <extracomment>Networks page, Rats: torrents a peer brought that nobody had brought before. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 nuovo</numerusform>
+            <numerusform>%1 nuovi</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 above the maximum</source>
+        <extracomment>Networks page, Rats: results left out because the search had its maximum. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 oltre il massimo</numerusform>
+            <numerusform>%1 oltre il massimo</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Says it has: torrents %1, files %2</source>
+        <translation>Dice di avere: torrent %1, file %2</translation>
+    </message>
+    <message>
+        <source>Says it has: torrents %1</source>
+        <translation>Dice di avere: torrent %1</translation>
+    </message>
+    <message>
+        <source>Has not said how many torrents it has</source>
+        <translation>Non ha detto quanti torrent ha</translation>
+    </message>
+    <message>
+        <source>Last search: %1</source>
+        <translation>Ultima ricerca: %1</translation>
+    </message>
+    <message>
+        <source>Time to the first result: %1 (average of the last searches it answered; its own search is part of it)</source>
+        <translation>Tempo fino al primo risultato: %1 (media delle ultime ricerche a cui ha risposto; la sua ricerca ne fa parte)</translation>
+    </message>
+    <message>
+        <source>A peer without results sends nothing, so slow and empty look the same.</source>
+        <translation>Un peer senza risultati non invia nulla, quindi lento e vuoto sembrano uguali.</translation>
+    </message>
+    <message>
+        <source>Linked peers: %1 (others are let in up to %2)</source>
+        <translation>Peer collegati: %1 (altri sono ammessi fino a %2)</translation>
+    </message>
+    <message>
+        <source>Linked peers: %1</source>
+        <translation>Peer collegati: %1</translation>
+    </message>
+    <message>
+        <source>DHT nodes: %1</source>
+        <translation>Nodi DHT: %1</translation>
+    </message>
+    <message>
+        <source>Others can reach you: a peer opened its link to you.</source>
+        <translation>Gli altri possono raggiungerti: un peer ha aperto il collegamento con te.</translation>
+    </message>
+    <message>
+        <source>Nobody has opened a link to you so far.</source>
+        <translation>Finora nessuno ha aperto un collegamento con te.</translation>
+    </message>
+    <message>
+        <source>OctoMX searches the indexes of other peers and offers none of its own, so other peers find nothing on this computer.</source>
+        <translation>OctoMX cerca negli indici degli altri peer e non ne offre uno suo, quindi gli altri peer non trovano niente su questo computer.</translation>
+    </message>
+    <message>
+        <source>you offer no index</source>
+        <extracomment>Networks page, Rats, in the line of the network&apos;s state: OctoMX searches others and has no index they could search</extracomment>
+        <translation>non offri un indice</translation>
+    </message>
+    <message>
+        <source>Peer</source>
+        <translation>Peer</translation>
+    </message>
+    <message>
+        <source>Torrents</source>
+        <translation>Torrent</translation>
+    </message>
+    <message>
+        <source>First Result</source>
+        <extracomment>Networks page, Rats: a column: the time from a search to the first result of this peer</extracomment>
+        <translation>Primo risultato</translation>
+    </message>
+    <message>
+        <source>Last Search</source>
+        <translation>Ultima ricerca</translation>
+    </message>
+    <message>
+        <source>Linked For</source>
+        <extracomment>Networks page, Rats, a column: how long the link to this peer has been open (&quot;4 min 12 s&quot;)</extracomment>
+        <translation>Collegato da</translation>
+    </message>
+    <message>
+        <source>Peers by time to the first result (size = torrents)</source>
+        <translation>Peer per tempo fino al primo risultato (dimensione = torrent)</translation>
+    </message>
+    <message>
+        <source>Results per peer</source>
+        <translation>Risultati per peer</translation>
+    </message>
+    <message>
+        <source>Results for &quot;%1&quot;</source>
+        <extracomment>Networks page, Rats: %1: the words the user searched for</extracomment>
+        <translation>Risultati per &quot;%1&quot;</translation>
+    </message>
+    <message>
+        <source>new: %1</source>
+        <extracomment>Networks page, Rats: the legend of a chart: %1 torrents nobody had brought before</extracomment>
+        <translation>nuovi: %1</translation>
+    </message>
+    <message>
+        <source>repeated: %1</source>
+        <extracomment>Networks page, Rats: the legend of a chart: %1 torrents another peer had brought already</extracomment>
+        <translation>ripetuti: %1</translation>
+    </message>
+    <message>
+        <source>No peer is linked yet.</source>
+        <translation>Nessun peer è ancora collegato.</translation>
+    </message>
+    <message>
+        <source>No peer was linked during the last search.</source>
+        <translation>Nessun peer era collegato durante l&apos;ultima ricerca.</translation>
+    </message>
+    <message>
+        <source>First result after %1</source>
+        <translation>Primo risultato dopo %1</translation>
+    </message>
+    <message>
+        <source>short queue</source>
+        <translation>coda breve</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 or more waiting</source>
+        <extracomment>Networks page, Soulseek, the legend of who answered: a long queue. %1: a number of users</extracomment>
+        <translation>
+            <numerusform>%1 o più in attesa</numerusform>
+            <numerusform>%1 o più in attesa</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>free slot</source>
+        <translation>slot libero</translation>
+    </message>
+    <message>
+        <source>not known yet</source>
+        <translation>non ancora noto</translation>
+    </message>
+    <message>
+        <source>server</source>
+        <extracomment>Networks page, Soulseek: the server in the picture of the search tree</extracomment>
+        <translation>server</translation>
+    </message>
+    <message>
+        <source>level %1</source>
+        <translation>livello %1</translation>
+    </message>
+    <message>
+        <source>Search tree</source>
+        <translation>Albero di ricerca</translation>
+    </message>
+    <message>
+        <source>File</source>
+        <translation>File</translation>
+    </message>
+    <message>
+        <source>Messages</source>
+        <translation>Messaggi</translation>
+    </message>
+    <message>
+        <source>through the server</source>
+        <extracomment>Networks page, Soulseek: how a connection was opened: the server passed the wish on (&quot;they called, through the server&quot;)</extracomment>
+        <translation>tramite il server</translation>
+    </message>
+    <message>
+        <source>your login and your searches</source>
+        <translation>il tuo accesso e le tue ricerche</translation>
+    </message>
+    <message>
+        <source>the top of your branch, not connected to you</source>
+        <translation>la cima del tuo ramo, non connessa a te</translation>
+    </message>
+    <message>
+        <source>being opened</source>
+        <translation>in apertura</translation>
+    </message>
+    <message>
+        <source>brings you the searches of others, level %1</source>
+        <translation>ti porta le ricerche degli altri, livello %1</translation>
+    </message>
+    <message>
+        <source>may bring you the searches of others, level %1</source>
+        <translation>può portarti le ricerche degli altri, livello %1</translation>
+    </message>
+    <message>
+        <source>may bring you the searches of others</source>
+        <translation>può portarti le ricerche degli altri</translation>
+    </message>
+    <message>
+        <source>a file is about to start</source>
+        <translation>un file sta per iniziare</translation>
+    </message>
+    <message>
+        <source>sends you %1</source>
+        <translation>ti invia %1</translation>
+    </message>
+    <message>
+        <source>gets %1 from you</source>
+        <translation>riceve %1 da te</translation>
+    </message>
+    <message>
+        <source>answered your search</source>
+        <translation>ha risposto alla tua ricerca</translation>
+    </message>
+    <message>
+        <source>gets your answer to a search</source>
+        <translation>riceve la tua risposta a una ricerca</translation>
+    </message>
+    <message>
+        <source>messages about files you exchange</source>
+        <translation>messaggi sui file che scambiate</translation>
+    </message>
+    <message>
+        <source>messages</source>
+        <translation>messaggi</translation>
+    </message>
+    <message>
+        <source>%1, name not checked</source>
+        <extracomment>Networks page, Soulseek. %1: what a connection is for (&quot;answered your search&quot;). The user&apos;s name is only claimed</extracomment>
+        <translation>%1, nome non verificato</translation>
+    </message>
+    <message>
+        <source>Obfuscated</source>
+        <translation>Offuscato</translation>
+    </message>
+    <message>
+        <source>yes</source>
+        <translation>sì</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 in %n folder(s) told to the server</source>
+        <extracomment>Networks page, Soulseek. %1: &quot;187 files&quot;; %n: folders. What the server was told</extracomment>
+        <translation>
+            <numerusform>%1 in %n cartella comunicati al server</numerusform>
+            <numerusform>%1 in %n cartelle comunicati al server</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Your place in the search tree</source>
+        <translation>Il tuo posto nell&apos;albero di ricerca</translation>
+    </message>
+    <message>
+        <source>connected</source>
+        <translation>connesso</translation>
+    </message>
+    <message>
+        <source>known by name</source>
+        <translation>conosciuto per nome</translation>
+    </message>
+    <message>
+        <source>Searches of others per second</source>
+        <translation>Ricerche degli altri al secondo</translation>
+    </message>
+    <message>
+        <source>passed to you</source>
+        <translation>passate a te</translation>
+    </message>
+    <message>
+        <source>you had files</source>
+        <translation>avevi file</translation>
+    </message>
+    <message>
+        <source>Who answered &quot;%1&quot; (size: files that fit)</source>
+        <extracomment>Networks page, the caption of a picture. %1: the user&apos;s search words. A larger dot: more files</extracomment>
+        <translation>Chi ha risposto a &quot;%1&quot; (dimensione: file corrispondenti)</translation>
+    </message>
+    <message>
+        <source>users with no file that fits: %1</source>
+        <extracomment>... %1: users whose answer had no file that fits</extracomment>
+        <translation>utenti senza file corrispondenti: %1</translation>
+    </message>
+    <message>
+        <source>Between the top and your parent: not known to OctoMX</source>
+        <translation>Tra la cima e il tuo nodo padre: non noto a OctoMX</translation>
+    </message>
+    <message>
+        <source>levels %1 to %2: not known to OctoMX</source>
+        <translation>livelli da %1 a %2: non noti a OctoMX</translation>
+    </message>
+    <message>
+        <source>not known to OctoMX</source>
+        <translation>non noto a OctoMX</translation>
+    </message>
+    <message>
+        <source>Open for %1</source>
+        <extracomment>Networks page, a map: how long a connection has been open. %1: &quot;4 min 12 s&quot;
+----------
+a connection. %1: &quot;22 min&quot;</extracomment>
+        <translation>Aperta da %1</translation>
+    </message>
+    <message>
+        <source>You (%1)</source>
+        <extracomment>Networks page, the user&apos;s own place in a picture. %1: the user&apos;s name on the network</extracomment>
+        <translation>Tu (%1)</translation>
+    </message>
+    <message>
+        <source>Level %1 of the search tree. You pass nothing on: nobody is below you</source>
+        <translation>Livello %1 dell&apos;albero di ricerca. Non inoltri nulla: sotto di te non c&apos;è nessuno</translation>
+    </message>
+    <message>
+        <source>Files that fit: %1</source>
+        <translation>File corrispondenti: %1</translation>
+    </message>
+    <message>
+        <source>Says its speed is %1</source>
+        <extracomment>... %1: &quot;1.25 MB/s&quot;: what the other program reports, not a measurement</extracomment>
+        <translation>Dice che la sua velocità è %1</translation>
+    </message>
+    <message>
+        <source>Does not say its speed</source>
+        <translation>Non dice la sua velocità</translation>
+    </message>
+    <message>
+        <source>Says it has a free slot</source>
+        <translation>Dice di avere uno slot libero</translation>
+    </message>
+    <message>
+        <source>Says no slot is free, waiting: %1</source>
+        <translation>Dice che nessuno slot è libero, in attesa: %1</translation>
+    </message>
+    <message>
+        <source>not told</source>
+        <extracomment>Networks page, Soulseek: beside the line of the users whose program reports no speed</extracomment>
+        <translation>non detta</translation>
+    </message>
+    <message>
+        <source>Users who answered: %1, files that fit: %2</source>
+        <extracomment>Networks page, Soulseek: users who answered a search, and how many files of theirs fit</extracomment>
+        <translation>Utenti che hanno risposto: %1, file corrispondenti: %2</translation>
+    </message>
+    <message>
+        <source>You see who came first. Later answers that are not in the picture: %1</source>
+        <extracomment>... the list of results was full, so later answers were not read</extracomment>
+        <translation>Vedi chi è arrivato prima. Risposte successive che non sono nell&apos;immagine: %1</translation>
+    </message>
+    <message>
+        <source>You share no files, so the searches of others are not asked for.</source>
+        <extracomment>Networks page, Soulseek, under the picture of the search tree</extracomment>
+        <translation>Non condividi file, quindi le ricerche degli altri non vengono richieste.</translation>
+    </message>
+    <message>
+        <source>You have no parent now: the server sends you the searches of others itself.</source>
+        <translation>Ora non hai un nodo padre: è il server a inviarti le ricerche degli altri.</translation>
+    </message>
+    <message>
+        <source>You have no parent now, and no searches of others reach you: nobody finds your files by a search.</source>
+        <translation>Ora non hai un nodo padre e non ti arrivano ricerche degli altri: nessuno trova i tuoi file con una ricerca.</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n possible parent(s) being tried.</source>
+        <extracomment>Networks page, Soulseek, a second line under the picture of the search tree. %n: a number of users</extracomment>
+        <translation>
+            <numerusform>Si prova %n possibile nodo padre.</numerusform>
+            <numerusform>Si provano %n possibili nodi padre.</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Searches of others in the last hour: %1</source>
+        <extracomment>Networks page, Soulseek: numbers of the chart &quot;Searches of others per second&quot;</extracomment>
+        <translation>Ricerche degli altri nell&apos;ultima ora: %1</translation>
+    </message>
+    <message>
+        <source>You had files for: %1</source>
+        <translation>Avevi file per: %1</translation>
+    </message>
+    <message>
+        <source>Ready</source>
+        <translation>Pronto</translation>
+    </message>
+    <message>
+        <source>Fails</source>
+        <extracomment>Networks page, the Web tab: a web search index that does not work, and the reason is not known</extracomment>
+        <translation>Non funziona</translation>
+    </message>
+    <message>
+        <source>Fails: %1</source>
+        <extracomment>Networks page, the Web tab: a web search index that does not work. %1: why (&quot;HTTP 403, refused by the site&quot;)</extracomment>
+        <translation>Non funziona: %1</translation>
+    </message>
+    <message>
+        <source>Switched off</source>
+        <translation>Disattivato</translation>
+    </message>
+    <message>
+        <source>Not used</source>
+        <translation>Non usato</translation>
+    </message>
+    <message>
+        <source>No answer yet</source>
+        <extracomment>a web search index that is on and was not asked since OctoMX started</extracomment>
+        <translation>Ancora nessuna risposta</translation>
+    </message>
+    <message>
+        <source>now</source>
+        <extracomment>Networks page, the Web tab: an index that failed is asked again now (its time has come)</extracomment>
+        <translation>ora</translation>
+    </message>
+    <message>
+        <source>in %1 min</source>
+        <extracomment>Networks page, the Web tab: when an index that failed is asked again. %1: a number of minutes</extracomment>
+        <translation>tra %1 min</translation>
+    </message>
+    <message>
+        <source>in %1</source>
+        <extracomment>Networks page, the Web tab: when an index that failed is asked again. %1: a time such as &quot;3 h 12 min&quot;</extracomment>
+        <translation>tra %1</translation>
+    </message>
+    <message>
+        <source>Answer Time</source>
+        <extracomment>a column: how long the last answer of a web search index took</extracomment>
+        <translation>Tempo di risposta</translation>
+    </message>
+    <message>
+        <source>Last Answer</source>
+        <extracomment>a column: when a web search index answered last. On the view&apos;s clock: it stands still while the tab is paused</extracomment>
+        <translation>Ultima risposta</translation>
+    </message>
+    <message>
+        <source>Next Try</source>
+        <extracomment>a column: when a web search index that failed is asked again</extracomment>
+        <translation>Prossimo tentativo</translation>
+    </message>
+    <message>
+        <source>Try Now</source>
+        <extracomment>menu of a web search index that fails: ask it again without waiting</extracomment>
+        <translation>Riprova ora</translation>
+    </message>
+    <message>
+        <source>Ask the index again now, instead of waiting for the next try</source>
+        <translation>Interpella subito l&apos;indice, invece di attendere il prossimo tentativo</translation>
+    </message>
+    <message numerus="yes">
+        <source>last search: %1, %2 from one index only</source>
+        <extracomment>Networks page, the web search indexes, in the header after the state (short: it fits at 800 px). %1: &quot;257 results&quot;, %2: how many of them came from one index only</extracomment>
+        <translation>
+            <numerusform>ultima ricerca: %1, %2 da un solo indice</numerusform>
+            <numerusform>ultima ricerca: %1, %2 da un solo indice</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>The last search</source>
+        <translation>L&apos;ultima ricerca</translation>
+    </message>
+    <message>
+        <source>only here</source>
+        <translation>solo qui</translation>
+    </message>
+    <message>
+        <source>also elsewhere</source>
+        <translation>anche altrove</translation>
+    </message>
+    <message>
+        <source>The last day</source>
+        <translation>L&apos;ultimo giorno</translation>
+    </message>
+    <message>
+        <source>Search for something: the map shows when each index answers.</source>
+        <translation>Cerca qualcosa: la mappa mostra quando risponde ogni indice.</translation>
+    </message>
+    <message>
+        <source>No search yet</source>
+        <translation>Ancora nessuna ricerca</translation>
+    </message>
+    <message>
+        <source>No results yet</source>
+        <translation>Ancora nessun risultato</translation>
+    </message>
+    <message>
+        <source>No index found anything</source>
+        <translation>Nessun indice ha trovato qualcosa</translation>
+    </message>
+    <message>
+        <source>Search &quot;%1&quot;: when each index answered</source>
+        <extracomment>Networks page. %1: the user&apos;s search words</extracomment>
+        <translation>Ricerca &quot;%1&quot;: quando ha risposto ogni indice</translation>
+    </message>
+    <message>
+        <source>results</source>
+        <translation>risultati</translation>
+    </message>
+    <message>
+        <source>stopped</source>
+        <translation>fermata</translation>
+    </message>
+    <message>
+        <source>The last day, counted since %1</source>
+        <extracomment>how a web search index did in the last day. %1: a time of the day (&quot;18:02&quot;)</extracomment>
+        <translation>L&apos;ultimo giorno, contato dalle %1</translation>
+    </message>
+    <message>
+        <source>not reachable</source>
+        <translation>non raggiungibile</translation>
+    </message>
+    <message>
+        <source>bot protection</source>
+        <translation>protezione anti-bot</translation>
+    </message>
+    <message>
+        <source>refused</source>
+        <translation>rifiutato</translation>
+    </message>
+    <message>
+        <source>too many requests</source>
+        <translation>troppe richieste</translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of them without a hash: compared by their link alone</source>
+        <extracomment>Networks page, Web, the tool tip of an index&apos;s results, after &quot;48 only here, 6 also from other indexes&quot;: some of all these results have no torrent hash, and OctoMX compares them by their web address alone. %1: their number</extracomment>
+        <translation>
+            <numerusform>%1 di questi senza hash: confrontato solo in base al link</numerusform>
+            <numerusform>%1 di questi senza hash: confrontati solo in base al link</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>%1, it has more</source>
+        <extracomment>an eD2k server and the user&apos;s last search. %1: &quot;200 results&quot;; the server has more than it sent
+----------
+a web search index. %1: &quot;100 results&quot;; the index had more than OctoMX took</extracomment>
+        <translation>%1, ne ha altri</translation>
+    </message>
+    <message>
+        <source>%1, then stopped</source>
+        <extracomment>a web search index. %1: &quot;40 results&quot;; then the search was stopped</extracomment>
+        <translation>%1, poi fermata</translation>
+    </message>
+    <message>
+        <source>%1, then out of time</source>
+        <extracomment>a web search index. %1: &quot;40 results&quot;; then the time of the search was over</extracomment>
+        <translation>%1, poi tempo scaduto</translation>
+    </message>
+    <message>
+        <source>no answer in time</source>
+        <translation>nessuna risposta in tempo</translation>
+    </message>
+    <message>
+        <source>not asked: switched off</source>
+        <translation>non interpellato: disattivato</translation>
+    </message>
+    <message>
+        <source>not asked: it failed before</source>
+        <translation>non interpellato: prima non funzionava</translation>
+    </message>
+    <message>
+        <source>not asked: not for this kind of file</source>
+        <translation>non interpellato: non per questo tipo di file</translation>
+    </message>
+    <message>
+        <source>%1 so far</source>
+        <extracomment>a web search index that is not done yet. %1: &quot;40 results&quot;</extracomment>
+        <translation>%1 finora</translation>
+    </message>
+    <message>
+        <source>Next try: %1</source>
+        <translation>Prossimo tentativo: %1</translation>
+    </message>
+    <message>
+        <source>Asked after %1</source>
+        <translation>Interpellato dopo %1</translation>
+    </message>
+    <message>
+        <source>First results after %1</source>
+        <translation>Primi risultati dopo %1</translation>
+    </message>
+    <message>
+        <source>Done after %1</source>
+        <translation>Finito dopo %1</translation>
+    </message>
+    <message>
+        <source>The time is that of whole answers, page after page. It is not a ping.</source>
+        <translation>Il tempo è quello di risposte intere, pagina dopo pagina. Non è un ping.</translation>
+    </message>
+    <message numerus="yes">
+        <source>and %n more</source>
+        <extracomment>a picture with too little room for every row. %n: how many are left out</extracomment>
+        <translation>
+            <numerusform>e %n altro</numerusform>
+            <numerusform>e altri %n</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 only here</source>
+        <extracomment>Networks page, Web, the tool tip of an index&apos;s results. %1: a number of results</extracomment>
+        <translation>
+            <numerusform>%1 solo qui</numerusform>
+            <numerusform>%1 solo qui</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 also from other indexes</source>
+        <translation>
+            <numerusform>%1 anche da altri indici</numerusform>
+            <numerusform>%1 anche da altri indici</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>The index has more than OctoMX took</source>
+        <translation>L&apos;indice ne ha più di quanti ne ha presi OctoMX</translation>
+    </message>
+    <message numerus="yes">
+        <source>Answered %n time(s)</source>
+        <translation>
+            <numerusform>Ha risposto %n volta</numerusform>
+            <numerusform>Ha risposto %n volte</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>failed %n time(s) in the last day</source>
+        <translation>
+            <numerusform>fallito %n volta nell&apos;ultimo giorno</numerusform>
+            <numerusform>fallito %n volte nell&apos;ultimo giorno</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>OctoMX also asks each index now and then by itself, to see whether it answers</source>
+        <translation>OctoMX interpella ogni tanto ciascun indice anche da sé, per vedere se risponde</translation>
+    </message>
+    <message>
+        <source>24 h ago</source>
+        <extracomment>a chart of the last day: its left end</extracomment>
+        <translation>24 h fa</translation>
+    </message>
+</context>
+<context>
     <name>OsIntegration</name>
     <message>
         <source>Only you can change this in the system settings.</source>
@@ -8992,6 +11723,7 @@ Non è stato scaricato niente. Scegli un&apos;altra cartella.</translation>
     </message>
     <message>
         <source>OctoMX</source>
+        <extracomment>Settings, BitTorrent, WebTorrent: the STUN server box holds something else than a name or address with a port</extracomment>
         <translation>OctoMX</translation>
     </message>
     <message>
@@ -9769,6 +12501,10 @@ Attuale: %2</translation>
         <translation>Inserisci il proxy come indirizzo o indirizzo:porta.</translation>
     </message>
     <message>
+        <source>Please enter the STUN server as name:port or address:port, for example stun.example.org:3478.</source>
+        <translation>Inserisci il server STUN come nome:porta o indirizzo:porta, per esempio stun.example.org:3478.</translation>
+    </message>
+    <message>
         <source>Internet Connection</source>
         <translation>Connessione Internet</translation>
     </message>
@@ -10063,6 +12799,26 @@ Attuale: %2</translation>
     <message>
         <source>Upload slots per torrent</source>
         <translation>Slot di upload per torrent</translation>
+    </message>
+    <message>
+        <source>WebTorrent</source>
+        <extracomment>Settings, BitTorrent: the title of the WebTorrent group (a name, usually kept as it is)</extracomment>
+        <translation>WebTorrent</translation>
+    </message>
+    <message>
+        <source>WebTorrent: also connect to browsers (WebRTC)</source>
+        <extracomment>Settings, BitTorrent: the WebTorrent switch. WebRTC is the way web browsers connect to each other</extracomment>
+        <translation>WebTorrent: connettiti anche ai browser (WebRTC)</translation>
+    </message>
+    <message>
+        <source>STUN server</source>
+        <extracomment>Settings, BitTorrent, WebTorrent: the box for the STUN server (host:port), empty by default</extracomment>
+        <translation>Server STUN</translation>
+    </message>
+    <message>
+        <source>(none)</source>
+        <extracomment>Settings, BitTorrent, WebTorrent: shown in the empty STUN server box</extracomment>
+        <translation>(nessuno)</translation>
     </message>
     <message>
         <source>Torrent Seeding</source>
@@ -12053,10 +14809,6 @@ Qui OctoMX non sostituisce mai i propri file.</translation>
         <translation>Acceso: ogni torrent interroga anche i tracker della lista qui sotto che non ha ancora, sia i nuovi torrent sia quelli già in lista, di nuovo quando la lista cambia e a ogni avvio. Mai un torrent privato, mai uno solo su I2P. Predefinito: spento.</translation>
     </message>
     <message>
-        <source>One tracker per line, starting with udp://, http:// or https://. A list copied from a site can be pasted: blank lines are skipped, trackers separated by ; or blanks are read, what is no tracker address is ignored and counted below. Each tracker is added once, also when it is written otherwise (upper case, :80, a last /). It is written when you leave the box or close the window.</source>
-        <translation>Un tracker per riga, che inizia con udp://, http:// o https://. Puoi incollare una lista copiata da un sito: le righe vuote vengono saltate, i tracker separati da ; o da spazi vengono letti, ciò che non è un indirizzo di tracker viene ignorato e contato qui sotto. Ogni tracker viene aggiunto una volta sola, anche se scritto in altro modo (maiuscole, :80, una / finale). Viene salvato quando lasci la casella o chiudi la finestra.</translation>
-    </message>
-    <message>
         <source>The DHT routers (host:port) used to join the DHT the first time. Separate several with ;. After a restart.</source>
         <translation>I router DHT (host:porta) usati per entrare nella DHT la prima volta. Separali con ;. Dopo un riavvio.</translation>
     </message>
@@ -12065,8 +14817,12 @@ Qui OctoMX non sostituisce mai i propri file.</translation>
         <translation>Chiedi peer a tutti i tracker di un torrent, non solo al primo che risponde.</translation>
     </message>
     <message>
-        <source>Check the certificate of https trackers. Untick it only for a tracker you trust that has a broken certificate.</source>
-        <translation>Controlla il certificato dei tracker https. Togli la spunta solo per un tracker di cui ti fidi che ha un certificato non valido.</translation>
+        <source>One tracker per line, starting with udp://, http:// or https:// (ws:// and wss:// for WebTorrent). A list copied from a site can be pasted: blank lines are skipped, trackers separated by ; or blanks are read, what is no tracker address is ignored and counted below. Each tracker is added once, also when it is written otherwise (upper case, :80, a last /). It is written when you leave the box or close the window.</source>
+        <translation>Un tracker per riga, che inizia con udp://, http:// o https:// (ws:// e wss:// per WebTorrent). Puoi incollare una lista copiata da un sito: le righe vuote vengono saltate, i tracker separati da ; o da spazi vengono letti, ciò che non è un indirizzo di tracker viene ignorato e contato qui sotto. Ogni tracker viene aggiunto una volta sola, anche se scritto in altro modo (maiuscole, :80, una / finale). Viene salvato quando lasci la casella o chiudi la finestra.</translation>
+    </message>
+    <message>
+        <source>Check the certificate of https trackers and of wss:// WebTorrent trackers. Untick it only for a tracker you trust that has a broken certificate.</source>
+        <translation>Controlla il certificato dei tracker https e dei tracker WebTorrent wss://. Togli la spunta solo per un tracker di cui ti fidi che ha un certificato non valido.</translation>
     </message>
     <message>
         <source>Allow several peers behind the same address, for example several computers at one home or a shared network.</source>
@@ -12075,6 +14831,14 @@ Qui OctoMX non sostituisce mai i propri file.</translation>
     <message>
         <source>Reserve the whole size of a torrent on disk as soon as its first data is written. Avoids fragmented files, takes the space at once.</source>
         <translation>Riserva su disco l&apos;intera dimensione di un torrent appena vengono scritti i primi dati. Evita file frammentati, occupa subito lo spazio.</translation>
+    </message>
+    <message>
+        <source>Also exchange data with WebTorrent users: web browsers and other programs that connect over WebRTC, found through ws:// and wss:// trackers. The tracker gets your network addresses and passes them to every WebTorrent user of the same torrent. With a network adapter chosen (Internet Connection) that is only its address. Otherwise it is every address of this computer, your home network and VPN included, and the IPv6 ones only while IPv6 is on. Off while a proxy is set, never for torrents only over I2P. Applies at once.</source>
+        <translation>Scambia dati anche con gli utenti WebTorrent: browser web e altri programmi che si connettono via WebRTC, trovati tramite i tracker ws:// e wss://. Il tracker riceve i tuoi indirizzi di rete e li passa a ogni utente WebTorrent dello stesso torrent. Se hai scelto una scheda di rete (Connessione Internet), è solo il suo indirizzo. Altrimenti sono tutti gli indirizzi di questo computer, compresi quelli della rete di casa e della VPN, e quelli IPv6 solo mentre IPv6 è attivo. Spento mentre è impostato un proxy, mai per i torrent solo su I2P. Vale subito.</translation>
+    </message>
+    <message>
+        <source>A STUN server tells OctoMX your internet address, so that WebTorrent users can reach you through your router. Without one a connection works when you or the other user has a public address, or on the same network; two users behind ordinary routers cannot connect. The STUN server learns your address. Its name is looked up with the system&apos;s DNS like any other name. Example: stun.example.org:3478.</source>
+        <translation>Un server STUN comunica a OctoMX il suo indirizzo Internet, così gli utenti WebTorrent possono raggiungerti attraverso il tuo router. Senza server STUN una connessione funziona quando tu o l&apos;altro utente avete un indirizzo pubblico, o sulla stessa rete; due utenti dietro router comuni non possono connettersi. Il server STUN viene a sapere il tuo indirizzo. Il suo nome viene risolto con il DNS del sistema, come ogni altro nome. Esempio: stun.example.org:3478.</translation>
     </message>
     <message>
         <source>Start the I2P router and use it for the torrents and the network you choose on these two pages. Off: nothing of it runs, and what is &quot;only over I2P&quot; waits. The first start contacts a public I2P server for a list of routers.</source>
@@ -13240,8 +16004,23 @@ Qui OctoMX non sostituisce mai i propri file.</translation>
         <translation>Non funziona</translation>
     </message>
     <message>
+        <source>Not used</source>
+        <extracomment>Edit Trackers, the State column: a WebTorrent tracker (ws://, wss://) that is kept in the list but not asked</extracomment>
+        <translation>Non usato</translation>
+    </message>
+    <message>
         <source>Not asked yet</source>
         <translation>Non ancora richiesto</translation>
+    </message>
+    <message>
+        <source>WebTorrent cannot go through a proxy.</source>
+        <extracomment>Edit Trackers, the Message column of a WebTorrent tracker (ws://, wss://) that is not asked: a proxy is set in Settings</extracomment>
+        <translation>WebTorrent non può passare attraverso un proxy.</translation>
+    </message>
+    <message>
+        <source>WebTorrent is off (Settings, BitTorrent).</source>
+        <extracomment>Edit Trackers, the Message column of a WebTorrent tracker (ws://, wss://) that is not asked: the switch in Settings, BitTorrent is off</extracomment>
+        <translation>WebTorrent è disattivato (Impostazioni, BitTorrent).</translation>
     </message>
     <message>
         <source>This torrent is private:</source>
@@ -13640,6 +16419,11 @@ Aprirlo lo stesso?
         <translation>BT (dentro &quot;%1&quot;)</translation>
     </message>
     <message>
+        <source>hidden</source>
+        <extracomment>Networks page: in place of an address or ID while &quot;Hide Addresses&quot; is on</extracomment>
+        <translation>nascosto</translation>
+    </message>
+    <message>
         <source>Ready</source>
         <translation>Pronto</translation>
     </message>
@@ -13715,6 +16499,13 @@ Aprirlo lo stesso?
         <source>%1 holds the data of the download &quot;%2&quot;, which is still on the Transfers page. Remove that download there first: it can delete its file too.</source>
         <translation>%1 contiene i dati del download &quot;%2&quot;, che è ancora nella pagina Trasferimenti. Prima rimuovi lì quel download: può eliminare anche il suo file.</translation>
     </message>
+    <message numerus="yes">
+        <source>%n other file(s) in it that are not shared or that the list does not show (hidden, not read yet or left out by the filter) stay on the disk, and so does the folder.</source>
+        <translation>
+            <numerusform>%n altro file al suo interno non condiviso o che la lista non mostra (nascosto, non ancora letto o escluso dal filtro) resta sul disco, e così anche la cartella.</numerusform>
+            <numerusform>%n altri file al suo interno non condivisi o che la lista non mostra (nascosti, non ancora letti o esclusi dal filtro) restano sul disco, e così anche la cartella.</numerusform>
+        </translation>
+    </message>
     <message>
         <source>Delete File</source>
         <translation>Elimina file</translation>
@@ -13728,12 +16519,20 @@ Aprirlo lo stesso?
         <translation>Elimina cartella condivisa</translation>
     </message>
     <message>
+        <source>Delete the shared folder below and the shared files of it that the list shows from your disk?</source>
+        <translation>Eliminare dal disco la cartella condivisa qui sotto e i suoi file condivisi mostrati nella lista?</translation>
+    </message>
+    <message>
         <source>To stop sharing it without deleting anything, use Unshare Folder instead.</source>
         <translation>Per smettere di condividerla senza eliminare niente, usa invece Smetti di condividere la cartella.</translation>
     </message>
     <message>
         <source>Delete Folder</source>
         <translation>Elimina cartella</translation>
+    </message>
+    <message>
+        <source>Delete this folder and the shared files in it that the list shows from your disk?</source>
+        <translation>Eliminare dal disco questa cartella e i file condivisi al suo interno mostrati nella lista?</translation>
     </message>
     <message>
         <source>In %1: %2.</source>
@@ -13746,6 +16545,13 @@ Aprirlo lo stesso?
     <message>
         <source>Delete Files</source>
         <translation>Elimina file</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n other file(s) in the chosen folders that are not shared or that the list does not show stay on the disk.</source>
+        <translation>
+            <numerusform>%n altro file delle cartelle scelte non condiviso o che la lista non mostra resta sul disco.</numerusform>
+            <numerusform>%n altri file delle cartelle scelte non condivisi o che la lista non mostra restano sul disco.</numerusform>
+        </translation>
     </message>
     <message numerus="yes">
         <source>Delete %n Items</source>
@@ -14277,31 +17083,9 @@ Chiudilo e avvialo di nuovo per vedere la nuova lingua.</translation>
         <source>They leave OctoMX&apos;s shared files and the disk: they are deleted permanently and cannot be brought back.</source>
         <translation>Escono dai file condivisi di OctoMX e dal disco: vengono eliminati per sempre e non si possono ripristinare.</translation>
     </message>
-    <message numerus="yes">
-        <source>%n other file(s) in it that the list does not show (hidden, not read yet or left out by the filter) stay on the disk, and so does the folder.</source>
-        <translation>
-            <numerusform>%n altro file al suo interno che la lista non mostra (nascosto, non ancora letto o escluso dal filtro) resta sul disco, e così anche la cartella.</numerusform>
-            <numerusform>%n altri file al suo interno che la lista non mostra (nascosti, non ancora letti o esclusi dal filtro) restano sul disco, e così anche la cartella.</numerusform>
-        </translation>
-    </message>
-    <message>
-        <source>Delete the shared folder below and the files of it that the list shows from your disk?</source>
-        <translation>Eliminare dal disco la cartella condivisa qui sotto e i suoi file mostrati nella lista?</translation>
-    </message>
     <message>
         <source>In %1. This is one of your shared folders. Deleting it removes the share AND deletes its files (%2) from the disk.</source>
         <translation>In %1. È una delle tue cartelle condivise. Eliminarla toglie la condivisione E cancella i suoi file (%2) dal disco.</translation>
-    </message>
-    <message>
-        <source>Delete this folder and the files in it that the list shows from your disk?</source>
-        <translation>Eliminare dal disco questa cartella e i file al suo interno mostrati nella lista?</translation>
-    </message>
-    <message numerus="yes">
-        <source>%n other file(s) in the chosen folders that the list does not show stay on the disk.</source>
-        <translation>
-            <numerusform>%n altro file delle cartelle scelte che la lista non mostra resta sul disco.</numerusform>
-            <numerusform>%n altri file delle cartelle scelte che la lista non mostra restano sul disco.</numerusform>
-        </translation>
     </message>
     <message>
         <source>It keeps seeding while its files are shared.</source>
@@ -14778,6 +17562,14 @@ Chiudilo e avvialo di nuovo per vedere la nuova lingua.</translation>
     <message>
         <source>Validate HTTPS tracker certificates</source>
         <translation>Verifica i certificati HTTPS dei tracker</translation>
+    </message>
+    <message>
+        <source>WebTorrent: also connect to browsers (WebRTC)</source>
+        <translation>WebTorrent: connettiti anche ai browser (WebRTC)</translation>
+    </message>
+    <message>
+        <source>STUN server for WebTorrent (host:port, empty = none)</source>
+        <translation>Server STUN per WebTorrent (host:porta, vuoto = nessuno)</translation>
     </message>
     <message>
         <source>Use I2P</source>
@@ -16252,6 +19044,18 @@ Chiudilo e avvialo di nuovo per vedere la nuova lingua.</translation>
         <translation>File dello schema di colori</translation>
     </message>
     <message>
+        <source>Tab of the Networks page</source>
+        <translation>Scheda della pagina Reti</translation>
+    </message>
+    <message>
+        <source>Network chosen on the tab Network Maps</source>
+        <translation>Rete scelta nella scheda Mappe di rete</translation>
+    </message>
+    <message>
+        <source>Hide addresses and IDs on the Networks page</source>
+        <translation>Nascondi indirizzi e ID nella pagina Reti</translation>
+    </message>
+    <message>
         <source>Hot List pane visible</source>
         <translation>Riquadro Hotlist visibile</translation>
     </message>
@@ -16274,6 +19078,10 @@ Chiudilo e avvialo di nuovo per vedere la nuova lingua.</translation>
     <message>
         <source>Last folder chosen in Share Folder</source>
         <translation>Ultima cartella scelta in Condividi cartella</translation>
+    </message>
+    <message>
+        <source>Files shown on the Shared Files page</source>
+        <translation>File mostrati nella pagina File condivisi</translation>
     </message>
     <message>
         <source>Interface size</source>
@@ -16694,6 +19502,50 @@ Chiudilo e avvialo di nuovo per vedere la nuova lingua.</translation>
     <message>
         <source>Graph: other</source>
         <translation>Grafico: altro</translation>
+    </message>
+    <message>
+        <source>Network maps: a node that answers, is linked, gave results</source>
+        <translation>Mappe di rete: un nodo che risponde, è collegato, ha dato risultati</translation>
+    </message>
+    <message>
+        <source>Network maps: second best: known, older, nothing new, passed on</source>
+        <translation>Mappe di rete: un gradino sotto: conosciuto, più vecchio, niente di nuovo, inoltrato</translation>
+    </message>
+    <message>
+        <source>Network maps: asked or connecting, no answer yet</source>
+        <translation>Mappe di rete: interpellato o in connessione, ancora nessuna risposta</translation>
+    </message>
+    <message>
+        <source>Network maps: failed, no answer</source>
+        <translation>Mappe di rete: non riuscito, nessuna risposta</translation>
+    </message>
+    <message>
+        <source>Network maps: not asked, unknown, gone; quiet words of a picture</source>
+        <translation>Mappe di rete: non interpellato, sconosciuto, sparito; le scritte tenui di un&apos;immagine</translation>
+    </message>
+    <message>
+        <source>Network maps: this computer and what it sent</source>
+        <translation>Mappe di rete: questo computer e ciò che ha inviato</translation>
+    </message>
+    <message>
+        <source>Network maps: a link the other side opened; a node you go through</source>
+        <translation>Mappe di rete: un collegamento aperto dall&apos;altro; un nodo attraverso cui passi</translation>
+    </message>
+    <message>
+        <source>Network maps: what a lookup looks for</source>
+        <translation>Mappe di rete: l&apos;obiettivo di una ricerca nella rete</translation>
+    </message>
+    <message>
+        <source>Network maps: a link through another user</source>
+        <translation>Mappe di rete: un collegamento tramite un altro utente</translation>
+    </message>
+    <message>
+        <source>Network maps: a node that gave results or stored them</source>
+        <translation>Mappe di rete: un nodo che ha dato risultati o li ha memorizzati</translation>
+    </message>
+    <message>
+        <source>Network maps: busy, full; a user of the Hot List</source>
+        <translation>Mappe di rete: occupato, pieno; un utente della Hotlist</translation>
     </message>
     <message>
         <source>Connection indicator: on</source>
@@ -19480,26 +22332,259 @@ Riprendi continua questo download dai suoi dati (il suo link è noto).</translat
     </message>
 </context>
 <context>
+    <name>mx::ui::NetworkListModel</name>
+    <message>
+        <source>Network</source>
+        <translation>Rete</translation>
+    </message>
+    <message>
+        <source>State</source>
+        <translation>Stato</translation>
+    </message>
+    <message>
+        <source>Closed to others</source>
+        <extracomment>Networks page, Overview: a column that says &quot;firewalled&quot; for a network whose port others cannot reach</extracomment>
+        <translation>Chiusa agli altri</translation>
+    </message>
+</context>
+<context>
+    <name>mx::ui::NetworkTab</name>
+    <message>
+        <source>Use %1. Switched off, it connects to nobody, also after a restart</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Enabled&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation>Usa %1. Se è spenta non si connette a nessuno, nemmeno dopo un riavvio</translation>
+    </message>
+    <message>
+        <source>Connect to %1; it is switched on if it was off</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Connect&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation>Connetti a %1; se era spenta viene accesa</translation>
+    </message>
+    <message>
+        <source>Close the connections to %1, or stop trying to connect. It connects again when you press Connect or start OctoMX</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Disconnect&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation>Chiudi le connessioni a %1 o smetti di provare a connetterti. Si riconnette quando premi Connetti o avvii OctoMX</translation>
+    </message>
+    <message>
+        <source>Settings...</source>
+        <extracomment>Networks page, a network&apos;s tab: the button that opens the settings of this network</extracomment>
+        <translation>Impostazioni...</translation>
+    </message>
+    <message>
+        <source>Open the settings of %1</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Settings...&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation>Apri le impostazioni di %1</translation>
+    </message>
+    <message>
+        <source>Pause</source>
+        <extracomment>Networks page, a network&apos;s tab: keeps the map and the list as they are</extracomment>
+        <translation>Sospendi</translation>
+    </message>
+    <message>
+        <source>Keep the picture and the list as they are now; press again to go on</source>
+        <translation>Ferma l&apos;immagine e la lista come sono ora; premi di nuovo per continuare</translation>
+    </message>
+    <message>
+        <source>Switch On</source>
+        <extracomment>Networks page, the Web tab: a button that lets the selected indexes be asked again</extracomment>
+        <translation>Attiva</translation>
+    </message>
+    <message>
+        <source>Use the selected indexes when you search</source>
+        <translation>Usa gli indici selezionati quando cerchi</translation>
+    </message>
+    <message>
+        <source>Connect Selected</source>
+        <extracomment>Networks page, a network&apos;s tab: a button for the selected rows of its list</extracomment>
+        <translation>Connetti selezionati</translation>
+    </message>
+    <message>
+        <source>Connect to the selected rows of the list now</source>
+        <translation>Connetti subito alle righe selezionate della lista</translation>
+    </message>
+    <message>
+        <source>Switch Off</source>
+        <extracomment>Networks page, the Web tab: a button that keeps the selected indexes from being asked</extracomment>
+        <translation>Disattiva</translation>
+    </message>
+    <message>
+        <source>Do not ask the selected indexes when you search</source>
+        <translation>Non interpellare gli indici selezionati quando cerchi</translation>
+    </message>
+    <message>
+        <source>Disconnect Selected</source>
+        <extracomment>Networks page, a network&apos;s tab: a button for the selected rows of its list</extracomment>
+        <translation>Disconnetti selezionati</translation>
+    </message>
+    <message>
+        <source>Close the connections to the selected rows of the list</source>
+        <translation>Chiudi le connessioni alle righe selezionate della lista</translation>
+    </message>
+    <message>
+        <source>Add a node by its ed3k:node link</source>
+        <translation>Aggiungi un nodo con il suo link ed3k:node</translation>
+    </message>
+    <message>
+        <source>Add a DHT node by address and port, or a tracker for all public torrents by its address</source>
+        <translation>Aggiungi un nodo DHT con indirizzo e porta, oppure un tracker per tutti i torrent pubblici con il suo indirizzo</translation>
+    </message>
+    <message>
+        <source>Add a node of this network by address and port</source>
+        <translation>Aggiungi un nodo di questa rete con indirizzo e porta</translation>
+    </message>
+    <message>
+        <source>Import Nodes</source>
+        <translation>Importa nodi</translation>
+    </message>
+    <message>
+        <source>Add the nodes of an .ed3knod file on this computer</source>
+        <translation>Aggiungi i nodi di un file .ed3knod di questo computer</translation>
+    </message>
+    <message>
+        <source>Go On</source>
+        <extracomment>Networks page, a network&apos;s tab: the Pause button while it is pressed</extracomment>
+        <translation>Continua</translation>
+    </message>
+    <message>
+        <source>%1 is switched off.</source>
+        <extracomment>Networks page, in place of a network&apos;s map. %1: &quot;Kad&quot;</extracomment>
+        <translation>%1 è spenta.</translation>
+    </message>
+    <message>
+        <source>Not while Hide Addresses is on: it would show the address.</source>
+        <extracomment>Networks page: the tool tip of a greyed Edit or Copy Address while the switch &quot;Hide Addresses&quot; (the menu of a network&apos;s list) is on</extracomment>
+        <translation>Non mentre Nascondi indirizzi è attivo: mostrerebbe l&apos;indirizzo.</translation>
+    </message>
+    <message>
+        <source>A built-in index can only be switched off.</source>
+        <extracomment>Networks page, the Web tab: why Remove is greyed for the selected search indexes. A built-in index comes with OctoMX; &quot;switched off&quot; as the Switch Off button of the tab</extracomment>
+        <translation>Un indice incluso si può solo disattivare.</translation>
+    </message>
+    <message>
+        <source>Remove here deletes only a file that holds one index alone. Edit or delete this file yourself: it is with your index definitions in OctoMX&apos;s profile folder.</source>
+        <extracomment>Networks page, the Web tab: after the reason why Remove cannot take a search index the user&apos;s own file defines: what the user can do. &quot;OctoMX&apos;s profile folder&quot;: as the program calls it elsewhere</extracomment>
+        <translation>Rimuovi qui elimina solo un file che contiene un unico indice. Modifica o elimina tu questo file: si trova con le tue definizioni degli indici nella cartella del profilo di OctoMX.</translation>
+    </message>
+    <message>
+        <source>This built-in index is changed by your file %1. It can only be switched off; without that file it is the built-in index again.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take a built-in index that a file of the user changes. %1: the file&apos;s name</extracomment>
+        <translation>Questo indice incluso è modificato dal tuo file %1. Si può solo disattivare; senza quel file torna a essere l&apos;indice incluso.</translation>
+    </message>
+    <message>
+        <source>Its file %1 holds other indexes too.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index. %1: the name of its file</extracomment>
+        <translation>Il suo file %1 contiene anche altri indici.</translation>
+    </message>
+    <message>
+        <source>Its file %1 holds more than this index, or this index twice.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index: its file has more in it than the index (a note, another entry, or the same index written twice). %1: the file&apos;s name</extracomment>
+        <translation>Il suo file %1 contiene più di questo indice, oppure questo indice due volte.</translation>
+    </message>
+    <message>
+        <source>It is defined in more than one of your files (the first is %1).</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index. %1: the name of the first of the files</extracomment>
+        <translation>È definito in più di uno dei tuoi file (il primo è %1).</translation>
+    </message>
+    <message>
+        <source>It is defined in %1, the file of several indexes.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index. %1: the file&apos;s name (&quot;providers.json&quot;)</extracomment>
+        <translation>È definito in %1, il file di più indici.</translation>
+    </message>
+    <message>
+        <source>Its file %1 or the folder of your index definitions is a link, so OctoMX does not delete it.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index: a link may point anywhere, so OctoMX deletes nothing through it. %1: the file&apos;s name</extracomment>
+        <translation>Il suo file %1 o la cartella delle tue definizioni degli indici è un collegamento, quindi OctoMX non lo elimina.</translation>
+    </message>
+    <message>
+        <source>Its file is no longer there.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index: its file was deleted or moved meanwhile</extracomment>
+        <translation>Il suo file non c&apos;è più.</translation>
+    </message>
+    <message>
+        <source>Its file %1 could not be deleted: %2</source>
+        <extracomment>Networks page, the Web tab: Remove was pressed and the file could not be deleted. %1: the file&apos;s name, %2: the reason in the words of the system (&quot;Permission denied&quot;)</extracomment>
+        <translation>Impossibile eliminare il suo file %1: %2</translation>
+    </message>
+    <message>
+        <source>Copy Address</source>
+        <extracomment>Networks page, the menu of a network&apos;s list: copies the addresses of the rows</extracomment>
+        <translation>Copia indirizzo</translation>
+    </message>
+    <message>
+        <source>Hide Addresses</source>
+        <extracomment>Networks page, the menu of a network&apos;s list: a switch for the whole page</extracomment>
+        <translation>Nascondi indirizzi</translation>
+    </message>
+    <message>
+        <source>Show no address and no ID on the Networks page, for a picture you want to show others</source>
+        <translation>Non mostrare indirizzi né ID nella pagina Reti, per un&apos;immagine che vuoi far vedere ad altri</translation>
+    </message>
+    <message>
+        <source>Add to %1</source>
+        <extracomment>Networks page: the title of the window that adds a node to a network. %1: &quot;Kad&quot;</extracomment>
+        <translation>Aggiungi a %1</translation>
+    </message>
+    <message>
+        <source>This is not an ed3k node link OctoMX can use.</source>
+        <extracomment>Networks page, the ed3k tab: the link the user typed is none (said while Hide Addresses is on, without the link: it names an address)</extracomment>
+        <translation>Questo non è un link di nodo ed3k che OctoMX può usare.</translation>
+    </message>
+    <message>
+        <source>Not an ed3k node link OctoMX can use: %1</source>
+        <extracomment>Networks page, the ed3k tab: the link the user typed is none. %1: the link (100 characters at most)</extracomment>
+        <translation>Non è un link di nodo ed3k che OctoMX può usare: %1</translation>
+    </message>
+    <message>
+        <source>The node was not added. The reason is in the log file (logs/octomx.log in your profile).</source>
+        <extracomment>Networks page, the ed3k tab: a window after Add Link when the network refused the node</extracomment>
+        <translation>Il nodo non è stato aggiunto. Il motivo è nel file di log (logs/octomx.log nel tuo profilo).</translation>
+    </message>
+    <message>
+        <source>Remove the index %1? Its file %2 is deleted.</source>
+        <extracomment>Networks page, the Web tab: the question before Remove of one search index. %1: its name, %2: its file&apos;s name. &quot;Deleted&quot;: from the disk for good, not to the recycle bin</extracomment>
+        <translation>Rimuovere l&apos;indice %1? Il suo file %2 viene eliminato.</translation>
+    </message>
+    <message>
+        <source>Remove the index %1? Its definition file is deleted.</source>
+        <extracomment>Networks page, the Web tab: the question before Remove of one search index. %1: its name. &quot;Deleted&quot;: from the disk for good, not to the recycle bin</extracomment>
+        <translation>Rimuovere l&apos;indice %1? Il suo file di definizione viene eliminato.</translation>
+    </message>
+    <message numerus="yes">
+        <source>Remove these %n indexes? Their files are deleted:</source>
+        <extracomment>Networks page, the Web tab: the question before Remove of several search indexes; their names follow, one a line. &quot;Deleted&quot;: from the disk for good, not to the recycle bin</extracomment>
+        <translation>
+            <numerusform>Rimuovere questo indice (%n)? Il suo file viene eliminato:</numerusform>
+            <numerusform>Rimuovere questi %n indici? I loro file vengono eliminati:</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%n of the selected indexes cannot be removed here and stay in the list.</source>
+        <extracomment>Networks page, the Web tab: after the question before Remove: selected indexes Remove cannot take</extracomment>
+        <translation>
+            <numerusform>%n degli indici selezionati non si può rimuovere qui e resta nella lista.</numerusform>
+            <numerusform>%n degli indici selezionati non si possono rimuovere qui e restano nella lista.</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>The index %1 was not removed.</source>
+        <extracomment>Networks page, the Web tab: a window after Remove: this search index is still in the list. %1: its name</extracomment>
+        <translation>L&apos;indice %1 non è stato rimosso.</translation>
+    </message>
+    <message>
+        <source>ed3k (preview)</source>
+        <extracomment>the name of ed3k on its tab of the Networks page: short, a tab has about 70 pixels at 100 % (12 tabs in a row)</extracomment>
+        <translation>ed3k (in anteprima)</translation>
+    </message>
+</context>
+<context>
     <name>mx::ui::NetworksPage</name>
     <message>
         <source>Networks</source>
         <translation>Reti</translation>
     </message>
     <message>
-        <source>OctoMX Peer Network</source>
-        <translation>Rete peer di OctoMX</translation>
-    </message>
-    <message>
-        <source>Other Protocol Networks</source>
-        <translation>Reti di altri protocolli</translation>
-    </message>
-    <message>
-        <source>The OctoMX peer network: connection status, screen name and connection type</source>
-        <translation>La rete peer di OctoMX: stato della connessione, nome utente e tipo di connessione</translation>
-    </message>
-    <message>
-        <source>BitTorrent, eD2k, Kad, Gnutella, Soulseek and web indexes: their state and the eD2k servers</source>
-        <translation>BitTorrent, eD2k, Kad, Gnutella, Soulseek e indici web: il loro stato e i server eD2k</translation>
+        <source>One network at a time: its state, its servers or users and its map</source>
+        <extracomment>Networks page: the tool tip of the tab &quot;Network Maps&quot;</extracomment>
+        <translation>Una rete alla volta: il suo stato, i suoi server o utenti e la sua mappa</translation>
     </message>
     <message>
         <source>I2P: %1</source>
@@ -19543,7 +22628,7 @@ Riprendi continua questo download dai suoi dati (il suo link è noto).</translat
     </message>
     <message>
         <source>Network Identity</source>
-        <translation>Identità di rete</translation>
+        <translation>Identità in rete</translation>
     </message>
     <message>
         <source>Screen Name:</source>
@@ -19575,7 +22660,7 @@ Riprendi continua questo download dai suoi dati (il suo link è noto).</translat
     </message>
     <message>
         <source>The status line counts your connections and searches per minute, and the Chat page offers Host for new rooms (the default).</source>
-        <translation>La riga di stato conta le tue connessioni e le ricerche al minuto, e la pagina Chat offre Crea per nuove stanze (predefinito).</translation>
+        <translation>La riga di stato conta le tue connessioni e le ricerche al minuto, e la pagina Chat offre Crea per le nuove stanze (predefinito).</translation>
     </message>
     <message>
         <source>On the OctoMX Peer Network every user connects the same way.  This choice only changes what OctoMX shows: the time online instead of the connection counts, and no Host button for chat rooms.</source>
@@ -19584,10 +22669,6 @@ Riprendi continua questo download dai suoi dati (il suo link è noto).</translat
     <message>
         <source>The status line counts your connections and searches per minute, and you can host chat rooms.  Passing connections on for users who cannot accept incoming ones is set in Settings &gt; Peer Network Options (&quot;Act as a relay for other users&quot;); limits for your line are on the Bandwidth Throttle page.</source>
         <translation>La riga di stato conta le tue connessioni e le ricerche al minuto, e puoi creare stanze di chat.  Il passaggio delle connessioni per chi non può accettarne in entrata si imposta in Impostazioni &gt; Opzioni rete peer (&quot;Fai da relay per altri utenti&quot;); i limiti per la tua linea sono nella pagina Limite di banda.</translation>
-    </message>
-    <message>
-        <source>Stop Attempts</source>
-        <translation>Smetti di provare</translation>
     </message>
     <message>
         <source>Add</source>
@@ -19612,18 +22693,6 @@ Riprendi continua questo download dai suoi dati (il suo link è noto).</translat
     <message>
         <source>Export .MET</source>
         <translation>Esporta .MET</translation>
-    </message>
-    <message>
-        <source>Connect the selected network or server (nothing selected: every network)</source>
-        <translation>Connetti la rete o il server selezionato (niente selezionato: tutte le reti)</translation>
-    </message>
-    <message>
-        <source>Disconnect the selected network or server (nothing selected: every network)</source>
-        <translation>Disconnetti la rete o il server selezionato (niente selezionato: tutte le reti)</translation>
-    </message>
-    <message>
-        <source>Stop trying to connect the selected network (it retries by itself otherwise)</source>
-        <translation>Smetti di provare a connettere la rete selezionata (altrimenti riprova da sola)</translation>
     </message>
     <message>
         <source>Add an eD2k server by address and port</source>
@@ -19660,6 +22729,34 @@ Searching and downloading work. Forward the ports in your router, or let OctoMX 
         <extracomment>the tool tip of that line. %1: what others can still get on each network whose port is closed (&quot;eD2k only through the server, not to LowID users, Kad not at all (no buddy yet)&quot;)</extracomment>
         <translation>Per gli altri è difficile avere i tuoi file condivisi: %1.
 Ricerca e download funzionano. Inoltra le porte nel router, o lascia che sia OctoMX a mapparle (Impostazioni, Connessione Internet, Connessioni TCP in entrata); il test di connessione indica le porte.</translation>
+    </message>
+    <message>
+        <source>Overview</source>
+        <extracomment>Networks page: the first tab, the state of all networks</extracomment>
+        <translation>Panoramica</translation>
+    </message>
+    <message>
+        <source>The state of all networks, your screen name and the connection type</source>
+        <translation>Lo stato di tutte le reti, il tuo nome utente e il tipo di connessione</translation>
+    </message>
+    <message>
+        <source>Protocol Networks</source>
+        <extracomment>Networks page, tab: one list of all networks and their servers</extracomment>
+        <translation>Protocolli di rete</translation>
+    </message>
+    <message>
+        <source>BitTorrent, eD2k, Kad, Gnutella, Soulseek and web indexes: their state and the eD2k servers</source>
+        <translation>BitTorrent, eD2k, Kad, Gnutella, Soulseek e indici web: il loro stato e i server eD2k</translation>
+    </message>
+    <message>
+        <source>Network Maps</source>
+        <extracomment>Networks page, tab: one view for each network, with its map</extracomment>
+        <translation>Mappe di rete</translation>
+    </message>
+    <message>
+        <source>%1: %2</source>
+        <extracomment>Networks page, the tool tip of a network&apos;s tab. %1: &quot;Kad&quot;, %2: its state (&quot;Connected: 40 contacts&quot;)</extracomment>
+        <translation>%1: %2</translation>
     </message>
     <message>
         <source>Connecting...</source>
@@ -19748,6 +22845,10 @@ Ricerca e download funzionano. Inoltra le porte nel router, o lascia che sia Oct
         </translation>
     </message>
     <message>
+        <source>ed3k node lists (*.ed3knod);;All files (*)</source>
+        <translation>Liste di nodi ed3k (*.ed3knod);;Tutti i file (*)</translation>
+    </message>
+    <message>
         <source>Server and node lists (*.met *.met.gz *.txt *.dat *.ed3knod);;All files (*)</source>
         <translation>Liste di server e di nodi (*.met *.met.gz *.txt *.dat *.ed3knod);;Tutti i file (*)</translation>
     </message>
@@ -19768,6 +22869,22 @@ Ricerca e download funzionano. Inoltra le porte nel router, o lascia che sia Oct
             <numerusform>%n server importato.</numerusform>
             <numerusform>%n server importati.</numerusform>
         </translation>
+    </message>
+    <message>
+        <source>Connect the selected network or server (nothing selected: every network)</source>
+        <translation>Connetti la rete o il server selezionato (niente selezionato: tutte le reti)</translation>
+    </message>
+    <message>
+        <source>Disconnect the selected network or server (nothing selected: every network)</source>
+        <translation>Disconnetti la rete o il server selezionato (niente selezionato: tutte le reti)</translation>
+    </message>
+    <message>
+        <source>Stop Attempts</source>
+        <translation>Smetti di provare</translation>
+    </message>
+    <message>
+        <source>Stop trying to connect the selected network (it retries by itself otherwise)</source>
+        <translation>Smetti di provare a connettere la rete selezionata (altrimenti riprova da sola)</translation>
     </message>
 </context>
 <context>
@@ -19793,6 +22910,27 @@ risposta automatica</translation>
     <message>
         <source>Cancel</source>
         <translation>Annulla</translation>
+    </message>
+</context>
+<context>
+    <name>mx::ui::OverviewTab</name>
+    <message>
+        <source>Open Tab</source>
+        <extracomment>Networks page, Overview: the menu entry that shows the tab of the network</extracomment>
+        <translation>Apri scheda</translation>
+    </message>
+    <message>
+        <source>Show everything about this network: its state, its servers or users and its map</source>
+        <translation>Mostra tutto su questa rete: il suo stato, i suoi server o utenti e la sua mappa</translation>
+    </message>
+    <message>
+        <source>Settings...</source>
+        <extracomment>Networks page, Overview: the menu entry that opens the settings of the network</extracomment>
+        <translation>Impostazioni...</translation>
+    </message>
+    <message>
+        <source>Open the settings of this network</source>
+        <translation>Apri le impostazioni di questa rete</translation>
     </message>
 </context>
 <context>
@@ -21698,6 +24836,10 @@ Il file è più grande del download, non si può leggere o è già usato da un a
         <source>Port:</source>
         <translation>Porta:</translation>
     </message>
+    <message>
+        <source>Link:</source>
+        <translation>Link:</translation>
+    </message>
 </context>
 <context>
     <name>mx::ui::ServerMessagesWindow</name>
@@ -22217,6 +25359,16 @@ File in arrivo:  %6</translation>
         </translation>
     </message>
     <message>
+        <source>Not shared: other users do not see this folder or anything in it</source>
+        <extracomment>[unshared-617] Shared Files, tool tip of a greyed folder row: a sub folder the user stopped sharing (Un-share Folder)</extracomment>
+        <translation>Non condivisa: gli altri utenti non vedono questa cartella né niente al suo interno</translation>
+    </message>
+    <message>
+        <source>Not shared: other users do not see this file</source>
+        <extracomment>[unshared-617] Shared Files, tool tip of a greyed file row (below the file&apos;s path): a file the user stopped sharing</extracomment>
+        <translation>Non condiviso: gli altri utenti non vedono questo file</translation>
+    </message>
+    <message>
         <source>%1 (not available)</source>
         <translation>%1 (non disponibile)</translation>
     </message>
@@ -22450,6 +25602,41 @@ Le reti che hai disattivato per esse e i file al loro interno che non condividi 
         <translation>%1 MB</translation>
     </message>
     <message>
+        <source>Only shared files are shown</source>
+        <extracomment>[unshared-617] Shared Files, status bar while Show &gt; Only Shared Files is chosen in the list&apos;s context menu</extracomment>
+        <translation>Sono mostrati solo i file condivisi</translation>
+    </message>
+    <message>
+        <source>Only files that are not shared are shown</source>
+        <extracomment>[unshared-617] Shared Files, status bar while Show &gt; Only Files Not Shared is chosen in the list&apos;s context menu</extracomment>
+        <translation>Sono mostrati solo i file non condivisi</translation>
+    </message>
+    <message>
+        <source>Only files that are not shared are shown, and there are none</source>
+        <extracomment>[unshared-617] the same, when the user has stopped sharing nothing (the list is empty)</extracomment>
+        <translation>Sono mostrati solo i file non condivisi, e non ce ne sono</translation>
+    </message>
+    <message>
+        <source>Show</source>
+        <extracomment>[unshared-617] Shared Files, context menu: the sub menu that chooses which rows the list shows</extracomment>
+        <translation>Mostra</translation>
+    </message>
+    <message>
+        <source>All Files</source>
+        <extracomment>[unshared-617] Shared Files &gt; Show: every row (the default)</extracomment>
+        <translation>Tutti i file</translation>
+    </message>
+    <message>
+        <source>Only Shared Files</source>
+        <extracomment>[unshared-617] Shared Files &gt; Show: the files that are shared, as the list was before</extracomment>
+        <translation>Solo file condivisi</translation>
+    </message>
+    <message>
+        <source>Only Files Not Shared</source>
+        <extracomment>[unshared-617] Shared Files &gt; Show: only the greyed rows, the files and folders the user stopped sharing</extracomment>
+        <translation>Solo file non condivisi</translation>
+    </message>
+    <message>
         <source>  (no sub folders)</source>
         <translation>  (senza sottocartelle)</translation>
     </message>
@@ -22474,12 +25661,24 @@ Le reti che hai disattivato per esse e i file al loro interno che non condividi 
         <translation>Condividi cartella...</translation>
     </message>
     <message>
+        <source>Share Again</source>
+        <extracomment>[unshared-617] Shared Files, context menu of a greyed row (a file or folder the user stopped sharing): share it again</extracomment>
+        <translation>Condividi di nuovo</translation>
+    </message>
+    <message>
         <source>Collapse</source>
         <translation>Comprimi</translation>
     </message>
     <message>
         <source>Expand</source>
         <translation>Espandi</translation>
+    </message>
+    <message numerus="yes">
+        <source>%n other file(s) that are not shared or that the list did not show stay on the disk.</source>
+        <translation>
+            <numerusform>%n altro file non condiviso o che la lista non mostrava resta sul disco.</numerusform>
+            <numerusform>%n altri file non condivisi o che la lista non mostrava restano sul disco.</numerusform>
+        </translation>
     </message>
     <message>
         <source>Open Folder</source>
@@ -22507,6 +25706,10 @@ Le reti che hai disattivato per esse e i file al loro interno che non condividi 
     <message>
         <source>Open Containing Folder</source>
         <translation>Apri cartella del file</translation>
+    </message>
+    <message>
+        <source>Delete the shared files of this folder that the list shows from the disk, permanently, and the folder when it is empty then; it also leaves the share. You are asked first.</source>
+        <translation>Elimina per sempre dal disco i file condivisi di questa cartella mostrati nella lista, e poi la cartella se resta vuota; smette anche di essere condivisa. Prima ti viene chiesto.</translation>
     </message>
     <message>
         <source>Show per network whether other users can find this file there, since when, and why not</source>
@@ -22609,10 +25812,6 @@ Le reti che hai disattivato per esse e i file al loro interno che non condividi 
         <translation>Mostra i file del torrent da cui viene: quelli già presenti sono spuntati e segnati; spuntane altri per scaricarli nella stessa cartella</translation>
     </message>
     <message>
-        <source>Delete the files of this folder that the list shows from the disk, permanently, and the folder when it is empty then; it also leaves the share. You are asked first.</source>
-        <translation>Elimina per sempre dal disco i file di questa cartella mostrati nella lista, e poi la cartella se resta vuota; smette anche di essere condivisa. Prima ti viene chiesto.</translation>
-    </message>
-    <message>
         <source>Delete the file from the disk, permanently; it also leaves the share. You are asked first.</source>
         <translation>Elimina per sempre il file dal disco; smette anche di essere condiviso. Prima ti viene chiesto.</translation>
     </message>
@@ -22632,13 +25831,6 @@ Le reti che hai disattivato per esse e i file al loro interno che non condividi 
         <translation>
             <numerusform>%n file è cambiato dopo la domanda e non è stato eliminato.</numerusform>
             <numerusform>%n file sono cambiati dopo la domanda e non sono stati eliminati.</numerusform>
-        </translation>
-    </message>
-    <message numerus="yes">
-        <source>%n other file(s) that the list did not show stay on the disk.</source>
-        <translation>
-            <numerusform>%n altro file che la lista non mostrava resta sul disco.</numerusform>
-            <numerusform>%n altri file che la lista non mostrava restano sul disco.</numerusform>
         </translation>
     </message>
 </context>
@@ -22797,8 +25989,9 @@ Le reti che hai disattivato per esse e i file al loro interno che non condividi 
 <context>
     <name>mx::ui::TrackerInput</name>
     <message>
-        <source>The address of the tracker. It starts with http://, https:// or udp://.</source>
-        <translation>L&apos;indirizzo del tracker. Inizia con http://, https:// o udp://.</translation>
+        <source>The address of the tracker. It starts with http://, https:// or udp://, or ws:// or wss:// for WebTorrent (asked only while WebTorrent is on).</source>
+        <extracomment>Edit Trackers, Add or Change: the box for one tracker address. ws:// and wss:// are WebTorrent trackers</extracomment>
+        <translation>L&apos;indirizzo del tracker. Inizia con http://, https:// o udp://, oppure con ws:// o wss:// per WebTorrent (interrogati solo mentre WebTorrent è attivo).</translation>
     </message>
     <message>
         <source>One address per line, a blank line starts the next tier. A list copied from another program can be pasted here.</source>

@@ -70,6 +70,7 @@ public:
     void existingFiles(Download *d) override { m_real->existingFiles(d); }   // [ask-612]
     void withholdFiles(Download *d, const QStringList &paths) override { m_real->withholdFiles(d, paths); }   // [net-611] files, of no side
     void releaseWithheld(Download *d, const QString &dir) override { m_real->releaseWithheld(d, dir); }
+    void releaseKeptOut(const Download *self, const QStringList &tops) override { m_real->releaseKeptOut(self, tops); }   // [unshared-617]
 
 private:
     // ---- TorrentBackend
@@ -104,6 +105,8 @@ private:
     // [seed-611] a torrent without its row (mx/plugin.h)
     bool keepWithoutRow(const QString &id) override { return sees(id) && be()->keepWithoutRow(id); }
     bool takeRowBack(const QString &id) override { return sees(id) && be()->takeRowBack(id); }
+    // [readd-617] r6: the names the row has of a torrent it sees (the snapshot said namesUntold)
+    void torrentNamesTaken(const QString &id, const QMap<int, QString> &names) override { if (sees(id)) be()->torrentNamesTaken(id, names); }
     QList<int> foreignFiles(const QString &id, const QList<int> &indexes) override { return sees(id) ? be()->foreignFiles(id, indexes) : indexes; }
     FileOrigins fileOrigins(const QString &id) override { return sees(id) ? be()->fileOrigins(id) : FileOrigins(); }   // [own2-612]
     bool holdsTorrent(const QString &id) const override { return sees(id) && be()->holdsTorrent(id); }

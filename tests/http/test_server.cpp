@@ -3,8 +3,8 @@
 //   /f/<name>?<opts>          generated file (deterministic content, seed from <name>)
 //   /redir/<n>/<rest>         302 chain of n hops (relative Location) ending at /<rest>
 //   /loop/a, /loop/b          redirect loop
-//   /status/<code>            empty response with that status
-//   /abs?to=<url>             302 to an absolute URL
+//   /status/<code>            empty response with that status (?phrase=...: with these words after the code)
+//   /abs?to=<url>             302 to an absolute URL (<url> percent-encoded)
 // Options for /f/:
 //   size=N (default 1 MiB)   noranges=1   nohead=1   noetag=1   etag=<value>   lm=1 (Last-Modified)
 //   changeafter=K  (content + ETag change after K GETs)    wrongrange=1   rate=<bytes/s>
@@ -12,6 +12,7 @@
 //   chunked=1     nolength=1 (200 without length, close-delimited)
 //   busy=N&retryafter=S (first N requests answer 503 / 429 with s429=1)    maxconn=K (503 above K GETs)
 //   cd=<percent-encoded Content-Disposition value>  ctype=<type>  link=1  digest=1  torrent=1
+//   rangeto=<url>  (a GET of a range not starting at 0: 302 to <url>)
 #include "test_server.h"
 
 #include <QtCore/QCryptographicHash>
@@ -131,10 +132,11 @@ private:
         if (path == "/loop/b") { simple(301, "Moved", {{"Location", "http://127.0.0.1:" + QByteArray::number(m_srv->port()) + "/loop/a"}}); return; }
         if (path.startsWith("/status/")) {
             const int code = path.mid(8).toInt();
-            simple(code, "Status", {}, method == "HEAD" ? QByteArray() : QByteArray("status page"));
+            const QByteArray phrase = q.queryItemValue(QStringLiteral("phrase"), QUrl::FullyDecoded).toUtf8();   // [maps-3] the server's own words
+            simple(code, phrase.isEmpty() ? QByteArray("Status") : phrase, {}, method == "HEAD" ? QByteArray() : QByteArray("status page"));
             return;
         }
-        if (path == "/abs") { simple(302, "Found", {{"Location", q.queryItemValue("to", QUrl::FullyEncoded).toLatin1()}}); return; }
+        if (path == "/abs") { simple(302, "Found", {{"Location", q.queryItemValue("to", QUrl::FullyDecoded).toLatin1()}}); return; }
         if (path.startsWith("/f/")) { serveFile(method, path, q, h); return; }
         simple(404, "Not Found");
     }
@@ -154,6 +156,13 @@ private:
             return;
         }
         if (method == "HEAD" && opt("nohead") == "1") { simple(405, "Method Not Allowed"); return; }
+        // [maps-618] rangeto=<url>: a GET of a range that does not start at 0 is sent there (302): the redirect of a
+        // range request, after the probe found the file here
+        if (!q.queryItemValue(QStringLiteral("rangeto"), QUrl::FullyEncoded).isEmpty() && method == "GET"
+            && h.value("range").startsWith("bytes=") && !h.value("range").startsWith("bytes=0-")) {
+            simple(302, "Found", {{"Location", q.queryItemValue(QStringLiteral("rangeto"), QUrl::FullyDecoded).toLatin1()}});
+            return;
+        }
 
         const bool torrent = opt("torrent") == "1";
         const qint64 size = torrent ? kTorrent.size() : num("size", 1 << 20);

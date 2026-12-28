@@ -107,6 +107,17 @@ const Def kDefaults[] = {
     {"colors/graphServerIn", "#80ff00"},
     {"colors/graphServerOut", "#00ff00"},
     {"colors/graphOther", "#ff0000"},
+    {"colors/mapGood", "#00ff00"},   // [maps-3] the network maps (settings_keys.h)
+    {"colors/mapKnown", "#0080c0"},
+    {"colors/mapWaiting", "#ffff00"},
+    {"colors/mapBad", "#ff0000"},
+    {"colors/mapIdle", "#808080"},
+    {"colors/mapYou", "#ffff00"},
+    {"colors/mapThey", "#00ffff"},
+    {"colors/mapTarget", "#00ffff"},
+    {"colors/mapRelayed", "#ff8000"},
+    {"colors/mapFound", "#ff00ff"},
+    {"colors/mapBusy", "#ff00ff"},
     {"colors/suspectText", "#c08080"},   // [ui-d] SearchHit::suspect rows (dusty rose: none of the original WinMX colours)
 };
 

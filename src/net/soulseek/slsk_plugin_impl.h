@@ -17,8 +17,10 @@
 #include "slsk_trace.h"
 #include "soulseek_plugin.h"
 
+#include "mx/map_run_log.h"
 #include "mx/plugin.h"
 #include "mx/upload_slots.h"
+#include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
@@ -52,6 +54,18 @@ private:
     double tokens(qint64 now) const;
     double m_tokens = -1;
     qint64 m_at = 0;
+};
+
+// [maps-3] slskmap::Run::nothingFits of one run: the users whose answers had no file that fits, so far. Kept by the user
+// and not by its step: past kMapMaxSteps a user is left out (no step) and may have had files in an earlier answer. Only
+// users the run tells apart (MapSteps::knows) are kept, so each set has at most MapSteps::kMaxNodes (slsk_map.cpp)
+class MapFits {
+public:
+    void answered(const mx::MapSteps &steps, const QString &user, int fits);
+    int nothingFits() const { return int(m_nothing.size()); }
+    void clear();
+private:
+    QSet<QString> m_nothing, m_fits;
 };
 
 class SoulseekPlugin : public mx::NetworkPlugin, public mx::ChatBackend {
@@ -89,6 +103,11 @@ public:
     QList<mx::MemoryUse> memoryUse() const override;   // [iss-11]
     void recheckConnectivity() override;
     void portMappingChanged(const mx::PortMapping &m) override;
+    // [maps-1] slsk_map.cpp: the map of the network (mx/maps/soulseek_map.h)
+    bool hasMap() const override { return true; }
+    mx::NetworkMap networkMap() const override;
+    QList<mx::MapCounter> mapCounters() const override;
+    void forgetMapRuns() override;
 
     // ---- ChatBackend: private messages only
     void refreshRoomList() override {}
@@ -124,6 +143,9 @@ public:
     void noteUploadStarted(const mx::SharedFile &f, qint64 from);
     void noteUploadBytes(const mx::SharedFile &f, qint64 n);
     void noteUploadEnded(const mx::SharedFile &f, bool completed, const QString &how, qint64 sent, qint64 ms);
+    // [ed2kslots-617] r2 its downloader took `taken` bytes in `ms` while data waited for it: back in the queue
+    void noteUploadStalled(const mx::SharedFile &f, qint64 taken, qint64 ms, qint64 holdMs);
+    void noteUploadSlow(qint64 takenBps, qint64 partBps, qint64 ms, qint64 holdMs);   // [ed2kslots-617] r2
     void logAnswerSummary();       // once a minute while something changed; the tests call it
     void account(bool up, qint64 wire, bool transfer = false);
     UploadQueue *uploads() const { return m_uploads; }
@@ -142,7 +164,9 @@ public:
         int parentMs = 5 * 60000;      // our parent, gone silent (it sends searches all the time)
         // [share-gnut] an upload slot that moves nothing is given back (UploadQueue::tick says why these)
         int slotAnswerMs = 30000;      // the answer to a TransferRequest, the offset on the file connection
-        int slotStallMs = 60000;       // no byte taken by the downloader
+        // [ed2kslots-617] r2 a downloader that takes too little (mx/upload_stall.h): the window, the first hold
+        qint64 slotStallMs = mx::kStallWindowMs;
+        qint64 slotStallHoldMs = mx::kStallHoldMs;
     } timing;
     SearchPace pace;
     SearchPace checkPace;                          // questions "who is this?" strangers can cause
@@ -233,7 +257,18 @@ private:
         QSet<QString> seen;                        // who answered (user and address)
         QHash<quint32, int> perHost;               // results by address
         QList<mx::SearchHit> pending;
+        QString mapRun;                            // [maps-3] its run in m_mapRuns; empty: made by the program, or not sent yet
+        MapFits mapFits;                           // [maps-3] who of the run had nothing that fits
+        bool mapForgotten = false;                 // [maps-618] asked before the history was cleared: never in the map,
+                                                   // also when it is sent only afterwards (it waited for its turn)
     };
+    // [maps-1] slsk_map.cpp
+    void mapSearchSent(Search *s);
+    void mapAnswer(Search *s, const QString &user, const SearchResponse &a, int fits);
+    void mapNotRead(Search *s);
+    void mapSearchEnded(Search *s);
+    void mapSearchOfOther(const QString &user);
+    mx::MapNode mapNode(const PeerLink *l, const QSet<QString> &partners) const;
     void sendDueSearches();
     void onSearchResponse(PeerLink *l, const QByteArray &d);
     void flushHits();
@@ -335,6 +370,11 @@ private:
     struct Whois { mx::UserRef user; QVariantMap info; qint64 at; bool stats = false, details = false; };
     QHash<QString, Whois> m_whois;
     mx::ChatEvents m_chat;
+    // [maps-1] slsk_map.cpp
+    mx::MapRunLog m_mapRuns;                       // [maps-3] the user's last searches, a user once in each
+    qint64 m_mapLoginAt = 0;                       // ms since 1970
+    qint64 m_mapServerSearchAt = 0;                // the server itself sent a search of somebody (ms since 1970); 0: none
+    qint64 m_mapPassed = 0;                        // searches of others that came in: counted, nothing else
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 

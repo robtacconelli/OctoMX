@@ -94,6 +94,7 @@ set(MX_OVERLAY_SOURCES
     overlay_transfer.h
     overlay_transfer.cpp
     overlay_probe.cpp     # [diag-1] Connection Test: diagnostics + "probe my ports"
+    overlay_map.cpp       # [maps-1] the network's map
 )
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/overlay_plugin.cpp)
     set(MX_OVERLAY_SOURCES)   # bootstrap: rats part only
@@ -110,6 +111,7 @@ add_library(mxnet_overlay STATIC
     ovl_crypto.cpp
     rats_search_plugin.h
     rats_search_plugin.cpp
+    rats_map.cpp          # [maps-1] the map of the Rats tab
     ${MX_OVERLAY_SOURCES}
 )
 target_include_directories(mxnet_overlay PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

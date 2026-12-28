@@ -158,7 +158,9 @@ public:
     TabStrip *tabs() const { return m_tabs; }
     void showChannelList();                 // open (or re-open) the channel list tab
     void showChannelListFor(mx::Net n);     // List Channels ▸ <network>
-    void join(const QString &roomIdOrName); // user-initiated join (switches to the room)
+    // user-initiated join (switches to the room). [maps-618] With a shown name (a room of the Networks page's map):
+    // roomIdOrName is the room's exact id and goes to the core as it is, and the status line says the shown name
+    void join(const QString &roomIdOrName, const QString &shownName = QString());
     void closeRoom(ChatRoomView *v);
     // open a PM window for / find a room with `u` (MainWindow::openChat)
     void focusUser(const mx::UserRef &u);

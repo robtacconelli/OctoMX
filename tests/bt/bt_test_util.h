@@ -27,14 +27,25 @@
 
 namespace bttest {
 
-// All test data lives next to the test binary (never in $HOME or /tmp).
+// All test data lives next to the test binary (never in $HOME or /tmp). [limit-617] r4 a folder of its own for each
+// test program that runs (its process id in the name), removed when it ends: freshDir() empties a folder of it, and
+// two bt test programs at once (ctest -j, tools/wine-tests.py) removed each other's (tst_bt_record resumeAtTheClose
+// found its torrent gone). MX_BT_TEST_DIR says where these folders are (C:/octomx-bt under wine)
 inline QString dataRoot()
 {
-    QString d = qEnvironmentVariable("MX_BT_TEST_DIR");
-    if (d.isEmpty())
-        d = QCoreApplication::applicationDirPath() + QStringLiteral("/bt-test-data");
-    QDir().mkpath(d);
-    return d;
+    struct Root {
+        QString dir;
+        Root()
+        {
+            QString base = qEnvironmentVariable("MX_BT_TEST_DIR");
+            dir = base.isEmpty() ? QCoreApplication::applicationDirPath() + QStringLiteral("/bt-test-data-%1").arg(QCoreApplication::applicationPid())
+                                 : base + QStringLiteral("/p%1").arg(QCoreApplication::applicationPid());
+        }
+        ~Root() { QDir(dir).removeRecursively(); }
+    };
+    static Root root;
+    QDir().mkpath(root.dir);
+    return root.dir;
 }
 
 inline QString freshDir(const QString &name)

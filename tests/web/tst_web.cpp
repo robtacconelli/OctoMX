@@ -422,6 +422,80 @@ private slots:
 
     // ------------------------------------------------------------ response formats (synthetic samples
     // of the real response shapes, written by tests/web/make_fixtures.py; all content is invented)
+    // [maps-618] round 5: the pace of the built-in Internet Archive definition, the one with details requests. Its search
+    // page and its ten details requests go to a server of the test (the definition as shipped, only the host replaced):
+    // pages keep 1000 ms between them, details 250 ms (details.minIntervalMs), so all ten are asked within about 2.5 s
+    // and the rows (which wait for their details) come then. "before": the same without details.minIntervalMs, the pace
+    // of round 4 (1000 ms for details too). The times are printed; the row holds the counts and the lower bounds
+    void internetArchivePace()
+    {
+        QFile f(QStringLiteral(":/mx/web/providers.json"));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+        QJsonObject ia;
+        for (const QJsonValue &v : root.value(QStringLiteral("providers")).toArray())
+            if (v.toObject().value(QStringLiteral("id")).toString() == QLatin1String("internet-archive")) ia = v.toObject();
+        QVERIFY(!ia.isEmpty());
+        QCOMPARE(ia.value(QStringLiteral("limits")).toObject().value(QStringLiteral("minIntervalMs")).toInt(), 1000);
+        QCOMPARE(ia.value(QStringLiteral("details")).toObject().value(QStringLiteral("minIntervalMs")).toInt(), 250);
+        QCOMPARE(builtin(QStringLiteral("internet-archive")).detailsIntervalMs(), 250);
+        QCOMPARE(builtin(QStringLiteral("internet-archive")).minIntervalMs, 1000);
+
+        QByteArray docs;
+        for (int i = 0; i < 10; ++i)
+            docs += QByteArray(i ? "," : "") + "{\"identifier\":\"open_movie_" + QByteArray::number(i) + "\",\"title\":\"open movie " + QByteArray::number(i)
+                    + "\",\"btih\":\"" + QByteArray::number(i + 1, 16).rightJustified(40, 'b') + "\",\"item_size\":1000,\"files_count\":3,\"mediatype\":\"movies\"}";
+        const QByteArray page = "{\"response\":{\"numFound\":10,\"docs\":[" + docs + "]}}";
+        const QByteArray files = sample(QStringLiteral("internet-archive-files.json"));
+        for (const bool before : {true, false}) {
+            FakeHttp site;
+            QElapsedTimer clock;
+            QList<qint64> pageAt, detailAt;
+            site.handler = [&](const QString &target, FakeHttp::Route *r) {
+                if (target.startsWith(QLatin1String("/advancedsearch.php"))) { pageAt << clock.elapsed(); r->status = 200; r->body = page; }
+                else if (target.startsWith(QLatin1String("/metadata/"))) { detailAt << clock.elapsed(); r->status = 200; r->body = files; }
+                r->type = "application/json";
+                return true;
+            };
+            QJsonObject o = ia;
+            const QString base = QStringLiteral("http://127.0.0.1:%1").arg(site.server.serverPort());
+            QJsonObject rq = o.value(QStringLiteral("request")).toObject();
+            rq.insert(QStringLiteral("url"), rq.value(QStringLiteral("url")).toString().replace(QStringLiteral("https://archive.org"), base));
+            o.insert(QStringLiteral("request"), rq);
+            QJsonObject dt = o.value(QStringLiteral("details")).toObject();
+            dt.insert(QStringLiteral("url"), dt.value(QStringLiteral("url")).toString().replace(QStringLiteral("https://archive.org"), base));
+            if (before) dt.remove(QStringLiteral("minIntervalMs"));
+            o.insert(QStringLiteral("details"), dt);
+            ProviderDef def;
+            QString err;
+            QVERIFY2(parseProviderDef(o, &def, &err), qPrintable(err));
+            QNetworkAccessManager nam;
+            HttpEnvironment env;
+            env.nam = &nam;
+            HttpIndexProvider index(def, &env);
+            QSignalSpy rows(&index, &SearchBackend::results), done(&index, &SearchBackend::finished);
+            qint64 firstRow = -1;
+            connect(&index, &SearchBackend::results, this, [&] { if (firstRow < 0) firstRow = clock.elapsed(); });
+            BackendQuery q;
+            q.searchId = 1;
+            q.text = QStringLiteral("open movie");
+            q.maxResults = 100;
+            clock.start();
+            index.search(q);
+            QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 30000);
+            QVERIFY2(done.first().at(1).toBool(), qPrintable(done.first().at(2).toString()));
+            QCOMPARE(pageAt.size(), 1);
+            QCOMPARE(detailAt.size(), 10);   // all ten within the window, before and now
+            QCOMPARE(rows.first().at(1).value<QList<TorrentRecord>>().size(), 10);
+            const int gap = before ? 1000 : 250;
+            QVERIFY2(detailAt.first() - pageAt.first() >= gap * 95 / 100, qPrintable(QStringLiteral("%1 ms").arg(detailAt.first() - pageAt.first())));
+            for (int i = 1; i < detailAt.size(); ++i)
+                QVERIFY2(detailAt.at(i) - detailAt.at(i - 1) >= gap * 95 / 100, qPrintable(QStringLiteral("%1 ms").arg(detailAt.at(i) - detailAt.at(i - 1))));
+            qInfo("%s: the page at %lld ms, the last details request at %lld ms, the first row at %lld ms", before ? "before" : "now",
+                  pageAt.first(), detailAt.last(), firstRow);
+        }
+    }
+
     void apibay()
     {
         const ParseResult r = parseResponse(builtin(QStringLiteral("apibay")), sample(QStringLiteral("apibay.json")));
@@ -1452,17 +1526,26 @@ private slots:
         for (const ServerEntry &e : plugin.servers())
             if (e.id == QLatin1String("my-index")) { found = true; QVERIFY(e.isStatic); QCOMPARE(e.description, QStringLiteral("example.org")); }
         QVERIFY(found);
-        // an override file for a built-in provider is accepted too
+        // [maps-618] an override file for a built-in provider is refused by an install (a file from outside would send the
+        // built-in's searches elsewhere); placed by hand into providers.d it changes the built-in
         { QFile f(good); QVERIFY(f.open(QIODevice::WriteOnly)); f.write(kData11); }
         plugin.addServer(good, QString());
+        QVERIFY2(logs.last().first().toString().contains(QLatin1String("apibay")) && logs.last().first().toString().endsWith(
+                     QStringLiteral(" is a built-in index: a file from outside cannot change it\u00bb")), qPrintable(logs.last().first().toString()));
+        QVERIFY(plugin.backend(QStringLiteral("apibay"))->displayName() != QLatin1String("TPB renamed"));
+        QVERIFY(QFile::copy(good, dir.filePath(QStringLiteral("providers.d/apibay.json"))));
+        plugin.reloadProviders();
         QCOMPARE(plugin.backend(QStringLiteral("apibay"))->displayName(), QStringLiteral("TPB renamed"));
-        // removing a user provider deletes its file; removing a built-in one only disables it
+        // removing a user provider deletes its file; a built-in one is not removed, and stays as it was ([maps-3]
+        // tests/web/tst_web_actions.cpp has every rule of Remove)
         plugin.removeServer(QStringLiteral("my-index"));
         QVERIFY(!plugin.backend(QStringLiteral("my-index")));
         QVERIFY(!QFile::exists(dir.filePath(QStringLiteral("providers.d/my-index.json"))));
+        const bool bt4gOn = plugin.backend(QStringLiteral("bt4g"))->isEnabled();
         plugin.removeServer(QStringLiteral("bt4g"));
         QVERIFY(plugin.backend(QStringLiteral("bt4g")));
-        QVERIFY(!plugin.backend(QStringLiteral("bt4g"))->isEnabled());
+        QCOMPARE(plugin.backend(QStringLiteral("bt4g"))->isEnabled(), bt4gOn);
+        QVERIFY(logs.last().first().toString().contains(QLatin1String("not removed")));
         // <dataDir>/providers.json disables / extends
         { QFile f(dir.filePath(QStringLiteral("providers.json"))); QVERIFY(f.open(QIODevice::WriteOnly));
           f.write(kData12); }

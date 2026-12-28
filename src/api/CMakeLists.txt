@@ -8,6 +8,11 @@ add_library(mxapi STATIC
     # [pubview] where a shared file is really published, per network
     mx/publish_info.h
     publish_info.cpp
+    # [maps-1] the maps of the Networks page
+    mx/network_map.h
+    mx/map_limits.h   # [maps-2] the limits of a map, also inside its parts
+    network_map.cpp
+    map_run_log.cpp   # [maps-2] the record of searches and lookups of every map
     # [net-611] networks switched off for a folder of Shared Files
     mx/folder_nets.h
     folder_nets.cpp
@@ -79,6 +84,8 @@ add_library(mxapi STATIC
     # [net-3] one pool of upload slots for the OctoMX network, eD2k and Gnutella (transfers/maxUploads)
     mx/upload_slots.h
     upload_slots.cpp
+    mx/upload_stall.h
+    upload_stall.cpp
     # [hash-1] background work that is not felt: thread priority, a reader that spares the disk cache, and
     # the gate (pause, speed limit, giving way) of everything that reads the shared files
     mx/background.h
@@ -95,6 +102,7 @@ add_library(mxapi STATIC
     # [i2p-1] the I2P router (a program of its own), off by default
     mx/i2p.h
     i2p_router.cpp
+    i2p_map.cpp   # [maps-1]
     # [iss-12] the names a download can be renamed to (Rename..., issue #43)
     mx/file_names.h
     file_names.cpp
@@ -145,4 +153,35 @@ if(MX_TEST_HOOKS)
     target_compile_definitions(mxapi PUBLIC MX_UPDATE_TEST_HOOKS=1)
     target_compile_definitions(mxapi PUBLIC MX_FILE_IDENTITY_TEST_HOOKS=1)   # [frag-611] mx::setTestNoBirthTimes
     target_compile_definitions(mxapi PUBLIC MX_DISK_TEST_HOOKS=1)   # [hash-613] mx::DiskSystem::realForTest
+    target_compile_definitions(mxapi PUBLIC MX_HOST_CLASS_TEST_HOOKS=1)   # [maps-618] mx::netpolicy::setOutsideForTest
 endif()
+
+# [maps-2] The parts of a map are told apart by the address of a static in a header (mx/map_detail.h, keyOf), one per
+# type only while every library of the program is a static one: a shared library of the tree that is or links one of
+# ours (mx..., as every library with maps does) stops the configuration. A shared helper of a test that links none of
+# them (tests/ed2k's mx_netguard, preloaded) holds no part.
+function(mx_maps_all_static dir)
+    get_property(targets DIRECTORY ${dir} PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(t IN LISTS targets)
+        get_target_property(type ${t} TYPE)
+        if(NOT type STREQUAL "SHARED_LIBRARY" AND NOT type STREQUAL "MODULE_LIBRARY")
+            continue()
+        endif()
+        get_target_property(links ${t} LINK_LIBRARIES)
+        set(ours OFF)
+        foreach(l IN LISTS links)
+            if(TARGET ${l} AND l MATCHES "^mx")
+                set(ours ON)
+            endif()
+        endforeach()
+        if(ours)
+            message(FATAL_ERROR "${t} is a ${type}: every library of OctoMX must be a static one, or the parts of a map "
+                                "made in it are of another type than those made elsewhere (src/api/mx/map_detail.h)")
+        endif()
+    endforeach()
+    get_property(subdirs DIRECTORY ${dir} PROPERTY SUBDIRECTORIES)
+    foreach(d IN LISTS subdirs)
+        mx_maps_all_static(${d})
+    endforeach()
+endfunction()
+cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL mx_maps_all_static ${CMAKE_SOURCE_DIR})

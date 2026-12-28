@@ -99,6 +99,7 @@ public:
     bool removeFolder(const QString &path);
     QStringList excluded() const;
     bool setExcluded(const QString &path, bool excluded);
+    bool setExcluded(const QStringList &paths, bool excluded);   // [unshared-617] at once, in one transaction
     void removeExcluded(const QStringList &paths);           // [net-611] deferred, one statement prepared once
     // hash cache
     bool lookup(const QString &path, qint64 size, qint64 mtimeMs, LibraryRecord *out) const;

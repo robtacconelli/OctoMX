@@ -6,6 +6,7 @@
 #include "gnut_http.h"
 #include "gnut_huge.h"
 #include "gnut_message.h"
+#include "gnut_plugin_impl.h"
 #include "gnut_qrp.h"
 #include "gnut_source.h"
 #include "gnut_thex.h"
@@ -50,6 +51,9 @@ private slots:
     void sourceDescUri();
     void hostCachePersistence();
     void zlibStreaming();
+    void cachesNamedByTheNetworkStayOutside();
+    void pushProxiesOfPeersStayOutside();
+    void pushProxiesOfAnAltLocStayOutside();
     void fuzzParsers();
     void modernSpeedLabels();
 };
@@ -677,6 +681,69 @@ void TstGnutellaUnit::hostCachePersistence()
     QCOMPARE(pick.size(), 2);
     QCOMPARE(pick[0].toString(), QStringLiteral("80.1.1.2:6346"));
     QCOMPARE(c.gwcs().size(), 1);
+}
+
+// [maps-618] round 4: a web cache that another cache or a pong names leads nowhere on this computer or its network (it
+// would be asked by OctoMX with a GET, as a link of an index would)
+void TstGnutellaUnit::cachesNamedByTheNetworkStayOutside()
+{
+    QVERIFY(gwcFromOutsideIsKept(QStringLiteral("http://cache.example/gwc.php"), QStringLiteral("http://gwc.example/")));
+    QVERIFY(gwcFromOutsideIsKept(QStringLiteral("http://cache.example/gwc.php")));   // a pong
+    QVERIFY(!gwcFromOutsideIsKept(QStringLiteral("http://192.168.1.1/cgi-bin/x"), QStringLiteral("http://gwc.example/")));
+    QVERIFY(!gwcFromOutsideIsKept(QStringLiteral("http://127.0.0.1:8080/x")));
+    QVERIFY(!gwcFromOutsideIsKept(QStringLiteral("http://router/x")));
+    QVERIFY(!gwcFromOutsideIsKept(QStringLiteral("http://[192.168.1.1]/x")));   // unreadable: dropped
+    QVERIFY(!gwcFromOutsideIsKept(QStringLiteral("http://2130706433/x")));
+    // named by a cache of the user's own network (one of the settings): it may name its neighbours
+    QVERIFY(gwcFromOutsideIsKept(QStringLiteral("http://192.168.1.1/gwc"), QStringLiteral("http://192.168.1.2/gwc")));
+}
+
+// [maps-618] round 5: the push proxies a peer names are asked with a GET by OctoMX: on the internet only, unless we
+// ourselves are on a private network; never ourselves, never twice, at most kMaxPushProxies. (HostPort is IPv4: a push
+// proxy list (GGEP "PUSH", X-Falt) cannot name an IPv6 address such as fe80::)
+void TstGnutellaUnit::pushProxiesOfPeersStayOutside()
+{
+    const HostPort own = HostPort::parse(QStringLiteral("9.9.9.8:6346"));
+    const auto isSelf = [own](const HostPort &h) { return h == own; };
+    QList<HostPort> named;
+    for (const char *a : {"192.168.1.5:6346", "127.0.0.1:6346", "10.0.0.5:6346", "172.16.0.9:6346", "169.254.3.4:6346", "100.64.1.1:6346",
+                          "0.1.2.3:6346", "224.0.0.1:6346", "9.9.9.8:6346", "9.9.9.9:6346", "9.9.9.9:6346"})
+        named << HostPort::parse(QString::fromLatin1(a));
+    QCOMPARE(named.size(), 11);
+    // we are on the internet: only the routable one that is not ourselves, once
+    const QList<HostPort> out = pushProxiesKept(named, false, isSelf);
+    QCOMPARE(out.size(), 1);
+    QCOMPARE(out.first().toString(), QStringLiteral("9.9.9.9:6346"));
+    // we are on a private network (a LAN, a test on this computer): all as before but ourselves, bogons and the twice
+    // named, at most four
+    const QList<HostPort> lan = pushProxiesKept(named, true, isSelf);
+    QCOMPARE(lan.size(), kMaxPushProxies);
+    QCOMPARE(lan.first().toString(), QStringLiteral("192.168.1.5:6346"));
+    QVERIFY(!lan.contains(own));
+    QCOMPARE(pushProxiesKept({HostPort::parse(QStringLiteral("127.0.0.1:7000")), HostPort::parse(QStringLiteral("9.9.9.9:1"))}, true, isSelf).size(), 2);
+    // the cap: of six on the internet four are kept
+    QList<HostPort> six;
+    for (int i = 1; i <= 6; ++i) six << HostPort::parse(QStringLiteral("9.9.9.%1:6346").arg(i + 10));
+    QCOMPARE(pushProxiesKept(six, false, isSelf).size(), kMaxPushProxies);
+}
+
+// the same rule where a download's uploader names firewalled sources (X-Falt): the sources handed on carry only the
+// push proxy on the internet (an instance that never connected: its external address is unknown, no ultrapeer)
+void TstGnutellaUnit::pushProxiesOfAnAltLocStayOutside()
+{
+    GnutellaPlugin plugin;
+    QList<QList<mx::SearchSource>> found;
+    connect(&plugin, &mx::NetworkPlugin::sourcesFound, this, [&found](const QString &, const QList<mx::SearchSource> &s) { found << s; });
+    PushLoc p;
+    p.guid = QByteArray::fromHex("00112233445566778899aabbccddeeff");
+    for (const char *a : {"192.168.1.5:6346", "127.0.0.1:6346", "10.0.0.5:6346", "9.9.9.9:6346"}) p.proxies << HostPort::parse(QString::fromLatin1(a));
+    plugin.altLocsFound(QStringLiteral("dl-1"), QByteArray(20, '\x01'), {}, {p});
+    QCOMPARE(found.size(), 1);
+    QCOMPARE(found.first().size(), 1);
+    SourceDesc d;
+    QVERIFY(SourceDesc::fromUri(found.first().first().uri, &d));
+    QCOMPARE(d.proxies.size(), 1);
+    QCOMPARE(d.proxies.first().toString(), QStringLiteral("9.9.9.9:6346"));
 }
 
 void TstGnutellaUnit::zlibStreaming()

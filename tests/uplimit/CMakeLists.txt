@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # [limit-616] uploads of every network under the core's one upload limit (CoreRateLimiter), on 127.0.0.1 only.
 # This folder comes after the plugins' own test folders (their test helpers are used here).
-if(NOT (TARGET mxcore AND TARGET mxnet_ed2k AND TARGET mxnet_gnutella AND TARGET mxnet_soulseek AND TARGET mxnet_ed3k
+if(NOT MX_TEST_HOOKS OR NOT (TARGET mxcore AND TARGET mxnet_ed2k AND TARGET mxnet_gnutella AND TARGET mxnet_soulseek AND TARGET mxnet_ed3k
         AND TARGET mxnet_overlay AND TARGET mxnet_bt AND TARGET ed2k_test_support AND TARGET gnutella_test_support))
     return()
 endif()
@@ -22,5 +22,26 @@ target_link_libraries(tst_uplimit PRIVATE mxcore mxnet_ed2k mxnet_gnutella mxnet
 target_include_directories(tst_uplimit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../bt
                            ${CMAKE_CURRENT_SOURCE_DIR}/../overlay ${CMAKE_CURRENT_SOURCE_DIR}/../../src/net/overlay)
 set_source_files_properties(fx_ovl.cpp PROPERTIES COMPILE_DEFINITIONS MX_TEST_TMP="${MX_UPLIMIT_TMP_NATIVE}")
-add_test(NAME uplimit COMMAND tst_uplimit)
-set_tests_properties(uplimit PROPERTIES TIMEOUT 1800 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+# [limit-617] r4 libtorrent's own counters of each peer (Worker::peerBytesForTests()) exist in dev builds only
+target_compile_definitions(tst_uplimit PRIVATE MX_TEST_HOOKS=1)
+# [limit-617] r4 two entries of one program (tst_uplimit.cpp init()): uplimit, the rows that judge the shares of uploads
+# of several networks; uplimit_rules, the limiter's and the slots' rules (every row not listed as a judge row, new ones
+# too). TIMEOUT: 1.5 times what macOS needs (Linux times 1.7). Measured on Linux at ctest -j2, the two side by side:
+# uplimit 611 and 582 s (with MX_REV_LIMIT=1 726 s), uplimit_rules 564 and 544 s (with MX_REV_LIMIT=1 1158 s).
+# Rows added to an entry: its TIMEOUT again from its new Linux time, and its seconds in tools/mac/test-parts.txt.
+# [upwin-617] r2 uplimit_rules has revUpwinLateAskThenDone, revUpwinReaskKeepsSlot and ed2kHonestPaddedEnd too (six rows,
+# both states of the system): 824 s on Linux, macOS about 1470 s
+add_test(NAME uplimit COMMAND tst_uplimit -maxwarnings 0)
+set_tests_properties(uplimit PROPERTIES TIMEOUT 1600 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_UPLIMIT_PART=judge")
+add_test(NAME uplimit_rules COMMAND tst_uplimit -maxwarnings 0)
+set_tests_properties(uplimit_rules PROPERTIES TIMEOUT 2200 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_UPLIMIT_PART=rules")
+# [ed2kslots-617] the rows of the slot rules of issue 69 (the stall rule and the slow rule) are two more entries:
+# uplimit_slots (seven long rows, 941 s on Linux) and uplimit_slots2 (the others, 968 s); measured in one run of both
+# after each other on a loaded computer, 1909 s. TIMEOUT: 1.5 times what macOS needs (Linux times 1.7). [upwin-617]
+# uplimit_slots has ed2kHonestSmallParts too (two rows of 150 s each, the time of the clock on every system): 1262 s
+# on Linux, macOS about 1900 s; uplimit_slots2 ed2kSlowDiskNoStall and ed2kSlowAsksOften (four rows): 1066 s on Linux,
+# macOS about 1800 s
+add_test(NAME uplimit_slots COMMAND tst_uplimit -maxwarnings 0)
+set_tests_properties(uplimit_slots PROPERTIES TIMEOUT 3000 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_UPLIMIT_PART=slots")
+add_test(NAME uplimit_slots2 COMMAND tst_uplimit -maxwarnings 0)
+set_tests_properties(uplimit_slots2 PROPERTIES TIMEOUT 2800 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_UPLIMIT_PART=slots2")

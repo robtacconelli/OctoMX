@@ -143,7 +143,7 @@ SearchHit recordToHit(const TorrentRecord &r, quint32 queryId, const QString &pr
         s.connection = providerName;
         s.seeds = r.seeders;
         s.peers = r.leechers;
-        s.extra.insert(QStringLiteral("provider"), r.providerId);
+        s.extra.insert(kProviderKey, r.providerId);
         s.extra.insert(QStringLiteral("providerName"), providerName);
         if (!r.torrentUrl.isEmpty()) s.extra.insert(QStringLiteral("torrentUrl"), r.torrentUrl);
         if (!r.detailsUrl.isEmpty()) s.extra.insert(QStringLiteral("detailsUrl"), r.detailsUrl);
@@ -156,7 +156,7 @@ SearchHit recordToHit(const TorrentRecord &r, quint32 queryId, const QString &pr
         s.net = Net::Http;
         s.uri = url;
         s.connection = QStringLiteral("HTTP");
-        s.extra.insert(QStringLiteral("provider"), r.providerId);
+        s.extra.insert(kProviderKey, r.providerId);
         s.extra.insert(QStringLiteral("providerName"), providerName);
         if (!path.isEmpty()) s.extra.insert(QStringLiteral("bundlePath"), path);
         if (size > 0) s.extra.insert(QStringLiteral("size"), size);
@@ -234,7 +234,7 @@ int HitMerger::add(const TorrentRecord &r, quint32 queryId, const QString &provi
         bool replaced = false;
         for (SearchSource &e : h.sources) {
             if (e.net == s.net && e.uri == s.uri
-                && e.extra.value(QStringLiteral("provider")) == s.extra.value(QStringLiteral("provider"))) {
+                && e.extra.value(kProviderKey) == s.extra.value(kProviderKey)) {
                 e = s;
                 replaced = true;
                 break;
@@ -245,7 +245,7 @@ int HitMerger::add(const TorrentRecord &r, quint32 queryId, const QString &provi
     // all providers that know this torrent
     QStringList providers;
     for (const SearchSource &s : h.sources) {
-        const QString p = s.extra.value(QStringLiteral("provider")).toString();
+        const QString p = s.extra.value(kProviderKey).toString();
         if (s.net == Net::BitTorrent && !providers.contains(p)) providers << p;
     }
     for (SearchSource &s : h.sources)

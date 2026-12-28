@@ -8,7 +8,7 @@
 #
 # Linux: runs with QT_QPA_PLATFORM=offscreen on a 1920x1200 virtual screen, LC_ALL=C.UTF-8.
 # Client sizes match the key references:
-#   ref1_wikipedia_1024x709.jpg          -> 1024x689 (networks_wpn)
+#   ref1_wikipedia_1024x709.jpg          -> 1024x689 (networks_wpn: its column, at the left of Overview)
 #   web/search_idle_354b4_wikipedia.png  -> 1024x714 (search_idle)
 #   web/search_results_322_native.gif    ->  841x660 (search_artist)
 #   web/transfers_page_354b3.png         ->  690x445 (transfers_690) + 1024x689 variants
@@ -57,9 +57,14 @@ shot() {
 }
 
 MP3='{"search/defaultType":"MP3 Audio - Any Bitrate","ui/settingsMigrated":1}'
-shot networks_wpn      1024x689 "" "page networks" "subtab wpn" "wait 200"
-shot networks_other    1024x689 "" "page networks" "subtab other" "wait 200"
-shot networks_menu     1024x689 "" "page networks" "subtab other" "context-menu serverList 5" "wait 200"
+shot networks_wpn      1024x689 "" "page networks" "subtab overview" "wait 200"
+shot networks_protocol 1024x689 "" "page networks" "subtab protocol" "expand-text serverList eD2k" "wait 200"   # [27 Dec]
+shot networks_protocol_menu 1024x689 "" "page networks" "subtab protocol" "expand-text serverList eD2k" \
+                                     "context-menu-text serverList eMule Security" "wait 200"
+for t in octomx bittorrent ed2k kad gnutella soulseek ed3k rats web http i2p; do   # [maps-1] Network Maps, each network
+    shot "networks_$t" 1024x689 "" "page networks" "subtab $t" "wait 200"
+done
+shot networks_menu     1024x689 "" "page networks" "subtab ed2k" "context-menu serverList_ed2k 1" "wait 200"
 shot search_idle       1024x714 "$MP3" "page search" "type searchText Linux" "wait 200"
 shot search_artist       841x660  "$MP3" "page search" "type searchText velorine" "key searchText Return" "wait 600"
 shot search_artist_1024  1024x714 "$MP3" "page search" "type searchText velorine" "key searchText Return" "wait 600" \

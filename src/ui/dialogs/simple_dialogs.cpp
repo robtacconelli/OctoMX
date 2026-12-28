@@ -139,36 +139,80 @@ ServerDialog::ServerDialog(const QString &title, QWidget *parent) : QDialog(pare
 {
     setObjectName(QStringLiteral("serverDialog"));
     setWindowTitle(title);
-    setFixedSize(SS(320, 170));
-    auto label = [this](const QString &t, int y) {
-        auto *l = new QLabel(t, this);
-        l->setGeometry(SR(12, y + 3, 80, 14));
-    };
-    label(tr("Network:"), 12);
+    auto label = [this](const QString &t) { return new QLabel(t, this); };
+    m_netLabel = label(tr("Network:"));
     m_net = new QComboBox(this);
-    for (Net n : {Net::ED2K, Net::Kad, Net::Gnutella, Net::BitTorrent, Net::Overlay})
-        m_net->addItem(netName(n), int(n));
-    m_net->setGeometry(SR(96, 12, 212, 21));
-    label(tr("Name:"), 40);
+    m_net->setObjectName(QStringLiteral("serverNetwork"));
+    m_nameLabel = label(tr("Name:"));
     m_name = new QLineEdit(this);
-    m_name->setGeometry(SR(96, 40, 212, 21));
-    label(tr("Host:"), 68);
+    m_hostLabel = label(tr("Host:"));
     m_host = new QLineEdit(this);
     m_host->setObjectName(QStringLiteral("serverHost"));
-    m_host->setGeometry(SR(96, 68, 212, 21));
-    label(tr("Port:"), 96);
+    m_portLabel = label(tr("Port:"));
     m_port = new QLineEdit(this);
-    m_port->setGeometry(SR(96, 96, 60, 21));
+    m_port->setObjectName(QStringLiteral("serverPort"));
     m_port->setText(QStringLiteral("4661"));
-    okButton(this, 152, 134);
-    cancelButton(this, 233, 134);
+    m_ok = okButton(this, 152, 134);
+    m_cancel = cancelButton(this, 233, 134);
+    // a port the user did not change follows the network
+    connect(m_net, &QComboBox::currentIndexChanged, this, [this](int i) {
+        const int before = m_chosen;
+        m_chosen = i;
+        if (i < 0 || i >= m_choices.size())
+            return;
+        const QString old = before >= 0 && before < m_choices.size() ? QString::number(m_choices.at(before).port) : QString();
+        if (m_port->text().isEmpty() || m_port->text() == old)
+            m_port->setText(m_choices.at(i).port > 0 ? QString::number(m_choices.at(i).port) : QString());
+    });
+    m_netLabel->hide();
+    m_net->hide();
+    layoutRows();
 }
 
-void ServerDialog::setNetwork(Net n)
+// the rows that are shown, one under the other (as in 6.13: Network, Name, Host, Port), then OK and Cancel
+void ServerDialog::layoutRows()
 {
-    const int i = m_net->findData(int(n));
-    if (i >= 0)
-        m_net->setCurrentIndex(i);
+    int y = 12;
+    const QList<QPair<QLabel *, QWidget *>> rows{{m_netLabel, m_net}, {m_nameLabel, m_name}, {m_hostLabel, m_host}, {m_portLabel, m_port}};
+    for (const auto &row : rows) {
+        if (row.second->isHidden())
+            continue;
+        row.first->setGeometry(SR(12, y + 3, 80, 14));
+        row.second->setGeometry(SR(96, y, row.second == m_port ? 60 : 212, 21));
+        y += 28;
+    }
+    y += 10;
+    m_ok->setGeometry(SR(152, y, 75, 23));
+    m_cancel->setGeometry(SR(233, y, 75, 23));
+    setFixedSize(SS(320, y + 36));
+}
+
+void ServerDialog::setNetworks(const QList<Choice> &choices, Net current)
+{
+    m_choices = choices;
+    const QSignalBlocker quiet(m_net);
+    m_net->clear();
+    int at = 0;
+    for (int i = 0; i < choices.size(); ++i) {
+        m_net->addItem(choices.at(i).title, int(choices.at(i).net));
+        if (choices.at(i).net == current) at = i;
+    }
+    m_net->setCurrentIndex(at);
+    m_chosen = choices.isEmpty() ? -1 : at;
+    if (!choices.isEmpty())
+        m_port->setText(choices.at(at).port > 0 ? QString::number(choices.at(at).port) : QString());
+    m_netLabel->setVisible(!choices.isEmpty());
+    m_net->setVisible(!choices.isEmpty());
+    layoutRows();
+}
+
+void ServerDialog::setByLink()
+{
+    m_hostLabel->setText(tr("Link:"));
+    m_port->clear();
+    for (QWidget *w : std::initializer_list<QWidget *>{m_netLabel, m_net, m_nameLabel, m_name, m_portLabel, m_port})
+        w->hide();
+    layoutRows();
 }
 
 void ServerDialog::setAddress(const QString &a)
@@ -189,7 +233,8 @@ void ServerDialog::setName(const QString &n)
 
 Net ServerDialog::network() const
 {
-    return Net(m_net->currentData().toInt());
+    const int i = m_net->currentIndex();
+    return i >= 0 && i < m_choices.size() ? m_choices.at(i).net : Net::Unknown;
 }
 
 QString ServerDialog::address() const

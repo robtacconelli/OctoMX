@@ -667,6 +667,35 @@ void Publisher::addressChanged()
     m_restoreAt = m_restoreMade ? qMin(t + 10 * kMin, m_unsettledFrom + kHour) : t;
 }
 
+// [ed3k-614c] a record's life at the holders counted on the clock that counts sleep and no setting of the wall clock (a
+// store of the last run: by the wall clock, the one there is). [maps-3] One rule for the Shared Files page and the map
+bool Publisher::sourceAlive(const Item &i) const
+{
+    return i.storedAwake ? Kad::awakeNow() - i.storedAwake < kSourceLifeSec * kSec : unixNow() < i.storedAt + kSourceLifeSec;
+}
+
+// [maps-1] for the map, by the rules of sourceRecord() and of the keyword stores above
+Publisher::Counts Publisher::sourceCounts() const
+{
+    Counts c;
+    for (const Item &i : m_sources) {
+        if (i.storedAt > 0 && i.addr == m_addr && sourceAlive(i)) ++c.done;
+        else ++(i.failed ? c.failed : c.waiting);
+    }
+    return c;
+}
+
+Publisher::Counts Publisher::wordCounts() const
+{
+    Counts c;
+    const qint64 wall = unixNow();
+    for (const Item &i : m_words) {
+        if (i.storedAt > 0 && wall < i.expires) ++(i.full ? c.full : c.done);   // also while storing it again fails
+        else ++(i.failed ? c.failed : c.waiting);
+    }
+    return c;
+}
+
 // [ed3k-614c] a source record that names another address than ours: due at the pass at the latest (a keyword record
 // names none). The first deadlines of a start stay spread
 qint64 Publisher::dueOf(const Item &i) const
@@ -694,11 +723,7 @@ Publisher::SourceRecord Publisher::sourceRecord(const QByteArray &root) const
         const Item &i = m_sources.at(*at);
         SourceRecord r;
         r.known = true;
-        // [small-611] our address. [ed3k-614c] its life at the holders counted on the clock that counts sleep and no
-        // setting of the wall clock (a store of the last run: by the wall clock, the one there is)
-        const bool alive = i.storedAwake ? Kad::awakeNow() - i.storedAwake < kSourceLifeSec * kSec
-                                         : unixNow() < i.storedAt + kSourceLifeSec;
-        r.stored = i.storedAt > 0 && i.addr == m_addr && alive;
+        r.stored = i.storedAt > 0 && i.addr == m_addr && sourceAlive(i);   // [small-611] our address
         r.storedAt = i.storedAt;
         r.due = dueOf(i);
         r.spread = i.spread;
@@ -942,11 +967,13 @@ void Publisher::storeKeyword(int i)
     const QPointer<Publisher> self(this);                     // [hot-603] as in storeSource()
     m_node->kad()->lookup(op, {}, [this, self, target, part, word](const Kad::Result &r) {
         if (!self) return;
-        const auto finish = [this, target, part](bool counted) {
+        const auto finish = [this, target, part](bool counted, bool full) {
             --m_running;
             for (Item &x : m_words) {
                 if (x.target != target || x.part != part) continue;
                 x.running = false;
+                x.failed = !counted;                           // [maps-1]
+                if (counted) x.full = full;                    // else what the last store came to still holds
                 // judged over the nodes not answering BUSY, DECLINED or REJECTED; none: again in 10 min (10.3
                 // "Publisher")
                 // again 2 h before the records end (10.3 "7-day switch": 22 h, from 2026-12-20 7 days less 2 h)
@@ -962,8 +989,10 @@ void Publisher::storeKeyword(int i)
         // keyword-load.md 3: counted are STORED, OLDER and FULL; 4 distinct nodes answering DECLINED or REJECTED
         // settle it too (next refresh); otherwise again in 10 min. REJECTED counts no more than that here, unlike
         // for a SOURCE (10.8)
-        if (m_node->kad()->indexNodes().isEmpty()) return finish(r.settled());
-        storeAtIndex(word, rootsFor(word, part), [finish, judged = r.settled()](bool counted) { finish(judged || counted); });
+        if (m_node->kad()->indexNodes().isEmpty()) return finish(r.settled(), !r.stored && r.full);
+        storeAtIndex(word, rootsFor(word, part), [finish, r](bool counted, bool placed) {
+            finish(r.settled() || counted, !r.stored && !placed && (r.full || counted));   // counted, none placed: FULL
+        });
     }, false);
 }
 
@@ -974,7 +1003,7 @@ void Publisher::useIndexNode(const QByteArray &id)
     m_levelsAt = id;
 }
 
-void Publisher::storeAtIndex(const QString &word, const QList<QByteArray> &roots, const std::function<void(bool)> &done)
+void Publisher::storeAtIndex(const QString &word, const QList<QByteArray> &roots, const std::function<void(bool, bool)> &done)
 {
     if (const QList<Contact> index = m_node->kad()->indexNodes(); !index.isEmpty()) useIndexNode(index[0].id);
     struct Job { int level; QList<QByteArray> roots; bool up; };
@@ -993,7 +1022,7 @@ void Publisher::storeAtIndex(const QString &word, const QList<QByteArray> &roots
     *next = [self, st, word, done, weak = std::weak_ptr<std::function<void()>>(next)] {
         const auto next = weak.lock();
         if (!self || !next) return;
-        if (st->jobs.isEmpty()) return done(st->counted);
+        if (st->jobs.isEmpty()) return done(st->counted, !st->placed.isEmpty());
         const Job job = st->jobs.takeFirst();
         const QList<Contact> index = self->m_node->kad()->indexNodes();
         QuicConn *conn = index.isEmpty() ? nullptr : self->m_node->connectionTo(index[0].id);
@@ -1096,6 +1125,13 @@ int Uploads::active() const
 }
 
 int Uploads::waiting() const { return int(m_ups.size()) - active(); }
+
+QHash<QByteArray, Uploads::Peer> Uploads::peers() const   // [maps-1]
+{
+    QHash<QByteArray, Peer> h;
+    for (auto it = m_ups.cbegin(); it != m_ups.cend(); ++it) h.insert(it.key(), Peer{it->root, it->slot});
+    return h;
+}
 
 int Uploads::rank(const Up &u) const
 {

@@ -187,7 +187,9 @@ private slots:
             if (f.path == path)
                 still = true;
         QVERIFY(!still);
-        QTRY_VERIFY(!p->model()->fileIndex(path).isValid());
+        // [unshared-617] issue 76: the row stays, greyed (Share Again shares it again: tst_shared_unshared)
+        QTRY_VERIFY(p->model()->isUnsharedRow(p->model()->fileIndex(path)));
+        QVERIFY(!p->model()->fileAt(p->model()->fileIndex(path)));
     }
 
     void folderMenuMatchesReference()
@@ -204,9 +206,11 @@ private slots:
         // the 3.53 entries, then [ui-j] Delete Folder... (UI_SPEC 8.11)
         // [pubview] Where Is This Shared? after Open Folder
         // [net-611] Networks after it
+        // [unshared-617] Show at the end
         QCOMPARE(texts, (QStringList{QStringLiteral("Expand"), QStringLiteral("-"), QStringLiteral("Open Folder"),
                                      QStringLiteral("Where Is This Shared?"), QStringLiteral("Networks"), QStringLiteral("-"),
-                                     QStringLiteral("Un-share Folder"), QStringLiteral("Delete Folder...")}));
+                                     QStringLiteral("Un-share Folder"), QStringLiteral("Delete Folder..."), QStringLiteral("-"),
+                                     QStringLiteral("Show")}));
         QCOMPARE(m->defaultAction()->text(), QStringLiteral("Expand"));
         uib::menuAction(m, QStringLiteral("Expand"))->trigger();
         uib::closeMenus();

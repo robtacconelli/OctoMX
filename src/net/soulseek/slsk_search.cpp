@@ -61,10 +61,12 @@ void SoulseekPlugin::sendDueSearches()
             if (!s->q.background && !pace.take(now)) continue;   // its turn comes
             s->sentAt = now;
             sendServer(s->q.background ? srv::WishlistSearch : srv::FileSearch, Writer().u32(t).str(s->text).d);
+            mapSearchSent(s.get());   // [maps-1]
         } else if (s->sentAt >= 0 && now - s->sentAt > timing.searchMs) {
             if (!s->done) {
                 flushHits();
                 s->done = true;
+                mapSearchEnded(s.get());   // [maps-1]
                 emit searchDone(s->q.id);
             }
             if (now - s->sentAt > timing.searchMs * 4) m_searches.remove(t);   // late answers count a while longer
@@ -74,7 +76,11 @@ void SoulseekPlugin::sendDueSearches()
 
 void SoulseekPlugin::cancelSearch(quint32 queryId)
 {
-    for (auto it = m_searches.begin(); it != m_searches.end();) it = (*it)->q.id == queryId ? m_searches.erase(it) : std::next(it);
+    for (auto it = m_searches.begin(); it != m_searches.end();) {
+        if ((*it)->q.id != queryId) { ++it; continue; }
+        mapSearchEnded(it->get());   // [maps-1]
+        it = m_searches.erase(it);
+    }
 }
 
 void SoulseekPlugin::onSearchResponse(PeerLink *l, const QByteArray &d)
@@ -100,6 +106,7 @@ void SoulseekPlugin::onSearchResponse(PeerLink *l, const QByteArray &d)
             c.delivered = s->hits;
             emit searchCut(s->q.id, c);
         }
+        mapNotRead(s.get());   // [maps-3] an answer not read: its own number, not a user left out
         return;
     }
     s->seen.insert(key);
@@ -154,6 +161,7 @@ void SoulseekPlugin::onSearchResponse(PeerLink *l, const QByteArray &d)
             break;
         }
     }
+    mapAnswer(s.get(), l->user(), a, mine);   // [maps-1]
     if (!s->pending.isEmpty() && !m_flush.isActive()) m_flush.start();
 }
 
@@ -171,6 +179,7 @@ void SoulseekPlugin::flushHits()
 // ---------------------------------------------------------------- the searches of others
 void SoulseekPlugin::answerSearch(const QString &user, quint32 token, const QString &terms)
 {
+    mapSearchOfOther(user);   // [maps-1] all of them, whatever comes of it
     if (user == m_user || user.isEmpty() || !m_sharesReady || m_shares->files() == 0) return;
     if (isIgnored(user) || !m_shares->mayMatch(terms)) return;
     if (m_answering >= kMaxAnswering) { ++m_answerStats.busy; return; }   // [share-gnut] counted: not looked at
@@ -430,6 +439,22 @@ void SoulseekPlugin::noteUploadEnded(const mx::SharedFile &f, bool completed, co
     if (completed && m_shares->findFile(f.path)) ++m_fileTraces[f.path].uploadsCompleted;
     log(QStringLiteral("upload of file %1 ended: %2, %3 bytes in %4 s")
             .arg(fileTag(f), how, QString::number(sent), QString::number((ms + 500) / 1000)));
+}
+
+void SoulseekPlugin::noteUploadStalled(const mx::SharedFile &f, qint64 taken, qint64 ms, qint64 holdMs)
+{
+    log(QStringLiteral("upload of file %1 went back to the queue: its downloader took %2 bytes in %3 s while data waited for it; "
+                       "no slot for it for %4 s")
+            .arg(fileTag(f), QString::number(taken), QString::number(ms / 1000), QString::number(holdMs / 1000)));
+}
+
+// [ed2kslots-617] r2 numbers only (the upload's row ends beside it)
+void SoulseekPlugin::noteUploadSlow(qint64 takenBps, qint64 partBps, qint64 ms, qint64 holdMs)
+{
+    log(QStringLiteral("a slow upload went back to the queue: its downloader took %1 KiB/s of its part of %2 KiB/s over %3 s; no "
+                       "slot for it for %4 s")
+            .arg(QString::number(double(takenBps) / 1024, 'f', 1), QString::number(double(partBps) / 1024, 'f', 1),
+                 QString::number(ms / 1000), QString::number(holdMs / 1000)));
 }
 
 // [share-gnut] [pubview] where a shared file stands on Soulseek. In our list = in the share index searches and

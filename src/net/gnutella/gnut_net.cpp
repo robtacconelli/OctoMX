@@ -5,6 +5,7 @@
 #include "gnut_huge.h"
 
 #include "mx/log_text.h"
+#include "mx/net_policy.h"
 #include "mx/settings_keys.h"
 #include "mx/ui_text.h"
 
@@ -22,6 +23,15 @@
 namespace mx::gnut {
 
 static const QByteArray kBEAR("BEAR", 4), kLIME("LIME", 4), kGTKG("GTKG", 4), kNull(4, '\0');
+
+bool gwcFromOutsideIsKept(const QString &url, const QString &namedBy)
+{
+    using mx::netpolicy::HostClass;
+    const QUrl u(url, QUrl::StrictMode);
+    if (!u.isValid() || u.host().isEmpty()) return false;
+    if (!namedBy.isEmpty() && mx::netpolicy::hostClassOf(QUrl(namedBy)) == HostClass::Local) return true;
+    return mx::netpolicy::hostClassOf(u) == HostClass::Outside;
+}
 
 QList<UltrapeerConnection *> GnutellaPlugin::connectedUps() const
 {
@@ -197,6 +207,7 @@ void GnutellaPlugin::startConnection(const HostPort &h, bool manual)
     cfg.handshakeTimeoutMs = qMin(connectTimeoutMs(), 10000) + 5000;   // dead hosts are common: fail fast
     cfg.meter = m_ctx.limiter;   // [glue-3] ultrapeer traffic in the bandwidth graph
     cfg.prepare = [this](QTcpSocket *s) { prepareSocket(s); };   // [net-2]
+    cfg.counts = m_messageCounts;   // [maps-1]
     // [enc-1] TLS to hosts known to take it (prefer) or to every host (require)
     if (tlsMode() != TlsMode::Off && ensureTls()) {
         cfg.tls = m_tls;
@@ -367,7 +378,8 @@ void GnutellaPlugin::onMessage(UltrapeerConnection *c, const Message &m)
         }
         for (const HostPort &x : p.ipp) if (isRoutableIp(x.ip)) m_hosts.add(x, QStringLiteral("pong"));
         for (const HostPort &x : p.ippTls) m_hosts.setTls(x, true);
-        for (const QString &u : p.hostCaches) m_hosts.addGwc(u);
+        for (const QString &u : p.hostCaches)
+            if (gwcFromOutsideIsKept(u)) m_hosts.addGwc(u);   // [maps-618]
         return;
     }
     case MsgBye: {
@@ -470,8 +482,7 @@ void GnutellaPlugin::queryGwc(const QString &url)
     QNetworkRequest req(u);
     req.setHeader(QNetworkRequest::UserAgentHeader, m_userAgent);
     req.setTransferTimeout(20000);
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    QNetworkReply *r = m_nam->get(req);
+    QNetworkReply *r = mx::netpolicy::sendLink(m_nam, req, m_ctx.settings);   // [maps-618] its redirects stay out of this network
     ++m_gwcInFlight;
     connect(r, &QNetworkReply::readyRead, r, [r] { if (r->bytesAvailable() > 256 * 1024) r->abort(); });
     connect(r, &QNetworkReply::finished, this, [this, r, url] { --m_gwcInFlight; onGwcReply(r, url); r->deleteLater(); });
@@ -494,7 +505,7 @@ void GnutellaPlugin::onGwcReply(QNetworkReply *r, const QString &url)
                 if (h.isValid() && isRoutableIp(h.ip) && m_hosts.add(h, QStringLiteral("gwc"))) ++hosts;
             } else if (s.startsWith(QLatin1String("U|"), Qt::CaseInsensitive)) {
                 const QString cu = s.section(QLatin1Char('|'), 1, 1);
-                if (cu.startsWith(QLatin1String("http://")) && cu.size() < 200) { m_hosts.addGwc(cu); ++caches; }
+                if (cu.startsWith(QLatin1String("http://")) && cu.size() < 200 && gwcFromOutsideIsKept(cu, url)) { m_hosts.addGwc(cu); ++caches; }
             } else if (s.startsWith(QLatin1String("ERROR")) || s.startsWith(QLatin1String("i|"))) {
                 continue;
             } else {

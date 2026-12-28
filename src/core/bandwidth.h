@@ -8,6 +8,9 @@
 #include <QtCore/QPair>
 #include <QtCore/QTimer>
 
+#include <array>
+#include <functional>
+
 #include "mx/services.h"
 
 namespace mx {
@@ -23,6 +26,16 @@ public:
     void start();          // loads all-time totals, starts the 1 Hz timer
     void shutdown();       // persists totals
     void tickNow();        // take one sample immediately (tests)
+    // [ed3kcount-617] called right after each traffic line (every 10 minutes and at the quit): the networks' own lines
+    void setAfterTrafficLine(std::function<void()> f) { m_afterTrafficLine = std::move(f); }
+    // [limit-617] the I2P router's own bytes (received, sent, passed on for others) since the start, for the traffic line;
+    // r2 received and sent -1 when the router did not report them (an older octomx-i2p); r3 and whether a router counted
+    // at all and runs now (the line says "did not run", "running" or "stopped")
+    struct I2pRouterBytes {
+        qint64 received = -1, sent = -1, passed = 0;
+        bool ran = false, running = false;
+    };
+    void setI2pTraffic(std::function<I2pRouterBytes()> f) { m_i2pTraffic = std::move(f); }
 
     QList<BandwidthSample> history(int seconds = 600) const override;
     BandwidthSample current() const override;
@@ -49,6 +62,8 @@ private:
     int m_ticks = 0;
     qint64 m_startedMs = 0;                  // [iss-73] start(): the log's traffic line counts from here
     QList<QPair<qint64, qint64>> m_startNet; // [iss-73] per Net index, down then up: (all, file data) at start()
+    std::function<void()> m_afterTrafficLine;   // [ed3kcount-617]
+    std::function<I2pRouterBytes()> m_i2pTraffic;   // [limit-617]
 };
 
 } // namespace mx

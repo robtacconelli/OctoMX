@@ -4,12 +4,15 @@
 // the user names. Slots are the shared ones (mx::UploadSlots) when the core gives them.
 #pragma once
 
+#include "slsk_link.h"   // [maps-3] PeerLink::LinkNote
 #include "slsk_proto.h"
 
 #include "mx/plugin.h"
+#include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QPointer>
+#include <QtCore/QSet>
 #include <QtCore/QTimer>
 
 #include <memory>
@@ -53,6 +56,10 @@ public:
     int running() const;
     bool slotFree() const;
     QList<mx::TransferInfo> rows() const;
+    QList<mx::MapNode> mapNodes(QSet<QString> *users) const;   // [maps-1] slsk_map.cpp: the file connections; who has a file in the queue
+    // [ed2kslots-617] r3 (tests) of each upload that sends: the time between the rule's samples since its slot, and how
+    // much of it went to the link (mx::StallWatch)
+    QList<std::pair<qint64, qint64>> linkBooking() const;
 
 public slots:
     void promote();
@@ -71,6 +78,7 @@ private:
         qint64 since = 0, notBefore = 0;
         bool asked = false;          // [share-gnut] the TransferRequest went out: `since` is when
         QPointer<QTcpSocket> sock;
+        PeerLink::LinkNote note;     // [maps-3] of the link the socket came from: for the map
         bool throttled = false;      // [slots-615] the limit holds it back: the queue's one retry asks again
         quint32 ip = 0;              // who asked
         QByteArray offsetBytes;
@@ -78,6 +86,11 @@ private:
         qint64 pos = 0, sent = 0, start = 0, startedAt = 0, rateBytes = 0, rateAt = 0;
         int rate = 0;
         mx::TransferInfo info;
+        mx::StallWatch stall;        // [ed2kslots-617] r2 whether the downloader takes what waits for it
+        mx::StallStrikes strikes;
+        mx::SlowWatch slow;          // [ed2kslots-617] r2 the slow rule, from its first byte sent on
+        mx::TakenRate takenRate;     // [ed2kslots-617] r3 what it took in the last second (mx::inFlightAllowance)
+        qint64 slowAtMs = mx::kSlowNever;
     };
 
     UpPtr byId(const QString &id) const;
@@ -89,6 +102,12 @@ private:
     void retry();
     void socketEnded(const UpPtr &u);
     void putBack(const UpPtr &u, const mx::TypedText &why);
+    bool stalled(const UpPtr &u, qint64 now);            // [ed2kslots-617] r2
+    bool slotWanted(const UpPtr &u, qint64 now);
+    bool slow(const UpPtr &u, qint64 now);               // [ed2kslots-617] r2 the slow rule of mx/upload_stall.h
+    bool onLink(const UpPtr &u, qint64 now, qint64 left);   // [ed2kslots-617] r3 what waits for it waits for the link
+    int queuedWanting(const UpPtr &u, qint64 now, int *fresh);
+    void stallBack(const UpPtr &u, qint64 now, bool slowRule);
     void end(const UpPtr &u, mx::TransferState st, const mx::TypedText &text);
     void tellDenied(const UpPtr &u, const QString &why);
     void release(const UpPtr &u);
@@ -108,6 +127,8 @@ private:
     // had 299, 1 and 0 KiB/s)
     QTimer m_retry;
     quintptr m_lastFirst = 0;
+    mx::StallFreed m_stallFreed;     // [ed2kslots-617] r2
+    mx::SlowGap m_slowGap;
 };
 
 } // namespace mx::slsk

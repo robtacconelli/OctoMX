@@ -5,6 +5,7 @@
 #pragma once
 
 #include "mx/plugin.h"
+#include "mx/upload_stall.h"
 
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonObject>
@@ -125,6 +126,9 @@ struct UploadSession {
     qint64 lastHaveMs = 0;
     qint64 haveSentTotal = -1;   // bytes covered by the map the downloader got last
     QString path;                // where it lies: the complete file is found by it when the download ends
+    mx::StallWatch stall;        // [ed2kslots-617] r2 whether the downloader takes what waits for it
+    mx::SlowWatch slow;          // [ed2kslots-617] r2 the slow rule, from its first tick with a slot on
+    mx::TakenRate rate;          // [ed2kslots-617] r3 what the node took in the last second (mx::inFlightAllowance)
 };
 
 // [up-1] partial-file maps on the wire: at most this many ranges ([start, end) pairs)

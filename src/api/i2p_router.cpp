@@ -225,7 +225,7 @@ void I2p::fetchRouterList(QStringList servers)
     QNetworkRequest req(QUrl(servers.takeFirst() + QStringLiteral("i2pseeds.su3")));
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Wget/1.11.4"));   // what every router sends
     req.setTransferTimeout(20000);
-    QNetworkReply *reply = m_nam->get(req);
+    QNetworkReply *reply = netpolicy::sendLink(m_nam, req, m_settings);   // [maps-618] its redirects stay out of this network
     connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64) { if (got > 16 * 1024 * 1024) reply->abort(); });
     connect(reply, &QNetworkReply::finished, this, [this, reply, servers, config = m_running] {
         reply->deleteLater();
@@ -273,7 +273,9 @@ void I2p::launch()
     connect(p, &QProcess::readyReadStandardOutput, this, &I2p::readRouter);
     auto ended = [this, p] {
         if (p != m_process) return;
+        endTraffic();   // [limit-617]
         m_process = nullptr;
+        m_router = {};   // [maps-1]
         p->deleteLater();
         m_port = 0;
         m_running = QStringLiteral("failed");
@@ -291,6 +293,33 @@ void I2p::launch()
     p->start();
     p->write(routerOptions().join(QLatin1Char('\n')).toUtf8() + "\n\n");
     qCInfo(lcI2p) << "router started";
+}
+
+// [limit-617] the bytes of a router that ended (its counters start at 0 again in the next one)
+void I2p::endTraffic()
+{
+    if (m_trafficRun.ran) {   // [limit-617] r3 a run that never counted (it did not start) changes nothing
+        m_trafficDone.received += m_trafficRun.received;
+        m_trafficDone.sent += m_trafficRun.sent;
+        m_trafficDone.passed += m_trafficRun.passed;
+        // [limit-617] r3 in and out only while every run said them (r2 kept them once one run had: an older router
+        // after a newer one left its bytes out of the sums)
+        m_trafficDone.inOut = (!m_trafficDone.ran || m_trafficDone.inOut) && m_trafficRun.inOut;
+        m_trafficDone.ran = true;
+    }
+    m_trafficRun = {};   // the next run counts from 0 again, in and out not yet said
+}
+
+I2p::RouterTraffic I2p::routerTraffic() const
+{
+    RouterTraffic t;
+    t.received = m_trafficDone.received + m_trafficRun.received;
+    t.sent = m_trafficDone.sent + m_trafficRun.sent;
+    t.passed = m_trafficDone.passed + m_trafficRun.passed;
+    t.ran = m_trafficDone.ran || m_trafficRun.ran;
+    t.inOut = t.ran && (!m_trafficDone.ran || m_trafficDone.inOut) && (!m_trafficRun.ran || m_trafficRun.inOut);   // [limit-617] r3
+    t.running = m_process != nullptr;
+    return t;
 }
 
 void I2p::sendPassLimits()
@@ -313,16 +342,22 @@ void I2p::readRouter()
             const Sentence t = Sentence(MX_TR("I2P: %1")).user(line.mid(6));
             setStatus(I2pStatus::Error, t.typed());
         } else if (line.startsWith(QLatin1String("state ")) && m_port) {
+            m_router = i2pmap::Router::fromLine(line);   // [maps-1] [maps-618] L18: also the tunnels of the state
             QHash<QString, QString> v;
             for (const QString &f : line.mid(6).split(QLatin1Char(' '))) v.insert(f.section(QLatin1Char('='), 0, 0), f.section(QLatin1Char('='), 1));
-            const bool tunnels = v.value(QStringLiteral("in")).toInt() > 0 && v.value(QStringLiteral("out")).toInt() > 0;
+            m_trafficRun.received = qMax(m_trafficRun.received, v.value(QStringLiteral("received")).toLongLong());   // [limit-617]
+            m_trafficRun.sent = qMax(m_trafficRun.sent, v.value(QStringLiteral("sent")).toLongLong());
+            m_trafficRun.passed = qMax(m_trafficRun.passed, v.value(QStringLiteral("passed")).toLongLong());
+            if (v.contains(QStringLiteral("received")) && v.contains(QStringLiteral("sent"))) m_trafficRun.inOut = true;   // [limit-617] r2
+            m_trafficRun.ran = true;   // [limit-617] r3
+            const bool tunnels = m_router.tunnelsIn > 0 && m_router.tunnelsOut > 0;
             if (tunnels) {
                 m_noTunnels.invalidate();
                 m_failures = 0;
             } else if (!m_noTunnels.isValid()) {
                 m_noTunnels.start();
             }
-            if (v.value(QStringLiteral("clock")) == QLatin1String("wrong"))
+            if (line.split(QLatin1Char(' ')).contains(QLatin1String("clock=wrong")))
                 setStatus(I2pStatus::Error, MX_TT("I2P needs the right time: the clock of this computer is off"));
             else if (tunnels || (ready() && m_noTunnels.elapsed() < 120000))
                 setStatus(I2pStatus::Ready, MX_TT("Ready"));
@@ -344,7 +379,9 @@ void I2p::stopRouter()
         m_probe = nullptr;
     }
     QProcess *p = m_process;
+    endTraffic();   // [limit-617]
     m_process = nullptr;
+    m_router = {};   // [maps-1]
     if (!p) return;
     p->disconnect(this);
     p->closeWriteChannel();

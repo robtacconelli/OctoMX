@@ -3,6 +3,7 @@
 #include <QtTest/QTest>
 #include <QtCore/QDir>
 
+#include "core/dao.h"
 #include "engine_env.h"
 #include "mx/i2p.h"
 
@@ -63,6 +64,11 @@ private slots:
     void refusesTheWeb();
     void changingTheMode();
     void refusedOnlySharesAgain();   // [i2p-616]
+    void upgradeKeepsOnlyFilesOut();   // [rev-unshared-617]
+    void cutMoveKeepsItsMark();        // [unshared-617] round 3
+    void unreadableRecordListsNothing();   // [unshared-617] round 2
+    void sharedTopStaysKeptOut();          // [unshared-617] round 2
+    void removedOnlyLetsItsMarksGo();      // [unshared-617] round 2
     void noSwitchWhileItsFilesMove();
     void moveAskedAgainAfterAStop();
 };
@@ -198,18 +204,235 @@ void TstEngineI2p::refusedOnlySharesAgain()
     QVERIFY(!env.engine->setI2pMode(id, int(I2pMode::Only)));
     QCOMPARE(be.modes.value(tid), I2pMode::Off);
     QCOMPARE(env.library->excludedPaths(), QStringList());   // the exclusion it made is gone again
+    QVERIFY(!env.library->keptOut(file));   // [unshared-617] and its mark
+    QVERIFY(env.library->unsharedPaths().isEmpty());
     QTRY_COMPARE_WITH_TIMEOUT(env.library->sharedFiles().size(), 1, 20000);   // and the file is shared again
     // unshared by the user before: it stays so
     env.library->unshareFile(file);
     QTRY_COMPARE(env.library->sharedFiles().size(), 0);
+    QCOMPARE(env.library->unsharedPaths().size(), 1);   // [unshared-617] a greyed row of Shared Files
     QVERIFY(!env.engine->setI2pMode(id, int(I2pMode::Only)));
     QCOMPARE(env.library->excludedPaths(), QStringList{file});
+    QVERIFY(!env.library->keptOut(file));   // [unshared-617] the user's, listed as before the refused change
+    QTRY_COMPARE(env.library->unsharedPaths().size(), 1);
     // and when the session takes it: the files stay out
     env.library->reshareFile(file);
     QTRY_COMPARE_WITH_TIMEOUT(env.library->sharedFiles().size(), 1, 20000);
     be.refuse = false;
     QVERIFY(env.engine->setI2pMode(id, int(I2pMode::Only)));
     QCOMPARE(env.library->excludedPaths(), QStringList{file});
+    // [unshared-617] kept out by OctoMX: never a greyed row with Share Again (it would be offered openly)
+    QVERIFY(env.library->keptOut(file));
+    QTest::qWait(300);
+    QVERIFY(env.library->unsharedPaths().isEmpty());
+    // no longer only over I2P: its files stay unshared, and are listed now among the unshared files the user may share
+    QVERIFY(env.engine->setI2pMode(id, int(I2pMode::Off)));
+    QCOMPARE(env.library->excludedPaths(), QStringList{file});
+    QVERIFY(!env.library->keptOut(file));
+    QTRY_COMPARE(env.library->unsharedPaths().size(), 1);
+}
+
+// [rev-unshared-617] a profile of 6.16: the file of a finished torrent that runs only over I2P was taken out of the shared
+// files without the mark of 6.17 (kv libraryKeptOut). After the upgrade, while the torrent is still only over I2P, it must
+// not be a greyed row of Shared Files (whose Share Again would offer it openly). A finished torrent never runs
+// unshareHidden() at a start (only at its metadata, its completion, a move or a change of its mode)
+void TstEngineI2p::upgradeKeepsOnlyFilesOut()
+{
+    Env env(QStringLiteral("i2p-upgrade"), true);
+    const QByteArray data = randomBytes(300000, 15);
+    I2pBackend be;
+    const QString tid = be.makeTorrent(QStringLiteral("d.bin"), {{QStringLiteral("d.bin"), data}}, 32768);
+    env.library->addFolder(env.root + QStringLiteral("/incoming"));
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:") + tid);
+    QTRY_VERIFY(be.active.value(tid).metadata);
+    be.active[tid].peerPiecesPerTick = 20;
+    QVERIFY(env.waitDone(id, 20000));
+    const QString file = QDir::cleanPath(env.root + QStringLiteral("/incoming/d.bin"));
+    env.library->rescan();
+    QTRY_COMPARE_WITH_TIMEOUT(env.library->sharedFiles().size(), 1, 20000);
+    QVERIFY(env.engine->setI2pMode(id, int(I2pMode::Only)));
+    QVERIFY(env.library->keptOut(file));
+    // the profile as 6.16 left it: the exclusion, no mark
+    env.engineDown(true);
+    env.library->stop(2000);
+    env.library.reset();
+    KvStore(env.db.get()).remove(QStringLiteral("libraryKeptOut"), file);
+    env.library = std::make_unique<Library>(&env.settings, env.db.get());
+    env.libraryStarted = false;
+    be.holdSnapshots = true;   // [unshared-617] round 3: as the real session, which tells of its torrents later
+    env.engineUp(&be);
+    QTRY_COMPARE(env.info(id).i2pMode, int(I2pMode::Only));
+    QCOMPARE(env.library->excludedPaths(), QStringList{file});
+    QTRY_VERIFY_WITH_TIMEOUT(env.library->unsharedLooksForTest() > 0, 20000);   // the first scan's look at the unshared paths
+    QTest::qWait(500);   // its answer (queued to the main thread)
+    QVERIFY2(env.library->unsharedPaths().isEmpty(), "a file of a torrent that runs only over I2P is listed with Share Again");
+    be.giveSnapshots();
+    QTest::qWait(300);
+    QVERIFY(env.library->keptOut(file));
+    QVERIFY(env.library->unsharedPaths().isEmpty());
+}
+
+// [unshared-617] round 3: a torrent only over I2P moved with Change Destination (a finished one cannot be: Download::setTarget),
+// OctoMX closed during the move, which the session finished meanwhile. At the next start the session tells of it late (its
+// snapshot): the load marks the place the cut move went to (Download::movePlace), and the take-up of the move found done
+// marks the place the record points to then (also when the mark went in between): never a greyed row with Share Again
+// while the torrent is only over I2P
+void TstEngineI2p::cutMoveKeepsItsMark()
+{
+    Env env(QStringLiteral("i2p-cutmove"), true);
+    const QByteArray data = randomBytes(300000, 16);
+    I2pBackend be;
+    const QString tid = be.makeTorrent(QStringLiteral("m.bin"), {{QStringLiteral("m.bin"), data}}, 32768);
+    env.library->addFolder(env.root + QStringLiteral("/incoming"));
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:") + tid);
+    QTRY_VERIFY(be.active.value(tid).metadata);
+    QTRY_VERIFY(!env.info(id).savePath.isEmpty());
+    const QString toDir = QDir::cleanPath(env.root + QStringLiteral("/incoming/moved"));
+    const QString to = toDir + QStringLiteral("/m.bin");
+    QVERIFY(env.engine->setI2pMode(id, int(I2pMode::Only)));
+    QVERIFY(env.engine->setDownloadTarget(id, toDir, QString()));
+    QCOMPARE(be.moves, QStringList{toDir});
+    QVERIFY(env.library->keptOut(to));   // (unshareHidden at the move: the place it goes to)
+    env.engineDown(true);   // closed during the move
+    // the session finished the move meanwhile (what it had of the file is there now)
+    QVERIFY(QDir().mkpath(toDir));
+    {
+        QFile f(to);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(data.left(65536));
+    }
+    be.active[tid].savePath = toDir;
+    env.library->stop(2000);
+    env.library.reset();
+    env.library = std::make_unique<Library>(&env.settings, env.db.get());
+    env.libraryStarted = false;
+    be.holdSnapshots = true;
+    env.engineUp(&be);
+    QVERIFY2(env.library->keptOut(to), "the place of the cut move was let go at the load");
+    QVERIFY(env.library->waitIdle(20000));   // the first scan and its look
+    QTest::qWait(500);
+    QVERIFY2(env.library->unsharedPaths().isEmpty(), "a file of a torrent only over I2P is listed with Share Again");
+    // the mark gone in between: the take-up of the move found done makes it where the record points to now
+    env.library->releaseKeptOut({to});
+    be.giveSnapshots();
+    QTRY_COMPARE(QDir::cleanPath(env.engine->debugInfo(id).value(QStringLiteral("saveDir")).toString()), toDir);
+    QVERIFY2(env.library->keptOut(to), "no mark where the torrent is after the cut move was found done");
+    QCOMPARE(env.info(id).i2pMode, int(I2pMode::Only));
+    QTest::qWait(500);
+    QVERIFY(env.library->unsharedPaths().isEmpty());
+}
+
+// [unshared-617] round 2: Shared Files lists no unshared file before the engine has made the marks of what torrents only
+// over I2P keep out (DownloadEngine's constructor makes the library wait, start() lets it list after its load); a download
+// whose stored state cannot be read may be such a torrent: nothing is listed in that session
+void TstEngineI2p::unreadableRecordListsNothing()
+{
+    Env env(QStringLiteral("i2p-unread"), true);
+    const QString file = QDir::cleanPath(env.root + QStringLiteral("/incoming/mine.bin"));
+    QDir().mkpath(env.root + QStringLiteral("/incoming"));
+    {
+        QFile f(file);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(randomBytes(5000, 3));
+    }
+    env.library->addFolder(env.root + QStringLiteral("/incoming"));
+    env.engineUp(nullptr);
+    QTRY_COMPARE_WITH_TIMEOUT(env.library->sharedFiles().size(), 1, 20000);
+    env.library->unshareFile(file);
+    QTRY_COMPARE(env.library->unsharedPaths().size(), 1);   // the user's: listed (the engine has said so)
+    env.engineDown(true);
+    // a record of a download whose state cannot be read
+    {
+        DownloadRecord r;
+        r.id = QStringLiteral("unread");
+        r.name = QStringLiteral("unread.bin");
+        r.size = 1000;
+        r.state = int(TransferState::Paused);
+        r.engineState = QByteArrayLiteral("not a state");
+        QVERIFY(DownloadsDao(env.db.get()).upsert(r));
+    }
+    env.library->stop(2000);
+    env.library.reset();
+    env.library = std::make_unique<Library>(&env.settings, env.db.get());
+    env.libraryStarted = false;
+    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(QStringLiteral("could not be read: Shared Files lists no unshared files")));
+    env.engineUp(nullptr);
+    QVERIFY(env.library->keptOutWaits());
+    QTRY_VERIFY_WITH_TIMEOUT(env.library->unsharedLooksForTest() > 0, 20000);   // the first scan's look
+    QTest::qWait(500);
+    QVERIFY2(env.library->unsharedPaths().isEmpty(), "listed while a download's I2P mode is not known");
+    QCOMPARE(env.library->excludedPaths(), QStringList{file});   // (still unshared)
+}
+
+// [unshared-617] round 2: two torrents only over I2P whose folders have one name in one folder (the second one's files go
+// into the first one's folder) share the mark of that folder: the one that leaves "only" leaves it marked, the last one
+// lets it go
+void TstEngineI2p::sharedTopStaysKeptOut()
+{
+    Env env(QStringLiteral("i2p-sharedtop"), true);
+    I2pBackend be;
+    const QString ta = be.makeTorrent(QStringLiteral("Album"), {{QStringLiteral("a.bin"), randomBytes(100000, 21)}, {QStringLiteral("a2.bin"), randomBytes(40000, 22)}}, 32768);
+    const QString tb = be.makeTorrent(QStringLiteral("Album"), {{QStringLiteral("b.bin"), randomBytes(100000, 23)}, {QStringLiteral("b2.bin"), randomBytes(40000, 24)}}, 32768);
+    env.library->addFolder(env.root + QStringLiteral("/incoming"));
+    env.engineUp(&be);
+    const QString a = env.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:") + ta);
+    QTRY_VERIFY(be.active.value(ta).metadata);
+    be.active[ta].peerPiecesPerTick = 20;
+    QVERIFY(env.waitDone(a, 20000));
+    const QString b = env.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:") + tb);
+    QTRY_VERIFY(be.active.value(tb).metadata);
+    be.active[tb].peerPiecesPerTick = 20;
+    QVERIFY(env.waitDone(b, 20000));
+    const QString top = QDir::cleanPath(env.root + QStringLiteral("/incoming/Album"));
+    QCOMPARE(QDir::cleanPath(env.info(a).savePath), top);
+    QCOMPARE(QDir::cleanPath(env.info(b).savePath), top);   // one folder for both
+    QVERIFY(env.engine->setI2pMode(a, int(I2pMode::Only)));
+    QVERIFY(env.engine->setI2pMode(b, int(I2pMode::Only)));
+    QVERIFY(env.library->keptOut(top));
+    QVERIFY(env.engine->setI2pMode(a, int(I2pMode::Off)));
+    QVERIFY2(env.library->keptOut(top), "the folder of a torrent still only over I2P was let go");
+    QTest::qWait(300);
+    QVERIFY(env.library->unsharedPaths().isEmpty());
+    QVERIFY(env.engine->setI2pMode(b, int(I2pMode::Off)));
+    QVERIFY(!env.library->keptOut(top));
+    QTRY_COMPARE(env.library->unsharedPaths().size(), 1);
+}
+
+// [unshared-617] round 2: a torrent only over I2P removed with its files kept: its marks go (its files are greyed rows the
+// user may share again); a mark no such torrent has any more at the load (a profile whose torrent left meanwhile) goes too
+void TstEngineI2p::removedOnlyLetsItsMarksGo()
+{
+    Env env(QStringLiteral("i2p-removed"), true);
+    I2pBackend be;
+    const QString tid = be.makeTorrent(QStringLiteral("e.bin"), {{QStringLiteral("e.bin"), randomBytes(300000, 25)}}, 32768);
+    env.library->addFolder(env.root + QStringLiteral("/incoming"));
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:") + tid);
+    QTRY_VERIFY(be.active.value(tid).metadata);
+    be.active[tid].peerPiecesPerTick = 20;
+    QVERIFY(env.waitDone(id, 20000));
+    const QString file = QDir::cleanPath(env.root + QStringLiteral("/incoming/e.bin"));
+    env.library->rescan();
+    QTRY_COMPARE_WITH_TIMEOUT(env.library->sharedFiles().size(), 1, 20000);
+    QVERIFY(env.engine->setI2pMode(id, int(I2pMode::Only)));
+    QVERIFY(env.library->keptOut(file));
+    env.engine->removeDownload(id, FileRemoval::Keep);
+    QTRY_VERIFY(!env.library->keptOut(file));
+    QCOMPARE(env.library->excludedPaths(), QStringList{file});   // still unshared
+    QTRY_COMPARE(env.library->unsharedPaths().size(), 1);        // a greyed row now
+    // a mark of an earlier session that no torrent has: released at the load
+    QCOMPARE(env.library->keepOut(file), 1);
+    env.engineDown(true);
+    env.library->stop(2000);
+    env.library.reset();
+    env.library = std::make_unique<Library>(&env.settings, env.db.get());
+    env.libraryStarted = false;
+    env.engineUp(&be);
+    QVERIFY(!env.library->keptOut(file));
+    QCOMPARE(KvStore(env.db.get()).keys(QStringLiteral("libraryKeptOut")), QStringList());   // nothing stays stored
+    QTRY_COMPARE_WITH_TIMEOUT(env.library->unsharedPaths().size(), 1, 20000);
 }
 
 // [net-612] a move of its files that runs, or that its session put off (a drop, its names, an add that waits): the torrent

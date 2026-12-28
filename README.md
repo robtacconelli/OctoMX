@@ -50,7 +50,7 @@ responsibility; the authors are not responsible for the content exchanged with i
 start the program asks you to accept these terms before it connects to any network. See
 [Legal](#legal).
 
-Version 6.16 for Windows 10/11 (64-bit), Linux (x86_64) and macOS 14.4 or newer. Website:
+Version 6.17 for Windows 10/11 (64-bit), Linux (x86_64) and macOS 14.4 or newer. Website:
 https://octomx.com (downloads, also as torrent, magnet and eD2k links). Project page:
 https://github.com/robtacconelli/OctoMX
 
@@ -173,14 +173,19 @@ https://ko-fi.com/robtacconelli. Thank you.
 
 ## Screenshots
 
-The Windows build (run under Wine with the Windows 2000 colours). The first five
-pictures are real network data; peer addresses are covered with grey bars. The only content
+The Windows build (run under Wine with the Windows 2000 colours). The pictures
+not marked "demo data" are real network data; peer addresses are covered with grey bars. The only content
 searched for and downloaded is the open film Big Buck Bunny (Blender Foundation, CC BY).
 `tools/shots-readme.sh` retakes them all.
 
 The Networks page, the first page you see, with the networks connected:
 
 ![Networks page: Ready, 8 networks online](docs/screenshots/networks.png)
+
+The Network Maps tab of the same page shows what OctoMX knows of one network at a time, here Kad: its routing table,
+the lookups that run and the path of a search (demo data; the addresses are example addresses):
+
+![Network Maps: the map of Kad with its routing table and a search (demo data)](docs/screenshots/network-maps.png)
 
 A search for Big Buck Bunny, answered by BitTorrent, eD2k, Kad and the Internet Archive. The same
 file found on several networks is one row (here `BT+eD2k+Kad`, opened to show where it was
@@ -215,9 +220,9 @@ built-in demo data:
 
 | | |
 |---|---|
-| **Windows** | Unzip `OctoMX-6.16-win64.zip` anywhere and double-click `octomx.exe`. Nothing is installed. Windows Firewall may ask whether OctoMX may accept connections. |
-| **Linux** | `tar xf OctoMX-6.16-linux-x86_64.tar.xz` and run `OctoMX-6.16-linux-x86_64/octomx`. Qt does not need to be installed. Run `./install-desktop-entry.sh` once for a menu entry and icon. |
-| **macOS** | Unzip `OctoMX-6.16-macos-universal.zip` (one app for Apple Silicon and Intel Macs, macOS 14.4 or newer) and drag `OctoMX.app` into Applications. The first time, right-click `OctoMX.app` and choose **Open**, then **Open** again (on macOS 15: System Settings > Privacy & Security > **Open Anyway**): the app has no Apple Developer ID signature. `README-mac.txt` in the archive has the details. |
+| **Windows** | Unzip `OctoMX-6.17-win64.zip` anywhere and double-click `octomx.exe`. Nothing is installed. Windows Firewall may ask whether OctoMX may accept connections. |
+| **Linux** | `tar xf OctoMX-6.17-linux-x86_64.tar.xz` and run `OctoMX-6.17-linux-x86_64/octomx`. Qt does not need to be installed. Run `./install-desktop-entry.sh` once for a menu entry and icon. |
+| **macOS** | Unzip `OctoMX-6.17-macos-universal.zip` (one app for Apple Silicon and Intel Macs, macOS 14.4 or newer) and drag `OctoMX.app` into Applications. The first time, right-click `OctoMX.app` and choose **Open**, then **Open** again (on macOS 15: System Settings > Privacy & Security > **Open Anyway**): the app has no Apple Developer ID signature. `README-mac.txt` in the archive has the details. |
 
 `SHA256SUMS` next to the archives has their checksums.
 
@@ -234,7 +239,7 @@ libraries are too old, and changes nothing.
 1. Download the `.deb` of the release and, in its folder:
 
    ```sh
-   sudo apt install ./octomx_6.16_amd64.deb
+   sudo apt install ./octomx_6.17_amd64.deb
    ```
 
    The package also adds the OctoMX APT repository (`/etc/apt/sources.list.d/octomx.sources`,
@@ -357,7 +362,7 @@ Each network can be switched on and off on the Networks page and in the settings
 | network | what it does |
 |---|---|
 | **OctoMX** (own peer network) | OctoMX clients find each other (DHT rendezvous on the internet, mDNS on the LAN) for the social features of the classic WinMX-style interface: chat rooms, private messages, browsing a user's files, whois, hotlist presence, keyword search, direct file transfer between OctoMX users, and a shared registry of "hash links" that tells which BitTorrent / eD2k / SHA-1 hashes belong to the same file. Built on librats. |
-| **BitTorrent** | Torrents and magnet links through libtorrent, with DHT, trackers, local peer discovery and web seeds. A torrent download can also get pieces from the other networks when the same file is known there. |
+| **BitTorrent** | Torrents and magnet links through libtorrent, with DHT, trackers, local peer discovery and web seeds. A torrent download can also get pieces from the other networks when the same file is known there. WebTorrent (peers in web browsers, over WebRTC) can be switched on; it is off by default. |
 | **eD2k** | Connects to one eD2k server for search and sources: the one you choose (Connect on its row; when it fails, the row says why), else one with many users, since a server knows only the files offered to it. Downloads from and uploads to eMule/aMule-compatible clients. |
 | **Kad** | The eMule Kademlia DHT: serverless keyword search and source finding for eD2k files. |
 | **Gnutella** | A Gnutella 0.6 leaf: connects to ultrapeers, searches, downloads, serves files and browses a user's files, over TLS when the other side can. |

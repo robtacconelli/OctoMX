@@ -13,6 +13,8 @@
 #include <QtCore/QPointer>
 #include <QtCore/QTimer>
 
+#include <atomic>
+
 namespace gnuttest {
 
 class MemSettings : public mx::Settings {
@@ -55,6 +57,7 @@ public:
     qint64 bytesRead() const { QMutexLocker l(&m_mx); return m_read; }
     QStringList sharedFolderPaths() const override { return roots; }   // [share-gnut]
     QStringList roots;                                // the shared folders the library says it has
+    std::atomic<int> readDelayMs{0};                  // [upwin-617] each read takes this long (a slow disk)
 private:
     QHash<QByteArray, mx::SharedFile> m_files;        // by sha1
     mutable QMutex m_mx;

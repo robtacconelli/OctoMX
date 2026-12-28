@@ -5,6 +5,7 @@
 #include <QtCore/QObject>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QUrl>
+#include <QtNetwork/QHostAddress>
 
 #include <algorithm>
 
@@ -33,7 +34,10 @@ QString trackerKey(const QString &url)
     const QUrl u(url.trimmed());
     if (!u.isValid() || u.host().isEmpty()) return url.trimmed();
     const QString scheme = u.scheme().toLower();
-    const int port = u.port(scheme == QLatin1String("http") ? 80 : scheme == QLatin1String("https") ? 443 : -1);
+    // [wt-617] ws:// and wss:// (WebTorrent) have the ports of http and https
+    const bool plain = scheme == QLatin1String("http") || scheme == QLatin1String("ws");
+    const bool tls = scheme == QLatin1String("https") || scheme == QLatin1String("wss");
+    const int port = u.port(plain ? 80 : tls ? 443 : -1);
     QString path = u.path(QUrl::FullyEncoded);
     if (path.endsWith(QLatin1Char('/'))) path.chop(1);
     if (scheme == QLatin1String("udp") && path == QLatin1String("/announce")) path.clear();   // not part of the UDP protocol
@@ -41,6 +45,63 @@ QString trackerKey(const QString &url)
     const QString query = u.query(QUrl::FullyEncoded);
     return scheme + QStringLiteral("://") + (user.isEmpty() ? QString() : user + QLatin1Char('@')) + u.host().toLower() + QLatin1Char(':')
            + QString::number(port) + path + (query.isEmpty() ? QString() : QLatin1Char('?') + query);
+}
+
+bool isTrackerScheme(const QString &scheme)
+{
+    const QString s = scheme.toLower();
+    return s == QLatin1String("http") || s == QLatin1String("https") || s == QLatin1String("udp") || isWebSocketScheme(s);
+}
+
+bool isWebSocketScheme(const QString &scheme)
+{
+    const QString s = scheme.toLower();
+    return s == QLatin1String("ws") || s == QLatin1String("wss");
+}
+
+bool isWebTorrentTracker(const QString &url)
+{
+    const QString s = url.trimmed();
+    const int colon = int(s.indexOf(QLatin1String("://")));
+    return colon > 0 && isWebSocketScheme(s.left(colon));
+}
+
+bool parseStunServer(const QString &text, QString *normalized)
+{
+    QString s = text.trimmed();
+    if (s.startsWith(QLatin1String("stun:"), Qt::CaseInsensitive)) s = s.mid(5);
+    QString host;
+    QString port;
+    if (s.startsWith(QLatin1Char('['))) {
+        const int close = int(s.indexOf(QLatin1Char(']')));
+        if (close < 0) return false;
+        host = s.mid(1, close - 1);
+        const QString rest = s.mid(close + 1);
+        if (!rest.isEmpty()) {
+            if (!rest.startsWith(QLatin1Char(':'))) return false;
+            port = rest.mid(1);
+        }
+        // [wt-617 r3] no scope id ("fe80::1%NAME"): libtorrent takes none either
+        if (host.contains(QLatin1Char('%')) || QHostAddress(host).protocol() != QAbstractSocket::IPv6Protocol) return false;
+    } else {
+        if (s.count(QLatin1Char(':')) > 1) return false;   // an IPv6 address without brackets, a URL
+        const int colon = int(s.indexOf(QLatin1Char(':')));
+        host = colon < 0 ? s : s.left(colon);
+        if (colon >= 0) port = s.mid(colon + 1);
+        if (host.isEmpty() || host.size() > 253 || host.startsWith(QLatin1Char('-')) || host.startsWith(QLatin1Char('.'))) return false;
+        for (const QChar c : host)
+            if (!(c.isLetterOrNumber() && c.unicode() < 128) && c != QLatin1Char('.') && c != QLatin1Char('-')) return false;
+    }
+    int n = 3478;
+    if (!port.isNull()) {
+        bool ok = false;
+        n = port.toInt(&ok);
+        if (!ok || port.size() > 5 || port.startsWith(QLatin1Char('+')) || n < 1 || n > 65535) return false;
+    }
+    if (host.isEmpty()) return false;
+    if (normalized)
+        *normalized = (host.contains(QLatin1Char(':')) ? QStringLiteral("[%1]").arg(host) : host) + QLatin1Char(':') + QString::number(n);
+    return true;
 }
 
 QString trackerError(const QString &url)
@@ -52,8 +113,10 @@ QString trackerError(const QString &url)
         if (c.isSpace() || c.unicode() < 32) return MX_TR("An address has no blanks in it.");
     const int colon = int(s.indexOf(QLatin1String("://")));
     const QString scheme = colon > 0 ? s.left(colon).toLower() : QString();
-    if (scheme != QLatin1String("http") && scheme != QLatin1String("https") && scheme != QLatin1String("udp"))
-        return MX_TR("A tracker address starts with http://, https:// or udp://.");
+    // [wt-617] ws:// and wss:// are WebTorrent trackers: always accepted and kept, used only while WebTorrent is on
+    if (!isTrackerScheme(scheme))
+        //: A tracker address the user typed has another beginning. ws:// and wss:// are WebTorrent trackers
+        return MX_TR("A tracker address starts with http://, https://, udp://, ws:// or wss://.");
     const QUrl u(s, QUrl::StrictMode);
     if (!u.isValid() || u.host().isEmpty()) return MX_TR("The name of the server is missing or wrong.");
     if (u.port() == 0) return MX_TR("The port must be between 1 and 65535.");

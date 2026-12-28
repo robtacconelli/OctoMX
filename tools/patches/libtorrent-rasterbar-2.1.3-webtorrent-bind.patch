@@ -1,0 +1,1813 @@
+OctoMX [wt-617] (level 3, see -i2p-acceptor): WebTorrent (WebRTC) bound to the network adapter chosen in Settings, and
+switched off as a whole. libdatachannel knew nothing of outgoing_interfaces: its ICE agent (libjuice) bound to every
+address and offered all of them (LAN, VPN, IPv6) as host candidates in the SDP that goes through the tracker to every
+peer, and the WebSocket tracker connection was not bound either, so a user bound to a VPN adapter sent WebRTC traffic
+outside it. With outgoing_interfaces set, WebRTC and the WebSocket tracker connection now use one address: the first
+entry that is an address of this machine now (a socket can be bound to it; an IPv4 one before an IPv6 one; a device name stands for its addresses;
+IPv6 link-local never). libjuice given a bind address gathers that address alone as its host candidate. No such address:
+no WebRTC at all (never a fallback to any address), the WebSocket trackers are not contacted. max_webtorrent_offers 0
+switches WebRTC off (rtc_allowed false: no WebSocket tracker is contacted or looked up, no offer answered).
+When max_webtorrent_offers, outgoing_interfaces or the proxy settings change, the WebSocket tracker connections and the
+WebRTC peers end (they reconnect at the next announce where allowed), so none stays outside the new settings.
+peer_list::erase_peer() erases the very entry it is given: WebRTC peers all have port 0, so with
+allow_multiple_connections_per_ip closing one of two connections from one address freed the other
+one's entry while it was still in use (a crash in the peer allocator, upstream bug).
+The WebSocket opening and closing handshakes give up after 5 s (no timeout before: a tracker that did not answer the
+close frame kept the session's shutdown waiting for ever).
+Round 2 (6.17): with outgoing_interfaces empty and every listen interface an IPv4 address (IPv6 off),
+WebRTC binds to 0.0.0.0 (libjuice then opens an IPv4 socket and gathers IPv4 addresses only) and the
+WebSocket trackers are reached over IPv4 only. The answer of webrtc_bind_address() is kept for 5 s per
+(outgoing_interfaces, listen_interfaces) and forgotten when those settings or the addresses change
+(it opened and bound a socket on every call: per tracker, per torrent, per timer pass). A remote SDP
+keeps only a=candidate lines whose address is an IP address of a family we use, at most 16: a name
+was looked up by libdatachannel with the system's resolver in a detached thread of its own per
+candidate (300 names in one offer: 300 threads; NAME.local over mDNS on every network). The signalling
+passes whole SDPs only (no trickled candidate), so that is every remote candidate. The STUN server
+is read as host[:port] and given as a STUN server only (libdatachannel read the text as a URL: a name
+without a dot or an [IPv6] address threw in create_connection, "turn:user:pass@host" made a TURN
+relay); a PeerConnection or data channel that cannot be made fails that offer, it no longer throws.
+Two OctoMX that answered each other's offer have two WebRTC connections. Both were lost about one
+time in three: the listen port named in the extension handshake was taken as the port of a WebRTC
+peer (peer_list::update_peer_port), so on each end the connection whose handshake came second was
+closed as a duplicate of the first, a different one on each end. A WebRTC peer's entry now keeps no
+such port. Where one of two connections must go (one peer per address, or the same peer id twice)
+both ends now close the same one: the one not made by the end with the greater peer id (both ends saw
+a WebRTC connection as outgoing, so the duplicate peer id rule closed a different one on each end). A WebRTC peer counts
+against connections_limit and the torrent's max_connections like an incoming TCP peer, and none is
+taken for a paused or stopping torrent. A torrent that leaves sends "stopped" (no offers) over a
+WebSocket tracker connection that is open (never a new one for it), and a connection no torrent uses
+any more closes; the answer to "stopped" is not waited for. A torrent removed without "stopped"
+(its trackers taken away first) leaves its WebSocket trackers all the same: they drop it, and a
+connection no torrent uses any more closes. A WebRTC peer is not passed on in peer exchange (its
+endpoint is an ICE address that takes no TCP or uTP connection). Every settings pack runs
+update_listen_interfaces(): the WebRTC peers end there only when listen_interfaces changed (else
+any setting, a rate limit too, ended them).
+Round 3 (6.17): a remote a=candidate line is read as libdatachannel reads it (std::istringstream:
+a tab, \v or \f separate fields too, so "a=candidate:7<TAB>1<TAB>UDP<TAB>1 NAME 9 typ 127.0.0.1" passed the
+filter and NAME was looked up) and written out again from its fields, never passed on as it came. A
+line with a control character, a byte outside ASCII or more than 256 bytes is dropped, so is an
+address that inet_pton would not take (a scope id: "1::1%NAME" passed make_address and was looked up),
+a port outside 1..65535, a transport other than UDP, and unspecified, multicast, broadcast and
+IPv4-mapped addresses; loopback and link-local ones are dropped unless WebRTC is bound to an address
+of that kind. libdatachannel no longer looks a candidate up at all (patch -webrtc-no-lookup). A
+session sets up at most 32 WebRTC connections at a time over all its torrents, 24 of them each way
+(offers of peers answered, offers of ours): a tracker with many torrents could make 10 per torrent
+each way. The closing WebSocket handshake gives up after 1 s, and a connection still being opened is
+closed at once: each held the session's end for up to 5 s while a tracker did not answer.
+Round 3b (6.17): a WebRTC connection keeps the tracker peer id the offer or answer named for the other
+end (rtc_stream_init::tracker_pid). The rule "keep the connection made by the end with the greater
+peer id" now applies only to two connections between the same two ends (the same remote address and
+the same tracker peer id): any other newcomer from an address that has a WebRTC peer (another user
+behind the same router, claiming the greatest peer id) is refused and the first stays. A WebRTC
+connection is closed for a newcomer with the same BitTorrent peer id (which a WebTorrent tracker shows
+to the whole swarm) only when the newcomer connects the same two ends; any other such newcomer is
+closed, and a WebRTC newcomer never closes a TCP connection. Two TCP connections: upstream's rule.
+Round 4 (6.17): a WebSocket tracker connection closed while the tracker's name was looked up, or while
+TCP, TLS or the opening handshake were under way, makes no connection after it: every step checks a
+closed state first (the lookup itself cannot be called off; its answer is dropped). Before, a tracker
+got one connection after WebRTC was switched off or a proxy set. Offers generated while WebRTC was
+switched off or the outgoing interface lost its address no longer open a tracker connection either.
+The WebSocket keepalive is never armed after the close: a write or ping that ended after it armed
+the 10 s timer again, which held the session's end up to 10 s.
+Round 5 (6.17): rtc_signaling::close() ends the offer batches still waiting, each handler once with
+operation_aborted, and every offer goes to the batch it was made for (by number, no longer to the oldest
+batch): an offer posted before a close completes nothing, and after WebRTC is switched off and on the next
+announce sends its own offers. The torrent passes no offers on once it is aborted (removed, or moved to
+Only Over I2P) or WebRTC is no longer allowed, and the tracker manager drops the request of a torrent that
+is gone or aborted (no connection announces its info hash from the open session) and fails one whose
+batch was aborted (the announce is not left waiting). The round 4 re-check of max_webtorrent_offers and
+the bind address in the tracker manager has no row of its own: the outcome of a switch while offers
+gather is proved through close().
+peer_info::rtc_socket (a new flag) marks a peer connected over WebRTC, so the peer list can say so.
+No port range is set (libjuice takes a port the system gives). Applied by tools/build-third-party.sh and
+tools/mac/deps.sh to the unpacked source (patch -p1).
+
+--- a/include/libtorrent/aux_/rtc_signaling.hpp
++++ b/include/libtorrent/aux_/rtc_signaling.hpp
+@@ -17,6 +17,7 @@
+ #include "libtorrent/aux_/io_bytes.hpp"
+ #include "libtorrent/io_context.hpp"
+ #include "libtorrent/peer_id.hpp"
++#include "libtorrent/address.hpp"
+ #include "libtorrent/span.hpp"
+ #include "libtorrent/time.hpp"
+ #include "libtorrent/aux_/deadline_timer.hpp"
+@@ -34,6 +35,8 @@
+ #include <vector>
+ #include <chrono>
+ #include <unordered_map>
++#include <map>
++#include <cstdint>
+ 
+ namespace rtc {
+ 	class PeerConnection;
+@@ -48,6 +51,67 @@
+ namespace aux {
+ 
+ struct rtc_stream_init;
++struct session_settings;
++
++// OctoMX [wt-617]: the local address WebRTC and the WebSocket trackers use.
++// libdatachannel knew nothing of outgoing_interfaces: its ICE agent bound to
++// every address and offered all of them (LAN, VPN, IPv6) as candidates. With
++// outgoing_interfaces set, address is the first entry that is an address of
++// this machine now (one a socket can be bound to; an IPv4 one before an IPv6
++// one; a device name stands for its addresses; IPv6 link-local addresses are
++// never taken); none: restricted and no address, and then nothing of WebRTC
++// runs (never a fallback to any address). With outgoing_interfaces empty,
++// restricted is false: any address, as upstream, but IPv4 alone (address
++// 0.0.0.0) when listen_interfaces names IPv4 addresses only (IPv6 is off).
++// The answer is kept for 5 s per (outgoing_interfaces, listen_interfaces):
++// finding it opens and binds a socket per entry
++struct webrtc_bind
++{
++	bool restricted = false;
++	std::optional<address> addr;
++	bool blocked() const { return restricted && !addr; }
++	// the family of the remote candidates that can be used (v4: IPv4 only;
++	// both false: any)
++	bool v4_only() const { return addr && addr->is_v4(); }
++	bool v6_only() const { return addr && addr->is_v6(); }
++};
++TORRENT_EXTRA_EXPORT webrtc_bind webrtc_bind_address(io_context& ios
++	, session_settings const& sett);
++// forget the kept answers (the settings or the network changed)
++TORRENT_EXTRA_EXPORT void webrtc_bind_forget();
++
++// OctoMX [wt-617]: the a=candidate lines of a remote SDP that may be used: the
++// connection address an IP address (never a name: libdatachannel would look
++// it up with the system's resolver in a thread of its own per candidate, a
++// .local one over mDNS on every network) of a family `bind` allows, at most
++// max_candidates of them. A candidate line is read as libdatachannel reads it
++// and written out again from its fields (never the text that came): a line
++// with a control character, a byte outside ASCII or more than 256 bytes, an
++// address with a scope id, a port outside 1..65535, a transport other than
++// UDP is dropped, so are unspecified, multicast, broadcast and IPv4-mapped
++// addresses, and loopback and link-local ones unless `bind` is of that kind.
++// Every other line is kept as it is (libdatachannel takes no candidate from it)
++TORRENT_EXTRA_EXPORT std::string filter_remote_sdp(std::string const& sdp
++	, webrtc_bind const& bind, int max_candidates = 16);
++
++// OctoMX [wt-617]: webtorrent_stun_server read as host[:port] (a name, an IPv4
++// address or an [IPv6] address; port 3478 when not given). False for
++// anything else (a URL, TURN credentials, an empty host): no STUN server
++TORRENT_EXTRA_EXPORT bool parse_stun_server(std::string const& in
++	, std::string& host, std::uint16_t& port);
++
++// OctoMX [wt-617 r3]: the WebRTC connections being set up in one session,
++// over all its torrents, incoming and outgoing together (each one is an ICE
++// agent with a UDP socket for up to webtorrent_connection_timeout). Each way
++// (offers of peers we answer, offers of ours) takes at most
++// RTC_MAX_PENDING_ONE_WAY of them, so a tracker sending many offers cannot
++// stop our own, nor our own offers (held by a tracker that passes them to
++// nobody) every answer. A setup over the limit is not made: an offer of a
++// peer is not answered, an announce goes with fewer offers
++constexpr int RTC_MAX_PENDING = 32;
++constexpr int RTC_MAX_PENDING_ONE_WAY = 24;
++// the setups pending in every session of the process (for the tests)
++TORRENT_EXTRA_EXPORT int rtc_pending_setups();
+ 
+ constexpr int RTC_OFFER_ID_LEN = 20;
+ constexpr std::size_t RTC_MAX_SDP_SIZE = 64 * 1024;
+@@ -85,6 +149,9 @@
+ 
+ 	alert_manager& alerts() const;
+ 
++	// OctoMX [wt-617 r5]: the connections being set up end, and so do the
++	// offer batches still waiting: each handler is called once, with
++	// operation_aborted
+ 	void close();
+ 	void generate_offers(int count, offers_handler handler);
+ 	void process_offer(rtc_offer const& offer);
+@@ -108,12 +175,34 @@
+ 		bool incoming = false;
+ 
+ 		deadline_timer timer;
++
++		// OctoMX [wt-617 r3]: this setup's place under RTC_MAX_PENDING, given
++		// back when the connection is gone (opened, failed, timed out, closed)
++		struct pending_slot
++		{
++			pending_slot() = default;
++			pending_slot(void const* ses, bool in) : m_ses(ses), m_incoming(in) {}
++			pending_slot(pending_slot&& o) noexcept
++				: m_ses(std::exchange(o.m_ses, nullptr)), m_incoming(o.m_incoming) {}
++			pending_slot& operator=(pending_slot&& o) noexcept;
++			pending_slot(pending_slot const&) = delete;
++			pending_slot& operator=(pending_slot const&) = delete;
++			~pending_slot();
++			void const* m_ses = nullptr;
++			bool m_incoming = false;
++		};
++		pending_slot slot;
+ 	};
+ 
+ 	rtc_offer_id generate_offer_id() const;
+ 
+-	connection& create_connection(rtc_offer_id const& offer_id, description_handler handler);
+-	void on_generated_offer(error_code const& ec, rtc_offer offer);
++	// OctoMX [wt-617]: nullptr when WebRTC has no address to use (webrtc_bind)
++	// OctoMX [wt-617 r3]: nullptr as well with RTC_MAX_PENDING reached
++	connection* create_connection(rtc_offer_id const& offer_id, description_handler handler
++		, bool incoming = false);
++	// OctoMX [wt-617 r5]: each offer goes to the batch it was made for
++	void on_generated_offer(std::uint32_t batch, error_code const& ec, rtc_offer offer);
++	void end_connections();
+ 	void on_generated_answer(error_code const& ec, rtc_answer answer, rtc_offer offer);
+ 	void on_data_channel(error_code const& ec, rtc_offer_id offer_id, std::shared_ptr<rtc::DataChannel> dc);
+ 
+@@ -131,14 +220,22 @@
+ 
+ 		void add(error_code const& ec, rtc_offer offer);
+ 		bool is_complete() const;
++		// OctoMX [wt-617 r5]: the handler, once the batch is complete
++		void deliver();
++		// OctoMX [wt-617 r5]: the handler with operation_aborted and no offers
++		void abort();
+ 
+ 	private:
+ 		int m_count;
+ 		offers_handler m_handler;
+ 		std::vector<rtc_offer> m_offers;
++		error_code m_error;
+ 	};
+ 
+-	std::queue<offer_batch> m_offer_batches;
++	// OctoMX [wt-617 r5]: by batch number, so that an offer made for a batch
++	// that close() ended never completes a later one
++	std::map<std::uint32_t, offer_batch> m_offer_batches;
++	std::uint32_t m_next_batch = 0;
+ };
+ 
+ }
+--- a/include/libtorrent/aux_/rtc_stream.hpp
++++ b/include/libtorrent/aux_/rtc_stream.hpp
+@@ -25,10 +25,12 @@
+ #include "libtorrent/time.hpp"
+ #include "libtorrent/socket.hpp"
+ #include "libtorrent/span.hpp"
++#include "libtorrent/peer_id.hpp"
+ 
+ #include <functional>
+ #include <memory>
+ #include <list>
++#include <optional>
+ 
+ #ifndef BOOST_NO_EXCEPTIONS
+ #include "libtorrent/aux_/disable_warnings_push.hpp"
+@@ -48,6 +50,16 @@
+ {
+ 	std::shared_ptr<rtc::PeerConnection> peer_connection;
+ 	std::shared_ptr<rtc::DataChannel> data_channel;
++	// OctoMX [wt-617]: this end made the offer (the other end answered it)
++	bool we_offered = false;
++	// OctoMX [wt-617]: made by the end with the greater peer id of the
++	// tracker: of two connections between the same two ends, both ends keep
++	// this one (each end knows the other's peer id from the offer or answer)
++	bool preferred = false;
++	// OctoMX [wt-617 r3b]: the tracker peer id of the other end, as the offer
++	// or the answer named it. Two connections are the same two ends meeting
++	// twice (glare) only when both name the same one
++	std::optional<peer_id> tracker_pid;
+ };
+ 
+ struct TORRENT_EXTRA_EXPORT rtc_stream_impl : std::enable_shared_from_this<rtc_stream_impl>
+@@ -73,6 +85,9 @@
+ 
+ 	void cancel_handlers(error_code const& ec);
+ 
++	bool we_offered() const { return m_we_offered; } // OctoMX [wt-617]
++	bool preferred() const { return m_preferred; } // OctoMX [wt-617]
++	std::optional<peer_id> const& tracker_pid() const { return m_tracker_pid; } // OctoMX [wt-617 r3b]
+ 	bool has_read_handler() const { return bool(m_read_handler); }
+ 	bool has_write_handler() const { return bool(m_write_handler); }
+ 	template <class Handler>
+@@ -114,6 +129,9 @@
+ 	io_context& m_io_context;
+ 	std::shared_ptr<rtc::PeerConnection> m_peer_connection;
+ 	std::shared_ptr<rtc::DataChannel> m_data_channel;
++	bool const m_we_offered; // OctoMX [wt-617]
++	bool const m_preferred; // OctoMX [wt-617]
++	std::optional<peer_id> const m_tracker_pid; // OctoMX [wt-617 r3b]
+ 
+ 	std::function<void(error_code const&, std::size_t)> m_read_handler;
+ 	std::function<void(error_code const&, std::size_t)> m_write_handler;
+@@ -198,6 +216,17 @@
+ 
+ 	bool is_open() const { return m_impl && m_impl->is_open(); }
+ 
++	// OctoMX [wt-617]: this end made the offer. Both ends see a WebRTC
++	// connection as an outgoing one; the end that offered started it
++	bool we_offered() const { return m_impl && m_impl->we_offered(); }
++	bool preferred() const { return m_impl && m_impl->preferred(); }
++	// OctoMX [wt-617 r3b]: the other end's tracker peer id (none: unknown)
++	std::optional<peer_id> tracker_pid() const
++	{ return m_impl ? m_impl->tracker_pid() : std::optional<peer_id>(); }
++	// OctoMX [wt-617 r3b]: `other` connects the same two ends as this one:
++	// the same remote address and the same tracker peer id named for it
++	bool same_ends(rtc_stream const& other) const;
++
+ 	endpoint_type local_endpoint() const { error_code ec; return local_endpoint(ec); }
+ 	endpoint_type local_endpoint(error_code& ec) const
+ 	{
+--- a/include/libtorrent/aux_/session_impl.hpp
++++ b/include/libtorrent/aux_/session_impl.hpp
+@@ -853,6 +853,8 @@
+ 
+ 			void update_dht_upload_rate_limit();
+ 			void update_proxy();
++			// OctoMX [wt-617]
++			void update_webtorrent();
+ 			void update_i2p_bridge();
+ 			void update_peer_dscp();
+ 			void update_user_agent();
+@@ -1044,6 +1046,11 @@
+ 			// listen on. if empty, it means that we should let the os decide
+ 			// which interface to listen on
+ 			std::vector<listen_interface_t> m_listen_interfaces;
++#if TORRENT_USE_RTC
++			// OctoMX [wt-617]: listen_interfaces as WebRTC last saw them (it binds by
++			// them: IPv4 alone or not); its peers end only when they change
++			std::string m_webtorrent_listen;
++#endif
+ 
+ 			// the network interfaces outgoing connections are opened through. If
+ 			// there is more then one, they are used in a round-robin fashion
+--- a/include/libtorrent/aux_/torrent.hpp
++++ b/include/libtorrent/aux_/torrent.hpp
+@@ -834,6 +834,10 @@
+ 		void post_file_status();
+ 
+ 		void update_auto_sequential();
++#if TORRENT_USE_RTC
++		// OctoMX [wt-617]
++		void close_rtc();
++#endif
+ 	private:
+ #if TORRENT_USE_RTC
+ 		void generate_rtc_offers(int count
+--- a/include/libtorrent/aux_/tracker_manager.hpp
++++ b/include/libtorrent/aux_/tracker_manager.hpp
+@@ -367,6 +367,13 @@
+ 			, std::weak_ptr<request_callback> c
+ 				= std::weak_ptr<request_callback>()) = delete;
+ 		void abort_all_requests(bool all = false);
++#if TORRENT_USE_RTC
++		// OctoMX [wt-617]: every WebSocket tracker connection ends; the next
++		// announce opens one again if WebRTC is still allowed
++		void close_websocket_connections();
++		// OctoMX [wt-617]: a torrent left: see websocket_tracker_connection::forget
++		void websocket_torrent_gone(sha1_hash const& ih);
++#endif
+ 		void stop();
+ 
+ 		void remove_request(aux::http_tracker_connection const* c);
+--- a/include/libtorrent/aux_/websocket_stream.hpp
++++ b/include/libtorrent/aux_/websocket_stream.hpp
+@@ -18,6 +18,7 @@
+ 
+ #include "libtorrent/assert.hpp"
+ #include "libtorrent/close_reason.hpp"
++#include "libtorrent/address.hpp"
+ #include "libtorrent/error_code.hpp"
+ #include "libtorrent/aux_/io_bytes.hpp"
+ #include "libtorrent/io_context.hpp"
+@@ -35,6 +36,7 @@
+ #include "libtorrent/aux_/disable_warnings_pop.hpp"
+ 
+ #include <functional>
++#include <optional>
+ #include <vector>
+ #include <string>
+ #include <variant>
+@@ -98,6 +100,10 @@
+ 	bool is_connecting() const { return bool(m_connect_handler); }
+ 
+ 	void set_user_agent(std::string user_agent);
++	// OctoMX [wt-617]: connect from this address only (webrtc_bind of
++	// rtc_signaling.hpp): restricted without an address fails the connect
++	void set_bind(bool restricted, std::optional<address> addr)
++	{ m_bind_restricted = restricted; m_bind_addr = addr; }
+ 
+ 	template <class Handler>
+ 	void async_connect(const std::string &url, Handler&& handler)
+@@ -173,6 +179,7 @@
+ 	void on_ssl_handshake(error_code const& ec);
+ 	void do_handshake();
+ 	void on_handshake(error_code const& ec);
++	void close_socket(); // OctoMX [wt-617 r3]
+ 	void on_read(error_code ec, std::size_t bytes_read, read_handler handler);
+ 	void on_write(error_code ec, std::size_t bytes_written, write_handler handler);
+ 	void on_close(error_code ec);
+@@ -197,7 +204,15 @@
+ 
+ 	connect_handler m_connect_handler;
+ 
++	// OctoMX [wt-617]
++	bool m_bind_restricted = false;
++	std::optional<address> m_bind_addr;
++
+ 	bool m_open;
++	// OctoMX [wt-617 r4]: close() was called. A step of the connection still
++	// under way (the name lookup, TCP, TLS, the opening handshake) ends there
++	// and nothing more is sent: the tracker gets no connection after it
++	bool m_closed = false;
+ 	deadline_timer m_keepalive_timer;
+ };
+ 
+--- a/include/libtorrent/aux_/websocket_tracker_connection.hpp
++++ b/include/libtorrent/aux_/websocket_tracker_connection.hpp
+@@ -68,6 +68,10 @@
+ 
+ 	void queue_request(tracker_request req, std::weak_ptr<request_callback> cb);
+ 	void queue_answer(tracker_answer ans);
++	// OctoMX [wt-617]: the torrent of this info hash left the session (also one
++	// that left without "stopped"): its entry and its waiting requests go
++	// ("stopped" excepted), and the connection closes when no torrent uses it
++	void forget(sha1_hash const& info_hash);
+ 
+ private:
+ 	std::shared_ptr<websocket_tracker_connection> shared_from_this()
+@@ -91,6 +95,10 @@
+ 	// multiplexed torrent, instead of the generic reason close() uses on
+ 	// its own (e.g. session shutdown, where there is no specific error)
+ 	void close(error_code const& ec, operation_t op);
++	// OctoMX [wt-617]: a "stopped" was written: that torrent is done with this
++	// connection, which closes when no torrent uses it any more
++	void on_stopped_sent(sha1_hash const& info_hash);
++	void close_if_unused();
+ 
+ 	io_context& m_io_context;
+ 	ssl::context* m_ssl_context;
+@@ -124,6 +132,8 @@
+ 	std::map<sha1_hash, int> m_offer_quota;
+ 
+ 	bool m_sending = false;
++	// OctoMX [wt-617]: the request being written is a "stopped" one (its info hash)
++	std::optional<sha1_hash> m_writing_stopped;
+ };
+ 
+ struct websocket_tracker_response {
+--- a/include/libtorrent/peer_info.hpp
++++ b/include/libtorrent/peer_info.hpp
+@@ -193,6 +193,10 @@
+ 		// with a Diffie-Hellman exchange
+ 		static inline constexpr peer_flags_t plaintext_encrypted = 20_bit;
+ 
++		// OctoMX [wt-617]: this peer is connected over a WebRTC data channel
++		// (WebTorrent); its endpoints are those of the ICE candidates in use
++		static inline constexpr peer_flags_t rtc_socket = 21_bit;
++
+ 		// tells you in which state the peer is in. It is set to
+ 		// any combination of the peer_flags_t flags above.
+ 		peer_flags_t flags;
+--- a/src/bt_peer_connection.cpp
++++ b/src/bt_peer_connection.cpp
+@@ -483,6 +483,9 @@
+ #endif
+ 		if (is_utp(get_socket())) p.flags |= peer_info::utp_socket;
+ 		if (is_ssl(get_socket())) p.flags |= peer_info::ssl_socket;
++#if TORRENT_USE_RTC
++		if (is_rtc(get_socket())) p.flags |= peer_info::rtc_socket;   // OctoMX [wt-617]
++#endif
+ 
+ #if !defined TORRENT_DISABLE_ENCRYPTION
+ 		if (m_encrypted)
+@@ -3593,7 +3596,28 @@
+ 					// initiate connections. So, if our peer-id is greater than
+ 					// the others, we should close the incoming connection,
+ 					// if not, we should close the outgoing one.
+-					if ((pid < m_our_peer_id) == is_outgoing())
++					bool close_old = (pid < m_our_peer_id) == is_outgoing();
++#if TORRENT_USE_RTC
++					// OctoMX [wt-617]: both ends see a WebRTC connection as an
++					// outgoing one (and our peer id differs per connection), so
++					// two OctoMX that answered each other's offer could each
++					// close a different one of the two and lose both. Between
++					// two WebRTC connections both ends keep the one made by the
++					// end with the greater tracker peer id (rtc_stream::preferred)
++					auto const* rs = std::get_if<aux::rtc_stream>(&get_socket());
++					auto const* old_rs = std::get_if<aux::rtc_stream>(&p->get_socket());
++					if (rs && old_rs)
++						close_old = rs->preferred() && !old_rs->preferred();
++					// [wt-617 r3b] a peer id is no proof (a WebTorrent tracker
++					// shows every peer's to the whole swarm): a WebRTC connection
++					// goes for a newcomer with its peer id only when the newcomer
++					// connects the same two ends (the same address and the same
++					// tracker peer id), and a WebRTC newcomer never closes a TCP
++					// connection. Two TCP connections: upstream's rule
++					if ((old_rs && !(rs && rs->same_ends(*old_rs))) || (rs && !old_rs))
++						close_old = false;
++#endif
++					if (close_old)
+ 					{
+ 						p->disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
+ 					}
+--- a/src/peer_list.cpp
++++ b/src/peer_list.cpp
+@@ -280,9 +280,11 @@
+ 		TORRENT_ASSERT(m_locked_peer != p);
+ 
+ 		auto const range = std::equal_range(m_peers.begin(), m_peers.end(), p, peer_address_compare{});
+-		auto const iter = std::find_if(range.first, range.second, [&](torrent_peer const* needle) {
+-			return torrent_peer_equal(needle, p);
+-		});
++		// OctoMX [wt-617]: erase this very entry. WebRTC peers all have port 0,
++		// so with allow_multiple_connections_per_ip two of them from one address
++		// were "equal" and closing one connection freed the other's entry while
++		// its connection still used it (a crash later in the peer allocator)
++		auto const iter = std::find(range.first, range.second, p);
+ 		if (iter == range.second) return;
+ 		erase_peer(iter, state);
+ 	}
+@@ -906,6 +908,14 @@
+ #if TORRENT_USE_I2P
+ 		if (p->is_i2p_addr) return true;
+ #endif
++#if TORRENT_USE_RTC
++		// OctoMX [wt-617]: the listen port a WebRTC peer names is no port of
++		// its WebRTC address. Taken as one, the second connection between two
++		// OctoMX (each answered the other's offer) found the first one's entry
++		// "at that endpoint" and was closed as a duplicate, on each end the one
++		// whose extension handshake came second: both were lost
++		if (p->is_rtc_addr) return false;
++#endif
+ 
+ 		if (p->port == port) return true;
+ 
+--- a/src/rtc_signaling.cpp
++++ b/src/rtc_signaling.cpp
+@@ -21,14 +21,23 @@
+ #include "libtorrent/aux_/rtc_signaling.hpp"
+ #include "libtorrent/aux_/rtc_stream.hpp"
+ #include "libtorrent/aux_/session_interface.hpp"
++#include "libtorrent/aux_/session_settings.hpp"
++#include "libtorrent/aux_/enum_net.hpp"
++#include "libtorrent/aux_/string_util.hpp"
++#include "libtorrent/socket.hpp"
+ 
+ #include "libtorrent/aux_/disable_warnings_push.hpp"
+ #include <rtc/rtc.hpp>
+ #include "libtorrent/aux_/disable_warnings_pop.hpp"
+ 
++#include <algorithm>
++#include <cctype>
++#include <chrono>
+ #include <cstdarg>
++#include <map>
+ #include <utility>
+ #include <sstream>
++#include <string_view>
+ #include <mutex>
+ 
+ // Enable this to pass libdatachannel log to the last created session
+@@ -89,6 +98,323 @@
+ 
+ }
+ 
++// OctoMX [wt-617] see rtc_signaling.hpp
++namespace {
++
++webrtc_bind find_webrtc_bind(io_context& ios, std::string const& outgoing
++	, std::string const& listen)
++{
++	webrtc_bind ret;
++	std::vector<std::string> entries;
++	parse_comma_separated_string(outgoing, entries);
++	if (entries.empty())
++	{
++		// no adapter chosen: any address, but IPv4 alone while every listen
++		// interface is an IPv4 address (IPv6 off). Bound to 0.0.0.0, libjuice
++		// opens an IPv4 socket and gathers IPv4 addresses only
++		std::vector<std::string> err;
++		auto const ifs = parse_listen_interfaces(listen, err);
++		bool v4 = !ifs.empty();
++		for (auto const& i : ifs)
++		{
++			error_code ec;
++			address const a = make_address(i.device, ec);
++			if (ec || !a.is_v4()) v4 = false;
++		}
++		if (v4) ret.addr = address_v4::any();
++		return ret;
++	}
++	ret.restricted = true;
++
++	// an address is there now if a socket can be bound to it (an address of an
++	// adapter, also one of 127/8 on the loopback); 0.0.0.1, which OctoMX sets
++	// for an adapter without an address, never is
++	auto usable = [&ios](address const& a) {
++		if (a.is_unspecified() || (a.is_v6() && a.to_v6().is_link_local())) return false;
++		error_code ec;
++		udp::socket s(ios);
++		s.open(a.is_v4() ? udp::v4() : udp::v6(), ec);
++		if (!ec) s.bind(udp::endpoint(a, 0), ec);
++		return !ec;
++	};
++	std::vector<address> found;
++	std::vector<ip_interface> ifs;
++	bool listed = false;
++	for (std::string const& e : entries)
++	{
++		error_code ec;
++		address const a = make_address(e, ec);
++		if (!ec)
++		{
++			if (usable(a)) found.push_back(a);
++			continue;
++		}
++		// a device name: its addresses
++		if (!listed)
++		{
++			ifs = enum_net_interfaces(ios, ec);
++			listed = true;
++		}
++		for (ip_interface const& i : ifs)
++			if (e == i.name && usable(i.interface_address))
++				found.push_back(i.interface_address);
++	}
++	auto const v4 = std::find_if(found.begin(), found.end()
++		, [](address const& a) { return a.is_v4(); });
++	if (v4 != found.end()) ret.addr = *v4;
++	else if (!found.empty()) ret.addr = found.front();
++	return ret;
++}
++
++// the answers of find_webrtc_bind() for 5 s (sessions run in threads of their
++// own: one lock)
++std::mutex g_bind_mutex;
++std::map<std::pair<std::string, std::string>
++	, std::pair<webrtc_bind, std::chrono::steady_clock::time_point>> g_binds;
++
++}
++
++webrtc_bind webrtc_bind_address(io_context& ios, session_settings const& sett)
++{
++	auto key = std::make_pair(sett.get_str(settings_pack::outgoing_interfaces)
++		, sett.get_str(settings_pack::listen_interfaces));
++	auto const now = std::chrono::steady_clock::now();
++	{
++		std::lock_guard<std::mutex> l(g_bind_mutex);
++		auto const it = g_binds.find(key);
++		if (it != g_binds.end() && now - it->second.second < std::chrono::seconds(5))
++			return it->second.first;
++	}
++	webrtc_bind const ret = find_webrtc_bind(ios, key.first, key.second);
++	std::lock_guard<std::mutex> l(g_bind_mutex);
++	if (g_binds.size() > 16) g_binds.clear();
++	g_binds[std::move(key)] = {ret, now};
++	return ret;
++}
++
++void webrtc_bind_forget()
++{
++	std::lock_guard<std::mutex> l(g_bind_mutex);
++	g_binds.clear();
++}
++
++namespace {
++
++// an IP address as inet_pton reads it: digits, hex digits, '.' and ':' only
++// (boost's make_address also takes "1::1%anything", a scope id, which
++// libdatachannel's numeric getaddrinfo then refuses and looks up instead)
++bool plain_address(std::string const& s, address& out)
++{
++	if (s.empty() || s.size() > 45) return false;
++	for (char const c : s)
++		if (!std::isxdigit(static_cast<unsigned char>(c)) && c != '.' && c != ':') return false;
++	error_code ec;
++	out = make_address(s, ec);
++	return !ec;
++}
++
++bool digits(std::string const& s, std::size_t max_len)
++{
++	if (s.empty() || s.size() > max_len) return false;
++	for (char const c : s)
++		if (c < '0' || c > '9') return false;
++	return true;
++}
++
++bool link_local_address(address const& a)
++{
++	if (a.is_v6()) return a.to_v6().is_link_local();
++	return (a.to_v4().to_uint() & 0xffff0000) == 0xa9fe0000; // 169.254/16
++}
++
++}
++
++namespace {
++
++// OctoMX [wt-617 r3] the setups pending per session: (all, incoming). The
++// sessions run in threads of their own: one lock
++std::mutex g_pending_mutex;
++std::map<void const*, std::pair<int, int>> g_pending;
++
++bool take_pending_slot(void const* ses, bool const incoming)
++{
++	std::lock_guard<std::mutex> l(g_pending_mutex);
++	auto& n = g_pending[ses];
++	int const one_way = incoming ? n.second : n.first - n.second;
++	if (n.first >= RTC_MAX_PENDING || one_way >= RTC_MAX_PENDING_ONE_WAY)
++	{
++		if (n.first == 0) g_pending.erase(ses);
++		return false;
++	}
++	++n.first;
++	if (incoming) ++n.second;
++	return true;
++}
++
++void give_pending_slot(void const* ses, bool const incoming)
++{
++	std::lock_guard<std::mutex> l(g_pending_mutex);
++	auto const it = g_pending.find(ses);
++	if (it == g_pending.end()) return;
++	--it->second.first;
++	if (incoming) --it->second.second;
++	if (it->second.first <= 0) g_pending.erase(it);
++}
++
++}
++
++int rtc_pending_setups()
++{
++	std::lock_guard<std::mutex> l(g_pending_mutex);
++	int n = 0;
++	for (auto const& e : g_pending) n += e.second.first;
++	return n;
++}
++
++rtc_signaling::connection::pending_slot&
++rtc_signaling::connection::pending_slot::operator=(pending_slot&& o) noexcept
++{
++	if (this == &o) return *this;
++	if (m_ses) give_pending_slot(m_ses, m_incoming);
++	m_ses = std::exchange(o.m_ses, nullptr);
++	m_incoming = o.m_incoming;
++	return *this;
++}
++
++rtc_signaling::connection::pending_slot::~pending_slot()
++{
++	if (m_ses) give_pending_slot(m_ses, m_incoming);
++}
++
++std::string filter_remote_sdp(std::string const& sdp, webrtc_bind const& bind
++	, int const max_candidates)
++{
++	std::string out;
++	out.reserve(sdp.size());
++	int kept = 0;
++	std::size_t pos = 0;
++	while (pos < sdp.size())
++	{
++		std::size_t eol = sdp.find('\n', pos);
++		std::size_t const next = eol == std::string::npos ? sdp.size() : eol + 1;
++		std::string line = sdp.substr(pos, next - pos);
++		pos = next;
++		// libdatachannel splits the SDP on '\n' and cuts white space off the
++		// end of a line; a line is a candidate when its key ("a=" up to ':')
++		// is "candidate"
++		std::string trimmed = line;
++		while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back())))
++			trimmed.pop_back();
++		bool const candidate = trimmed.compare(0, 11, "a=candidate") == 0
++			&& (trimmed.size() == 11 || trimmed[11] == ':');
++		if (!candidate)
++		{
++			out += line;
++			continue;
++		}
++		if (kept >= max_candidates) continue;
++		// only the line end ("\r\n" or "\n") is cut here: any other white
++		// space at the end is a control character as well
++		trimmed = line;
++		if (!trimmed.empty() && trimmed.back() == '\n') trimmed.pop_back();
++		if (!trimmed.empty() && trimmed.back() == '\r') trimmed.pop_back();
++		while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
++		// a candidate line with a control character (a tab, \v, \f, a \r
++		// inside it), a byte outside ASCII or one too long is dropped: the
++		// fields are read below as libdatachannel reads them (istringstream,
++		// any white space separates), and only the line written here goes on
++		if (trimmed.size() > 256) continue;
++		if (std::any_of(trimmed.begin(), trimmed.end(), [](char const c)
++			{ auto const u = static_cast<unsigned char>(c); return u < 0x20 || u >= 0x7f; }))
++			continue;
++		std::istringstream iss(trimmed.substr(trimmed.size() > 12 ? 12 : trimmed.size()));
++		std::string foundation, component, transport, priority, node, port, typ, type;
++		if (!(iss >> foundation >> component >> transport >> priority >> node >> port >> typ >> type))
++			continue;
++		if (typ != "typ") continue;
++		if (foundation.size() > 32 || std::any_of(foundation.begin(), foundation.end(), [](char const c)
++			{ return !std::isalnum(static_cast<unsigned char>(c)) && c != '+' && c != '/'; }))
++			continue;
++		if (!digits(component, 3) || std::stoi(component) < 1 || std::stoi(component) > 256) continue;
++		if (transport != "UDP" && transport != "udp") continue; // libjuice: UDP only
++		if (!digits(priority, 10) || std::stoull(priority) > 0xffffffffull) continue;
++		if (!digits(port, 5) || std::stoi(port) < 1 || std::stoi(port) > 65535) continue;
++		if (type != "host" && type != "srflx" && type != "prflx" && type != "relay") continue;
++		address a;
++		if (!plain_address(node, a)) continue;
++		if (bind.v4_only() && !a.is_v4()) continue;
++		if (bind.v6_only() && !a.is_v6()) continue;
++		// never an address nobody can be reached at: unspecified, multicast,
++		// the IPv4 broadcast address, an IPv4 address written as IPv6. The
++		// loopback and link-local addresses only when WebRTC is bound to one
++		// of that kind itself (the tests run on the loopback)
++		if (a.is_unspecified() || a.is_multicast()) continue;
++		if (a.is_v4() && a.to_v4() == address_v4::broadcast()) continue;
++		if (a.is_v6() && a.to_v6().is_v4_mapped()) continue;
++		bool const bound_loopback = bind.addr && bind.addr->is_loopback();
++		bool const bound_link_local = bind.addr && !bind.addr->is_unspecified() && link_local_address(*bind.addr);
++		if (a.is_loopback() && !bound_loopback) continue;
++		if (link_local_address(a) && !bound_link_local) continue;
++		++kept;
++		out += "a=candidate:" + foundation + " " + std::to_string(std::stoi(component))
++			+ " UDP " + std::to_string(std::stoull(priority)) + " " + a.to_string()
++			+ " " + std::to_string(std::stoi(port)) + " typ " + type + "\r\n";
++	}
++	return out;
++}
++
++bool parse_stun_server(std::string const& in, std::string& host, std::uint16_t& port)
++{
++	std::string_view s(in);
++	while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
++	while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
++	if (s.substr(0, 5) == "stun:") s.remove_prefix(5);
++	std::string_view h;
++	std::string_view p;
++	if (!s.empty() && s.front() == '[')
++	{
++		auto const close = s.find(']');
++		if (close == std::string_view::npos) return false;
++		h = s.substr(1, close - 1);
++		std::string_view const after = s.substr(close + 1);
++		if (!after.empty())
++		{
++			if (after.front() != ':') return false;
++			p = after.substr(1);
++		}
++		address a;
++		if (!plain_address(std::string(h), a) || !a.is_v6()) return false; // no scope id
++	}
++	else
++	{
++		auto const colon = s.find(':');
++		if (colon != std::string_view::npos && s.find(':', colon + 1) != std::string_view::npos)
++			return false; // an IPv6 address without brackets, or a URL
++		h = s.substr(0, colon);
++		if (colon != std::string_view::npos) p = s.substr(colon + 1);
++		if (h.empty() || h.size() > 253) return false;
++		for (char const c : h)
++			if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-') return false;
++		if (h.front() == '-' || h.front() == '.') return false;
++	}
++	if (h.empty()) return false;
++	int n = 3478;
++	if (!p.empty())
++	{
++		if (p.size() > 5) return false;
++		n = 0;
++		for (char const c : p)
++		{
++			if (c < '0' || c > '9') return false;
++			n = n * 10 + (c - '0');
++		}
++		if (n < 1 || n > 65535) return false;
++	}
++	host = std::string(h);
++	port = std::uint16_t(n);
++	return true;
++}
++
+ rtc_signaling::rtc_signaling(io_context& ioc, torrent* t, rtc_stream_handler handler)
+ 	: m_io_context(ioc)
+ 	, m_torrent(t)
+@@ -116,7 +442,8 @@
+ 
+ rtc_signaling::~rtc_signaling()
+ {
+-	close();
++	// OctoMX [wt-617 r5]: the torrent has gone, nobody waits for its batches
++	end_connections();
+ 
+ #if DEBUG_RTC
+ 	appender.unset_session(&m_torrent->session());
+@@ -130,6 +457,22 @@
+ 
+ void rtc_signaling::close()
+ {
++	end_connections();
++
++	// OctoMX [wt-617 r5]: the offer batches still waiting end as well (the
++	// torrent removed or moved to Only Over I2P, WebRTC switched off, a proxy
++	// set, another outgoing interface): each handler once, with
++	// operation_aborted, so that no request waits for them, and an offer
++	// already posted for one of them goes nowhere instead of completing it
++	// (or a batch of a later announce)
++	auto batches = std::move(m_offer_batches);
++	m_offer_batches.clear();
++	for (auto& b : batches)
++		b.second.abort();
++}
++
++void rtc_signaling::end_connections()
++{
+ 	m_connections.clear();
+ 	m_num_incoming_connections = 0;
+ }
+@@ -146,13 +489,19 @@
+ #ifndef TORRENT_DISABLE_LOGGING
+ 	debug_log("*** RTC signaling generating %d offers", count);
+ #endif
+-	m_offer_batches.emplace(count, std::move(handler));
++	if (count <= 0)
++	{
++		handler(error_code{}, {});
++		return;
++	}
++	std::uint32_t const batch = ++m_next_batch;
++	m_offer_batches.emplace(batch, offer_batch(count, std::move(handler)));
+ 	while (count--)
+ 	{
+ 		rtc_offer_id offer_id = generate_offer_id();
+ 		peer_id pid = m_torrent->pid();
+ 
+-		auto& conn = create_connection(offer_id, [weak_this = weak_from_this(), offer_id, pid]
++		auto* const c = create_connection(offer_id, [weak_this = weak_from_this(), batch, offer_id, pid]
+ 			(error_code const& ec, std::string sdp)
+ 		{
+ 			auto self = weak_this.lock();
+@@ -162,12 +511,43 @@
+ 			rtc_offer offer{std::move(offer_id), std::move(pid), std::move(sdp), {}};
+ 			post(io_context, std::bind(&rtc_signaling::on_generated_offer
+ 				, std::move(self)
++				, batch
+ 				, ec
+ 				, std::move(offer)
+ 			));
+ 		});
++		// OctoMX [wt-617]: no address for WebRTC (or [wt-617 r3] too many setups
++		// pending in the session): this offer fails
++		if (!c)
++		{
++			post(m_io_context, std::bind(&rtc_signaling::on_generated_offer
++				, shared_from_this()
++				, batch
++				, error_code(boost::system::errc::address_not_available, generic_category())
++				, rtc_offer{offer_id, pid, {}, {}}));
++			continue;
++		}
++		auto& conn = *c;
+ 
+-		auto dc = conn.peer_connection->createDataChannel("webtorrent");
++		std::shared_ptr<rtc::DataChannel> dc;
++		try
++		{
++			dc = conn.peer_connection->createDataChannel("webtorrent");
++		}
++		catch (std::exception const& e)
++		{
++			TORRENT_UNUSED(e);
++#ifndef TORRENT_DISABLE_LOGGING
++			debug_log("*** RTC signaling: no data channel: %s", e.what());
++#endif
++			m_connections.erase(offer_id);
++			post(m_io_context, std::bind(&rtc_signaling::on_generated_offer
++				, shared_from_this()
++				, batch
++				, error_code(boost::system::errc::invalid_argument, generic_category())
++				, rtc_offer{offer_id, pid, {}, {}}));
++			continue;
++		}
+ 		dc->onOpen([weak_this = weak_from_this(), offer_id, weak_dc = make_weak_ptr(dc)]()
+ 		{
+ 			// Warning: this is called from another thread
+@@ -213,7 +593,7 @@
+ #ifndef TORRENT_DISABLE_LOGGING
+ 	debug_log("*** RTC signaling processing remote offer");
+ #endif
+-	auto& conn = create_connection(offer.id, [weak_this = weak_from_this(), offer]
++	auto* const c = create_connection(offer.id, [weak_this = weak_from_this(), offer]
+ 		(error_code const& ec, std::string sdp)
+ 	{
+ 		auto self = weak_this.lock();
+@@ -227,7 +607,11 @@
+ 			, std::move(answer)
+ 			, std::move(offer)
+ 		));
+-	});
++	}, true);
++	// OctoMX [wt-617]: no address for WebRTC (or [wt-617 r3] too many setups
++	// pending in the session): the offer is not answered
++	if (!c) return;
++	auto& conn = *c;
+ 
+ 	conn.pid = offer.pid;
+ 	conn.incoming = true;
+@@ -235,7 +619,10 @@
+ 
+ 	try
+ 	{
+-		conn.peer_connection->setRemoteDescription({offer.sdp, "offer"});
++		// OctoMX [wt-617]: only candidates given by an address of a family we
++		// can use; no name is ever looked up for a peer
++		conn.peer_connection->setRemoteDescription({filter_remote_sdp(offer.sdp
++			, webrtc_bind_address(m_io_context, m_torrent->settings())), "offer"});
+ 	}
+ 	catch (std::exception const& e)
+ 	{
+@@ -281,7 +668,8 @@
+ 
+ 	try
+ 	{
+-		conn.peer_connection->setRemoteDescription({answer.sdp, "answer"});
++		conn.peer_connection->setRemoteDescription({filter_remote_sdp(answer.sdp
++			, webrtc_bind_address(m_io_context, m_torrent->settings())), "answer"});
+ 	}
+ 	catch (std::exception const& e)
+ 	{
+@@ -293,21 +681,67 @@
+ 	}
+ }
+ 
+-rtc_signaling::connection& rtc_signaling::create_connection(rtc_offer_id const& offer_id, description_handler handler)
++rtc_signaling::connection* rtc_signaling::create_connection(rtc_offer_id const& offer_id
++	, description_handler handler, bool const incoming)
+ {
+ 	if (auto it = m_connections.find(offer_id); it != m_connections.end())
+-		return it->second;
++		return &it->second;
++
++	// OctoMX [wt-617 r3]: a place under the session's limit of setups
++	connection::pending_slot slot;
++	if (!take_pending_slot(&m_torrent->session(), incoming))
++	{
++#ifndef TORRENT_DISABLE_LOGGING
++		debug_log("*** RTC signaling: too many connections being set up in the session");
++#endif
++		return nullptr;
++	}
++	slot = connection::pending_slot(&m_torrent->session(), incoming);
++
++	// OctoMX [wt-617]: the ICE agent binds to the chosen address only, so it
++	// sends from it alone and offers no other address as a candidate
++	webrtc_bind const bind = webrtc_bind_address(m_io_context, m_torrent->settings());
++	if (bind.blocked())
++	{
++#ifndef TORRENT_DISABLE_LOGGING
++		debug_log("*** RTC signaling: no address of outgoing_interfaces, no connection");
++#endif
++		return nullptr;
++	}
+ 
+ #ifndef TORRENT_DISABLE_LOGGING
+ 	debug_log("*** RTC signaling creating connection");
+ #endif
+ 
+ 	rtc::Configuration config;
+-	std::string stun_server = m_torrent->settings().get_str(settings_pack::webtorrent_stun_server);
+-	if (!stun_server.empty())
+-		config.iceServers.emplace_back(std::move(stun_server));
++	// OctoMX [wt-617]: a STUN server only, given as host[:port] (libdatachannel
++	// read the text as a URL: "name:3478" without a dot was a scheme and threw,
++	// "turn:user:pass@host" made a TURN relay)
++	std::string const stun_server = m_torrent->settings().get_str(settings_pack::webtorrent_stun_server);
++	std::string stun_host;
++	std::uint16_t stun_port = 0;
++	if (parse_stun_server(stun_server, stun_host, stun_port))
++		config.iceServers.emplace_back(rtc::IceServer(stun_host, stun_port));
++#ifndef TORRENT_DISABLE_LOGGING
++	else if (!stun_server.empty())
++		debug_log("*** RTC signaling: the STUN server is not host:port, none is used");
++#endif
++	if (bind.addr)
++		config.bindAddress = bind.addr->to_string();
+ 
+-	auto pc = std::make_shared<rtc::PeerConnection>(config);
++	std::shared_ptr<rtc::PeerConnection> pc;
++	try
++	{
++		pc = std::make_shared<rtc::PeerConnection>(config);
++	}
++	catch (std::exception const& e)
++	{
++		TORRENT_UNUSED(e);
++#ifndef TORRENT_DISABLE_LOGGING
++		debug_log("*** RTC signaling: no connection: %s", e.what());
++#endif
++		return nullptr;
++	}
+ 	pc->onStateChange([weak_this = weak_from_this(), weak_pc = make_weak_ptr(pc), offer_id, handler]
+ 		(rtc::PeerConnection::State state)
+ 	{
+@@ -369,6 +803,7 @@
+ 	int const connection_timeout = m_torrent->settings().get_int(settings_pack::webtorrent_connection_timeout);
+ 	time_duration const timeout = seconds(std::max(connection_timeout, 1));
+ 	connection conn(m_io_context);
++	conn.slot = std::move(slot);
+ 	conn.peer_connection = std::move(pc);
+ 	conn.timer.expires_after(timeout);
+ 	conn.timer.async_wait(std::bind(&rtc_signaling::on_data_channel
+@@ -379,19 +814,24 @@
+ 	));
+ 
+ 	auto it = m_connections.emplace(offer_id, std::move(conn)).first;
+-	return it->second;
++	return &it->second;
+ }
+ 
+-void rtc_signaling::on_generated_offer(error_code const& ec, rtc_offer offer)
++void rtc_signaling::on_generated_offer(std::uint32_t const batch, error_code const& ec, rtc_offer offer)
+ {
++	// OctoMX [wt-617 r5]: a batch that close() ended takes no more offers
++	auto const it = m_offer_batches.find(batch);
++	if (it == m_offer_batches.end())
++		return;
+ #ifndef TORRENT_DISABLE_LOGGING
+ 	debug_log("*** RTC signaling generated offer");
+ #endif
+-	while (!m_offer_batches.empty() && m_offer_batches.front().is_complete())
+-		m_offer_batches.pop();
+-
+-	if (!m_offer_batches.empty())
+-		m_offer_batches.front().add(ec, std::forward<rtc_offer>(offer));
++	it->second.add(ec, std::move(offer));
++	if (!it->second.is_complete())
++		return;
++	offer_batch b = std::move(it->second);
++	m_offer_batches.erase(it);
++	b.deliver();
+ }
+ 
+ void rtc_signaling::on_generated_answer(error_code const& ec, rtc_answer answer, rtc_offer offer)
+@@ -440,24 +880,40 @@
+ #endif
+ 
+ 	TORRENT_ASSERT(dc);
+-	m_rtc_stream_handler(rtc_stream_init{conn.peer_connection, dc});
++	// OctoMX [wt-617]: which end made this connection, and was it the end
++	// with the greater peer id
++	bool const we_offered = !conn.incoming;
++	bool const preferred = conn.pid && (we_offered == (*conn.pid < m_torrent->pid()));
++	m_rtc_stream_handler(rtc_stream_init{conn.peer_connection, dc, we_offered, preferred, conn.pid});
+ }
+ 
+ rtc_signaling::offer_batch::offer_batch(int count, rtc_signaling::offers_handler handler)
+ 	: m_count(count)
+ 	, m_handler(std::move(handler))
+ {
+-	if (m_count == 0) m_handler(error_code{}, {});
+ }
+ 
+ void rtc_signaling::offer_batch::add(error_code const& ec, rtc_offer offer)
+ {
+ 	if (!ec) m_offers.push_back(std::move(offer));
+-	else --m_count;
++	else
++	{
++		--m_count;
++		m_error = ec;
++	}
++}
+ 
++void rtc_signaling::offer_batch::deliver()
++{
+ 	// a partially failed batch still carries usable offers
+-	if (is_complete())
+-		m_handler(m_offers.empty() ? ec : error_code(), m_offers);
++	if (m_handler) m_handler(m_offers.empty() ? m_error : error_code(), m_offers);
++	m_handler = nullptr;
++}
++
++void rtc_signaling::offer_batch::abort()
++{
++	if (m_handler) m_handler(boost::asio::error::operation_aborted, {});
++	m_handler = nullptr;
+ }
+ 
+ bool rtc_signaling::offer_batch::is_complete() const
+--- a/src/rtc_stream.cpp
++++ b/src/rtc_stream.cpp
+@@ -34,6 +34,9 @@
+ 	: m_io_context(ioc)
+ 	, m_peer_connection(std::move(init.peer_connection))
+ 	, m_data_channel(std::move(init.data_channel))
++	, m_we_offered(init.we_offered)
++	, m_preferred(init.preferred)
++	, m_tracker_pid(std::move(init.tracker_pid))
+ {
+ 
+ }
+@@ -413,6 +416,17 @@
+ 	if (m_impl) m_impl->close();
+ }
+ 
++bool rtc_stream::same_ends(rtc_stream const& other) const
++{
++	auto const a = tracker_pid();
++	auto const b = other.tracker_pid();
++	if (!a || !b || *a != *b) return false;
++	error_code ec1, ec2;
++	auto const ea = remote_endpoint(ec1);
++	auto const eb = other.remote_endpoint(ec2);
++	return !ec1 && !ec2 && ea.address() == eb.address();
++}
++
+ rtc_stream::endpoint_type rtc_parse_endpoint(std::string const& addr, error_code& ec)
+ {
+ 	// The format is always "address:port" without brackets around the address,
+--- a/src/session_impl.cpp
++++ b/src/session_impl.cpp
+@@ -2026,6 +2026,9 @@
+ 		if (ec || m_abort || !m_ip_notifier) return;
+ 		m_ip_notifier->async_wait([this] (error_code const& e)
+ 			{ wrap(&session_impl::on_ip_change, e); });
++#if TORRENT_USE_RTC
++		aux::webrtc_bind_forget();   // OctoMX [wt-617] the addresses changed
++#endif
+ 		reopen_network_sockets({});
+ 	}
+ 
+@@ -5487,6 +5490,7 @@
+ 
+ 		// declared in string_util.hpp
+ 		parse_comma_separated_string(net_interfaces, m_outgoing_interfaces);
++		update_webtorrent();   // OctoMX [wt-617]
+ 
+ #ifndef TORRENT_DISABLE_LOGGING
+ 		if (!net_interfaces.empty() && m_outgoing_interfaces.empty())
+@@ -5660,6 +5664,13 @@
+ 		remove_torrent_impl(tptr, options);
+ 
+ 		tptr->abort();
++#if TORRENT_USE_RTC
++		// OctoMX [wt-617]: its WebSocket trackers drop it ("stopped", queued by
++		// abort() if it had trackers, still goes) and close if no torrent uses them
++		info_hash_t const ih = tptr->info_hash();
++		if (ih.has_v1()) m_tracker_manager.websocket_torrent_gone(ih.v1);
++		if (ih.has_v2()) m_tracker_manager.websocket_torrent_gone(ih.get(protocol_version::V2));
++#endif
+ 	}
+ 
+ 	void session_impl::remove_torrent_impl(std::shared_ptr<torrent> tptr
+@@ -5739,6 +5750,15 @@
+ 		std::string const net_interfaces = m_settings.get_str(settings_pack::listen_interfaces);
+ 		std::vector<std::string> err;
+ 		m_listen_interfaces = parse_listen_interfaces(net_interfaces, err);
++#if TORRENT_USE_RTC
++		// OctoMX [wt-617]: WebRTC binds by them (IPv4 alone or not). This runs
++		// for every settings pack: the WebRTC peers end only when they changed
++		if (net_interfaces != m_webtorrent_listen)
++		{
++			m_webtorrent_listen = net_interfaces;
++			update_webtorrent();
++		}
++#endif
+ 
+ 		for (auto const& e : err)
+ 		{
+@@ -5791,6 +5811,22 @@
+ 		for (auto& i : m_listen_sockets)
+ 			i->udp_sock->sock.set_proxy_settings(proxy(), m_alerts, get_resolver()
+ 				, settings().get_bool(settings_pack::socks5_udp_send_local_ep));
++		update_webtorrent();   // OctoMX [wt-617]
++	}
++
++	// OctoMX [wt-617]: WebRTC switched on or off (max_webtorrent_offers), a proxy,
++	// another outgoing interface or other listen interfaces (IPv6 on or off):
++	// the WebSocket tracker connections and the WebRTC peers made before end,
++	// so none of them stays outside the new settings; the next announce
++	// connects again where WebRTC is allowed
++	void session_impl::update_webtorrent()
++	{
++#if TORRENT_USE_RTC
++		aux::webrtc_bind_forget();
++		m_tracker_manager.close_websocket_connections();
++		for (auto& t : m_torrents)
++			t->close_rtc();
++#endif
+ 	}
+ 
+ 	void session_impl::update_ip_notifier()
+--- a/src/settings_pack.cpp
++++ b/src/settings_pack.cpp
+@@ -198,9 +198,9 @@
+ 		SET(enable_dht, true, &session_impl::update_dht),
+ 		SET(prefer_rc4, false, nullptr),
+ 		SET(proxy_hostnames, true, nullptr),
+-		SET(proxy_peer_connections, true, nullptr),
++		SET(proxy_peer_connections, true, &session_impl::update_webtorrent),
+ 		SET(auto_sequential, true, &session_impl::update_auto_sequential),
+-		SET(proxy_tracker_connections, true, nullptr),
++		SET(proxy_tracker_connections, true, &session_impl::update_webtorrent),
+ 		SET(enable_ip_notifier, true, &session_impl::update_ip_notifier),
+ 		SET(dht_prefer_verified_node_ids, true, nullptr),
+ 		SET(dht_restrict_routing_ips, true, nullptr),
+@@ -390,7 +390,7 @@
+ 		SET(natpmp_lease_duration, 3600, nullptr),
+ 		SET(min_websocket_announce_interval, 1 * 60, nullptr),
+ 		SET(webtorrent_connection_timeout, 2 * 60, nullptr),
+-		SET(max_webtorrent_offers, 10, nullptr)
++		SET(max_webtorrent_offers, 10, &session_impl::update_webtorrent)
+ 	}});
+ 	// clang-format on
+ 
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -6651,7 +6651,21 @@
+ 				, std::bind(&torrent::on_rtc_stream, this, _1));
+ 		}
+ 
+-		m_rtc_signaling->generate_offers(count, std::move(handler));
++		// OctoMX [wt-617 r5]: offers that come when this torrent has been
++		// removed (or moved to Only Over I2P), or when WebRTC is no longer
++		// allowed, are not passed on: the tracker manager drops the request of
++		// an aborted torrent and fails the other
++		m_rtc_signaling->generate_offers(count
++			, [weak_t = std::weak_ptr<torrent>(shared_from_this()), handler = std::move(handler)]
++			(error_code const& ec, std::vector<aux::rtc_offer> const& offers)
++		{
++			auto const t = weak_t.lock();
++			if (!t || t->is_aborted())
++				return handler(errors::torrent_aborted, {});
++			if (!t->rtc_allowed())
++				return handler(boost::asio::error::operation_not_supported, {});
++			handler(ec, offers);
++		});
+ 	}
+ 
+ 	bool torrent::rtc_allowed() const
+@@ -6662,9 +6676,33 @@
+ 		if (is_i2p() && !settings().get_bool(settings_pack::allow_i2p_mixed))
+ 			return false;
+ #endif
++		// OctoMX [wt-617]: max_webtorrent_offers 0 switches WebRTC off (no
++		// WebSocket tracker is contacted, no offer answered), and with
++		// outgoing_interfaces set it runs only from one of their addresses
++		if (settings().get_int(settings_pack::max_webtorrent_offers) <= 0)
++			return false;
++		if (aux::webrtc_bind_address(m_ses.get_context(), settings()).blocked())
++			return false;
+ 		return true;
+ 	}
+ 
++	// OctoMX [wt-617]: the WebRTC connections being set up and the WebRTC peers
++	// end (WebRTC switched off, a proxy set, another outgoing interface)
++	void torrent::close_rtc()
++	{
++		if (m_rtc_signaling) m_rtc_signaling->close();
++		TORRENT_ASSERT(m_iterating_connections == 0);
++		for (auto const& p : m_connections)
++		{
++			TORRENT_INCREMENT(m_iterating_connections);
++			if (aux::is_rtc(p->get_socket()))
++				p->disconnect(error_code(boost::system::errc::permission_denied, generic_category())
++					, operation_t::bittorrent);
++		}
++		update_want_peers();
++		update_want_tick();
++	}
++
+ 	void torrent::on_rtc_offer(aux::rtc_offer const& offer)
+ 	{
+ 		if (!rtc_allowed())
+@@ -6707,6 +6745,43 @@
+ 			return;
+ 		}
+ 
++		// OctoMX [wt-617]: a WebRTC peer counts against the same limits as an
++		// incoming TCP peer (the session's connections_limit, the torrent's
++		// max_connections); none for a torrent that is stopping or paused
++		if (m_abort || is_paused()
++			|| m_ses.num_connections() >= settings().get_int(settings_pack::connections_limit)
++			|| num_peers() >= max_connections())
++		{
++#ifndef TORRENT_DISABLE_LOGGING
++			debug_log("RTC peer refused: connection limit, paused or stopping");
++#endif
++			return;
++		}
++
++		// OctoMX [wt-617]: two OctoMX that answered each other's offer have two
++		// connections; with one peer per address, each end kept the first one
++		// that opened there and dropped the other, and both were lost. Both
++		// ends keep the one made by the end with the greater peer id.
++		// [wt-617 r3b] Only between the same two ends (the same tracker peer id
++		// named for both): any other newcomer from that address (another user
++		// behind the same router, claiming the greatest peer id) is refused and
++		// the connection there stays
++		if (!settings().get_bool(settings_pack::allow_multiple_connections_per_ip))
++		{
++			auto const& rs = std::get<aux::rtc_stream>(s);
++			for (auto* p : m_connections)
++			{
++				if (p->is_disconnecting() || p->remote().address() != endpoint.address())
++					continue;
++				auto const* old_rs = std::get_if<aux::rtc_stream>(&p->get_socket());
++				if (!old_rs) continue;
++				if (!rs.same_ends(*old_rs) || !rs.preferred() || old_rs->preferred())
++					return;
++				p->disconnect(errors::duplicate_peer_id, operation_t::bittorrent);
++				break;
++			}
++		}
++
+ 		need_peer_list();
+ 		torrent_state st = get_peer_list_state();
+ 		if(torrent_peer* peerinfo = m_peer_list->add_rtc_peer(endpoint, peer_source_flags_t{}, {}, &st))
+--- a/src/tracker_manager.cpp
++++ b/src/tracker_manager.cpp
+@@ -26,6 +26,7 @@
+ 
+ #if TORRENT_USE_RTC
+ #include "libtorrent/aux_/websocket_tracker_connection.hpp"
++#include "libtorrent/aux_/rtc_signaling.hpp" // OctoMX [wt-617 r4] webrtc_bind_address
+ #endif
+ 
+ using namespace std::placeholders;
+@@ -287,6 +288,31 @@
+ 	}
+ #endif
+ 
++#if TORRENT_USE_RTC
++	// OctoMX [wt-617] taken out of the map first: close() looks its own entry up
++	// there (remove_request()) and finds none
++	void tracker_manager::close_websocket_connections()
++	{
++		TORRENT_ASSERT(is_single_thread());
++		auto conns = std::move(m_websocket_conns);
++		m_websocket_conns.clear();
++		for (auto& c : conns)
++			c.second->close();
++	}
++
++	void tracker_manager::websocket_torrent_gone(sha1_hash const& ih)
++	{
++		TORRENT_ASSERT(is_single_thread());
++		// copies: a connection that closes leaves the map
++		std::vector<std::shared_ptr<aux::websocket_tracker_connection>> conns;
++		conns.reserve(m_websocket_conns.size());
++		for (auto const& c : m_websocket_conns)
++			conns.push_back(c.second);
++		for (auto& c : conns)
++			c->forget(ih);
++	}
++#endif
++
+ 	void tracker_manager::update_transaction_id(
+ 		std::shared_ptr<aux::udp_tracker_connection> c
+ 		, std::uint32_t tid)
+@@ -370,6 +396,22 @@
+ 				return;
+ 			}
+ 
++			// OctoMX [wt-617]: a torrent that leaves (removed, stopped) tells a
++			// WebSocket tracker it is connected to, so that the tracker no longer
++			// hands this peer out in that swarm: "stopped", no offers, over the
++			// connection already open (never a new connection for it)
++			if (req.event == event_t::stopped)
++			{
++				auto const it = m_websocket_conns.find(req.url);
++				if (it != m_websocket_conns.end() && it->second->is_open())
++				{
++					req.num_want = 0;
++					req.offers.clear();
++					it->second->queue_request(std::move(req), c);
++					return;
++				}
++			}
++
+ 			int const max_offers = std::max(sett.get_int(settings_pack::max_webtorrent_offers), 0);
+ 			req.num_want = std::min(req.num_want, max_offers);
+ 			if (req.num_want == 0)
+@@ -386,6 +428,13 @@
+ 			cb->generate_rtc_offers(req.num_want,
+ 				[this, &ios, request = std::move(req), c](
+ 					error_code const& ec, std::vector<aux::rtc_offer> offers) mutable {
++					// OctoMX [wt-617 r5]: the torrent has gone, or was removed (or
++					// moved to Only Over I2P) while its offers were made: nothing
++					// waits for this request, and no connection may announce its
++					// info hash from this session
++					if (c.expired() || ec == errors::torrent_aborted)
++						return;
++
+ 					auto const fail = [&](error_code const& err) {
+ 						if (auto rc = c.lock())
+ 							post(ios,
+@@ -400,7 +449,12 @@
+ 
+ 					// the torrent refused to create RTC peers, connecting to the
+ 					// tracker anyway would bypass that policy
+-					if (ec == boost::asio::error::operation_not_supported)
++					// OctoMX [wt-617 r5]: or its WebRTC connections being set up
++					// were closed while these offers were made (rtc_signaling
++					// close()): this request fails, the next announce makes new
++					// offers
++					if (ec == boost::asio::error::operation_not_supported
++						|| ec == boost::asio::error::operation_aborted)
+ 						return fail(ec);
+ 
+ 					// a proxy may have been enabled while the offers were being
+@@ -409,6 +463,14 @@
+ 						return fail(
+ 							error_code(boost::system::errc::permission_denied, generic_category()));
+ 
++					// OctoMX [wt-617 r4]: so may WebRTC have been switched off
++					// (max_webtorrent_offers 0) or the outgoing interface have
++					// lost its address: no connection for these offers either
++					if (m_settings.get_int(settings_pack::max_webtorrent_offers) <= 0
++						|| webrtc_bind_address(ios, m_settings).blocked())
++						return fail(
++							error_code(boost::system::errc::permission_denied, generic_category()));
++
+ 					if (!ec)
+ 						request.offers = std::move(offers);
+ 
+--- a/src/ut_pex.cpp
++++ b/src/ut_pex.cpp
+@@ -49,6 +49,12 @@
+ 		if (p.is_connecting()) return false;
+ 		if (p.in_handshake()) return false;
+ 		if (p.type() != connection_type::bittorrent) return false;
++#if TORRENT_USE_RTC
++		// OctoMX [wt-617]: a WebRTC peer's endpoint is its ICE address, no
++		// BitTorrent listen address: nobody reaches it there over TCP or uTP
++		// (two OctoMX with two WebRTC connections between them tried just that)
++		if (aux::is_rtc(p.get_socket())) return false;
++#endif
+ 		return true;
+ 	}
+ 
+--- a/src/websocket_stream.cpp
++++ b/src/websocket_stream.cpp
+@@ -55,6 +55,7 @@
+ 
+ void websocket_stream::close()
+ {
++	m_closed = true;
+ 	if (auto handler = std::exchange(m_connect_handler, nullptr))
+ 		post(m_io_service, std::bind(std::move(handler), error::operation_aborted));
+ 
+@@ -67,11 +68,35 @@
+ 		ADD_OUTSTANDING_ASYNC("websocket_stream::on_close");
+ 		std::visit([&](auto& stream)
+ 			{
++				// OctoMX [wt-617 r3]: the tracker has 1 s to answer the close
++				// frame, then the socket is closed. The 5 s of the opening
++				// handshake held the session's end (its io_context) that long
++				// while a tracker did not answer
++				stream.set_option(websocket::stream_base::timeout{std::chrono::seconds(1)
++					, websocket::stream_base::none(), false});
+ 				stream.async_close(websocket::close_code::none
+ 					, std::bind(&websocket_stream::on_close, shared_from_this(), _1));
+ 			}
+ 			, m_stream);
+ 	}
++	else
++	{
++		// OctoMX [wt-617 r3]: still connecting (TCP, TLS or the opening
++		// handshake): the socket is closed, which ends them at once. They ran
++		// on for up to 5 s, and a handshake that then succeeded was closed
++		// with 5 s more
++		close_socket();
++	}
++}
++
++void websocket_stream::close_socket()
++{
++	std::visit([&](auto& stream)
++		{
++			error_code ignore;
++			boost::beast::get_lowest_layer(stream).close(ignore);
++		}
++		, m_stream);
+ }
+ 
+ close_reason_t websocket_stream::get_close_reason()
+@@ -152,6 +177,10 @@
+ void websocket_stream::on_resolve(error_code const& ec, std::vector<address> const& addresses)
+ {
+ 	COMPLETE_ASYNC("websocket_stream::on_resolve");
++	// OctoMX [wt-617 r4]: closed while the name was looked up (WebRTC switched
++	// off, a proxy set): no connection is made (the lookup itself cannot be
++	// called off; its answer is dropped)
++	if (m_closed) return;
+ 	if (ec)
+ 	{
+ 		if (auto handler = std::exchange(m_connect_handler, nullptr))
+@@ -163,7 +192,22 @@
+ 
+ 	std::vector<tcp::endpoint> endpoints;
+ 	for (auto const& addr : addresses)
++	{
++		// OctoMX [wt-617]: only the family of the address it binds to (also
++		// 0.0.0.0: IPv4 alone while IPv6 is off)
++		if (m_bind_addr && addr.is_v4() != m_bind_addr->is_v4())
++			continue;
+ 		endpoints.emplace_back(addr, m_port);
++	}
++
++	// OctoMX [wt-617]: no address to bind to, or none of the tracker's in its family
++	if ((m_bind_restricted && !m_bind_addr) || endpoints.empty())
++	{
++		if (auto handler = std::exchange(m_connect_handler, nullptr))
++			post(m_io_service, std::bind(std::move(handler)
++				, error_code(boost::system::errc::address_not_available, generic_category())));
++		return;
++	}
+ 
+ 	do_tcp_connect(std::move(endpoints));
+ }
+@@ -179,6 +223,27 @@
+ 		}
+ 		, m_stream);
+ 
++	// OctoMX [wt-617]: bound to the chosen address. The range form of
++	// async_connect closes the socket before each endpoint (losing the bind),
++	// so one endpoint: the one the range form would have tried first
++	if (m_bind_addr && !m_bind_addr->is_unspecified())
++	{
++		error_code ec;
++		tcp::endpoint const ep = m_endpoints.back();
++		tcp_stream->open(ep.protocol(), ec);
++		if (!ec) tcp_stream->bind(tcp::endpoint(*m_bind_addr, 0), ec);
++		if (ec)
++		{
++			if (auto handler = std::exchange(m_connect_handler, nullptr))
++				post(m_io_service, std::bind(std::move(handler), ec));
++			return;
++		}
++		ADD_OUTSTANDING_ASYNC("websocket_stream::on_tcp_connect");
++		tcp_stream->async_connect(ep
++			, std::bind(&websocket_stream::on_tcp_connect, shared_from_this(), _1));
++		return;
++	}
++
+ 	ADD_OUTSTANDING_ASYNC("websocket_stream::on_tcp_connect");
+ 	boost::asio::async_connect(*tcp_stream
+ 		, m_endpoints.rbegin()
+@@ -189,6 +254,7 @@
+ void websocket_stream::on_tcp_connect(error_code const& ec)
+ {
+ 	COMPLETE_ASYNC("websocket_stream::on_tcp_connect");
++	if (m_closed) { close_socket(); return; } // OctoMX [wt-617 r4]
+ 	if (ec)
+ 	{
+ 		if (auto handler = std::exchange(m_connect_handler, nullptr))
+@@ -232,6 +298,7 @@
+ void websocket_stream::on_ssl_handshake(error_code const& ec)
+ {
+ 	COMPLETE_ASYNC("websocket_stream::on_ssl_handshake");
++	if (m_closed) { close_socket(); return; } // OctoMX [wt-617 r4]
+ 	if (ec)
+ 	{
+ 		if (auto handler = std::exchange(m_connect_handler, nullptr))
+@@ -259,6 +326,11 @@
+ 		{
+ #if BOOST_VERSION >= 107000
+ 			stream.set_option(websocket::stream_base::decorator(user_agent_handler));
++			// OctoMX [wt-617]: the opening and the closing handshake give up after
++			// 5 s. Without it a tracker that does not answer the close frame kept
++			// the session's io_context (and its shutdown) waiting for ever
++			stream.set_option(websocket::stream_base::timeout{std::chrono::seconds(5)
++				, websocket::stream_base::none(), false});
+ 			stream.async_handshake(host
+ 				, m_target
+ 				, std::bind(&websocket_stream::on_handshake, shared_from_this(), _1));
+@@ -275,6 +347,7 @@
+ void websocket_stream::on_handshake(error_code const& ec)
+ {
+ 	COMPLETE_ASYNC("websocket_stream::on_handshake");
++	if (m_closed) { close_socket(); return; } // OctoMX [wt-617 r4]
+ 	auto handler = std::exchange(m_connect_handler, nullptr);
+ 	if (ec)
+ 	{
+@@ -337,6 +410,10 @@
+ 
+ void websocket_stream::arm_keepalive()
+ {
++	// OctoMX [wt-617 r4]: never after close(): a write or a ping that ends
++	// after it armed the 10 s keepalive again, which held the session's end
++	// (its io_context) up to 10 s
++	if (m_closed || !m_open) return;
+ 	m_keepalive_timer.expires_after(WEBSOCKET_KEEPALIVE_PERIOD);
+ 	m_keepalive_timer.async_wait(std::bind(&websocket_stream::on_keepalive, shared_from_this(), _1));
+ }
+--- a/src/websocket_tracker_connection.cpp
++++ b/src/websocket_tracker_connection.cpp
+@@ -25,6 +25,7 @@
+ #include "libtorrent/aux_/scope_end.hpp"
+ #include "libtorrent/span.hpp"
+ #include "libtorrent/aux_/tracker_manager.hpp"
++#include "libtorrent/aux_/rtc_signaling.hpp" // OctoMX [wt-617] webrtc_bind_address
+ 
+ #include "libtorrent/aux_/disable_warnings_push.hpp"
+ #include <boost/system/system_error.hpp>
+@@ -101,6 +102,10 @@
+ 			&& !req.private_torrent ? "" : settings.get_str(settings_pack::user_agent);
+ 	m_websocket->set_user_agent(user_agent);
+ 
++	// OctoMX [wt-617]: from the address WebRTC uses too (outgoing_interfaces)
++	webrtc_bind const bind = webrtc_bind_address(m_io_context, settings);
++	m_websocket->set_bind(bind.restricted, bind.addr);
++
+ #ifndef TORRENT_DISABLE_LOGGING
+ 	if (auto cb = requester())
+ 		cb->debug_log("*** WEBSOCKET_TRACKER_CONNECT [ url: %s ]", req.url.c_str());
+@@ -252,6 +257,7 @@
+ 				TORRENT_ASSERT(existing == m_callbacks.end() || !existing->second.pending);
+ #endif
+ 				m_callbacks[m.info_hash] = callback_entry{cb, m};
++				if (m.event == event_t::stopped) m_writing_stopped = m.info_hash;
+ 			}
+ 
+ 			if (cb.lock())
+@@ -458,6 +464,7 @@
+ #endif
+ 		m_callbacks.erase(info_hash);
+ 		m_offer_quota.erase(info_hash);
++		close_if_unused();
+ 		return;
+ 	}
+ 
+@@ -525,6 +532,7 @@
+ 	COMPLETE_ASYNC("websocket_tracker_connection::on_write");
+ 	m_write_data.clear();
+ 	m_sending = false;
++	auto const stopped = std::exchange(m_writing_stopped, std::nullopt);
+ 	if (ec)
+ 	{
+ 		fail(ec, operation_t::sock_write);
+@@ -532,10 +540,69 @@
+ 		return;
+ 	}
+ 
++	if (stopped)
++	{
++		on_stopped_sent(*stopped);
++		if (!m_websocket) return; // closed: nobody uses it any more
++	}
++
++	// OctoMX [wt-617]: all sent, and a torrent left while it was written
++	if (m_pending.empty())
++	{
++		close_if_unused();
++		return;
++	}
++
+ 	// Continue sending
+ 	send_pending();
+ }
+ 
++void websocket_tracker_connection::forget(sha1_hash const& info_hash)
++{
++	m_callbacks.erase(info_hash);
++	m_offer_quota.erase(info_hash);
++	m_pending.erase(std::remove_if(m_pending.begin(), m_pending.end(), [&](auto const& p) {
++		auto const* r = std::get_if<tracker_request>(&std::get<0>(p));
++		return r && r->info_hash == info_hash && r->event != event_t::stopped;
++	}), m_pending.end());
++	close_if_unused();
++}
++
++// OctoMX [wt-617]: the tracker has the "stopped": the torrent is done here (not
++// waiting for an answer, which a tracker need not send: it would hold the
++// session's shutdown). Offers that still come for it are dropped, and the
++// connection closes when no torrent uses it any more
++void websocket_tracker_connection::on_stopped_sent(sha1_hash const& info_hash)
++{
++	auto const it = m_callbacks.find(info_hash);
++	if (it != m_callbacks.end())
++	{
++		auto entry = std::move(it->second);
++		m_callbacks.erase(it);
++		m_offer_quota.erase(info_hash);
++		if (entry.pending)
++		{
++			if (auto cb = entry.cb.lock())
++			{
++				tracker_response resp;
++				resp.interval = seconds32{m_man.settings().get_int(settings_pack::min_websocket_announce_interval)};
++				cb->tracker_response(entry.req, {}, {}, resp);
++			}
++		}
++	}
++	close_if_unused();
++}
++
++void websocket_tracker_connection::close_if_unused()
++{
++	if (!m_callbacks.empty() || !m_pending.empty() || m_sending) return;
++#ifndef TORRENT_DISABLE_LOGGING
++	if (auto cb = requester())
++		cb->debug_log("*** WEBSOCKET_TRACKER_CLOSE [ url: %s, no torrent uses it ]", tracker_req().url.c_str());
++#endif
++	close();
++}
++
+ void websocket_tracker_connection::fail(error_code const& ec, operation_t const op)
+ {
+ 	// suppress tracker_connection::fail_impl()'s own report: it would

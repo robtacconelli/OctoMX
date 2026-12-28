@@ -33,6 +33,7 @@ using CheckDone = std::function<void(const CheckResult &)>;
 void dnsLookup(QObject *ctx, const QString &host, int timeoutMs, CheckDone done);
 void udpTrackerHandshake(QObject *ctx, const QString &host, quint16 port, int timeoutMs, CheckDone done);
 void dhtPing(QObject *ctx, const QString &host, quint16 port, int timeoutMs, CheckDone done);
+// [maps-618] its redirects never go from the internet into this computer or its network (mx::netpolicy::sendLink())
 void httpReach(QObject *ctx, QNetworkAccessManager *nam, const QString &url, int timeoutMs, CheckDone done);
 // urlTemplate with "%1" = port; the service answers "1" (open) or "0" (closed)
 void publicPortCheck(QObject *ctx, QNetworkAccessManager *nam, const QString &urlTemplate, int port, int timeoutMs,

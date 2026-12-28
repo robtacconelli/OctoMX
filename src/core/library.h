@@ -71,6 +71,34 @@ public:
     QString scanStatus() const override;
     QString hashingNote() const override;             // [hash-1] "paused", "slower while downloads run"
     void unshareFile(const QString &path) override;   // a file or a whole sub-directory
+    void unshareFiles(const QStringList &paths) override;   // [unshared-617] many at once: one pass, one transaction
+    // [unshared-617] issue 76: the greyed rows of Shared Files (mx/services.h). Main thread, no disk access: the sizes and
+    // times come from the entries that were erased by the unsharing, else from a look on the scan's thread (at each scan,
+    // and right after an unsharing whose path had no entry)
+    QList<UnsharedPath> unsharedPaths() const override;
+    void shareAgain(const QStringList &paths) override;
+    // [unshared-617] OctoMX itself takes this file or folder out of the shares (the files of a torrent that runs only over
+    // I2P: offered openly, they would show who has them): as unshareFile, and marked (kv "libraryKeptOut") so that Shared
+    // Files never lists it among what the user unshared (Share Again would offer it openly). A path that is unshared
+    // already is only marked. 0: marked before; 1: unshared before, marked now; 2: unshared and marked now
+    // (reshareFile undoes both)
+    int keepOut(const QString &path);
+    // [unshared-617] the marks of keepOut() go (the torrent no longer runs only over I2P, or the change was refused): the
+    // paths stay unshared, and are listed as the user's unshared files from now on
+    void releaseKeptOut(const QStringList &paths);
+    bool keptOut(const QString &path) const { return m_keptOut.contains(normPathOf(path)); }
+    QStringList keptOutPaths() const { return QStringList(m_keptOut.cbegin(), m_keptOut.cend()); }
+    // [unshared-617] round 2: a core whose engine makes the marks of keepOut() at its load says so before the library
+    // starts (DownloadEngine's constructor): until keptOutKnown() in this session, unsharedPaths() lists nothing, since
+    // a file of a torrent that runs only over I2P may not be marked yet (a profile of 6.16 has none; a paused or finished
+    // torrent's own marking runs only at its metadata, completion, move or mode change). A library without an engine
+    // (the library's own tests) lists from the start; the engine says it after its load, or never in this session
+    // when a download's record could not be read (nothing is known then)
+    void waitForKeptOut() { m_keptOutWait = true; m_keptOutKnown = false; }
+    void keptOutKnown();
+    bool keptOutWaits() const { return m_keptOutWait && !m_keptOutKnown; }
+    // [unshared-617] tests: paths looked at on the scan's thread for unsharedPaths() since the start
+    qint64 unsharedLooksForTest() const { return m_unsharedLooked.load(); }
     void forgetPaths(const QStringList &paths) override;   // [ui-j] deleted from the disk
     // [pubview] where a shared file is really published, through the core's PublishView (RealCore sets it;
     // without one, as in the library's own tests, the answers are empty: not known)
@@ -103,6 +131,9 @@ public:
     // [mine-614i] tests: called on the look's thread before it looks at a file a download let go of (it may block there)
     void setLookHookForTest(std::function<void(const QString &)> hook) { m_lookHook = std::move(hook); }
     int looksRunningForTest() const { return m_looksRunning; }
+    // [rehash-617] tests: the modification time the scan's listing gives for a file (path, time from the listing), as a
+    // directory entry on Windows can differ from the file's own record (called on the scan's thread)
+    void setListedTimeHookForTest(std::function<qint64(const QString &, qint64)> hook) { m_listedHook = std::move(hook); }
     // [glue-3] Shared File Types filter (settings library/sharedTypes, otherExtensions,
     // shareUnlistedTypes), sub-folder exclusion, media folder suggestions
     QStringList sharedTypes() const override;
@@ -350,6 +381,7 @@ private:
     };
     std::shared_ptr<LookState> m_look = std::make_shared<LookState>();
     std::function<void(const QString &)> m_lookHook;   // tests: called on the look's thread before a file is looked at
+    std::function<qint64(const QString &, qint64)> m_listedHook;   // [rehash-617] tests: the listing's time of a file
     struct LookResult {
         QString path;
         qint64 sinceMs = 0, size = 0, mtimeMs = 0;   // the mark and the entry it looked for
@@ -364,6 +396,42 @@ private:
     QList<SharedFolder> m_folders;     // user folders (main thread)
     QSet<QString> m_excluded;
     QSet<QString> m_scanExcluded;   // [netcol-604] m_excluded when the running scan began
+    // [unshared-617] what is known of the unshared paths (main thread): from the entry the unsharing erased, or from a look
+    // on the scan's thread (lookUnshared). listable: there, below a shared folder by its rules, and shared again by
+    // Share Again (the Shared File Types, the patterns, hidden files and empty files would not leave it out anyway).
+    // A path without an entry here is not listed (not looked at yet, or gone)
+    struct UnsharedInfo {
+        bool folder = false;
+        qint64 size = -1;
+        qint64 mtimeMs = -1;
+        bool listable = false;
+        bool operator==(const UnsharedInfo &o) const
+        {
+            return folder == o.folder && size == o.size && mtimeMs == o.mtimeMs && listable == o.listable;
+        }
+    };
+    struct UnsharedRules {   // what a look needs to tell listable (a copy for the scan's thread)
+        QList<SharedFolder> folders;
+        QList<QRegularExpression> patterns;
+        bool hidden = false;
+        QStringList typeIds;
+        QString otherExt;
+        bool unlisted = false;
+    };
+    QHash<QString, UnsharedInfo> m_unsharedInfo;
+    QHash<QString, UnsharedInfo> m_againInfo;   // shared again, until a scan that started after it has listed the shares
+    QSet<QString> m_keptOut;                     // [unshared-617] keepOut(): kept out by OctoMX, never listed
+    bool m_keptOutWait = false;                  // [unshared-617] round 2: waitForKeptOut()
+    bool m_keptOutKnown = false;
+    bool unshareNow(const QStringList &paths, bool evenIfUnwritten);   // unshareFiles(); keepOut() unshares even then
+    std::atomic<qint64> m_unsharedLooked{0};
+    UnsharedRules unsharedRules() const;
+    static QHash<QString, UnsharedInfo> lookUnshared(const QStringList &paths, const UnsharedRules &rules,
+                                                     const std::atomic<bool> *cancel, std::atomic<qint64> *counter);
+    void tookUnsharedLook(const QStringList &asked, const QHash<QString, UnsharedInfo> &looked);
+    void lookUnsharedSoon(const QStringList &paths);   // on the scan's thread, the answer through tookUnsharedLook
+    QStringList unsharedToLook() const;                 // m_excluded without the kept-out paths
+    void forgetKeptOut(const QStringList &paths);
 
     std::shared_ptr<HashGate> m_gate = std::make_shared<HashGate>();   // [hash-1] before the pools: their threads use it until they end
     QThreadPool m_scanPool;

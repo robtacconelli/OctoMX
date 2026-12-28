@@ -66,7 +66,7 @@ shot d_source_menu     1024x689 "$S" "page transfers" "context-menu-text downloa
 shot d_upload_menu     1024x689 "$S" "page transfers" "context-menu-text uploadList Velvet Engine" "wait 200"
 shot d_upload_prio     1024x689 "$S" "page transfers" "context-menu-text uploadList Air On The G String" "wait 100" \
                                      "menu-pick Bandwidth Priority" "wait 200"
-shot d_server_msgs     1024x689 "$S" "page networks" "subtab other" "context-menu-text serverList eMule Security" "wait 100" \
+shot d_server_msgs     1024x689 "$S" "page networks" "subtab ed2k" "context-menu-text serverList_ed2k eMule Security" "wait 100" \
                                      "menu-pick View Server Messages" "wait 300"
 shot d_list_channels   1024x689 "$S" "page chat" "click chatListChannels" "wait 200"
 shot d_gnut_channels   1024x689 "$S" "page chat" "click chatListChannels" "wait 100" "menu-pick Gnutella" "wait 300"
@@ -84,7 +84,7 @@ shot d_fonts_chat      1024x689 "$F" "page chat" "wait 200" "join OctoMX Help_49
 # ---- every page at 800x600 and 1024x768
 for size in 800x600 1024x768; do
     shot "d_${size}_networks_wpn"   $size "$S" "page networks" "subtab wpn" "wait 200"
-    shot "d_${size}_networks_other" $size "$S" "page networks" "subtab other" "wait 200"
+    shot "d_${size}_networks_ed2k"  $size "$S" "page networks" "subtab ed2k" "wait 200"
     shot "d_${size}_shared"         $size "$S" "page shared" "wait 200"
     shot "d_${size}_chat_list"      $size "$S" "page chat" "subtab list" "wait 200"
     shot "d_${size}_chat_room"      $size "$S" "page chat" "wait 200" "join OctoMX Help_49717657BABE" "wait 300"

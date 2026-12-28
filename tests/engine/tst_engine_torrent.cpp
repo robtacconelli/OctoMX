@@ -55,6 +55,7 @@ private slots:
     void metadataTimeoutUnknownSize();   // [engine-3]
     void webSourceDoesNotWaitTheMetadataTimeout();   // [iss-7]
     void hashAskedAgainAfterStop();   // [iss-47]
+    void lateRemovalOfEarlierAddKeepsDownload();   // [readd-617]
 };
 
 void TstEngineTorrent::metadataAndMirroring()
@@ -471,6 +472,31 @@ void TstEngineTorrent::hashAskedAgainAfterStop()
     QVERIFY(env.library->sharedFileAt(QDir(dir).filePath(QStringLiteral("Sample Show 01.mkv")), &f) && f.hashed);
     QCOMPARE(env.info(id).hashes.btih, btih);   // the record of the whole torrent did not take a file's hashes
     QVERIFY(env.info(id).hashes.sha1.isEmpty());
+}
+
+// [readd-617] round 2, F5: the backend tells that an EARLIER add of a torrent left (it was removed by something the engine
+// does not wait for: a promotion's candidate, Verify File's take-back, a stream, the library clean-up) after the id was
+// added again; the backend still holds the torrent. The download that holds it keeps it (it was set to "Torrent removed"
+// before). A torrent that really left behind the engine's back still ends the download as before
+void TstEngineTorrent::lateRemovalOfEarlierAddKeepsDownload()
+{
+    Env env(QStringLiteral("t-late-removal"));
+    FakeTorrentBackend be;
+    const QByteArray data = randomBytes(1024 * 1024, 47);
+    const QString tid = be.makeTorrent(QStringLiteral("Sample Show - Episode 7.bin"), {{QStringLiteral("Sample Show - Episode 7.bin"), data}}, 64 * 1024);
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(magnetFor(tid, QStringLiteral("Sample Show - Episode 7.bin")));
+    QVERIFY(!id.isEmpty());
+    QTRY_VERIFY_WITH_TIMEOUT(be.active.contains(tid) && be.active.value(tid).metadata, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(env.info(id).size == data.size(), 5000);
+    emit be.events->torrentRemoved(tid);   // of an earlier add: the torrent is still in the backend
+    // (Download::onTorrentRemoved: "Torrent removed", paused)
+    QVERIFY2(env.info(id).state != TransferState::Paused && env.info(id).state != TransferState::Error, qPrintable(env.info(id).statusText));
+    QVERIFY(be.active.contains(tid) && !be.active.value(tid).paused);
+    // gone for real, behind the engine's back: as before
+    be.active.remove(tid);
+    emit be.events->torrentRemoved(tid);
+    QTRY_COMPARE_WITH_TIMEOUT(env.info(id).state, TransferState::Paused, 3000);
 }
 
 QTEST_GUILESS_MAIN(TstEngineTorrent)

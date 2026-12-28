@@ -173,6 +173,9 @@ inline constexpr K Preallocate{"bt/preallocate"};
 inline constexpr K WebSeeds{"bt/webSeeds"};
 inline constexpr K AllowMultipleConnectionsPerIp{"bt/allowMultipleConnectionsPerIp"};
 inline constexpr K ValidateHttpsTrackers{"bt/validateHttpsTrackers"};
+// [wt-617] issue #72: WebTorrent (WebRTC peers found through ws:// and wss:// trackers), off by default
+inline constexpr K Webtorrent{"bt/webtorrent"};
+inline constexpr K WebtorrentStun{"bt/webtorrentStun"};   // String "host:port"; empty = no STUN server is asked
 }
 
 // [i2p-1] I2P, off by default (mx/i2p.h)
@@ -603,6 +606,11 @@ inline constexpr K FontNormal{"ui/fontNormal"};            // "Tahoma,8" (QFont:
 inline constexpr K FontDynamic{"ui/fontDynamic"};
 inline constexpr K FontLarge{"ui/fontLarge"};
 inline constexpr K ColorSchemeFile{"ui/colorSchemeFile"};
+// [maps-1] the Networks page: the tab shown (overview, protocol or maps), the network chosen on Network Maps (its key,
+// ui/pages/networks/network_actions.cpp) and "Hide Addresses" (ui/kit/address_privacy.h)
+inline constexpr K NetworksTab{"ui/networksTab"};
+inline constexpr K NetworksMap{"ui/networksMap"};
+inline constexpr K NetworkMapHideAddresses{"ui/networkMapHideAddresses"};
 // [glue-2] keys the UI foundation (ui-a) already uses. [ui-d] the four that mirrored a canonical key
 // (ui/searchFileType, ui/searchAutoFindSources, ui/searchAutoEnterQueue, ui/suppressDangerWarning)
 // are gone; the UI migrates stored values at start (ui/kit/session.cpp).
@@ -613,6 +621,7 @@ inline constexpr K ChatOpenRooms{"ui/chatOpenRooms"};      // StringList: rooms 
 inline constexpr K ChatHoldOpenAfterPart{"ui/chatHoldOpenAfterPart"};
 inline constexpr K ChatWarningDisabled{"ui/chatWarningDisabled"};
 inline constexpr K LastShareDir{"ui/lastShareDir"};
+inline constexpr K SharedShow{"ui/sharedShow"};          // [unshared-617] Shared Files > Show: all | shared | unshared
 // [ui-e] interface size and modern conveniences
 inline constexpr K Scale{"ui/scale"};                      // Enum: auto | 100 | 125 | 150 | 175 | 200 | 250 | 300
 inline constexpr K SmoothFonts{"ui/smoothFonts"};          // Enum: auto (on above 100 %) | on | off
@@ -728,6 +737,20 @@ inline constexpr K GraphOutgoingPeers{"colors/graphOutgoingPeers"};
 inline constexpr K GraphServerIn{"colors/graphServerIn"};       // "OpenNap Traffic" (incoming graph)
 inline constexpr K GraphServerOut{"colors/graphServerOut"};     // "OpenNap Traffic" (outgoing graph)
 inline constexpr K GraphOther{"colors/graphOther"};
+// [maps-3] the network maps (Networks page, one tab per network): the meanings of their states. Defaults are the graph
+// colours of each theme (the maps are drawn on the graph background); the grid is GraphGrid, the words GraphText.
+// A view gives each of its states one of these (docs: build/drafts-617/maps618-views-design.md, the colour table)
+inline constexpr K MapGood{"colors/mapGood"};          // a node that answers, is linked, gave results
+inline constexpr K MapKnown{"colors/mapKnown"};        // second best: known, older, nothing new, passed on
+inline constexpr K MapWaiting{"colors/mapWaiting"};    // asked or connecting, no answer yet
+inline constexpr K MapBad{"colors/mapBad"};            // failed, no answer
+inline constexpr K MapIdle{"colors/mapIdle"};          // not asked, unknown, gone; quiet words of a picture
+inline constexpr K MapYou{"colors/mapYou"};            // this computer and what it sent
+inline constexpr K MapThey{"colors/mapThey"};          // a link the other side opened; a node you go through
+inline constexpr K MapTarget{"colors/mapTarget"};      // what a lookup looks for
+inline constexpr K MapRelayed{"colors/mapRelayed"};    // a link through another user
+inline constexpr K MapFound{"colors/mapFound"};        // a node that gave results or stored them
+inline constexpr K MapBusy{"colors/mapBusy"};          // busy, full; a user of the Hot List
 // status box on the Networks page
 inline constexpr K StatusLedOn{"colors/statusLedOn"};
 inline constexpr K StatusLedOff{"colors/statusLedOff"};

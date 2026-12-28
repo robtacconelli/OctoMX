@@ -109,6 +109,8 @@ Config Config::fromSettings(const Settings *s)
     // keys not in the schema (yet): read with fallbacks
     c.allowMultipleConnectionsPerIp = get(s, "bt/allowMultipleConnectionsPerIp", false).toBool();
     c.validateHttpsTrackers = get(s, "bt/validateHttpsTrackers", true).toBool();
+    c.webtorrent = get(s, k::bt::Webtorrent, false).toBool();   // [wt-617]
+    c.webtorrentStun = get(s, k::bt::WebtorrentStun, QString()).toString().trimmed();
     return c;
 }
 
@@ -176,6 +178,12 @@ QVariantMap Record::toVariant() const
         m.insert(QStringLiteral("fullCheck"), true);
     if (afterRename)
         m.insert(QStringLiteral("afterRename"), afterRename);
+    if (namesUntold)
+        m.insert(QStringLiteral("namesUntold"), true);   // [readd-617] r4
+    if (!addKey.isEmpty())
+        m.insert(QStringLiteral("addKey"), addKey);   // [readd-617] r8
+    if (resumeForeign)
+        m.insert(QStringLiteral("resumeForeign"), true);   // [readd-617] r8
     m.insert(QStringLiteral("namesDecided"), namesDecided);
     if (engineNames)
         m.insert(QStringLiteral("engineNames"), true);   // [ask-612]
@@ -288,6 +296,9 @@ Record Record::fromVariant(const QVariantMap &m)
     }
     r.fullCheck = m.value(QStringLiteral("fullCheck")).toBool();
     r.afterRename = m.value(QStringLiteral("afterRename")).toInt() & 15;
+    r.namesUntold = m.value(QStringLiteral("namesUntold")).toBool();   // [readd-617] r4
+    r.addKey = m.value(QStringLiteral("addKey")).toString();   // [readd-617] r8
+    r.resumeForeign = m.value(QStringLiteral("resumeForeign")).toBool();   // [readd-617] r8
     r.namesDecided = m.value(QStringLiteral("namesDecided"), true).toBool();   // a record of an earlier version: decided
     r.engineNames = m.value(QStringLiteral("engineNames")).toBool();   // [ask-612]
     r.namesRun = qBound(0, m.value(QStringLiteral("namesRun")).toInt(), 3);
@@ -375,6 +386,13 @@ void applyRatePacing(lt::settings_pack &p, int downBps, int upBps, int upPeers)
     p.set_int(lt::settings_pack::max_out_request_queue, def.get_int(lt::settings_pack::max_out_request_queue));
     const int sendBuf = pacedSendBuffer(upBps, upPeers, def.get_int(lt::settings_pack::send_buffer_watermark));
     p.set_int(lt::settings_pack::send_buffer_watermark, sendBuf > 0 ? sendBuf : def.get_int(lt::settings_pack::send_buffer_watermark));
+}
+
+int webtorrentBlocked(const Config &c)
+{
+    if (!c.webtorrent || c.i2pOnly) return Tracker::WebTorrentOff;
+    if (c.proxyType != QLatin1String("none")) return Tracker::ProxySet;
+    return 0;
 }
 
 lt::settings_pack makeSettingsPack(const Config &c, bool online, int port, const QStringList &userNodes,
@@ -516,6 +534,20 @@ lt::settings_pack makeSettingsPack(const Config &c, bool online, int port, const
     p.set_bool(sp::proxy_tracker_connections, true);
     p.set_bool(sp::proxy_hostnames, c.proxyHostnames);
 
+    // [wt-617] issue #72: WebTorrent. Off (the default) max_webtorrent_offers is 0: libtorrent (patch -webtorrent-bind)
+    // then contacts no ws:// or wss:// tracker and answers no offer; switched off while on, its WebRTC peers and tracker
+    // connections end. A proxy keeps it off as well (libtorrent: WebRTC cannot go through one; proxy_tracker_connections
+    // is always on here). With a chosen adapter WebRTC uses that adapter's address only (outgoing_interfaces, the patch),
+    // and none at all while the adapter has none. The STUN server is asked only when the user named one: libtorrent's
+    // default (a public server of a third party) is never used. Only host[:port] is passed on (parseStunServer: a STUN
+    // server, never a URL or a TURN relay; Settings refuses anything else, a value written by hand that is no host:port
+    // means none)
+    p.set_int(sp::max_webtorrent_offers, online && c.webtorrent ? lt::default_settings().get_int(sp::max_webtorrent_offers) : 0);
+    QString stun;
+    if (!online || !c.webtorrent || !parseStunServer(c.webtorrentStun, &stun))
+        stun.clear();
+    p.set_str(sp::webtorrent_stun_server, stun.toStdString());
+
     // disk
     // [lt-1] hash checks: one thread reads a piece in one go, the next one after it. Two threads read two
     // places of the file in turns, on a hard disk the head then moves for every read (34 instead of
@@ -603,6 +635,43 @@ void failWritesForTest(const QString &suffix, int n)
     QMutexLocker l(&s_failMutex);
     s_failSuffix = suffix;
     s_failWrites = qMax(0, n);
+}
+
+namespace {
+std::atomic<int> s_failRemoves{0};   // [readd-617] r7 failRemovesForTest()
+QString s_failRemoveSuffix;
+} // namespace
+
+void failRemovesForTest(const QString &suffix, int n)
+{
+    QMutexLocker l(&s_failMutex);
+    s_failRemoveSuffix = suffix;
+    s_failRemoves = qMax(0, n);
+}
+
+bool removeFileChecked(const QString &path, QString *error)
+{
+    const QFileInfo fi(path);
+    if (!fi.exists() && !fi.isSymLink())
+        return true;
+    if (Q_UNLIKELY(s_failRemoves.load() > 0)) {
+        QMutexLocker l(&s_failMutex);
+        if (s_failRemoves > 0 && path.endsWith(s_failRemoveSuffix)) {
+            --s_failRemoves;
+            if (error)
+                *error = QStringLiteral("Sharing violation. (failRemovesForTest)");
+            return false;
+        }
+    }
+    QFile f(path);
+    if (f.remove())
+        return true;
+    const QFileInfo after(path);
+    if (!after.exists() && !after.isSymLink())
+        return true;
+    if (error)
+        *error = f.errorString();
+    return false;
 }
 
 bool writeFileAtomic(const QString &path, const QByteArray &data, QString *error, bool synced)

@@ -8,6 +8,7 @@
 #include "mxhash/encoding.h"
 
 #include <QtCore/QFileInfo>
+#include <algorithm>
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QTcpSocket>
 
@@ -59,6 +60,7 @@ void GnutellaPlugin::search(const mx::SearchQuery &q)
     s.guids << guid;
     rememberGuid(m_queryGuids, m_queryGuidOrder, guid, q.id);
     auto it = m_searches.insert(q.id, s);
+    if (!q.background) m_mapSearches.started(q.id, q.text + QLatin1Char(' ') + q.text2, QDateTime::currentMSecsSinceEpoch());   // [maps-1]
     sendSearch(*it);
     log(QStringLiteral("search #%1 \"%2\" sent to %3 ultrapeers").arg(QString::number(q.id), userText(s.words.join(QLatin1Char(' '))), QString::number(it->sentTo.size())));
 }
@@ -79,13 +81,18 @@ void GnutellaPlugin::sendSearch(SearchState &s, UltrapeerConnection *only)
         c->send(m);
         s.sentTo.insert(c->address().key());
     }
+    m_mapSearches.asked(s.q.id, int(s.sentTo.size()));   // [maps-1]
 }
 
 void GnutellaPlugin::cancelSearch(quint32 queryId)
 {
     auto it = m_searches.find(queryId);
     if (it == m_searches.end()) return;
-    if (!it->done) { it->done = true; emit searchDone(queryId); }
+    if (!it->done) {
+        it->done = true;
+        m_mapSearches.ended(queryId, QDateTime::currentMSecsSinceEpoch());   // [maps-1]
+        emit searchDone(queryId);
+    }
 }
 
 // [search-1] the search's list is full: the ultrapeers that guide the query hear "enough" (0xFFFF, as for a search
@@ -165,7 +172,7 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
     base.guid = qh.serventGuid;
     base.firewalled = qh.push || !base.addr.isValid();
     base.browse = qh.browseHost;
-    base.proxies = qh.pushProxies;
+    base.proxies = pushProxiesKept(qh.pushProxies);   // [maps-618]
     base.tls = qh.tls;   // [enc-1] QHD GGEP "TLS"
     base.vendor = qh.vendor.isEmpty() ? QString() : vendorName(qh.vendor);
     rememberServent(base);
@@ -225,6 +232,9 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
     auto sit = m_searches.find(searchId);
     if (sit == m_searches.end() || sit->done) return;
     SearchState &s = *sit;
+    const int hitsBefore = s.hits;
+    m_mapSearches.answered(searchId, {base.userId(), c->id(), m.hops, base.firewalled, qh.busyKnown && qh.busy, base.vendor,
+                                      base.addr.isValid() ? base.addr.toString() : QString()}, QDateTime::currentMSecsSinceEpoch());   // [maps-1]
     for (const HitResult &r : qh.results) {
         if (s.hits >= s.q.maxResults) break;
         if (!hitPassesFilter(s, r)) continue;
@@ -254,6 +264,7 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
         ++s.hits;
         s.lastHit.restart();
     }
+    m_mapSearches.addResults(searchId, base.userId(), s.hits - hitsBefore);   // [maps-1]
     if (!s.pending.isEmpty() && !m_hitFlushTimer.isActive()) m_hitFlushTimer.start();
 }
 
@@ -297,6 +308,7 @@ void GnutellaPlugin::searchTick()
             if (quiet || el > kSearchMaxMs || noNet || s.hits >= s.q.maxResults) {
                 if (!s.pending.isEmpty()) flushSearchHits();
                 s.done = true;
+                m_mapSearches.ended(it.key(), QDateTime::currentMSecsSinceEpoch());   // [maps-1]
                 log(QStringLiteral("search #%1 done: %2 results").arg(it.key()).arg(s.hits));
                 emit searchDone(it.key());
             }
@@ -385,10 +397,21 @@ mx::RangeSource *GnutellaPlugin::openSource(const QString &downloadId, const mx:
         auto it = m_servents.constFind(guidHex(d.guid));
         if (it != m_servents.constEnd() && !it->proxies.isEmpty()) d.proxies = it->proxies;
     }
+    d.proxies = pushProxiesKept(d.proxies);   // [maps-618] also those of a source link ("pp=")
     auto *s = new GnutSource(this, downloadId, h, size, d, src, m_alive, nullptr);
     m_sources << s;
     for (int i = int(m_sources.size()) - 1; i >= 0; --i) if (!m_sources[i]) m_sources.removeAt(i);
     return s;
+}
+
+QList<HostPort> GnutellaPlugin::pushProxiesKept(const QList<HostPort> &proxies) const
+{
+    bool onPrivate = m_externalIp ? !isRoutableIp(m_externalIp) : false;
+    if (!m_externalIp) {
+        const QList<UltrapeerConnection *> ups = connectedUps();
+        onPrivate = !ups.isEmpty() && std::none_of(ups.cbegin(), ups.cend(), [](const UltrapeerConnection *c) { return isRoutableIp(c->address().ip); });
+    }
+    return mx::gnut::pushProxiesKept(proxies, onPrivate, [this](const HostPort &h) { return isSelf(h); });
 }
 
 bool GnutellaPlugin::requestPush(GnutSource *s, const SourceDesc &d)
@@ -397,7 +420,8 @@ bool GnutellaPlugin::requestPush(GnutSource *s, const SourceDesc &d)
     const HostPort self = selfAddress();
     if (!self.isValid()) return false;
     const QList<UltrapeerConnection *> ups = connectedUps();
-    if (ups.isEmpty() && d.proxies.isEmpty()) return false;
+    const QList<HostPort> proxies = pushProxiesKept(d.proxies).mid(0, 3);   // [maps-618]
+    if (ups.isEmpty() && proxies.isEmpty()) return false;
     PushWait w;
     w.src = s;
     w.deadline = QDateTime::currentMSecsSinceEpoch() + 45000;
@@ -410,9 +434,9 @@ bool GnutellaPlugin::requestPush(GnutSource *s, const SourceDesc &d)
     p.tls = tlsAdvertised();   // [enc-1] the pushing host may connect back with TLS
     const QByteArray payload = buildPushPayload(p);
     for (UltrapeerConnection *c : ups) c->send(Message::make(MsgPush, payload, 6));
-    for (const HostPort &pp : d.proxies.mid(0, 3)) sendPushProxyRequest(pp, d.guid, d.index);
+    for (const HostPort &pp : proxies) sendPushProxyRequest(pp, d.guid, d.index);
     log(QStringLiteral("PUSH request for %1 (%2) via %3 ultrapeers + %4 push proxies").arg(guidHex(d.guid), userText(d.name.left(60)))
-            .arg(ups.size()).arg(qMin(3, int(d.proxies.size()))));
+            .arg(ups.size()).arg(proxies.size()));
     return true;
 }
 
@@ -490,7 +514,7 @@ void GnutellaPlugin::altLocsFound(const QString &downloadId, const QByteArray &s
         SourceDesc d;
         d.guid = p.guid;
         d.firewalled = true;
-        d.proxies = p.proxies;
+        d.proxies = pushProxiesKept(p.proxies);   // [maps-618]
         d.sha1 = sha1;
         if (f) d.name = f->name;
         const QString k = d.userId() + QLatin1Char('|');
@@ -543,7 +567,7 @@ void GnutellaPlugin::browse(quint32 requestId, const mx::UserRef &u)
     p.port = self.port;
     p.tls = tlsAdvertised();   // [enc-1]
     for (UltrapeerConnection *c : connectedUps()) c->send(Message::make(MsgPush, buildPushPayload(p), 6));
-    for (const HostPort &pp : d.proxies.mid(0, 3)) sendPushProxyRequest(pp, d.guid, 0);
+    for (const HostPort &pp : pushProxiesKept(d.proxies).mid(0, 3)) sendPushProxyRequest(pp, d.guid, 0);   // [maps-618]
     QPointer<BrowseClient> bp(b);
     QTimer::singleShot(45000, this, [bp] { if (bp && bp->received() == 0) bp->abort(); });
 }

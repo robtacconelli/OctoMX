@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // OctoMX: BitTorrent plugin: seed/download, pause/resume/remove, wanted files, URL add.
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QScopeGuard>
+#include <QtCore/QUrl>
+#include <QtCore/QUrlQuery>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
 
 #include "bt_test_util.h"
+#include "mx/net_policy.h"
 
 using namespace bttest;
 
@@ -15,6 +19,7 @@ private slots:
     void seedLocalFileAndDownload();
     void multiFileWantedPauseResumeRemove();
     void addFromHttpUrl();
+    void aTorrentLinkIsNotSentHomeByTheInternet();
     void liveReconfigureAndServers();
 };
 
@@ -325,6 +330,86 @@ void TstBtTransfer::addFromHttpUrl()
     QCOMPARE(b.be->addTorrent(tf, {}, QString(), true, {}, &err), id);   // duplicate by path
 }
 
+// [maps-618] a web server for the .torrent fetch: /to?u=<url> redirects there (302), anything else is `body`; it counts
+// what it was asked
+class HopHttp : public QTcpServer {
+public:
+    QByteArray body;
+    int asked = 0;
+    HopHttp()
+    {
+        connect(this, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *s = nextPendingConnection()) {
+                connect(s, &QTcpSocket::readyRead, s, [this, s] {
+                    const QByteArray req = s->readAll();
+                    if (!req.contains("\r\n\r\n"))
+                        return;
+                    ++asked;
+                    const QUrl target(QString::fromLatin1("http://x" + req.split(' ').value(1)));
+                    if (target.path() == QLatin1String("/to")) {
+                        const QByteArray to = QUrlQuery(target).queryItemValue(QStringLiteral("u"), QUrl::FullyDecoded).toLatin1();
+                        s->write("HTTP/1.1 302 Found\r\nLocation: " + to + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    } else {
+                        s->write("HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nConnection: close\r\nContent-Length: "
+                                 + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                    }
+                    s->disconnectFromHost();
+                });
+                connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+    }
+    QString base() const { return QStringLiteral("http://127.0.0.1:%1").arg(serverPort()); }
+};
+
+// [maps-618] the .torrent fetch of a link (a result's torrentUrl): a redirect from the internet into this computer or
+// its network is not followed, hop by hop, also to a name that resolves there; the add fails with the reason. From
+// home to the internet and inside home it is followed as before. A second server stands for the internet
+// (mx::netpolicy::setOutsideForTest())
+void TstBtTransfer::aTorrentLinkIsNotSentHomeByTheInternet()
+{
+    const QString root = freshDir(QStringLiteral("transfer5"));
+    makeFile(root + QStringLiteral("/share/home.bin"), 200 * 1024, 31);
+    makeFile(root + QStringLiteral("/share/net.bin"), 200 * 1024, 32);
+    HopHttp home, net;
+    home.body = makeTorrent(root + QStringLiteral("/share/home.bin"), 64 * 1024);
+    net.body = makeTorrent(root + QStringLiteral("/share/net.bin"), 64 * 1024);
+    QVERIFY(home.listen(QHostAddress::LocalHost) && net.listen(QHostAddress::LocalHost));
+    const QString netPort = QString::number(net.serverPort());
+    mx::netpolicy::setOutsideForTest({QStringLiteral("127.0.0.1:") + netPort, QStringLiteral("[::1]:") + netPort, QStringLiteral("localhost")});
+    const auto unmark = qScopeGuard([] { mx::netpolicy::setOutsideForTest({}); });
+    Node b(root + QStringLiteral("/b"));
+    b.create();
+    QVERIFY(b.start());
+    QHash<QString, QString> added, failed;
+    connect(b.ev, &mx::BitTorrentEvents::urlTorrentAdded, this, [&](const QString &u, const QString &i) { added.insert(u, i); });
+    connect(b.ev, &mx::BitTorrentEvents::urlTorrentFailed, this, [&](const QString &u, const QString &e) { failed.insert(u, e); });
+    auto via = [](const QString &server, const QString &to) { return server + QStringLiteral("/to?u=") + QString::fromLatin1(QUrl::toPercentEncoding(to)); };
+    auto fetch = [&](const QString &url) {
+        QString err;
+        b.be->addTorrent(url, {}, root + QStringLiteral("/dl"), true, {}, &err);
+        return QTest::qWaitFor([&] { return added.contains(url) || failed.contains(url); }, 15000);
+    };
+    const QString reason = QStringLiteral("Redirected from the internet to this computer or its network: refused");
+    const QString homeByName = QStringLiteral("http://localhost:%1/t.torrent").arg(home.serverPort());
+    for (const QString &url : {via(net.base(), home.base() + QStringLiteral("/t.torrent")),                         // out, home
+                               via(net.base(), via(net.base(), home.base() + QStringLiteral("/t.torrent"))),      // out, out, home
+                               via(net.base(), homeByName)}) {                                                   // a name that resolves home
+        QVERIFY(fetch(url));
+        QCOMPARE(failed.value(url), reason);
+    }
+    QCOMPARE(home.asked, 0);
+    // home to the internet, inside home: followed
+    const QString out = via(home.base(), net.base() + QStringLiteral("/t.torrent"));
+    QVERIFY(fetch(out));
+    QVERIFY2(!failed.contains(out), qPrintable(failed.value(out)));
+    QCOMPARE(added.value(out), infoHashOf(net.body));
+    const QString inside = via(home.base(), via(home.base(), home.base() + QStringLiteral("/t.torrent")));
+    QVERIFY(fetch(inside));
+    QVERIFY2(!failed.contains(inside), qPrintable(failed.value(inside)));
+    QCOMPARE(added.value(inside), infoHashOf(home.body));
+}
+
 void TstBtTransfer::liveReconfigureAndServers()
 {
     const QString root = freshDir(QStringLiteral("transfer4"));
@@ -349,6 +434,15 @@ void TstBtTransfer::liveReconfigureAndServers()
         n.plugin->addServer(QStringLiteral("192.0.2.7:6881"), QString());
         n.plugin->addServer(QStringLiteral("udp://tracker.example.invalid:1337/announce"), QString());
         QCOMPARE(n.plugin->servers().size(), before.size() + 2);
+        // [6.17] Remove of a DHT bootstrap router (a row that is not the user's) takes it out of the setting, as in 6.16
+        QString router;
+        for (const mx::ServerEntry &e : before)
+            if (!e.isStatic) router = e.id;
+        QVERIFY(!router.isEmpty());
+        n.plugin->removeServer(router);
+        QCOMPARE(n.plugin->servers().size(), before.size() + 1);
+        QVERIFY(!n.settings.value(QString(mx::keys::bt::DhtBootstrapNodes)).toStringList().contains(router));
+        QVERIFY(!n.settings.value(QString(mx::keys::bt::DhtBootstrapNodes)).toStringList().isEmpty());
         n.plugin->stop();
         QCOMPARE(n.plugin->status().state, mx::ConnState::Disconnected);
     }

@@ -32,12 +32,14 @@ public:
     // Probe: HEAD (→ GET bytes=0-N fallback / range check / sniff). Fetch: GET whole body ≤ maxBytes.
     void start(Mode mode, const QUrl &url, bool sniff = true, qint64 maxBytes = 0);
     void abort();
+    QUrl askedLast() const { return m_url; }   // [maps-1] after redirects, also when it failed
 signals:
     void done(const mx::ProbeOutcome &o);
 
 private:
     void sendHead(const QUrl &u);
     void sendGet(const QUrl &u);
+    void follow(const QUrl &next, void (ProbeJob::*send)(const QUrl &));   // [maps-618] a redirect
     void onHeadFinished();
     void onGetMeta();
     void onGetData();

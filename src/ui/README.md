@@ -147,7 +147,8 @@ list (the Remove Download question, [ui-j]), Cancel on the upload list, Delete F
 Script verbs added through `ScriptDriver::addCommandHandler` (any page): `open-ignored`,
 `open-browse <user> [net]`, `open-whois <user> [net]`, `open-pm <user> [net]`, `open-chat <user>`,
 `pm-say <user> <text>`, `close-window <objectName>`. Page verbs: Chat `join <room>`, `say <text>`,
-`part`, `subtab list|<n>|<room>`; Shared Files `share-folder <path> [norecurse]`,
+`part`, `subtab list|<n>|<room>`; Networks `subtab overview|protocol|maps|<network key>|<n>` (a network's key opens
+Network Maps with that network, `NetworksPage::tabName`); Shared Files `share-folder <path> [norecurse]`,
 `unshare-folder <path>`, `rescan`. Screenshots: `tools/shots-ui-b.sh <out-dir> [build-dir]`.
 
 ## ui-d additions (service wiring, fonts, persistence)
@@ -166,9 +167,9 @@ Script verbs (ui-d): `select-text|dblclick-text|context-menu-text <list> <text>`
 `<text>` in any column), `move-window|resize-window <obj> a b`, `expect-window <obj> x y w h`,
 `sort|expect-sort <list> <col> asc|desc`, `move-column <list> <logical> <visual>`,
 `expect-column-pos <list> <logical> <visual>`, `set-splitter|expect-splitter <name> <size0>`,
-`expect-subtab networks <i>`, `expect-choice <menubutton> <data>`. Screenshots: `tools/shots-ui-d.sh <out> [build]`.
+`expect-subtab networks <name or n>` (as `subtab` reads it; `maps`: any network chosen), `expect-choice <menubutton> <data>`. Screenshots: `tools/shots-ui-d.sh <out> [build]`.
 Test hooks: `SearchTab::s_askHook / s_resumeDialogHook`, `TransfersPage::s_askHook / s_dirHook /
-s_loadIncompleteHook`, `NetworksPage::s_importHook`, `FileDownloadDialog::s_browseHook`.
+s_loadIncompleteHook`, `NetworksPage::s_importHook / s_exportHook`, `FileDownloadDialog::s_browseHook`.
 
 ## ui-e additions (scale, sizes, columns, open file, feedback)
 

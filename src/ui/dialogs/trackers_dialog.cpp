@@ -139,9 +139,21 @@ QString stateText(const Tracker &t)
         return QObject::tr("Asking again...");
     case Tracker::Working: return QObject::tr("Working");
     case Tracker::Failed: return QObject::tr("Not working");
+    //: Edit Trackers, the State column: a WebTorrent tracker (ws://, wss://) that is kept in the list but not asked
+    case Tracker::NotUsed: return QObject::tr("Not used");
     case Tracker::Unknown: break;
     }
     return QObject::tr("Not asked yet");
+}
+
+// [wt-617] the Message column of a WebTorrent tracker that is not used
+QString notUsedText(const Tracker &t)
+{
+    if (t.notUsedWhy == Tracker::ProxySet)
+        //: Edit Trackers, the Message column of a WebTorrent tracker (ws://, wss://) that is not asked: a proxy is set in Settings
+        return QObject::tr("WebTorrent cannot go through a proxy.");
+    //: Edit Trackers, the Message column of a WebTorrent tracker (ws://, wss://) that is not asked: the switch in Settings, BitTorrent is off
+    return QObject::tr("WebTorrent is off (Settings, BitTorrent).");
 }
 
 const Tracker *trackerIn(const QList<Tracker> &list, const QString &key)
@@ -198,7 +210,9 @@ TrackerInput::TrackerInput(bool one, QWidget *parent) : QWidget(parent)
         m_line = new QLineEdit(this);
         m_line->setObjectName(QStringLiteral("trackerAddress"));
         m_line->setFixedHeight(S(21));
-        m_line->setToolTip(tr("The address of the tracker. It starts with http://, https:// or udp://."));
+        //: Edit Trackers, Add or Change: the box for one tracker address. ws:// and wss:// are WebTorrent trackers
+        m_line->setToolTip(tr("The address of the tracker. It starts with http://, https:// or udp://, or ws:// or wss:// for "
+                              "WebTorrent (asked only while WebTorrent is on)."));
         connect(m_line, &QLineEdit::textChanged, this, &TrackerInput::check);
         lay->addWidget(m_line);
         setFocusProxy(m_line);
@@ -345,7 +359,8 @@ void EditTrackersDialog::fill()
         put(m_model, i, 4, number(t.peers), text, QString(), true);
         // [i2p-616] while it is asked again, the message is the last time's
         put(m_model, i, 5,
-            t.state == Tracker::Waiting && !t.message.isEmpty()
+            t.state == Tracker::NotUsed ? notUsedText(t)   // [wt-617]
+            : t.state == Tracker::Waiting && !t.message.isEmpty()
                 //: Edit Trackers, the Message column while the tracker is asked again: %1 what the tracker or the system said the last time
                 ? QObject::tr("Last time: %1").arg(t.message.simplified())
                 : t.message.simplified(),

@@ -184,7 +184,7 @@ void UploadQueue::promote()
     for (int guard = 0; guard < 100; ++guard) {
         // the first in the queue whose user has the fewest running uploads
         UpPtr best;
-        int bestRunning = 0, waiting = 0;
+        int bestRunning = 0, waiting = 0, fresh = 0;
         for (const UpPtr &u : std::as_const(m_ups)) {
             if (u->stage != Waiting || (u->notBefore > now && !u->forced)) continue;
             int run = 0;
@@ -192,9 +192,10 @@ void UploadQueue::promote()
             if (u->forced) { best = u; bestRunning = -1; break; }
             if (run >= perUser) continue;
             ++waiting;
+            if (!mx::slowRecently(u->slowAtMs, now)) ++fresh;   // [ed2kslots-617] r2
             if (!best || (u->priority == best->priority && run < bestRunning)) { best = u; bestRunning = run; }
         }
-        if (pool) pool->setWaiting(mx::Net::Soulseek, waiting, 5000);
+        if (pool) pool->setWaiting(mx::Net::Soulseek, waiting, 5000, fresh);
         if (!best) break;
         const bool forced = best->forced;
         if (pool) {
@@ -204,6 +205,7 @@ void UploadQueue::promote()
             break;
         }
         best->slot = true;
+        if (!forced) m_stallFreed.taken();   // [ed2kslots-617] r2
         best->forced = false;
         begin(best);
     }
@@ -253,7 +255,7 @@ void UploadQueue::dial(const UpPtr &u)
         if (u->stage != Dialling) { if (l) l->close(); return; }
         if (!l) return putBack(u, MX_TT("User unavailable: %1").ours(why));
         QByteArray got;
-        QTcpSocket *s = l->takeSocket(&got);
+        QTcpSocket *s = l->takeSocket(&got, &u->note);
         if (!s) return putBack(u, MX_TT("User unavailable"));
         s->setParent(this);
         u->sock = s;
@@ -277,6 +279,7 @@ void UploadQueue::onData(const UpPtr &u)
     const quint64 off = qFromLittleEndian<quint64>(u->offsetBytes.constData());
     if (off > quint64(u->file.size)) return end(u, mx::TransferState::Error, MX_TT("The user asked for a place behind the end of the file"));
     u->sending = true;
+    u->slow.reset(u->sent - (u->sock->bytesToWrite() + mx::systemUnsent(u->sock)));   // [ed2kslots-617] r2
     u->pos = u->start = qint64(off);
     u->startedAt = u->rateAt = m_clock.elapsed();
     m_p->noteUploadStarted(u->file, u->start);   // [share-gnut]
@@ -374,6 +377,125 @@ void UploadQueue::putBack(const UpPtr &u, const mx::TypedText &why)
     u->stage = Waiting;
     u->shownRank = -1;
     u->notBefore = m_clock.elapsed() + 60000;
+    promoteSoon();
+}
+
+// [ed2kslots-617] r2 mx/upload_stall.h: the downloader took too little of what waited for it (in our socket's buffer or
+// the system's), and a queued download could have the slot
+bool UploadQueue::stalled(const UpPtr &u, qint64 now)
+{
+    const qint64 left = u->sock ? u->sock->bytesToWrite() + mx::systemUnsent(u->sock) : 0;
+    const bool link = onLink(u, now, left);
+    if (!u->stall.sample(now, u->sent - left, u->pos < u->file.size || link, link, m_p->timing.slotStallMs)) return false;
+    return slotWanted(u, now);
+}
+
+// [ed2kslots-617] r3 more waits for it than may be in flight: mx::inFlightAllowance, the one rule of every network (before:
+// a fixed 32 KiB)
+bool UploadQueue::onLink(const UpPtr &u, qint64 now, qint64 left)
+{
+    mx::RateLimiter *lim = m_p->ctx().limiter;
+    const qint64 share = lim && u->sock && !lim->exempt(u->sock->peerAddress()) ? lim->flowShareBps(mx::RateLimiter::Up, mx::Net::Soulseek, u.get()) : 0;
+    return left > mx::inFlightAllowance(share, u->takenRate.sample(now, u->sent - left));
+}
+
+QList<std::pair<qint64, qint64>> UploadQueue::linkBooking() const
+{
+    QList<std::pair<qint64, qint64>> l;
+    for (const UpPtr &u : m_ups)
+        if (u->stage == Sending && u->sending) l.append({u->stall.sampledMs(), u->stall.linkTotalMs()});
+    return l;
+}
+
+// queued files of other users that may start now (as promote() picks), or with the shared slots downloads of another
+// network that wait; in *fresh those of them the slow rule did not give back lately. Not one of the same user: it would
+// wait behind the same slow line
+int UploadQueue::queuedWanting(const UpPtr &u, qint64 now, int *fresh)
+{
+    const int perUser = m_p->ctx().settings ? qBound(1, m_p->ctx().settings->i(keys::transfers::MaxUploadsPerUser), 100) : 1;
+    int waiting = 0;
+    *fresh = 0;
+    for (const UpPtr &o : std::as_const(m_ups)) {
+        if (o->stage != Waiting || o->user == u->user || (o->notBefore > now && !o->forced)) continue;
+        int run = 0;
+        for (const UpPtr &x : std::as_const(m_ups)) if (x->stage != Waiting && x->stage != Ending && x->user == o->user) ++run;
+        if (!o->forced && run >= perUser) continue;
+        ++waiting;
+        if (!mx::slowRecently(o->slowAtMs, now)) ++*fresh;
+    }
+    if (mx::UploadSlots *pool = m_p->ctx().uploadSlots)
+        for (int n = 0; n <= int(mx::LastNet); ++n)
+            if (mx::Net(n) != mx::Net::Soulseek) {
+                waiting += pool->waiting(mx::Net(n));
+                *fresh += pool->freshWaiting(mx::Net(n));
+            }
+    return waiting;
+}
+
+// one could have the slot, and not one a slot given back a moment ago waits for already
+bool UploadQueue::slotWanted(const UpPtr &u, qint64 now)
+{
+    int fresh = 0;
+    return queuedWanting(u, now, &fresh) > m_stallFreed.pending(now, 5000);
+}
+
+// [ed2kslots-617] r2 the slow rule (mx/upload_stall.h): under a tenth of its part of the limit over the window, mostly for
+// the link (not a peer the limit does not hold: no part), one slot a minute, one of those that could have it not given
+// back so lately
+bool UploadQueue::slow(const UpPtr &u, qint64 now)
+{
+    mx::RateLimiter *lim = m_p->ctx().limiter;
+    const qint64 left = u->sock ? u->sock->bytesToWrite() + mx::systemUnsent(u->sock) : 0;
+    const qint64 part = lim && u->sock && !lim->exempt(u->sock->peerAddress()) ? lim->evenPartBps(mx::RateLimiter::Up) : 0;
+    if (!u->slow.sample(now, u->sent - left, part, onLink(u, now, left), mx::slowTimes().windowMs)) return false;
+    if (!m_slowGap.due(now)) return false;
+    int fresh = 0;
+    const int waiting = queuedWanting(u, now, &fresh);
+    return fresh > 0 && waiting > m_stallFreed.pending(now, 5000);
+}
+
+// Back to the end of the queue (its priority's part of it), no slot before its hold. The downloader is told the upload
+// failed (as when the file connection ends early: the programs then ask for the file again, and it keeps the place it
+// has), the file connection is closed with what waits in it; when its turn comes it is asked again whether the file may
+// come and names the byte it has got to
+void UploadQueue::stallBack(const UpPtr &u, qint64 now, bool slowRule)
+{
+    const qint64 left = u->sock ? u->sock->bytesToWrite() + mx::systemUnsent(u->sock) : 0;
+    // [ed2kslots-617] r2 the slow rule: no strike, its fixed hold (a longer one of a stall stays)
+    const qint64 hold = slowRule ? qMax(mx::slowTimes().holdMs, u->notBefore - now) : u->strikes.next(now, m_p->timing.slotStallHoldMs);
+    if (slowRule) {
+        u->slowAtMs = now;
+        m_slowGap.released(now);
+    }
+    m_stallFreed.freed(now);
+    // what waits in the buffers goes with the connection (below): it never left. Off the row's count and off the traffic
+    // counted for Soulseek (not given back to the limit: it was charged when written)
+    const qint64 dropped = qMin(left, u->sent);
+    if (dropped > 0)
+        if (mx::RateLimiter *lim = m_p->ctx().limiter) lim->unaccount(mx::RateLimiter::Up, mx::Net::Soulseek, dropped, dropped);
+    if (slowRule) m_p->noteUploadSlow(u->slow.takenBps(), u->slow.partBps(), u->slow.spanMs(), hold);
+    else m_p->noteUploadStalled(u->file, u->stall.takenInWindow(u->sent - left), u->stall.windowMs(now), hold);
+    release(u);
+    if (PeerLink *l = m_p->existingPeer(u->user)) l->send(peer::UploadFailed, Writer().str(u->rawPath).d);
+    if (QTcpSocket *s = u->sock) {
+        u->sock = nullptr;
+        s->disconnect(this);
+        s->abort();
+        s->deleteLater();
+    }
+    u->sent -= dropped;
+    u->stall.reset();
+    u->throttled = false;
+    u->sending = false;
+    u->offsetBytes.clear();
+    u->asked = false;
+    u->stage = Waiting;
+    u->shownRank = -1;
+    u->rate = 0;
+    u->notBefore = now + hold;
+    m_ups.removeOne(u);
+    m_ups << u;
+    sortQueue();
     promoteSoon();
 }
 
@@ -480,14 +602,17 @@ void UploadQueue::tick()
         if (!m_ups.contains(u)) continue;
         // [share-gnut] a slot that moves nothing is given back: the answer to "may the file come?" and the
         // downloader's first 8 bytes on the file connection come at once from a program that still wants the
-        // file (timing.slotAnswerMs), and a downloader that takes no byte for timing.slotStallMs (its own
-        // buffers and ours are full by then) is not reading. Connecting is bounded by timing.peerTimeoutMs.
+        // file (timing.slotAnswerMs). Connecting is bounded by timing.peerTimeoutMs. [ed2kslots-617] r2 A downloader
+        // that takes too little of what waits for it goes back to the queue when a queued download could have the slot
+        // (stalled(); before, one that took no byte for a minute lost its slot also with nobody waiting, and one that
+        // took a few bytes now and then kept it)
         const auto &t = m_p->timing;
         if (u->stage == Asking && now - u->since > (u->asked ? t.slotAnswerMs : 60000)) putBack(u, MX_TT("The user did not answer"));
         else if (u->stage == Dialling && now - u->since > 60000) putBack(u, MX_TT("The user did not answer"));
         else if (u->stage == Sending && !u->sending && now - u->since > t.slotAnswerMs) putBack(u, MX_TT("The user did not answer"));
-        else if (u->stage == Sending && now - u->since > t.slotStallMs) end(u, mx::TransferState::TimedOut, MX_TT("Timed Out"));
         else if (u->stage == Ending && now - u->since > 60000) end(u, mx::TransferState::Completed, MX_TT("Finished"));
+        else if (u->stage == Sending && u->sending && stalled(u, now)) stallBack(u, now, false);
+        else if (u->stage == Sending && u->sending && slow(u, now)) stallBack(u, now, true);   // [ed2kslots-617] r2
         else if (u->stage == Sending && u->sending) {
             if (now > u->rateAt) u->rate = int(u->rateBytes * 1000 / (now - u->rateAt));
             u->rateAt = now;

@@ -27,12 +27,15 @@
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/fwd.hpp>
+#include <libtorrent/session_types.hpp>   // [readd-617] remove_flags_t
+#include <libtorrent/span.hpp>
 #include <libtorrent/torrent_handle.hpp>
 #include <libtorrent/torrent_status.hpp>
 
 #include "bt_common.h"
 #include "mx/dht_counts.h"
 #include "mx/torrent_announce.h"
+#include "bt_map.h"   // [maps-1]
 #include "bt_pacing.h"
 #include "bt_up_memory.h"
 #include "mx/plugin.h"
@@ -75,7 +78,11 @@ public:
     // [safe-1] everything verified of the torrent is written to its files
     virtual void wFlushed(const QString &id) { Q_UNUSED(id) }
     virtual void wTorrentFinished(const TorrentSnapshot &snap) = 0;   // fresh snapshot
-    virtual void wTorrentRemoved(const QString &id) = 0;
+    // [readd-617] gen: the add of the torrent that left (AddRequest::gen; 0: restored at the start)
+    virtual void wTorrentRemoved(const QString &id, quint64 gen) = 0;
+    // [readd-617] a report of torrent id's add number gen is for the torrent the facade has (false: that add was removed
+    // and the id added again since; the report is dropped). Asked on the main thread before each report of a torrent
+    virtual bool wCurrent(const QString &id, quint64 gen) const { Q_UNUSED(id) Q_UNUSED(gen) return true; }
     // [mine-614e] the plugin's word number seq on the row of torrent id is settled: the snapshots from now on show it
     virtual void wNoRowSettled(const QString &id, quint64 seq) { Q_UNUSED(id) Q_UNUSED(seq) }
     // [own2-612] TorrentBackend::leftWord, posted before the torrent's wTorrentRemoved
@@ -93,6 +100,8 @@ public:
     virtual void wLog(const QString &text) = 0;
     virtual void wTraces(const QHash<QString, TorrentTrace> &traces) { Q_UNUSED(traces) }   // [iss-47] audit point 4
     virtual void wDhtCounts(const DhtCounts &c) { Q_UNUSED(c) }   // [iss-47] round 3, with the status
+    virtual void wMap(const NetworkMap &m) { Q_UNUSED(m) }        // [maps-1] while it is watched
+    virtual void wMapCounters(const QList<MapCounter> &c) { Q_UNUSED(c) }   // [maps-1] once a second
     virtual void wAnnounced(const QString &id, const AnnounceResult &r) { Q_UNUSED(id) Q_UNUSED(r) }   // [iss-51] -> announceNow
     // [glue-3] wire = peer traffic + DHT + tracker bytes since the last call; payload = file data
     virtual void wAccount(qint64 wireDown, qint64 wireUp, qint64 payloadDown, qint64 payloadUp) = 0;
@@ -122,6 +131,7 @@ struct AddRequest {
     QList<int> wantedFiles;
     bool held = false;                              // [i2p-1] added when releaseTorrent() says so
     QString namesText;                              // [iss-12] the files that got free names (the engine is told after the add)
+    quint64 gen = 0;                                // [readd-617] the facade's number of this add (one per add of an id)
 };
 
 class Worker : public QObject {
@@ -144,6 +154,9 @@ public:
     void init(const Config &cfg, const QStringList &userNodes, const QStringList &userTrackers);
     void goOnline(const Config &cfg);
     void goOffline(int timeoutMs, bool ending = false);   // save everything, then take the session offline
+    // [limit-617] r4 the stop's first step (BtPlugin::stop()): libtorrent pauses, and this returns once its network
+    // thread did it (no byte of a peer goes out after it), before the upload limit is told that its reports end
+    void pauseNow();
     // [safe-1] the safe quit, first step: the session stops transferring, every torrent's resume
     // data is requested (written after its files were synced); no wait. quitSaving() (any thread):
     // requests of this step are still outstanding
@@ -157,8 +170,16 @@ public:
     static constexpr int kSessionEndMs = 10000;
     void applyConfig(const Config &cfg);
     void setRateLimits(int downBps, int upBps);
+    // [limit-617] r4 the MAIN thread, while this worker does not answer (BtPlugin::pollRates()): libtorrent's upload
+    // limit set without it. A post to libtorrent's own thread (session_handle::apply_settings: no lock, no wait); the
+    // session lives while the main thread is here (it is destroyed only in teardown() and ~Worker(), which the main
+    // thread waits for in ~BtPlugin()). The next setRateLimits() applies the limits again, the same ones included
+    void setUploadFromMainThread(int upBps);
     void setUserNodes(const QStringList &nodes, const QStringList &trackers);
     void addDhtNode(const QString &host, int port);
+    void setMapWatched(bool on);   // [maps-1] bt_map.cpp
+    void askMap();
+    void forgetMapLookups();       // [maps-618] the user cleared the search history
 
     void addTorrent(const AddRequest &req);
     void releaseTorrent(const QString &id);        // [i2p-1]
@@ -166,7 +187,43 @@ public:
     void mergeTrackers(const QString &id, const std::vector<std::string> &trackers, bool link);
     void requestTrackers(const QString &id);   // [trk-1] -> wTrackers
     void editTrackers(const QString &id, const TrackerEdit &edit);
-    void removeTorrent(const QString &id, bool deleteFiles, bool quiet = false);   // [i2p-1] quiet: its trackers are not told
+    // [i2p-1] quiet: its trackers are not told. [readd-617] gen: the add the facade removes (kAnyAdd: the one here)
+    static constexpr quint64 kAnyAdd = ~quint64(0);
+    void removeTorrent(const QString &id, bool deleteFiles, bool quiet = false, quint64 gen = kAnyAdd);
+    void injectNotNow(const QString &id, int piece);   // [readd-617] r3: a piece for an add not in libtorrent yet: failed
+    // [readd-617] a command of the facade for its add gen of torrent id: run now, or, while that add waits behind the
+    // removal of the one before (Torrent::readd), kept for it (Torrent::readdOps)
+    // ifWaiting: run instead of keeping it (a command with data of its own, inject: told failed at once)
+    void forAdd(const QString &id, quint64 gen, std::function<void()> op, std::function<void()> ifWaiting = {});
+    static constexpr std::size_t kReaddOpsMax = 4096;   // [readd-617] r3: commands kept for one readd at most (forAdd)
+    // [readd-617] tests: the waits of m_leaving and of a readd looked at now as by the watchdog at its time
+    // (watchLeaving; does something only in builds with MX_TEST_HOOKS), and the alerts MX_TEST_READD_SWALLOW took away
+    void lookAtLeavingNowForTests();
+    std::atomic<int> m_testSwallowed{0};
+    // [readd-617] tests (MX_TEST_HOOKS): libtorrent's status of the torrents that changed, taken now (as by tick()) and
+    // reported before the next command is taken; with finishedId, again until that torrent is finished (or 30 s)
+    void stateUpdateNowForTests(const QString &finishedId = QString());
+    int m_testStateUpdates = 0;
+    // [readd-617] r3 tests (MX_TEST_HOOKS): libtorrent's removed or deleted alerts MX_TEST_READD_HOLD held back (count), and
+    // given to the worker now; the watchdog's look as at its time (watch time over for every front); whether the
+    // handle of torrent id is no longer valid (the torrent object of libtorrent destroyed)
+    std::atomic<int> m_testHeldCount{0};
+    void replayHeldForTests(int n = -1);   // [readd-617] r4: the first n held alerts (-1: all), and the torrents kept
+    void lookAsAtWatchTimeForTests();
+    bool handleGoneForTests(const QString &id);
+    bool frontGoneForTests(const QString &id);   // [readd-617] r4: the handle of the earlier add that leaves is not valid
+    int swapStepForTests(const QString &id);     // [readd-617] r4: Torrent::Swap::step (-1: no torrent)
+    bool shownForTests(const QString &id);       // [readd-617] r4: the torrent of id is told to the facade (not leaving)
+    bool knownForTests(const QString &id);       // [readd-617] r4: the worker has a torrent of id (restored, added)
+    bool rowlessForTests(const QString &id);     // [readd-617] r4: the torrent of id goes on without its row (Record::noRow)
+    // [readd-617] r5: the torrent of id is in libtorrent only to leave and quiet there (quietToLeave): paused, not auto
+    // managed, no DHT, LSD or PEX; with noTrackers also without trackers
+    bool quietForTests(const QString &id, bool noTrackers);
+    // [readd-617] r4: ops run now for torrent id, each as forAdd runs a command of the facade for its add now; with
+    // asNotRemoving, a torrent being removed is taken as not removed while they run (only the command's own guards hold)
+    void runForTests(const QString &id, const std::vector<std::function<void()>> &ops, bool asNotRemoving);
+    void everyTorrentForTests();   // [readd-617] r3 tests: the settings that reach every torrent, applied again changed
+    int watchedForTests(const QString &id);   // [readd-617] r3 tests: files of it whose writes are watched (origins)
     // [net-3] the upload rows of a torrent end now with this reason (it stops being offered)
     void endUploads(const QString &id, const TypedText &why);
     // [net-3] the Library's shared files (canonical paths): a finished torrent whose shared file left
@@ -222,6 +279,17 @@ public:
     void startProbe(const QString &id, std::shared_ptr<lt::add_torrent_params> atp);
     void stopProbe(const QString &id);
     int probesInSession() const { return m_probesInSession.load(); }   // tests: probes libtorrent holds now
+#ifdef MX_TEST_HOOKS
+    // [limit-617] r3 tests: libtorrent's own counters of each connected peer of a torrent, asked now (not the last
+    // report): its endpoints as "address:port", payload sent to it and received from it. [limit-617] r4 the MAIN thread
+    // only, as setUploadFromMainThread() (or a thread the main thread waits for before it destroys the plugin): the
+    // session lives as long as the plugin, not as long as the atomic pointer says
+    struct PeerBytes {
+        QString remote, local;
+        qint64 sent = 0, received = 0;
+    };
+    QList<PeerBytes> peerBytesForTests(const QString &id) const;
+#endif
     void addPeer(const QString &id, const QString &endpoint);
     void banPeerAddress(const QString &address);
 
@@ -234,6 +302,10 @@ public:
     // its snapshot until wNoRowSettled(id, seq) says that the snapshots after it show what the worker made of it
     void keepWithoutRow(const QString &id, quint64 seq = 0);
     void takeRowBack(const QString &id, quint64 seq = 0);
+    // [readd-617] r5: TorrentBackend::torrentsWithRows: the notes of left names (leftNamesFile) of an id no row has go
+    void torrentsWithRows(const QStringList &ids);
+    // [readd-617] r6: TorrentBackend::torrentNamesTaken: the engine's row has these names (Record::namesUntold)
+    void namesTaken(const QString &id, const QMap<int, QString> &names);
     QList<int> foreignFiles(const QString &id, const QList<int> &indexes);   // [seed-611] BtPlugin::foreignFiles
     TorrentBackend::FileOrigins fileOrigins(const QString &id);   // [own2-612] BtPlugin::fileOrigins
     void wantLeftWord(const QString &id);   // [own2-612] BtPlugin::wantLeftWord
@@ -263,9 +335,11 @@ private:
     };
     struct Torrent {
         QString id;
+        quint64 gen = 0;   // [readd-617] AddRequest::gen (0: restored at the start)
         lt::torrent_handle h;
         bool inSession = false;
         std::shared_ptr<lt::add_torrent_params> later;   // [i2p-1]
+        bool leavingOnly = false;   // [readd-617] r5: in libtorrent only to leave (quietToLeave): nothing runs it again
         bool behindProbe = false;   // [probe-604] `later` waits for the fetch of its file list to leave (sessionAdd())
         Record rec;
         std::shared_ptr<const lt::torrent_info> ti;
@@ -336,6 +410,18 @@ private:
         bool removing = false;
         bool quiet = false;         // [i2p-1]
         bool deleteFiles = false;
+        // [readd-617] libtorrent was asked to delete its files (or its part file) with the removal, and which of the two
+        // alerts came: it has left libtorrent when both did (see m_leaving)
+        bool deleting = false, removedSeen = false, deletedSeen = false;
+        bool afterLeaving = false;   // [readd-617] `later`: added once the earlier add of the id has left libtorrent
+        std::shared_ptr<AddRequest> readd;   // [readd-617] the id added again while the removal of this one waits
+        std::vector<std::function<void()>> readdOps;   // [readd-617] the facade's commands for the readd (forAdd)
+        // [readd-617] adds of the id removed while they waited behind this one (a readd, never in libtorrent): told right
+        // after this one's own removal, in this order (tellRemoved)
+        QList<quint64> goneAfter;
+        bool neverIn = false;   // [readd-617] in m_leaving, removed before it reached libtorrent: told at the front
+        qint64 waitSinceMs = 0;   // [readd-617] since when it waits for libtorrent (m_leaving front, readd behind a rename)
+        bool waitLogged = false;
         bool wantWord = false;      // [own2-612] TorrentBackend::wantLeftWord: takeLeftWord when it leaves the session
         bool sharingChecked = false;     // [net-3] compared with the last shared list
         bool traceSaved = true;          // [iss-47] rec.trace as in the record file
@@ -420,7 +506,8 @@ private:
             std::vector<std::pair<int, QString>> done;   // index, the path it had (an undo goes back to it)
             QMap<int, QString> before;                    // Record::names when it began
             QStringList oldPaths;                          // folders of these may be left empty
-            QStringList newPaths;                          // ... and of these (made for the rename, a failure left them empty)
+            QStringList newPaths;                          // the paths it gives the files
+            QStringList madeDirs;                          // [readd-617] r4: folders it made (mkpath): an undo prunes only these
             QStringList stuck;                             // an undo that failed for these files
             QString error;
             int inFlight = -1;
@@ -522,6 +609,74 @@ private:
     };
 
     void post(std::function<void()> fn);
+    // [readd-617] a report of torrent t: dropped on the main thread when t is no longer the facade's add of its id
+    template <typename F> void postFor(const Torrent &t, F fn)
+    {
+        post([sink = m_sink, id = t.id, gen = t.gen, fn = std::move(fn)] {
+            if (sink->wCurrent(id, gen))
+                fn();
+        });
+    }
+    void postSnapshots(const QList<TorrentSnapshot> &snaps, const QList<quint64> &gens);   // [readd-617] each as postFor()
+    // [readd-617] Adds of an id that was removed and added again: libtorrent deletes files asynchronously, and a new
+    // torrent of the same info hash is a torrent of its own there, whose files the old one's delete would take. So the
+    // removed one waits here (in the order of the adds) until libtorrent has let it go (torrent_removed_alert, and
+    // torrent_deleted_alert or torrent_delete_failed_alert when its files go), and the new one is not given to
+    // libtorrent before (Torrent::afterLeaving). Its alerts by handle are of nobody any more; those by info hash are
+    // its own while it is here (only one add of an id is in libtorrent at a time). In libtorrent 2.1.3 the delete job is
+    // queued before the stop job whose end posts torrent_removed_alert (session_impl::remove_torrent_impl, then
+    // torrent::abort), so the deleted alert is not needed there; the wait for both stays, it does not count on that order
+    std::map<QString, std::deque<Torrent>> m_leaving;
+    Torrent *leavingFront(const QString &id);
+    bool stillLeaving(const QString &id) const { return m_leaving.count(id) > 0; }
+    void leave(Torrent &t);                // into m_leaving (t is erased from m_t)
+    void leavingGone(const QString &id);   // the front has left libtorrent: told, the next one goes on
+    void leavingNext(const QString &id);
+    void tellRemoved(const Torrent &t);    // [readd-617] wTorrentRemoved of t, then of t.goneAfter
+    // [readd-617] the watchdog: a wait for an alert of libtorrent that may have been lost (alerts_dropped_alert, or none
+    // for watchMs): what libtorrent says now decides (now: also before watchMs, only what is certain)
+    void watchLeaving(bool now);
+    void leavingStuck(const QString &id, bool now);
+    void renameStuck(Torrent &t, bool now);
+    void persistWaitingReadds();   // [readd-617] at the end: what is kept of a readd that waits (r4: nothing, see there)
+    void waitForReaddSteps(qint64 untilMs, const QElapsedTimer &clock);   // [readd-617] r3: the steps they wait for, at the end
+    bool readdStepRuns(const Torrent &t) const;
+    void crashSeam(int at);   // [readd-617] r4 tests: MX_TEST_READD_CRASH_AT (dev builds), the process ends there
+    // [readd-617] r4: an add restored at the start whose removal was asked before (Record::kAfterRemove): it finishes what
+    // it was doing and leaves, told to nobody (the facade never has this add); an add of the id meanwhile waits for it
+    static constexpr quint64 kLeavingAtStart = ~quint64(0);
+    // [readd-617] r5: the names an add removed without its files leaves its files under (bt_worker.cpp, rebaseNames)
+    QString leftNamesFile(const QString &id) const;
+    bool writeLeftNames(const Torrent &t);
+    void rebaseNames(Torrent &t, const AddRequest &req);
+    void keepNameRules(Torrent &t);   // [readd-617] r6: the names an add comes with keep the name rules (pathKeepsNameRules)
+    QSet<QString> m_rowIds;     // [readd-617] r5: the torrents rows have (torrentsWithRows), once m_rowsKnown
+    bool m_rowsKnown = false;
+    // [readd-617] r5: an add that is in libtorrent only to leave: paused, no tracker, DHT, LSD or PEX, nothing runs it
+    void quietToLeave(Torrent &t, lt::add_torrent_params *atp);
+    lt::add_torrent_params persistAdd(Torrent &t, const AddRequest &req, qint64 sentBefore);
+    lt::remove_flags_t removeHow(const Torrent &t) const;   // [readd-617] r3: what goes with its removal
+    void onRemovedAlert(const QString &id, const lt::torrent_handle &h);   // [readd-617] r3: torrent_removed_alert
+    void onDeletedAlert(const QString &id, const lt::torrent_handle &h);   // torrent_deleted_alert, torrent_delete_failed_alert
+    bool testHold(const char *kind, const QString &id, const lt::torrent_handle &h);
+    struct HeldAlert {
+        QString kind, id;
+        lt::torrent_handle h;
+    };
+    std::vector<HeldAlert> m_testHeld;   // [readd-617] r3 tests: MX_TEST_READD_HOLD
+    std::vector<std::shared_ptr<lt::aux::torrent>> m_testKept;   // [readd-617] r4 tests: MX_TEST_READD_KEEP
+    QStringList m_testHold;
+    bool m_testKeep = false;
+    bool testDeleteRuns(const QString &id, const Torrent &f) const;
+    void testKeep(const lt::torrent_handle &h);
+    void testLetKeptGo();
+    int m_testStallRenameAfter = -1;     // [readd-617] r3 tests: MX_TEST_READD_STALL_RENAME_AFTER
+    int m_testRenameFailAt = -1;         // [readd-617] r4 tests: MX_TEST_READD_RENAME_FAIL_AT
+    qint64 m_testEndWaitMs = -1;         // [readd-617] r4 tests: MX_TEST_READD_END_WAIT_MS
+    bool m_testEndUnsettled = false;     // [readd-617] r3 tests: MX_TEST_READD_END_UNSETTLED
+    qint64 m_leavingWatchMs = 60000;   // [readd-617] tests: MX_TEST_READD_WATCH_MS (dev builds)
+    QStringList m_testSwallow;         // [readd-617] tests: MX_TEST_READD_SWALLOW (dev builds), alert kinds taken away once
+    bool testSwallow(const char *kind);
     void scheduleAlerts();
     void drainAlerts();
     void handleAlert(lt::alert *a);
@@ -575,6 +730,22 @@ private:
     void unwritten(const QString &id, int what, const QString &err);   // a write failed
     void writtenNow(const QString &id, int what);                        // a write worked
     void retryUnwritten(bool closing);
+    // [readd-617] r7: a removed torrent's record, resume data, .torrent or note that could not be removed (on Windows a
+    // scanner, an indexer or a reader that holds it open without sharing its delete): removed again 1 s later, 5 s after
+    // that, then every 30 s (tick), and once at the close. Meanwhile, and after a stop, <id>.gone beside it says that the
+    // torrent was removed: a start never restores a record older than that mark, it removes what is left (settleGone).
+    // A new add of the id ends it (its files are its own then)
+    struct Unremoved {
+        QStringList paths;
+        int failed = 1, rounds = 0;
+        qint64 dueMs = 0;
+    };
+    QHash<QString, Unremoved> m_unremoved;
+    QString goneFile(const QString &id) const;
+    void removeOrLater(const QString &id, const QString &path);
+    void retryUnremoved(bool closing);
+    QSet<QString> settleGone();   // at the start: the ids whose records are not restored
+    void forgetGone(const QString &id);   // a new add of the id
     // [i2p-1] about to run in the normal session (libtorrent announces at once): no longer "never run", on the disk first
     void noteRunsOpenly(Torrent &t, const lt::add_torrent_params *atp = nullptr);
     // [probe-604] every add of a torrent of ours to libtorrent: while a fetch of its file list (bt_probe.cpp) holds the
@@ -582,7 +753,7 @@ private:
     // then waits as not yet in the session (`later`, behindProbe: defer() keeps its commands, removeTorrent() drops
     // it), the fetch is stopped, and it is added when the fetch has left (probeAlert()). openly: noteRunsOpenly()
     void sessionAdd(Torrent &t, lt::add_torrent_params atp, bool openly = true);
-    void deletePersisted(const QString &id);
+    void deletePersisted(const QString &id, bool keepRecord = false, bool keepLeftNames = false);
     void requestResume(Torrent &t, bool infoDict = true);
     // [lt-1] a library file seeded as a torrent: nothing of it needs to survive a crash (its record, its
     // .torrent and "it is a seed" say all; the library hashes it again when they are lost). There can be
@@ -806,6 +977,8 @@ private:
     bool m_streamPeersKept = false;
     bool m_heldDialsOff = false;   // [frag-611] seeding_outgoing_connections off: see applyStreamPeers
     std::unique_ptr<lt::session> m_ses;
+    std::atomic<lt::session *> m_sesMain{nullptr};    // [limit-617] r3 m_ses while it lives, for the main thread (r4 setUploadFromMainThread())
+    std::atomic<bool> m_ratesStale{false};            // [limit-617] r4 setUploadFromMainThread() set libtorrent's limit
     Config m_cfg;
     bool m_online = false;
     std::atomic<bool> m_quitSaving{false};   // [safe-1]
@@ -837,6 +1010,17 @@ private:
     void libDhtTick(qint64 nowMs);
     qint64 libDhtGapMs() const;
     void applyDhtBudget();
+    // [maps-1] bt_map.cpp: the DHT for the Networks page
+    void mapAlert(lt::alert *a);
+    void tellMap();
+    void tellMapCounters(lt::span<std::int64_t const> c);
+    bool m_mapWatched = false;
+    QTimer *m_mapTimer = nullptr;
+    qint64 m_mapAskedMs = -1;            // m_clock: asked, the answer is not complete; -1: nothing asked
+    QList<DhtTable> m_mapTables;         // of the answer that is coming in
+    MapMemory m_mapMemory;
+    QList<int> m_mapMetrics;
+    qint64 m_dhtStored = 0;
     std::unordered_map<lt::torrent_handle, QString> m_byHandle;
     std::map<QString, UpRow> m_up;
     UpMemory m_upMem;   // [iss-1] ids of the upload rows, counts of ended ones (bounded, see bt_up_memory.h)

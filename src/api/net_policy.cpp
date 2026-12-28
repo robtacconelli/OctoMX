@@ -9,13 +9,18 @@
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QMutex>
 #include <QtCore/QPointer>
+#include <QtCore/QSet>
 #include <QtCore/QTimer>
+#include <QtCore/QUrl>
 #include <QtNetwork/QHostInfo>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkInterface>
+#include <QtNetwork/QNetworkReply>
+#include <QtNetwork/QNetworkRequest>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QUdpSocket>
 
+#include "mx/diagnostics.h"
 #include "mx/log_text.h"
 #include <memory>
 #include "mx/services.h"
@@ -633,6 +638,167 @@ bool allowedTcp(const Settings *s, const QString &target)
     if (!loopbackOnly()) return true;
     const Policy p = fromSettings(s);
     return p.proxy.active() ? isLoopbackHost(p.proxy.host) : isLoopbackHost(target);
+}
+
+#ifdef MX_HOST_CLASS_TEST_HOOKS
+namespace {
+QSet<QString> &outsideForTest()
+{
+    static QSet<QString> s;
+    return s;
+}
+} // namespace
+
+void setOutsideForTest(const QStringList &hostsOrEndpoints)
+{
+    outsideForTest() = QSet<QString>(hostsOrEndpoints.cbegin(), hostsOrEndpoints.cend());
+}
+#endif
+
+namespace {
+bool markedOutside(const QString &host, int port)
+{
+#ifdef MX_HOST_CLASS_TEST_HOOKS
+    const QSet<QString> &s = outsideForTest();
+    if (s.isEmpty()) return false;
+    const QString h = host.contains(QLatin1Char(':')) ? QLatin1Char('[') + host + QLatin1Char(']') : host;
+    return s.contains(host) || (port >= 0 && s.contains(h + QLatin1Char(':') + QString::number(port)));
+#else
+    Q_UNUSED(host);
+    Q_UNUSED(port);
+    return false;
+#endif
+}
+
+// the host as a connection would take it: no brackets, no trailing dot, lower case, and read again by QUrl (which
+// turns the odd IPv4 spellings into a dotted quad, also once the trailing dot is gone: QUrl keeps "0x7f.1." as it is).
+// An IPv6 zone ("%eth0") stays: QHostAddress reads it, and addressClass() drops it
+QString plainHost(const QString &hostIn)
+{
+    QString h = hostIn.trimmed();
+    if (h.startsWith(QLatin1Char('[')) && h.endsWith(QLatin1Char(']'))) h = h.mid(1, h.size() - 2);
+    while (h.endsWith(QLatin1Char('.'))) h.chop(1);
+    QUrl u;
+    u.setHost(h, QUrl::DecodedMode);
+    if (u.isValid() && !u.host().isEmpty()) h = u.host();
+    return h.toLower();
+}
+
+HostClass classOfPlain(const QString &h, int port)
+{
+    if (markedOutside(h, port)) return HostClass::Outside;
+    QHostAddress a;
+    if (a.setAddress(h)) return addressClass(a, port);
+    static const char *const localEnds[] = {".localhost", ".local", ".lan", ".home.arpa", ".internal"};
+    if (h == QLatin1String("localhost") || !h.contains(QLatin1Char('.'))) return HostClass::Local;
+    for (const char *end : localEnds)
+        if (h.endsWith(QLatin1String(end))) return HostClass::Local;
+    return HostClass::Outside;
+}
+} // namespace
+
+HostClass addressClass(const QHostAddress &a0, int port)
+{
+    QHostAddress a = a0;
+    a.setScopeId(QString());
+    if (markedOutside(a.toString(), port)) return HostClass::Outside;
+    if (a.protocol() == QAbstractSocket::IPv6Protocol) {
+        // IPv4-compatible ::a.b.c.d (classifyAddress() takes the mapped form and "::"; ::1 stays loopback)
+        const Q_IPV6ADDR b = a.toIPv6Address();
+        bool zeros = true;
+        for (int i = 0; i < 12; ++i) zeros = zeros && b[i] == 0;
+        if (zeros && !a.isLoopback())
+            a = QHostAddress(quint32(b[12]) << 24 | quint32(b[13]) << 16 | quint32(b[14]) << 8 | quint32(b[15]));
+    }
+    return classifyAddress(a) == AddressKind::Public ? HostClass::Outside : HostClass::Local;
+}
+
+HostClass hostClass(const QString &host, int port)
+{
+    return classOfPlain(plainHost(host), port);
+}
+
+HostClass hostClassOf(const QUrl &url)
+{
+    const QString scheme = url.scheme().toLower();
+    const int port = url.port(scheme == QLatin1String("https") ? 443 : scheme == QLatin1String("http") ? 80 : -1);
+    return classOfPlain(plainHost(url.host()), port);
+}
+
+bool redirectHopAllowed(const QUrl &from, const QUrl &to)
+{
+    return !(hostClassOf(from) == HostClass::Outside && hostClassOf(to) == HostClass::Local);
+}
+
+bool namesByProxy(const Settings *s)
+{
+    const Policy p = fromSettings(s);
+    return p.proxy.active() && (p.proxy.kind == Proxy::Http || p.proxy.remoteDns);
+}
+
+bool hopNeedsLookup(const QUrl &from, const QUrl &to, bool byProxy)
+{
+    QHostAddress literal;
+    return !byProxy && hostClassOf(from) == HostClass::Outside && hostClassOf(to) == HostClass::Outside
+           && !literal.setAddress(to.host());
+}
+
+void lookUpHop(const QUrl &to, QObject *ctx, std::function<void(bool follow)> then)
+{
+    const int port = to.port(to.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0 ? 443 : 80);
+    QHostInfo::lookupHost(to.host(), ctx, [then, port](const QHostInfo &hi) {
+        for (const QHostAddress &a : hi.addresses())
+            if (addressClass(a, port) == HostClass::Local) { then(false); return; }
+        then(true);
+    });
+}
+
+namespace {
+constexpr char kRedirectedHome[] = "mxRedirectedHome";
+bool isWebScheme(const QString &scheme)
+{
+    return scheme.compare(QLatin1String("http"), Qt::CaseInsensitive) == 0 || scheme.compare(QLatin1String("https"), Qt::CaseInsensitive) == 0;
+}
+} // namespace
+
+QNetworkReply *sendLink(QNetworkAccessManager *nam, QNetworkRequest req, const Settings *s, LinkVerb verb, const QByteArray &body)
+{
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
+    QNetworkReply *reply = verb == LinkVerb::Head ? nam->head(req) : verb == LinkVerb::Post ? nam->post(req, body) : nam->get(req);
+    const bool byProxy = namesByProxy(s);
+    auto at = std::make_shared<QUrl>(req.url());   // Qt has set reply->url() to the target already when it asks
+    QObject::connect(reply, &QNetworkReply::redirected, reply, [reply, at, byProxy](const QUrl &toIn) {
+        const QUrl to = at->resolved(toIn);
+        if (!isWebScheme(to.scheme()) || (at->scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0
+                                          && to.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0)) {
+            reply->abort();   // as Qt's NoLessSafeRedirectPolicy: not followed
+            return;
+        }
+        auto follow = [reply, at, to](bool ok) {
+            if (reply->isFinished()) return;   // ended meanwhile (too large, timed out, aborted by its owner)
+            if (!ok) {
+                reply->setProperty(kRedirectedHome, true);
+                reply->abort();
+                return;
+            }
+            *at = to;
+            emit reply->redirectAllowed();
+        };
+        if (!redirectHopAllowed(*at, to)) follow(false);
+        else if (hopNeedsLookup(*at, to, byProxy)) lookUpHop(to, reply, follow);
+        else follow(true);
+    });
+    return reply;
+}
+
+bool redirectedHome(const QNetworkReply *reply)
+{
+    return reply && reply->property(kRedirectedHome).toBool();
+}
+
+QString redirectedHomeText()
+{
+    return MX_TR("Redirected from the internet to this computer or its network: refused");
 }
 
 } // namespace netpolicy

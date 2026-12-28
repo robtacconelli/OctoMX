@@ -64,6 +64,9 @@ else ok "octomx.exe has no fault-injection hook (MX_TEST_HOOKS=OFF)"; fi
 # [aich-616] r2 the eD2k corrupt-once hooks of the aMule interop runs (src/net/ed2k/ed2k_util.h)
 if grep -qaE 'MX_TEST_ED2K_CORRUPT|TEST HOOK: %s flipped' "$EXE"; then bad "octomx.exe contains the eD2k corrupt-once hook"
 else ok "octomx.exe has no eD2k corrupt-once hook"; fi
+# [readd-617] the late removal report and the lost alerts of the BitTorrent worker (src/net/bt, MX_TEST_HOOKS)
+if grep -qaE 'test hook: the report that torrent|MX_TEST_READD_SWALLOW|MX_TEST_READD_WATCH_MS|MX_TEST_READD_HOLD|MX_TEST_READD_STALL_RENAME_AFTER|MX_TEST_READD_END_UNSETTLED|test hook: an alert of libtorrent is held back|test hook: the rename stops after|MX_TEST_READD_KEEP|MX_TEST_READD_RENAME_FAIL_AT|MX_TEST_READD_END_WAIT_MS|MX_TEST_READD_CRASH_AT|test hook: the rename fails at file|test hook: the process ends at re-add step' "$EXE"; then bad "octomx.exe contains the BitTorrent re-add test hooks"
+else ok "octomx.exe has no BitTorrent re-add test hook"; fi
 
 # ---- 3./4. wine ---------------------------------------------------------------------------------
 STARTED_X=0

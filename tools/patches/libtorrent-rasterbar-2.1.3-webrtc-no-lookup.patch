@@ -1,0 +1,48 @@
+OctoMX [wt-617 r3] (part of level 3, see -webtorrent-bind): libdatachannel (deps/libdatachannel, built into libtorrent
+for WebTorrent) took a remote ICE candidate whose address is not a numeric one and looked the name up with the
+system's resolver, in a detached thread of its own for each such candidate. The name is chosen by the remote peer
+(any WebTorrent peer the tracker forwards), so it went to the DNS server of the system, and a .local name over mDNS
+on every network, whatever adapter OctoMX is bound to, and a peer could start many threads. Now such a candidate is
+dropped and no lookup thread is ever started; libtorrent's own filter (filter_remote_sdp in rtc_signaling.cpp) drops
+them before already, this is the second line. A browser that hides its address behind a .local name is then reached
+only through its other candidates (a STUN or relay address), as before with the filter.
+Applied by tools/build-third-party.sh and tools/mac/deps.sh to the unpacked source (patch -p1).
+
+--- a/deps/libdatachannel/src/impl/peerconnection.cpp
++++ b/deps/libdatachannel/src/impl/peerconnection.cpp
+@@ -1202,26 +1202,18 @@
+ 		if (mRemoteDescription->hasCandidate(candidate))
+ 			return; // already in description, ignore
+ 
+-		candidate.resolve(Candidate::ResolveMode::Simple);
++		// OctoMX [wt-617 r3]: a candidate is taken only when it is a numeric
++		// address. A name (a .local name too) is dropped: it was looked up with
++		// the system's resolver in a detached thread of its own per candidate,
++		// a name the remote peer chose, sent to the DNS server and over mDNS
++		if (!candidate.resolve(Candidate::ResolveMode::Simple)) {
++			PLOG_DEBUG << "Ignoring remote candidate that is not a numeric address";
++			return;
++		}
+ 		mRemoteDescription->addCandidate(candidate);
+ 	}
+ 
+-	if (candidate.isResolved()) {
+-		iceTransport->addRemoteCandidate(std::move(candidate));
+-	} else {
+-		// We might need a lookup, do it asynchronously
+-		// We don't use the thread pool because we have no control on the timeout
+-		if ((iceTransport = std::atomic_load(&mIceTransport))) {
+-			weak_ptr<IceTransport> weakIceTransport{iceTransport};
+-			std::thread t([weakIceTransport, candidate = std::move(candidate)]() mutable {
+-				utils::this_thread::set_name("RTC resolver");
+-				if (candidate.resolve(Candidate::ResolveMode::Lookup))
+-					if (auto iceTransport = weakIceTransport.lock())
+-						iceTransport->addRemoteCandidate(std::move(candidate));
+-			});
+-			t.detach();
+-		}
+-	}
++	iceTransport->addRemoteCandidate(std::move(candidate));
+ }
+ 
+ string PeerConnection::localBundleMid() const {

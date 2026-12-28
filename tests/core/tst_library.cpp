@@ -23,6 +23,9 @@
 #include <QtCore/QTemporaryDir>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
 #endif
 
 using namespace mx;
@@ -530,19 +533,33 @@ private slots:
         });
         auto unblock = qScopeGuard([blocked] { *blocked = false; });
         lib.setBusyPaths({ps});
+        // the main thread goes on: a timer of the event loop fires while the look hangs. [mac-617] By the longest gap
+        // between its ticks, from before the release to 1.5 s into the look (it was 20 ticks of 50 ms in 1.5 s: 16 and 19
+        // on a loaded Mac): a look on the main thread holds it up to 8 s, a loaded machine some 100 ms. (Not longer: 3 s
+        // after the release a scan of the folder settles the file)
+        QElapsedTimer clock;
+        qint64 lastTick = 0, gap = 0;
+        int ticks = 0;
+        QTimer tick;
+        tick.setTimerType(Qt::PreciseTimer);
+        connect(&tick, &QTimer::timeout, [&] {
+            gap = qMax(gap, clock.elapsed() - lastTick);
+            lastTick = clock.elapsed();
+            ++ticks;
+        });
+        clock.start();
+        tick.start(50);
         QElapsedTimer t;
         t.start();
         lib.setBusyPaths({});
         QVERIFY2(t.elapsed() < 200, "the release waited for the look");
         QVERIFY(QTest::qWaitFor([&] { return inLook->load() == 1; }, 5000));
-        // the main thread goes on: a timer of the event loop fires while the look hangs
-        int ticks = 0;
-        QTimer tick;
-        connect(&tick, &QTimer::timeout, [&] { ++ticks; });
-        tick.start(50);
+        const qint64 lookAt = clock.elapsed();
         QTest::qWait(1500);
         tick.stop();
-        QVERIFY2(ticks >= 20, qPrintable(QStringLiteral("the main thread stood: %1 ticks").arg(ticks)));
+        gap = qMax(gap, clock.elapsed() - lastTick);
+        qInfo("the look hangs from %lld ms: %d ticks in %lld ms, at most %lld ms apart", lookAt, ticks, clock.elapsed(), gap);
+        QVERIFY2(gap < 1000, qPrintable(QStringLiteral("the main thread stood %1 ms").arg(gap)));
         QVERIFY2(!lib.sharedFileAt(ps, nullptr), "listed before its look answered");
         QVERIFY2(lib.heldForDownload(ps), "not held while its look hangs");
         // another download ends: its file is looked at beside the one that hangs
@@ -1785,6 +1802,137 @@ private slots:
             lib.stop();
         }
     }
+    // [rehash-617] Windows: the scan's listing gives the directory entry's time (FindNextFile), a reading stores the file's
+    // own (GetFileAttributesEx); on NTFS the two can differ for a long time. The hook gives the listing a time 3 s older
+    // than the file's: the file was read again at every scan and every start. Read once; a real change still once
+    void rehashListedTimeDiffers()
+    {
+        RevLib t;
+        const QString share = t.dir.filePath(QStringLiteral("share"));
+        const QString f = share + QStringLiteral("/Sample Album/Track 01.flac");
+        const QString g = share + QStringLiteral("/Sample Album/Track 02.flac");
+        writeFile(f, randomBytes(300000, 61));
+        writeFile(g, randomBytes(200000, 62));
+        ageFile(f, -7200);
+        ageFile(g, -7200);
+        const QString fp = QFileInfo(f).absoluteFilePath();
+        const auto stale = [fp](const QString &path, qint64 ms) { return path == fp ? ms - 3000 : ms; };
+        QVERIFY(t.dir.isValid() && t.db.open(t.dir.filePath(QStringLiteral("octomx.db"))));
+        t.settings.setValue(keys::library::WatchFolders, false);
+        t.lib = std::make_unique<Library>(&t.settings, &t.db);
+        t.lib->setListedTimeHookForTest(stale);
+        t.lib->addFolder(share, true);
+        t.lib->start();
+        QVERIFY(t.lib->waitIdle(30000));
+        QCOMPARE(t.lib->hashRuns(), 2);
+        for (int i = 0; i < 2; ++i) {
+            t.lib->rescan();
+            QVERIFY(t.lib->waitIdle(30000));
+        }
+        QCOMPARE(t.lib->hashRuns(), 2);   // was 4: read again at each scan
+        QCOMPARE(t.lib->sharedFiles().size(), 2);
+        t.lib->stop();
+        t.lib = std::make_unique<Library>(&t.settings, &t.db);   // started again on the same profile
+        t.lib->setListedTimeHookForTest(stale);
+        t.lib->start();
+        QVERIFY(t.lib->waitIdle(30000));
+        QCOMPARE(t.lib->hashRuns(), 0);
+        QCOMPARE(t.lib->sharedFiles().size(), 2);
+        // its content changes (the time with it): read again once, with the new content, and then not again
+        const QByteArray other = randomBytes(300000, 63);
+        writeFile(f, other);
+        ageFile(f, -3600);
+        t.lib->rescan();
+        QVERIFY(t.lib->waitIdle(30000));
+        QCOMPARE(t.lib->hashRuns(), 1);
+        SharedFile now;
+        QVERIFY(t.lib->sharedFileAt(fp, &now));
+        QCOMPARE(now.hashes.sha1, QCryptographicHash::hash(other, QCryptographicHash::Sha1));
+        t.lib->rescan();
+        QVERIFY(t.lib->waitIdle(30000));
+        QCOMPARE(t.lib->hashRuns(), 1);
+        t.lib->stop();
+    }
+
+    // [rehash-617] files the other system of a dual boot changed between two runs: a time rounded to 2 s by a FAT file
+    // system (same content), a time 5.5 hours ahead (a clock off by the time zone), a new size. Each is read again once,
+    // as it must be (the cache keeps hashes only for the size and time it read), and not at the next start
+    void rehashChangedElsewhereOnce()
+    {
+        RevLib t;
+        const QString share = t.dir.filePath(QStringLiteral("share"));
+        const QString a = share + QStringLiteral("/Sample Show 01.mkv"), b = share + QStringLiteral("/Sample Show 02.mkv");
+        const QString c = share + QStringLiteral("/Sample Show 03.mkv");
+        writeFile(a, randomBytes(250000, 71));
+        writeFile(b, randomBytes(150000, 72));
+        writeFile(c, randomBytes(100000, 73));
+        const qint64 base = (QDateTime::currentSecsSinceEpoch() - 86400) | 1;   // an odd second
+#ifndef Q_OS_WIN
+        {   // nanoseconds, as ext4 or NTFS keep them
+            const struct timespec ts[2] = {{time_t(base), 123456789}, {time_t(base), 123456789}};
+            QCOMPARE(::utimensat(AT_FDCWD, QFile::encodeName(a).constData(), ts, 0), 0);
+        }
+#endif
+        QVERIFY(t.up({share}));
+        QCOMPARE(t.lib->hashRuns(), 3);
+        t.lib->stop();
+        auto setTime = [](const QString &p, const QDateTime &when) {
+            QFile f(p);
+            return f.open(QIODevice::ReadWrite) && f.setFileTime(when, QFileDevice::FileModificationTime);
+        };
+        QVERIFY(setTime(a, QDateTime::fromSecsSinceEpoch(base + 1, QTimeZone::UTC)));   // FAT's 2 s step, up
+        QVERIFY(setTime(b, QDateTime::currentDateTimeUtc().addSecs(5 * 3600 + 1800)));   // in the future
+        {
+            QFile f(c);
+            QVERIFY(f.open(QIODevice::Append));
+            f.write("more");
+        }
+        for (int run = 0; run < 3; ++run) {
+            t.lib = std::make_unique<Library>(&t.settings, &t.db);
+            t.lib->start();
+            QVERIFY(t.lib->waitIdle(30000));
+            QCOMPARE(t.lib->hashRuns(), run == 0 ? 3 : 0);
+            QCOMPARE(t.lib->sharedFiles().size(), 3);
+            t.lib->rescan();
+            QVERIFY(t.lib->waitIdle(30000));
+            QCOMPARE(t.lib->hashRuns(), run == 0 ? 3 : 0);
+            t.lib->stop();
+        }
+    }
+
+    // [rehash-617] a dual boot: the shared folder is a mount point that is there but empty at a start (the drive is not
+    // mounted yet). Its files are not offered meanwhile, their hashes are kept: when the drive is there, nothing is read
+    void rehashEmptyMountPoint()
+    {
+        RevLib t;
+        const QString share = t.dir.filePath(QStringLiteral("mnt"));
+        const QString away = t.dir.filePath(QStringLiteral("drive"));
+        writeFile(share + QStringLiteral("/Sample Song.ogg"), randomBytes(120000, 81));
+        writeFile(share + QStringLiteral("/sub/Sample Song 2.ogg"), randomBytes(130000, 82));
+        QVERIFY(t.up({share}));
+        QCOMPARE(t.lib->hashRuns(), 2);
+        t.lib->stop();
+        QVERIFY(QDir().rename(share, away));
+        QVERIFY(QDir().mkpath(share));   // the empty mount point
+        t.lib = std::make_unique<Library>(&t.settings, &t.db);
+        t.lib->start();
+        QVERIFY(t.lib->waitIdle(30000));
+        QCOMPARE(t.lib->fileCount(), 0);
+        QVERIFY(QDir().rmdir(share));
+        QVERIFY(QDir().rename(away, share));   // mounted a few seconds after the start
+        t.lib->rescan();
+        QVERIFY(t.lib->waitIdle(30000));
+        QCOMPARE(t.lib->fileCount(), 2);
+        QCOMPARE(t.lib->sharedFiles().size(), 2);
+        QCOMPARE(t.lib->hashRuns(), 0);
+        t.lib->stop();
+        t.lib = std::make_unique<Library>(&t.settings, &t.db);
+        t.lib->start();
+        QVERIFY(t.lib->waitIdle(30000));
+        QCOMPARE(t.lib->hashRuns(), 0);
+        t.lib->stop();
+    }
+
     // [net-611] the same content in two shared folders: when one copy leaves the shares (unshared, deleted, its folder
     // unshared), the other is still found by its hashes and read. The index held one path per hash and dropped the hash
     // with the copy it named, so the other copy could not be read by hash until a restart (an eD2k or OctoMX request

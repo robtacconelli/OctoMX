@@ -91,6 +91,7 @@ private slots:
     void magnetMultiXt();
     void magnetInvalid();
     void magnetRoundTrip();
+    void magnetBase32HighBytes();   // [ed3kidle-617] r3
     void ed2kLinkParse();
     void ed2kLinkFormat();
 };
@@ -787,6 +788,24 @@ void TestHash::magnetRoundTrip()
     QVERIFY(r2.isValid());
     QVERIFY(r2.hashes.matches(l.hashes));
     QCOMPARE(r2.name, l.name);
+}
+
+// [ed3kidle-617] r3: the links' base32 (FileHashes, mxapi) of bytes from 0x80 up, as RFC 4648 writes them (the
+// vectors from an independent encoder); it shifted a signed int past its width, which UBSan reported
+void TestHash::magnetBase32HighBytes()
+{
+    QByteArray sha1(20, Qt::Uninitialized), b3(32, Qt::Uninitialized);
+    for (int i = 0; i < 20; ++i) sha1[i] = char(0x80 + i);
+    for (int i = 0; i < 32; ++i) b3[i] = char(0xe0 + i);
+    mx::FileHashes h;
+    h.sha1 = sha1;
+    QVERIFY(h.toMagnet({}, 0).contains(QStringLiteral("xt=urn:sha1:QCAYFA4EQWDIPCEJRKFYZDMOR6IJDEUT")));
+    h.sha1 = QByteArray(20, char(0xff));
+    QVERIFY(h.toMagnet({}, 0).contains(QStringLiteral("xt=urn:sha1:77777777777777777777777777777777")));
+    mx::FileHashes r;
+    r.blake3 = b3;                                       // 256 bits: the last character carries one
+    QCOMPARE(r.toEd3kLink(QStringLiteral("x"), 1),
+             QStringLiteral("ed3k:file?b3=4dq6fy7e4xtop2hj5lv6z3po57ypd4xt6t27n57y7h5px7h5737q&sz=1&dn=x"));
 }
 
 void TestHash::ed2kLinkParse()

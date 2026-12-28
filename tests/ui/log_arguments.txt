@@ -62,6 +62,7 @@ by(inPayBy)  # program: [iss-73] network names (netName) and byte counts
 by(outPayBy)  # program: [iss-73] network names (netName) and byte counts
 inAllBy.join(QLatin1String(", "))  # program: [iss-73] network names (netName) and byte counts
 outAllBy.join(QLatin1String(", "))  # program: [iss-73] network names (netName) and byte counts
+i2pBytes  # program: [limit-617] r2 the I2P router's byte counts (numbers only)
 
 [src/core/dao.cpp]
 q.lastError().text()  # error
@@ -267,6 +268,7 @@ o.kept  # number: [del-611] files of a preview folder that stay
 m_rec.id  # id
 
 [src/core/engine/engine.cpp]
+unread  # a number: [unshared-617] downloads whose stored state could not be read
 unproven  # number: [own2-612] the files of a delete that nothing proved at the click
 v  # number: the version of the list of withheld files
 tune.withheldFilledSettleMs / 60000  # number (minutes)
@@ -337,6 +339,7 @@ salvaged  # number
 values.size() - salvaged  # number
 
 [src/core/library.cpp]
+kept  # a number: [unshared-617] paths Share Again left out (kept out for torrents only over I2P)
 cachedCount  # number
 r.error  # error
 back  # number: [iss-47] files offered again
@@ -344,6 +347,9 @@ r->gap  # program: [audit-611] why a scan was not complete, numbers and the prog
 r->stamped  # number
 r->expired  # number
 why  # program: [small-611] the reason forgetExcluded() is given, a fixed text of the callers
+
+[src/core/map_hub.cpp]
+mapName(m)  # program: [maps-2] the name of a network ("Kad") or "I2P"
 
 [src/core/memory_watch.cpp]
 text  # program: the memory line, numbers and the parts' own table names (NetworkPlugin::memoryUse), no file or user names
@@ -466,6 +472,8 @@ userPathsIn(reason)  # system error: why the names step failed, the home and pro
 next  # number: the seconds until the names step is tried again
 sharedWith  # program: "torrent " and an id, or a fixed text (whose file a torrent takes as its data)
 in  # number: [ask-612] files of the names of a torrent no download holds that are in its folder
+m_testStallRenameAfter  # number: [readd-617] r3 the files a test hook lets a rename do
+m_testRenameFailAt  # number: [readd-617] r4 the file at which a test hook makes a rename fail
 
 [src/net/bt/bt_drop.cpp]
 late  # number: [drop-612] milliseconds of a test seam (MX_TEST_DROP_PAUSE_LATE)
@@ -576,6 +584,17 @@ r.dht  # program: [iss-51] whether the DHT was asked (a bool)
 budget  # number: [iss-47] round 3, the DHT send budget in B/s
 own  # number: [iss-47] round 3, own torrents on the DHT
 late  # number: [drop-616] the test seam MX_TEST_DROP_ASK_LATE_MS, in ms
+req.id.left(8)  # id: [readd-617] a torrent added again
+kv.first.left(8)  # id: [readd-617] a torrent added again, kept at the end
+m_leavingWatchMs / 1000  # number: [readd-617] seconds of the watchdog of m_leaving
+m_testSwallowed.load()  # number: [readd-617] alerts a test hook took away
+m_testHeldCount.load()  # number: [readd-617] r3 alerts a test hook holds back
+left  # number: [readd-617] r3 renames or drops that re-adds wait for, left at the end
+untilMs  # number: [readd-617] r3 milliseconds of the end's wait
+at  # number: [readd-617] r4 the step at which a test hook ends the process
+gone  # number: [readd-617] r5 notes of left names removed at the start
+notTaken  # number: [readd-617] r6 names of a note of left names not taken (not the file left there, unchanged)
+refused  # number: [readd-617] r6 names an add came with that break the name rules
 
 [src/net/ed2k/ed2k_core.cpp]
 what  # program: a literal naming the connection ("server callback request", "upload slot", ...)
@@ -626,6 +645,7 @@ ranges(c.askedRanges)  # number: [share-ed2k] round 2 byte ranges "start-end" a 
 ranges(c.sentBlocks.mid(qMax<qsizetype>(0, c.sentBlocks.size() - kAskedRangesKept)))  # number: the ranges sent last
 each.join(QStringLiteral("; "))  # program: [limit-616] the upload line, per upload a counter, bytes and percentages
 pool  # program: [limit-616] r2b the slots line (network names and numbers)
+rule  # program: [ed2kslots-617] which rule stops a new slot (one of four literal texts)
 
 [src/net/ed2k/ed2k_util.cpp]
 name  # program: [aich-616] the name of a test hook variable (dev builds only)
@@ -814,27 +834,24 @@ m_port  # number
 m_level  # number
 
 [src/net/web/http_index_provider.cpp]
-m_def.id  # program: the search index id
 j->searchId  # id
 j->total  # number
 j->delivered  # number
 j->pagesDone  # number
-res.error  # error
 res.skipped  # number
 res.rawItems  # number
 err.logged()  # marked where built: a typed text, the server's message marked
+skipped  # number: [maps-618] details requests of a page not sent (past the window)
 
 [src/net/web/web_plugin.cpp]
 id  # id
-b->id()  # program: the search index id
 searchId  # id
 s->dropped.value(b)  # number
-error  # error
 s->perBackend.value(b->id())  # number
 userPathsIn(m)  # program: a provider file message, the home and program folders marked
 b->health().consecutiveFailures  # number
 kOfflineBackoffSecs  # number
-changed->id()  # program: the search index id
+f.errorString()  # system: [maps-3] why a definition file could not be deleted
 
 [src/ui/dialogs/rename_dialog.cpp]
 title  # program: the title of a message of the Rename window
@@ -956,6 +973,13 @@ why  # program: why a fetched list is not used (a reason of NodeListFetch, the n
 [src/net/ed3k/ed3k_plugin.cpp]
 v.logReason  # marked where built: netpolicy's Verdict::logReason (the adapter's name marked)
 l  # marked where built: the lines of NodeListFetch, the host marked
+
+[src/net/ed3k/ed3k_count.cpp]
+joined(byKind)  # program: [ed3kcount-617] fixed kind names of the table in ed3k_count.cpp (Traffic::className, wireName) and byte counts
+joined(exchanges)  # program: [ed3kcount-617] fixed kind names of the table in ed3k_count.cpp and counts of exchanges
+joined(busyOut)  # program: [ed3kcount-617] fixed kind names of the table in ed3k_count.cpp and counts of BUSY answers
+joined(busyIn)  # program: [ed3kcount-617] fixed kind names of the table in ed3k_count.cpp and counts of BUSY answers
+joined(held)  # program: [ed3kcount-617] fixed record kind names of the table in ed3k_count.cpp, record counts and bytes
 
 [src/net/ed3k/ed3k_source.cpp]
 wait  # number: seconds a hash BUSY told to wait (ed3k2-604)

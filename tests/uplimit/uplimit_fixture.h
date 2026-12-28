@@ -4,10 +4,14 @@
 // other programs do. Each network in its own file (fx_*.cpp): their test helpers have names in common.
 #pragma once
 
+#include <QtCore/QList>
 #include <QtCore/QString>
+#include <QtNetwork/QAbstractSocket>
 #include <QtNetwork/QHostAddress>
 
+#include <functional>
 #include <memory>
+#include <utility>
 
 #include "mx/plugin.h"
 #include "mx/upload_slots.h"
@@ -22,6 +26,30 @@ struct DownOpts {
     bool exempt = false;      // from exemptAddress()
     int torrent = 0;          // BitTorrent: which of the uploader's torrents
     bool external = false;    // eD2k: a client outside the test (a real aMule), measured from its upload row
+    // [ed2kslots-617] eD2k: ms after its slot was granted (the first data) at which the downloader stops reading (its
+    // connection stays open, its socket's buffers small: our side fills up), reads again, stops asking for blocks
+    // (-1: never)
+    qint64 stopReadAfterMs = -1;
+    qint64 readAgainAfterMs = -1;
+    qint64 stopAskAfterMs = -1;
+    // [ed2kslots-617] r2 eD2k: with slowBps, ms after its first data from which it reads everything (-1: never)
+    qint64 fastAfterMs = -1;
+    // [ed2kslots-617] r2 eD2k: one block asked at a time, the next that many ms after the last ask (-1: 3 blocks ahead)
+    qint64 askEveryMs = -1;
+    // [upwin-617] eD2k: when it asks again (third_party/src/reference: amule/src/DownloadClient.cpp SendBlockRequests
+    // and ProcessBlockPacket, emule/DownloadClient.cpp the same): as each block ends, up to 3 asked (aMule, the
+    // default); when fewer than 2 are still asked, up to 3 (eMule); one at a time, the next as it ends (eMule near a
+    // file's end on a slow source); 3, the next 3 once all ended (aMule among aMules, its VBT requests); [upwin-617] r2
+    // Padded: as each block ends, a request of its new blocks filled up to 3 with those still on their way (eMule asking
+    // a client it does not take for an eMule: emule/DownloadClient.cpp SendBlockRequests, listToRequest), so near the
+    // end (askBlocks) a request with no new block at all
+    enum class Ask { EachBlock, TwoOfThree, OneAtATime, AllEnded, Padded };
+    Ask ask = Ask::EachBlock;
+    int askBlocks = 0;   // [upwin-617] r2 eD2k: the blocks it asks for in all, then none new (0: no end)
+    // [rev-upwin] eD2k: the size of each block it asks for (0: EMBLOCKSIZE); its last request sent again that often,
+    // whether or not it read (-1: never)
+    qint64 askBytes = 0;
+    qint64 reaskEveryMs = -1;
 };
 
 // one download from the uploader = one upload there
@@ -29,7 +57,31 @@ class Down {
 public:
     virtual ~Down() = default;
     virtual qint64 got() = 0;   // file bytes received so far
+    // [ed2kslots-617] r2 the bytes that reached the downloader's computer and wait there unread (its socket's buffers,
+    // Qt's and the system's); -1: not known
+    virtual qint64 unread() { return -1; }
 };
+
+// [ed2kslots-617] r2 the bytes in the system's receive queue of a socket (FIONREAD)
+qint64 kernelUnread(qintptr fd);
+// [ed2kslots-617] r2 a downloader's socket (bound, not connected) gets the segments of an internet line (1400 bytes; not
+// on Windows). On the loopback's 64 KiB segments the uploader's system starts a connection with a send buffer of 2.6 MB
+// (ten segments, twice): a slow downloader had all it asked for (eMule: 3 blocks of 180 KiB) charged to the limit in its
+// first seconds, which no internet line does (there: about 46 KiB to start, grown only while the line takes more)
+void internetSegments(QAbstractSocket &s);
+// [upwin-617] whether internetSegments() can: not on Windows (a segment size is read there, not set: Wine refuses
+// TCP_MAXSEG with WSAENOPROTOOPT), nor with MX_UPLIMIT_UNTOLD (the rows as under Wine). Without, the uploader's system
+// takes all an eD2k client asked for (3 blocks, 540 KiB) at once on the loopback, whatever the client reads
+bool internetSegmentsWork();
+// [upwin-617] what the system takes from an uploader in front of a downloader that stopped reading (its receive buffer
+// as the fakes': 128 KiB for one that stops, 16 KiB for a slow one), beyond what reached the downloader: what the
+// uploader's system holds unsent. Where the system tells nothing of it (mx::systemTellsNothing) no network sees it:
+// Windows' dynamic send buffering keeps it near the ideal send backlog (tens of KiB on a home line), Wine's Linux
+// sockets grow it to megabytes on the loopback
+qint64 systemHoldsForAStoppedReader(int receiveBuffer = 131072);
+// [upwin-617] asks the system once what waits in a connected socket (mx::systemUnsent), so that
+// mx::systemTellsNothing() is known before a row's first connection (on Windows it is learnt from the first answer)
+void learnWhetherSystemTells();
 
 // the uploader of one network and its downloaders (owned by it)
 class Side {
@@ -40,7 +92,43 @@ public:
     virtual Down *add(const DownOpts &o) = 0;   // nullptr: could not start it
     virtual mx::Settings *settings() = 0;       // the uploader's settings
     mx::UploadSlots *pool = nullptr;            // [limit-616] r2 the shared upload slots (set before start; eD2k, Gnutella)
+    // [ed2kslots-617] the uploader's log lines since start(), with the ms since start() (eD2k; r2 Gnutella, Soulseek,
+    // the OctoMX network)
+    QList<std::pair<qint64, QString>> log;
+    std::function<void(const QString &)> onLog;   // [ed2kslots-617] r2 called with each line as the uploader logs it
+    // [ed2kslots-617] r2 the window and the first hold of the rule of mx/upload_stall.h (Gnutella, Soulseek, the OctoMX
+    // network; before start())
+    virtual void stallTimes(qint64 windowMs, qint64 holdMs) { Q_UNUSED(windowMs) Q_UNUSED(holdMs) }
+    // [ed2kslots-617] r2 a download of this side that lost its slot asks again, as the programs do; its answer
+    // (Gnutella: the HTTP status, Soulseek: 1 when its file is queued again at the uploader, the OctoMX network: 1 when
+    // its request is queued). -1: not here
+    virtual int askAgain(Down *d) { Q_UNUSED(d) return -1; }
+    // [ed2kslots-617] r3 of each upload with a slot (Gnutella, Soulseek, the OctoMX network): the time between the rule's
+    // samples since its slot and how much of it the rule booked to the link (mx::StallWatch); empty: not here
+    virtual QList<std::pair<qint64, qint64>> linkBooking() { return {}; }
 };
+
+// [ed2kslots-617] eD2k's upload times (UploadManager: no request for, the hold after it, no data taken for, the hold
+// after it); restored by ed2kUploadTimes(-1, ...) to the program's
+void ed2kUploadTimes(qint64 noRequestMs, qint64 noRequestHoldMs, qint64 stallMs, qint64 stallHoldMs);
+// [ed2kslots-617] r2 eD2k: the bytes in the uploader's socket buffer (Qt's) of the connection to that downloader (-1:
+// none); that connection made the Kad buddy link (kept open); the OP_OUTOFPARTREQS that downloader read; whether its
+// connection is still open
+qint64 ed2kSocketBacklog(Side *side, Down *d);
+// [upwin-617] eD2k: each read of the uploader's library waits this long (a slow disk)
+void ed2kReadDelay(Side *side, int ms);
+// [ed2kslots-617] r2 eD2k: what the uploader's connection to that downloader counts as taken by it, and as not taken
+// yet (its socket buffer and the system's queue); -1: no connection
+qint64 ed2kTaken(Side *side, Down *d);
+qint64 ed2kUnsent(Side *side, Down *d);
+// [ed2kslots-617] r3 eD2k: the time the uploader's connection to it booked to what its data waited for (the limit, the
+// socket, a request), in all; -1: no connection
+qint64 ed2kBookedMs(Side *side, Down *d);
+bool ed2kKeepOpen(Side *side, Down *d);
+int ed2kOutOfParts(Down *d);
+bool ed2kConnected(Down *d);
+// [ed2kslots-617] r2 the uploader's connection to it is open (a slow downloader sees the close only after what waits)
+bool ed2kUploaderOpen(Side *side, Down *d);
 
 std::unique_ptr<Side> makeEd2k();
 std::unique_ptr<Side> makeGnutella();
@@ -49,5 +137,7 @@ std::unique_ptr<Side> makeEd3k();
 std::unique_ptr<Side> makeOverlay();
 std::unique_ptr<Side> makeBt(int torrents);
 int btUploadFlows(int withRequests, int unchoked);   // [limit-616] r2 mx::bt::Worker::uploadFlows
+qint64 btSentTo(Down *d);   // [limit-617] r3 what BitTorrent's seeder sent this downloader (its libtorrent, now); -1: not one
+void btHoldReports(qint64 ms);   // [limit-617] r4 from now, for ms: every BitTorrent downloader's got() says what it said first (late reports)
 
 } // namespace uplimit

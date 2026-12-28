@@ -26,6 +26,9 @@ of the corresponding source and are available from the same place and from upstr
 
 libtorrent-rasterbar is built with OctoMX's changes in tools/patches of the source tree, which the
 build scripts apply to its upstream source.
+Its source also carries, in deps/libdatachannel, the libraries of its WebTorrent part that are
+linked in as well: libdatachannel 0.24.8 and libjuice 1.7.5 (Mozilla Public License 2.0, used
+unmodified), usrsctp 0.9.5.0 (BSD-3-Clause) and plog 1.1.10 (MIT).
 
 The I2P router beside the program (octomx-i2p) is built from src/i2p_router and:
 

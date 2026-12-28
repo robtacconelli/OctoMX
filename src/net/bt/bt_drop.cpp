@@ -399,7 +399,7 @@ void Worker::swapAbort(Torrent &t, const QString &why)
     t.lastDropSerial = newDropSerial();   // the answer: nothing goes now
     swapRunOps(t);
     swapRowlessNow(t);
-    post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
+    postFor(t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
 }
 
 // Step 2: written up to here; the resume data that follows the flush is the one to edit
@@ -828,7 +828,7 @@ void Worker::swapRemoved(Torrent &t)
     settleOrigins(t);   // libtorrent writes none of its files any more: those being written are noted now
     if (t.engineFlushAt > 0) {
         t.engineFlushAt = 0;
-        post([sink = m_sink, id = t.id] { sink->wFlushed(id); });
+        postFor(t, [sink = m_sink, id = t.id] { sink->wFlushed(id); });
     }
     {
         const lt::file_storage &fs = t.ti->layout();
@@ -870,6 +870,8 @@ void Worker::swapRemoved(Torrent &t)
     t.resumeTrusted = true;   // its pieces were synced before (writeResume of the same save)
     t.syncAll = false;
     t.inCheck = true;
+    if (t.leavingOnly)   // [readd-617] r5 (F4): removed meanwhile: back only to put its files back and leave
+        quietToLeave(t, &atp);
     sessionAdd(t, std::move(atp), false);
 }
 
@@ -1127,7 +1129,7 @@ void Worker::swapWait(Torrent &t)
     persistRecord(t);
     t.lastDropSerial = newDropSerial();   // the answer: nothing goes now
     swapRunOps(t);
-    post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
+    postFor(t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
 }
 
 // [frag-611] D2: a drop that waits for a folder: taken up (put back, released) once every folder is there again
@@ -1256,7 +1258,7 @@ void Worker::swapRelease(Torrent &t)
         swapFilesDone(t, false);
         return;
     }
-    post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
+    postFor(t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
 }
 
 // [seed-611] the row goes while a drop runs (keepWithoutRow): without its row when the drop has ended. Released
@@ -1486,7 +1488,7 @@ void Worker::swapEnd(Torrent &t, const QString &how)
     if (t.resumeAsked > asked && !(t.putBackOps.empty() && t.swapOps.empty())) t.swapOpsAt = t.resumeAsked;
     else swapRunOps(t);
     if (recheckNow) recheck(t.id);
-    post([sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
+    postFor(t, [sink = m_sink, snaps = QList<TorrentSnapshot>{makeSnapshot(t)}] { sink->wSnapshots(snaps); });
     swapRowlessNow(t);
 }
 

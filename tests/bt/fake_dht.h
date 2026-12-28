@@ -84,16 +84,22 @@ public:
     QHash<QByteArray, QSet<QPair<quint32, quint16>>> peers;   // info hash -> who announced it
     QHash<QByteArray, int> announcedTimes;                    // info hash -> announce_peer messages
     QHash<QByteArray, qint64> firstAnnounce;                  // info hash -> clock.elapsed() of its first announce_peer
+    QHash<QByteArray, int> askedFor;                          // [readd-617] r5: info hash -> get_peers messages
     QElapsedTimer clock;
     qint64 getPeers = 0, announcePeers = 0, findNodes = 0, pings = 0, raw = 0, bad = 0;
+    // [maps-618] info hashes whose get_peers nobody answers: a lookup for one waits for its timeouts, so it runs seconds
+    // instead of the few milliseconds the nodes of this computer need (a test can then see it in the map)
+    QSet<QByteArray> silentFor;
 
-    bool start(int n)
+    // [maps-618] firstOctet 127: the nodes on 127.100.0.0/15, which Linux routes to the loopback as it is (no
+    // namespace, no alias: tst_bt_map runs so in the gate's unshare -rn without any capability)
+    bool start(int n, int firstOctet = 10)
     {
         clock.start();
         for (int i = 0; i < n; ++i) {
             N x;
             x.id = randomId();
-            x.addr = QHostAddress(QStringLiteral("10.%1.%2.1").arg(100 + i / 256).arg(i % 256));
+            x.addr = QHostAddress(QStringLiteral("%1.%2.%3.1").arg(QString::number(firstOctet), QString::number(100 + i / 256), QString::number(i % 256)));
             x.s = new QUdpSocket(this);
             if (!x.s->bind(x.addr, 6881)) return false;
             connect(x.s, &QUdpSocket::readyRead, this, [this, i] { read(i); });
@@ -157,6 +163,8 @@ private:
                 ++getPeers;
                 const auto ih = a.dict_find_string_value("info_hash");
                 const QByteArray key(ih.data(), int(ih.size()));
+                ++askedFor[key];
+                if (silentFor.contains(key)) continue;
                 r["nodes"] = closest(i, key);
                 r["token"] = "tk";
                 const auto it = peers.constFind(key);

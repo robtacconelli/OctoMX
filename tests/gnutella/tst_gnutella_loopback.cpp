@@ -80,6 +80,7 @@ private slots:
     void initTestCase();
     void connectAndQrp();
     void incomingHandshakeAnswered();
+    void pushProxiesOnAPrivateNetwork();   // [maps-618]
     void searchAndHit();
     void searchFullEndsDynamicQuery();   // [search-1]
     void downloadPlainWithThex();
@@ -94,6 +95,7 @@ private slots:
     void tlsRequireRefusesPlain();
     void tlsOneSidePlain();
     void tlsBothPreferAgain();
+    void thexJobEndsWithPlugin();   // [upwin-617]
     void cleanupTestCase();
 
 private:
@@ -170,6 +172,29 @@ void TstGnutellaLoopback::incomingHandshakeAnswered()
     QVERIFY2(resp.startsWith("GNUTELLA/0.6 503"), resp.constData());
     QVERIFY(resp.contains("X-Ultrapeer: False"));
     QCOMPARE(m_b->plugin->debugStats().value(QStringLiteral("incomingHandshakes")).toInt(), 1);
+}
+
+// [maps-618] round 5: on a private network (here: this computer, the external address is 127.0.0.1) the push proxies a
+// peer names are kept as before, those of this network too; only ourselves is left out
+void TstGnutellaLoopback::pushProxiesOnAPrivateNetwork()
+{
+    QCOMPARE(m_a->plugin->debugStats().value(QStringLiteral("externalIp")).toString(), QStringLiteral("127.0.0.1"));
+    QList<QList<mx::SearchSource>> found;
+    const QMetaObject::Connection c = connect(m_a->plugin, &mx::NetworkPlugin::sourcesFound, this,
+                                              [&found](const QString &, const QList<mx::SearchSource> &s) { found << s; });
+    PushLoc p;
+    p.guid = QByteArray::fromHex("ffeeddccbbaa99887766554433221100");
+    for (const QString &a : {QStringLiteral("192.168.1.5:6346"), QStringLiteral("127.0.0.1:%1").arg(m_a->plugin->listenPort()),
+                             QStringLiteral("10.0.0.5:6346"), QStringLiteral("127.0.0.2:6346")})
+        p.proxies << HostPort::parse(a);
+    m_a->plugin->altLocsFound(QStringLiteral("dl-private"), QByteArray(20, '\x02'), {}, {p});
+    disconnect(c);
+    QCOMPARE(found.size(), 1);
+    SourceDesc d;
+    QVERIFY(SourceDesc::fromUri(found.first().first().uri, &d));
+    QStringList kept;
+    for (const HostPort &h : std::as_const(d.proxies)) kept << h.toString();
+    QCOMPARE(kept, (QStringList{QStringLiteral("192.168.1.5:6346"), QStringLiteral("10.0.0.5:6346"), QStringLiteral("127.0.0.2:6346")}));
 }
 
 mx::SearchHit TstGnutellaLoopback::searchFor(const QString &text, bool wantFirewalled)
@@ -566,6 +591,42 @@ void TstGnutellaLoopback::tlsBothPreferAgain()
     QVERIFY(!client.contains(QLatin1String("[TLS]")));
     QCOMPARE(m_a->plugin->debugStats().value(QStringLiteral("tlsOutFallback")).toInt(), fallbacks + 1);
     m_b->settings.setValue(QStringLiteral("gnutella/encryption"), QStringLiteral("enabled"));
+}
+
+// [upwin-617] a THEX tree still being computed when the plugin goes (the program quits, a test's uploader ends): the job
+// stops at its next chunk of 1 MiB and the plugin's destructor waits for it, so it never reads through a library that
+// goes right after the plugin (as a test's does, and the program's at its end). Before, the job ran on in the global
+// thread pool and read the whole file through the library already deleted: tst_uplimit crashed under Wine in
+// FileLibrary::findByHash (the slower hashing there)
+void TstGnutellaLoopback::thexJobEndsWithPlugin()
+{
+    QTemporaryDir dir(QDir::currentPath() + QStringLiteral("/gnut-thex-XXXXXX"));
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("share/a large file for its tree.bin"));
+    QVERIFY(writeFile(path, makeTestData(64 * 1024 * 1024, 21)));
+    auto leaf = std::make_unique<Leaf>();
+    leaf->setup(dir.filePath(QStringLiteral("c")), m_up->port(), QStringLiteral("auto"));   // not started: no network
+    const mx::SharedFile f = leaf->lib.addFile(path);
+    QVERIFY(!f.hashes.sha1.isEmpty());
+    leaf->plugin->setSharedFiles({f});
+    leaf->lib.readDelayMs = 100;   // a read is under way when the plugin goes
+    const qint64 read0 = leaf->lib.bytesRead();   // the hashing of addFile
+    int retry = 0;
+    QVERIFY(leaf->plugin->thexFor(f, &retry).isEmpty());   // computing
+    QVERIFY(retry > 0);
+    QVERIFY(QTest::qWaitFor([&] { return leaf->lib.bytesRead() > read0; }, 10000));
+    QElapsedTimer t;
+    t.start();
+    delete leaf->plugin;
+    leaf->plugin = nullptr;
+    const qint64 ms = t.elapsed(), readAtEnd = leaf->lib.bytesRead() - read0;
+    QTest::qWait(300);
+    const qint64 readLater = leaf->lib.bytesRead() - read0;
+    leaf.reset();   // the library: a job still running would read through it from here (ASan: heap-use-after-free)
+    QTest::qWait(300);
+    qInfo("THEX job: %lld of %lld bytes read when the plugin was gone (in %lld ms), %lld 300 ms later", readAtEnd, f.size, ms, readLater);
+    QVERIFY2(readLater == readAtEnd, "the THEX job read on after its plugin was gone");
+    QVERIFY2(readAtEnd < f.size, "the plugin waited for the whole tree (its job does not stop at the next chunk)");
 }
 
 void TstGnutellaLoopback::cleanupTestCase()

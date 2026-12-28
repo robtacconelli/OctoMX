@@ -285,10 +285,9 @@ void UpdateChecker::check()
     req.setHeader(QNetworkRequest::UserAgentHeader, userAgent());
     req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
     req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
     m_timedOut = false;
-    m_reply = m_nam->get(req);
+    m_reply = netpolicy::sendLink(m_nam, req, m_settings);   // [maps-618] its redirects stay out of this network
     connect(m_reply, &QNetworkReply::finished, this, &UpdateChecker::onFinished);
     m_timer->start(m_timeoutMs);
 }

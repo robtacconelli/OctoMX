@@ -20,6 +20,7 @@
 #include <QtWidgets/QStyleOption>
 #include <QtWidgets/QTabBar>
 
+#include "ui/kit/fit_need.h"
 #include "ui/kit/scale.h"
 #include "ui/kit/widgets.h"
 
@@ -27,11 +28,31 @@ namespace mx::ui::fit {
 
 namespace {
 
-// the protected initStyleOption() of the Qt widgets, for the rectangles their style draws the text in
-struct PB : QPushButton { using QPushButton::initStyleOption; };
-struct CB : QCheckBox { using QCheckBox::initStyleOption; };
-struct RB : QRadioButton { using QRadioButton::initStyleOption; };
-struct CO : QComboBox { using QComboBox::initStyleOption; };
+// [maps-618] F-10 the style option of a check box or radio button from its public state, as their protected
+// initStyleOption() fills it (reaching that one through a cast to a class the widget is not of was undefined
+// behaviour); push buttons: buttonOption() of fit_need.h
+void checkOption(const QAbstractButton *b, QStyleOptionButton *opt)
+{
+    opt->initFrom(b);
+    if (b->isDown()) opt->state |= QStyle::State_Sunken;
+    const auto *cb = qobject_cast<const QCheckBox *>(b);
+    if (cb && cb->checkState() == Qt::PartiallyChecked) opt->state |= QStyle::State_NoChange;
+    else opt->state |= b->isChecked() ? QStyle::State_On : QStyle::State_Off;
+    opt->text = b->text();
+    opt->icon = b->icon();
+    opt->iconSize = b->iconSize();
+}
+// the same for a combo box that cannot be edited (the rectangle its style draws the text in)
+void comboOption(const QComboBox *cb, QStyleOptionComboBox *opt)
+{
+    opt->initFrom(cb);
+    opt->editable = cb->isEditable();
+    opt->frame = cb->hasFrame();
+    opt->currentText = cb->currentText();
+    opt->currentIcon = cb->itemIcon(cb->currentIndex());
+    opt->iconSize = cb->iconSize();
+    opt->subControls = QStyle::SC_All;
+}
 
 QString pathOf(const QWidget *w, const QWidget *top)
 {
@@ -124,7 +145,7 @@ void checkButton(Ctx &c, QAbstractButton *b)
         return;
     if (auto *pb = qobject_cast<QPushButton *>(b)) {
         QStyleOptionButton opt;
-        static_cast<PB *>(pb)->initStyleOption(&opt);
+        buttonOption(pb, &opt);
         QRect r = pb->style()->subElementRect(QStyle::SE_PushButtonContents, &opt, pb);
         int avail = r.width() - 2 * uiLine();
         if (!opt.icon.isNull())
@@ -137,10 +158,7 @@ void checkButton(Ctx &c, QAbstractButton *b)
     if (qobject_cast<QCheckBox *>(b) || qobject_cast<QRadioButton *>(b)) {
         QStyleOptionButton opt;
         const bool radio = qobject_cast<QRadioButton *>(b);
-        if (radio)
-            static_cast<RB *>(static_cast<QRadioButton *>(b))->initStyleOption(&opt);
-        else
-            static_cast<CB *>(static_cast<QCheckBox *>(b))->initStyleOption(&opt);
+        checkOption(b, &opt);
         const QRect r = b->style()->subElementRect(radio ? QStyle::SE_RadioButtonContents : QStyle::SE_CheckBoxContents, &opt, b);
         const int need = adv(fitFont(b->font(), t, r.width()), t);
         if (need > r.width())
@@ -151,9 +169,7 @@ void checkButton(Ctx &c, QAbstractButton *b)
     if (auto *tb = qobject_cast<ThinButton *>(b)) {
         if (!tb->isEnabled() && t.isEmpty())
             return;
-        int x = S(2);
-        if (tb->hasIcon())
-            x += S(16) + S(3);
+        const int x = tb->textLeft();   // [maps-1] icon and state square
         const int avail = tb->width() - x - uiLine();
         const int need = adv(fitFont(tb->font(), t, avail), t);
         if (need > avail)
@@ -259,7 +275,7 @@ void checkCombo(Ctx &c, QComboBox *cb)
     if (cb->isEditable() || cb->property("mxFitted").toBool())
         return;
     QStyleOptionComboBox opt;
-    static_cast<CO *>(cb)->initStyleOption(&opt);
+    comboOption(cb, &opt);
     const QRect r = cb->style()->subControlRect(QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxEditField, cb);
     int worst = -1, need = 0;
     for (int i = 0; i < cb->count(); ++i) {

@@ -65,7 +65,7 @@ CONFIGS=("800x600:800x600:100:800x600"
 for c in "${CONFIGS[@]}"; do
     IFS=: read -r tag screen scale size <<< "$c"
     shot "${tag}_networks"  "$screen" "$scale" "$size" "" "page networks" "wait 300"
-    shot "${tag}_other"     "$screen" "$scale" "$size" "" "page networks" "subtab other" "wait 300"
+    shot "${tag}_ed2k"      "$screen" "$scale" "$size" "" "page networks" "subtab ed2k" "wait 300"
     shot "${tag}_search"    "$screen" "$scale" "$size" "" "${SEARCH[@]}"
     shot "${tag}_transfers" "$screen" "$scale" "$size" "" "page transfers" "wait 400"
     shot "${tag}_shared"    "$screen" "$scale" "$size" "" "page shared" "wait 400"

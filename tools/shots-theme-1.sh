@@ -70,7 +70,7 @@ ARTIST=("page search" "type searchText velorine" "key searchText Return" "wait 6
 FERRY="Gooseberry Big Band - Moonlit"
 
 shot networks_wpn      1024x689 '"identity/primaryConnection":true' "page networks" "subtab wpn" "wait 200"
-shot networks_other    1024x689 "" "page networks" "subtab other" "wait 200"
+shot networks_ed2k     1024x689 "" "page networks" "subtab ed2k" "wait 200"
 shot search_idle       1024x714 "$MP3" "page search" "type searchText Linux" "key searchText Return" "wait 300"
 shot search_artist     841x660  "$MP3" "${ARTIST[@]}"
 shot search_nonmp3     1024x714 "" "page search" "type searchText health" "key searchText Return" "wait 600" "expand-row searchResults 0" "select-row searchResults 1" "wait 100"

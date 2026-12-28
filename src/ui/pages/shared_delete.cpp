@@ -298,8 +298,8 @@ DeleteTexts texts(const QList<Item> &items, const Plan &p)
     const QString effectMany = QObject::tr("They leave OctoMX's shared files and the disk: they are deleted permanently and cannot be brought back.");
     const QString amount = QObject::tr("%n file(s), %1", nullptr, p.files).arg(fmt::size(p.bytes));
     // [del-611] what of the chosen folders stays
-    const QString stays = p.others > 0 ? QObject::tr("%n other file(s) in it that the list does not show (hidden, not read yet or left out "
-                                                     "by the filter) stay on the disk, and so does the folder.", nullptr, p.others)
+    const QString stays = p.others > 0 ? QObject::tr("%n other file(s) in it that are not shared or that the list does not show (hidden, not "
+                                                     "read yet or left out by the filter) stay on the disk, and so does the folder.", nullptr, p.others)
                                        : QString();
     if (p.paths.size() == 1) {
         const QString path = p.paths.first();
@@ -313,7 +313,7 @@ DeleteTexts texts(const QList<Item> &items, const Plan &p)
             t.button = QObject::tr("Delete File");
         } else if (root) {
             t.title = QObject::tr("Delete Shared Folder");
-            t.question = QObject::tr("Delete the shared folder below and the files of it that the list shows from your disk?");
+            t.question = QObject::tr("Delete the shared folder below and the shared files of it that the list shows from your disk?");
             t.target = QFileInfo(path).fileName().isEmpty() ? shown(path) : QFileInfo(path).fileName();
             t.boldTarget = true;
             t.details = QObject::tr("In %1. This is one of your shared folders. Deleting it removes the share AND deletes its files "
@@ -324,7 +324,7 @@ DeleteTexts texts(const QList<Item> &items, const Plan &p)
             t.button = QObject::tr("Delete Folder");
         } else {
             t.title = QObject::tr("Delete Folder");
-            t.question = QObject::tr("Delete this folder and the files in it that the list shows from your disk?");
+            t.question = QObject::tr("Delete this folder and the shared files in it that the list shows from your disk?");
             t.target = QFileInfo(path).fileName();
             t.boldTarget = true;
             t.details = QObject::tr("In %1: %2.").arg(shown(QFileInfo(path).absolutePath()), amount);
@@ -347,7 +347,7 @@ DeleteTexts texts(const QList<Item> &items, const Plan &p)
         t.target = lines.join(QLatin1Char('\n'));
         t.details = QObject::tr("%1 in all.").arg(amount);
         if (p.others > 0)   // [del-611]
-            t.details += QLatin1Char(' ') + QObject::tr("%n other file(s) in the chosen folders that the list does not show stay on the disk.",
+            t.details += QLatin1Char(' ') + QObject::tr("%n other file(s) in the chosen folders that are not shared or that the list does not show stay on the disk.",
                                                         nullptr, p.others);
         t.effect = effectMany;
         if (!p.roots.isEmpty()) {

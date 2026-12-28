@@ -351,12 +351,14 @@ private slots:
     {
         QVERIFY(translation::setLanguage(QStringLiteral("en")));
         coretext::clearCache();
-        QCOMPARE(coreText(MX_TN("%n answer received", "%n answers received", 4294967297LL)), QStringLiteral("4294967297 answers received"));
+        // [maps-618] shown, a count from 1,000 on has the page's number form (here MX_DIGIT_GROUPING=space); the English
+        // of the log keeps its digits
+        QCOMPARE(coreText(MX_TN("%n answer received", "%n answers received", 4294967297LL)), QStringLiteral("4 294 967 297 answers received"));
         QCOMPARE(MX_TN("%n answer received", "%n answers received", 4294967297LL).english(), QStringLiteral("4294967297 answers received"));
         QCOMPARE(fmt::exactBytes(4294967296LL), QStringLiteral("4 294 967 296 bytes"));
         QVERIFY(translation::setLanguage(QStringLiteral("it")));
         coretext::clearCache();
-        QCOMPARE(coreText(MX_TN("%n answer received", "%n answers received", 4294967297LL)), QStringLiteral("4294967297 risposte ricevute"));
+        QCOMPARE(coreText(MX_TN("%n answer received", "%n answers received", 4294967297LL)), QStringLiteral("4 294 967 297 risposte ricevute"));
     }
 };
 

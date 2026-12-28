@@ -10,6 +10,7 @@
 #include "ed2k_util.h"
 
 #include "mx/types.h"
+#include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
@@ -19,6 +20,7 @@
 #include <QtCore/QTimer>
 
 #include <atomic>
+#include <functional>
 
 namespace mx::ed2k {
 
@@ -56,6 +58,9 @@ public:
     // [share-ed2k] r2 tests: how long a slot may ask for nothing before it is given back, and how long its client
     // is then not offered a slot again (45 s and 90 s)
     static void setNoRequestTimesForTests(qint64 idleMs, qint64 holdMs);
+    // [ed2kslots-617] tests: how long a slot whose client takes no data keeps it, and the first hold after it (60 s and
+    // 90 s; 0 or less: those)
+    static void setStallTimesForTests(qint64 stallMs, qint64 holdMs);
     int packedBlocks() const { return m_packedBlocks; }   // blocks sent zlib-compressed
     // [aich-615] the limits of OP_AICHREQUEST, all by the client's IP address (never its user hash, which it chooses):
     // computations at once (all clients), one at a time per address; kAichPerIp part computations per address in
@@ -102,11 +107,16 @@ private:
         QList<Block> askedRanges;     // [share-ed2k] r2 the last ranges asked, as asked (log of a slot that stops asking)
         qint64 holdUntilMs = 0;       // [share-ed2k] r2 its slot asked for nothing: no slot offered before this
         bool askAgain = false;        // [kad-616] its slot on the kept buddy link asked for nothing: none until it asks
+        // [ed2kslots-617] r2 its slot went because it took no data: no upload starts for it before this, whoever calls
+        // (a request of its own queues it; holdUntilMs, which such a request clears, is for the slots without requests)
+        qint64 stallHoldUntilMs = 0;
         qint64 queuedBytes = 0;       // payload handed to the socket this session
         bool sessionOver = false;
         qint64 sessionBytes = 0;
         qint64 sessionStartMs = 0;
         qint64 lastRequestMs = 0;
+        qint64 noRequestFromMs = 0;   // [upwin-617] the rule of the slots without requests from here: the last request, or a gap of the clock
+        qint64 requestTaken = 0;      // [upwin-617] r2 its connection's bytesTaken() at the last request that counted (onRequestParts)
         QString uploadId;
         qint64 rateWindowBytes = 0;
         int rateBps = 0;
@@ -123,7 +133,19 @@ private:
         qint64 logLimitMs = 0, logSocketMs = 0, logDataMs = 0;
         qint64 readMs = 0, readSinceMs = 0, logReadMs = 0;   // [limit-616] r2 time with a read of ours on its way
         int requests = 0, logRequests = 0;                  // [limit-616] r2 block requests received
+        qint64 logTaken = 0;                // [ed2kslots-617] its connection's bytesTaken() at the last log line
+        qint64 shareSum = 0;                // [ed2kslots-617] its part of the limit, summed once a second since then
+        int shareSamples = 0;
+        // [ed2kslots-617] whether it takes the data waiting for it (stalled()): since when it took under mx::kStallBytes,
+        // what its connection had taken then and how long its data had waited for the socket
+        qint64 stallSinceMs = 0, stallTaken = 0, stallSocketMs = 0;
+        qint64 stallLastMs = -1;   // [ed2kslots-617] r3 the last sample of stalled() (mx::sampleGap)
+        int stallStrikes = 0;               // slots it lost so, the last within mx::kStallMemoryMs of the one before
+        qint64 lastStallMs = 0;
+        mx::SlowWatch slow;                 // [ed2kslots-617] r2 the slow rule (mx/upload_stall.h), from startSession()
+        qint64 slowAtMs = mx::kSlowNever;   //                    its slot last went by it
     };
+    bool stalled(Client &c, qint64 now);   // [ed2kslots-617]
     void logUploads();                      // [limit-616] the upload log line, every 10 s under a shared limit
     struct ReadJob { QString key; int counter = 0; Block block; };
     void startRead(Client &c, const Block &b);
@@ -161,11 +183,17 @@ private:
     void process();
     bool slotFree();          // [net-3] the shared pool, or eD2k's own slot count
     void reportWaiting();     // [net-3] how many queued clients could start now (the pool's fairness)
-    int startableWaiting() const;   // [limit-616] r2b queued clients that could start now (connected, or HighID)
+    // [limit-616] r2b queued clients that could start now (connected, or HighID); [ed2kslots-617] r2 in *fresh those of
+    // them the slow rule did not give back lately
+    int startableWaiting(int *fresh = nullptr) const;
+    bool mayStart(const Client &c, qint64 now) const;   // [ed2kslots-617] r2 off its holds (process() and the counts)
     void startSession(Client &c);
+    bool slowRelease(Client &c, qint64 now);   // [ed2kslots-617] r2 the slow rule of mx/upload_stall.h
+    void giveBack(Client &c, qint64 now, const QString &why, const std::function<void()> &logLine);   // [ed2kslots-617] r2
     void countSentOn(Client &c);   // [up-1] the session's byte counter follows its connection
     void endSession(Client &c, const QString &why, bool requeue);
     void pumpClient(Client &c);
+    void noteAsked(Client &c);   // [upwin-617]
     void sendRanks();
     void enqueue(Client &c);                  // [glue-3] add to m_waiting (priority order) + report Queued
     void dropClient(const QString &key);      // [glue-3] remove a waiting client (+ uploadFinished)
@@ -183,9 +211,15 @@ private:
     QList<QString> m_waiting;            // FIFO order of waiting keys
     QTimer m_tick;
     int m_logTicks = 0;   // [limit-616]
+    qint64 m_lastTickMs = -1;   // [upwin-617] tick(): a gap of the clock (mx::sampleGap)
     QElapsedTimer m_clock;
     qint64 m_totalUploaded = 0;
     int m_counter = 0;
+    // [ed2kslots-617] r2 slots given back by stalled() and slowRelease() that no queued client took yet; the slow rule's
+    // one slot per minute
+    mx::StallFreed m_stallFreed;
+    mx::SlowGap m_slowGap;
+    int m_stallBacks = 0, m_slowBacks = 0;   // [ed2kslots-617] r2 slots given back by each rule, for the slots line
     QList<qint64> m_slotsFigures;   // [limit-616] the figures of the slots line of the log as last written, and when
     QString m_slotsPool;
     qint64 m_slotsLineMs = 0;

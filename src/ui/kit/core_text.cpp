@@ -668,6 +668,16 @@ QString fillPlaces(const QString &tr, const QHash<int, QString> &values)
     return r;
 }
 
+// [maps-618] the count a translation wrote for %n (Qt writes it with digits only: "98123456 files") in the page's own
+// form (fmt::number: "98,123,456 files", the system's regional format). `written` is the number the translation got
+// (another one than `count` past int); from 1,000 on, where the form differs
+QString groupedCount(QString tr, qint64 written, qint64 count)
+{
+    if (written != count || count >= 1000 || count <= -1000)
+        tr.replace(QString::number(written), fmt::number(count));
+    return tr;
+}
+
 QString renderNode(const TypedNode &n, int depth)
 {
     switch (n.type) {
@@ -681,9 +691,9 @@ QString renderNode(const TypedNode &n, int depth)
         if (i < 0)
             return kept(n.english);
         if (n.n >= INT_MIN && n.n <= INT_MAX)
-            return tx(kCtx, kCoreNouns[i].numerus, nullptr, int(n.n));
+            return groupedCount(tx(kCtx, kCoreNouns[i].numerus, nullptr, int(n.n)), n.n, n.n);
         // past int: the plural form of the largest int, the count as it is
-        return tx(kCtx, kCoreNouns[i].numerus, nullptr, INT_MAX).replace(QString::number(INT_MAX), QString::number(n.n));
+        return groupedCount(tx(kCtx, kCoreNouns[i].numerus, nullptr, INT_MAX), INT_MAX, n.n);
     }
     case TypedNode::Type::Template:
         break;
@@ -692,9 +702,7 @@ QString renderNode(const TypedNode &n, int depth)
         // [plural-1] the language's form for the count; past int, the form of a number with the same last
         // six digits (what the plural rules read), the count written as it is
         const int c = n.n >= 0 && n.n <= INT_MAX ? int(n.n) : n.n < 0 ? -1 : int(1000000 + n.n % 1000000);
-        QString tr = tx(kCtx, n.text.toUtf8().constData(), n.disambiguation, c);
-        if (c != n.n)
-            tr.replace(QString::number(c), QString::number(n.n));
+        QString tr = groupedCount(tx(kCtx, n.text.toUtf8().constData(), n.disambiguation, c), c, n.n);
         const QList<int> places = placesOf(n.text);
         QHash<int, QString> values;
         for (qsizetype i = 0; i < n.values.size() && i < places.size(); ++i)
@@ -711,10 +719,30 @@ QString renderNode(const TypedNode &n, int depth)
     return fillPlaces(tr, values);
 }
 
+// [maps-618] the counts of counted nouns and counted sentences in a typed text, from 1,000 on (a value of ours inside it
+// too): the English the core wrote has them with digits only
+void bigCounts(const TypedNode &n, int depth, QList<qint64> *out)
+{
+    if ((n.type == TypedNode::Type::Noun || (n.type == TypedNode::Type::Template && n.counted)) && (n.n >= 1000 || n.n <= -1000))
+        *out << n.n;
+    if (depth < 64)
+        for (const TypedValue &v : n.values)
+            if (v.kind == 't' && v.node) bigCounts(*v.node, depth + 1, out);
+}
+
 QString renderTyped(const TypedText &t)
 {
-    if (t.isNull() || !translating())
+    if (t.isNull())
         return t.english();
+    if (!translating()) {
+        // the English as the core wrote it, its counts in the page's number form ("98,123,456 files")
+        QList<qint64> counts;
+        bigCounts(*t.node(), 0, &counts);
+        QString e = t.english();
+        for (const qint64 c : std::as_const(counts))
+            e.replace(QRegularExpression(QStringLiteral("(?<![\\d.,])%1(?![\\d.,]\\d)").arg(c)), fmt::number(c));
+        return e;
+    }
     g_work = 0;
     g_spent = false;
     return renderNode(*t.node(), 0);

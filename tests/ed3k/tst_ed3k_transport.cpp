@@ -24,7 +24,7 @@ class TstEd3kTransport : public QObject {
     Q_OBJECT
 private slots:
     // third audit, round 2 item (4.4): a msg_id is not used again towards one address within 3 s; another address
-    // has its own; after 3 s it may come again
+    // has its own; after 3 s it may come again. [ed3kidle-617] r4: after 4 s (a margin over the receiver's 3 s)
     void msgIdNotReusedWithin3s()
     {
         MsgIds g;
@@ -32,9 +32,10 @@ private slots:
         for (int i = 0; i < 256; ++i) seen.insert(g.pick("a", 1000 + i));
         QCOMPARE(seen.size(), 256);                     // 256 messages within 3 s: all different
         QCOMPARE(g.pick("a", 1300), -1);               // review of 0862668, Low 1: none free, none reused
+        QCOMPARE(g.pick("a", 4254), -1);               // r4: 3,254 ms after the first, none free yet
         QSet<int> late;
-        for (int i = 0; i < 256; ++i) late.insert(g.pick("a", 4000 + i));
-        QCOMPARE(late.size(), 256);                     // those of 1,000 ms on are free again at 4,000 ms
+        for (int i = 0; i < 256; ++i) late.insert(g.pick("a", 5000 + i));
+        QCOMPARE(late.size(), 256);                     // those of 1,000 ms on are free again at 5,000 ms (r4)
         const int b = g.pick("b", 1000);
         QVERIFY(b >= 0 && b < 256);
         const auto parts = maskHandshake({}, QByteArray(12, 'a'), ToAcceptor, QByteArray(200, 'q'), true, 77);
@@ -43,10 +44,11 @@ private slots:
 
     // review of 0862668, Low 1: on the wire. 160 dials of one endpoint to one silent address within 2.5 s, each
     // sending its first two Initials split: every message's msg_id differs from the others' (past 256 messages in
-    // 3 s the rest go whole, none reused)
+    // 4 s the rest go whole, none reused)
     void msgIdsOnTheWire()
     {
         auto a = endpoint();
+        QuicEndpoint::s_newConnEachDialForTests << a.get();   // [ed3kidle-617] r4: 160 connections, not the one per address
         QUdpSocket raw;
         QVERIFY(raw.bind(QHostAddress::LocalHost, 0));
         raw.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 8 * 1024 * 1024);
@@ -76,6 +78,7 @@ private slots:
         qInfo("%lld split messages, %d whole", qint64(ids.size()), whole);
         for (const auto &c : std::as_const(cs))
             if (c) c->close(CloseNormal);
+        QuicEndpoint::s_newConnEachDialForTests.removeOne(a.get());
     }
 
     void datagramVectors()

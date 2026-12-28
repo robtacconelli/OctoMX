@@ -5,6 +5,9 @@
 #include "overlay_plugin.h"
 #include "rats_node.h"
 
+#include "mx/maps/rats_map.h"
+#include "mx/map_run_log.h"
+
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
 #include <QtCore/QPointer>
@@ -49,6 +52,14 @@ public:
     // generic core hook (NetworkPlugin): forwards to requestTorrentFiles; answer via bundleFiles
     void requestBundleFiles(const FileHashes &h) override;
 
+    bool hasMap() const override { return true; }   // [maps-1] rats_map.cpp
+    NetworkMap networkMap() const override;
+    void forgetMapRuns() override;
+
+    // [maps-3] the map's reach: a link somebody opened to us, not through a relay, says we can be called; else what the last
+    // status said. Static: the rule is tested on links made up (a relayed link needs a relay)
+    static ratsmap::Reach reachOf(const QList<RatsPeer> &peers, bool firewalled);
+
     // test / probe hooks
     RatsNode *node() const { return m_node; }
     void setDataDirForTest(const QString &d) { m_dataDir = d; }
@@ -60,8 +71,9 @@ private:
         qint64 torrents = -1;
         qint64 files = -1;
         qint64 connectedMs = 0;
-        bool gotInfo = false;
+        QElapsedTimer linked;         // [maps-618] since the link came, on the monotonic clock (a run's times: MapSearch::now())
         QSet<quint32> queriesSent;
+        QList<int> answerTimes;       // [maps-1] ms to the first result, of the last searches it answered
     };
     struct ActiveSearch {
         SearchQuery q;
@@ -124,6 +136,28 @@ private:
     int m_renewMinNodes = 8;
     void renewIdentity();
     TypedText stuckText() const;
+
+    // [maps-1] the user's last searches for the map (rats_map.cpp), [maps-2] in the run log every network uses
+    MapRunLog m_mapRuns;
+    struct MapSearch {                            // one that runs
+        QString run;                              // its id in m_mapRuns
+        QHash<QString, QSet<QByteArray>> counted; // the torrents already counted for each peer
+        qint64 started = 0;                       // [maps-3] the run's start (wall clock); every later time of the run is
+        QElapsedTimer clock;                      // started + clock.elapsed(): one clock for a run (mx/maps/rats_map.h)
+        qint64 now() const { return started + clock.elapsed(); }
+    };
+    QHash<quint32, MapSearch> m_mapSearching;
+    int m_mapSerial = 0;
+    struct MapRecord {                            // what mapRecord() finds of a search that runs
+        MapSearch *search = nullptr;
+        MapRun *run = nullptr;
+        MapSteps *steps = nullptr;
+    };
+    MapRecord mapRecord(quint32 qid);
+    void mapStarted(const ActiveSearch &s);
+    void mapAsked(const QString &peerId, const ActiveSearch &s);
+    void mapAnswer(const QString &peerId, const ActiveSearch &s, const QByteArray &btih);
+    void mapEnded(quint32 qid);
 };
 
 } // namespace mx::ovl

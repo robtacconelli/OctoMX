@@ -1323,8 +1323,8 @@ void TstEd2kShare::aichAnswersKept()
     QCOMPARE(a.lib.bytesRead(), read);
 }
 
-// [aich-615] the part is read off the main thread: with a slow disk (the read of a part takes about a second) a timer
-// of the main thread keeps firing while the answer is computed
+// [aich-615] the part is read off the main thread: with a slow disk (the read of a part takes about two seconds) a
+// timer of the main thread keeps firing while the answer is computed
 void TstEd2kShare::aichReadOffMainThread()
 {
     Node a;
@@ -1333,11 +1333,12 @@ void TstEd2kShare::aichReadOffMainThread()
     a.plugin.setSharedFiles(a.lib.sharedFiles());
     RawPeer r('\x85');
     QVERIFY(r.open(a.core()->tcpPort()));
-    a.lib.setReadDelayMs(100);
+    a.lib.setReadDelayMs(200);   // [mac-617] was 100: a read on the main thread holds it 2 s
     QElapsedTimer clock;
     qint64 last = 0, widest = 0;
     int ticks = 0;
     QTimer timer;
+    timer.setTimerType(Qt::PreciseTimer);
     timer.setInterval(20);
     QObject::connect(&timer, &QTimer::timeout, &timer, [&] {
         const qint64 now = clock.elapsed();
@@ -1351,11 +1352,15 @@ void TstEd2kShare::aichReadOffMainThread()
     const Pkt *p = r.waitPacket(PROT_EMULE, OP_AICHANSWER, 15000);
     const qint64 took = clock.elapsed();
     timer.stop();
+    widest = qMax(widest, took - last);
+    qInfo("the answer took %lld ms: %d ticks of 20 ms, at most %lld ms apart", took, ticks, widest);
     QVERIFY(p);
     QVERIFY(!readAichAnswer(p->payload).notAvailable);
-    QVERIFY2(took >= 900, qPrintable(QString::number(took)));   // ten reads of 1 MiB, 100 ms each
-    QVERIFY2(widest < 400, qPrintable(QStringLiteral("the main thread stood still for %1 ms").arg(widest)));
-    QVERIFY(ticks >= int(took / 20) / 3);
+    QVERIFY2(took >= 1800, qPrintable(QString::number(took)));   // ten reads of 1 MiB, 200 ms each
+    // [mac-617] by the longest gap between ticks alone, against half of the time the answer took: a read on the main
+    // thread holds it for all ten reads (2 s or more), a loaded machine some 100 ms. The count of ticks (a third of
+    // those due) failed on a loaded Mac
+    QVERIFY2(widest < took / 2, qPrintable(QStringLiteral("the main thread stood still for %1 ms of %2").arg(widest).arg(took)));
 }
 
 // [aich-615] a running upload on the same connection goes on undisturbed: the client takes a whole part block by block

@@ -18,6 +18,17 @@ namespace mx {
 
 class HttpPlugin;
 
+QString httpHostKey(const QUrl &u);   // "host:port", the key of the connection limit
+// [maps-1] what all sources of one server do now (http_map.cpp)
+struct HttpServerNow {
+    int sources = 0;         // open ones
+    int asking = 0;          // the first request about the file
+    int waiting = 0;         // requests without a free connection of the limit
+    int later = 0;           // requests that are tried again after an error
+    qint64 busyUntil = 0;    // the server asked to wait until then (wall clock, noted when it said so); 0 = it did not
+    bool refusesMore = false, noRanges = false;
+};
+
 class HttpRangeSource : public RangeSource, public HttpSourceInfo {
     Q_OBJECT
     Q_INTERFACES(mx::HttpSourceInfo)
@@ -59,6 +70,7 @@ public:
 
     // called by the plugin when a per-host slot frees up
     void kick();
+    void addTo(HttpServerNow *n) const;   // [maps-1] http_map.cpp
 
 private:
     enum Phase { PIdle, PProbing, PReady, PFailed, PClosed };
@@ -98,7 +110,8 @@ private:
     void retryReq(Req *q, const TypedText &why, bool countAttempt = true);
     void busyReq(Req *q, int retryAfterSec);
     void failReq(Req *q, const QString &why);       // one request fails, source stays usable
-    void failSource(const TypedText &why);
+    void failSource(const TypedText &why);          // [maps-1] the plugin counts it as an error of the server
+    void endSource(const TypedText &why);           // the same, for an error the plugin has counted already
     void markNoRanges();
     void releaseReply(Req *q, bool graceful);
     void removeReq(Req *q);
@@ -136,6 +149,7 @@ private:
     int m_probeAttempts = 0;
     int m_busyStreak = 0;
     qint64 m_busyUntilMs = 0;
+    qint64 m_busyUntilWall = 0;   // [maps-3] the same moment on the wall clock, for the map: noted once, not counted down
     int m_adaptiveLimit = 1 << 20;
     int m_failStreak = 0;
 

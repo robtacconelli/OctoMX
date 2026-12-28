@@ -35,6 +35,7 @@ struct Tuning {
     int     endgamePercent = 2;
     int     endgameChunks = 4;
     int     strikesToBan = 3;
+    int     naKeepMs = 30000;              // [aich-617] r5 a map change this soon after a refusal keeps what was refused
     // [engine-4] candidates (size+name / hint-only sources) of a download without a fine hash set
     // are tried provisionally when no verifiable source served anything for this long
     int     provisionalGraceMs = 45000;
@@ -88,6 +89,11 @@ struct Tuning {
     int     aichWaitMs = 60000;          // [aich-616] r2 after a restart, for a source to connect and say the root
     int     aichConnectWaitMs = 20000;   // [aich-616] r2 a source said the root and may connect: the wait for it
     int     aichMaxAsks = 3;
+    // [aich-617] r2 the black box records a sender of a failed part with at most this many ranges in it (a sender with
+    // more is struck at the failure as in 6.15, the others are recorded); tests lower it
+    int     blackBoxMaxRanges = 4096;
+    // [aich-617] r2 a test seam: the check of kept bytes after a restart holds its result while this is set
+    bool    keptProofHold = false;
     // [slsk-1] a file without any hash comes from one user only. When that user sends nothing for this
     // long, plus the time fetching the held part again takes at that speed, another user's copy is taken
     // from the start
@@ -144,6 +150,8 @@ struct Request {
     qint64 startMs = 0;
     qint64 lastDataMs = 0;
     bool   sequential = false;   // whole-prefix request of a no-range source (data before the gap is ignored)
+    bool   probe = false;        // [aich-617] r5 a piece of what the source refused, which nobody else offers (pickChunk)
+    bool   probeHigh = false;    // from the end of that piece
     qint64 end() const { return off + len; }
 };
 
@@ -206,6 +214,28 @@ struct SourceSlot {
     int          naPauses = 0;
     qint64       naUntilMs = 0;
     void         naReset() { naOff = naEnd = -1; naBacks = naPauses = 0; naUntilMs = 0; }
+    // [aich-617] r5 what it refused ("not available" for ranges its map offers): it is not asked for those while another
+    // source offers them and did not refuse them, and it does not count as offering them to the others (pickChunk).
+    // What every source offering it refused is asked in probes: naProbeLen, half the last refusal, doubled when a probe
+    // is served; from the end of the piece (naProbeHigh) after a refused probe while none was served. Kept until it
+    // connects again or its map changes naKeepMs after its last refusal (naForget); data it sends and verified bytes
+    // take bytes out. At most maxRanges ranges (neighbours merge); more: forgotten (asked as before, after its pause)
+    RangeSet     naRefused;
+    qint64       naProbeLen = 0;
+    bool         naProbeHigh = false, naProbeServed = false;
+    qint64       naRefusedMs = 0;          // its last refusal
+    // [aich-617] r6 what it gave back for later (givingBack) since it last sent data in that unit: in an isolated unit it
+    // is no better source, no whole holder and no owner (a source waiting for its turn kept the unit's only other holder
+    // out for ever)
+    RangeSet     givenBack;
+    bool         timedOut = false;         // [aich-617] r5 a request timed out since its last data or connection: it
+                                           // offers nothing to a refuser (a stalled source kept one out for ever)
+    void         naForget() { naRefused = RangeSet(); naProbeLen = 0; naProbeHigh = naProbeServed = false; }
+    void         naRefuse(qint64 off, qint64 end, int maxRanges)
+    {
+        naRefused.add(off, end);
+        if (naRefused.count() > maxRanges) naRefused = RangeSet();
+    }
     bool         sequentialOnly() const;
     bool         isOpen() const { return !rs.isNull(); }
     RangeSet     inflight() const;

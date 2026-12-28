@@ -673,9 +673,13 @@ void runAll(Core *core, MainWindow *mw)
         inspect(mw, QStringLiteral("main-") + id);
         if (Page *p = mw->page(id)) {
             if (id == QLatin1String("networks")) {
-                for (const char *t : {"wpn", "other"}) {
-                    p->selectSubTab(QString::fromLatin1(t));
+                for (const char *t : {"overview", "protocol", "octomx", "bittorrent", "ed2k", "kad", "gnutella", "soulseek", "ed3k", "rats", "web", "http", "i2p"}) {   // [maps-1]
+                    if (!p->selectSubTab(QString::fromLatin1(t)))
+                        continue;
                     settle(60);
+                    if (qstrcmp(t, "protocol") == 0)   // [27 Dec] the tree of Protocol Networks with a network open
+                        if (auto *tree = p->findChild<MxListView *>(QStringLiteral("serverList")); tree && tree->model())
+                            tree->expand(tree->model()->index(2, 0));
                     inspect(mw, QStringLiteral("main-networks-%1").arg(QString::fromLatin1(t)));
                     inspectListMenus(p, QStringLiteral("main-networks-%1").arg(QString::fromLatin1(t)));
                 }

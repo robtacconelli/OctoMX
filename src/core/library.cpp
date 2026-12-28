@@ -391,6 +391,13 @@ void Library::start()
         m_folders << c;
     }
     for (const QString &p : m_dao->excluded()) m_excluded.insert(normPath(p));
+    {   // [unshared-617] what OctoMX keeps out itself; a mark whose path is shared again goes
+        KvStore kv(m_db);
+        for (const QString &k : kv.keys(QStringLiteral("libraryKeptOut"))) {
+            if (m_excluded.contains(normPath(k))) m_keptOut.insert(normPath(k));
+            else kv.remove(QStringLiteral("libraryKeptOut"), k);
+        }
+    }
     loadFolderNets();   // [net-611] before any entry: each is stamped with them
     loadDriveNotes();
     // [iss-47] B6 a folder that is not there now: its cached files are kept, not offered (the scan looks again)
@@ -601,23 +608,73 @@ void Library::rescan()
 
 void Library::unshareFile(const QString &path)
 {
-    const QString p = normPath(path);
-    if (p.isEmpty()) return;
-    m_excluded.insert(p);
-    keepExcluded(p);   // [net-611] (before the row is written: see forgetExcluded)
-    m_dao->setExcluded(p, true);
+    unshareFiles({path});
+}
+
+// [unshared-617] one pass over the entries and one transaction for all of them: a user may unshare thousands of files at
+// once (it was a pass and a write per file). What an erased entry says of its file (size, time) is kept for the greyed
+// row of Shared Files; a path that had no entry is looked at on the scan's thread
+void Library::unshareFiles(const QStringList &paths)
+{
+    unshareNow(paths, false);
+}
+
+// [unshared-617] round 2: written first; when the write fails, nothing changes (the rows stay shared, a restart would
+// share them again anyway), said once. keepOut() (evenIfUnwritten) unshares in this session all the same: a file of a
+// torrent only over I2P must not be offered openly, and the engine's load marks it again at the next start
+bool Library::unshareNow(const QStringList &paths, bool evenIfUnwritten)
+{
+    QStringList ps;
+    QSet<QString> set;
+    for (const QString &x : paths)
+        if (const QString p = normPath(x); !p.isEmpty() && !set.contains(p)) {
+            ps << p;
+            set.insert(p);
+        }
+    if (ps.isEmpty()) return true;
+    for (const QString &p : std::as_const(ps)) keepExcluded(p);   // [net-611] (before the row is written: see forgetExcluded)
+    if (!m_dao->setExcluded(ps, true)) {
+        if (!evenIfUnwritten) {
+            qCWarning(lcLibrary) << "unsharing could not be written to the database:" << ps.size() << "files and folders still shared";
+            return false;
+        }
+        qCWarning(lcLibrary) << "unsharing could not be written to the database:" << ps.size() << "files and folders unshared in this session only";
+    }
+    for (const QString &p : std::as_const(ps)) {
+        m_excluded.insert(p);
+        m_againInfo.remove(p);
+    }
+    QHash<QString, UnsharedInfo> known;
     {
         QWriteLocker l(&m_lock);
         for (auto it = m_entries.begin(); it != m_entries.end();) {
-            if (it->shared && isUnder(it.key(), p)) {
-                it = eraseEntryLocked(it);
-            } else {
+            if (!it->shared || !underAny(it.key(), set)) {
                 ++it;
+                continue;
             }
+            if (set.contains(it.key())) {
+                if (!hiddenLocked(*it))   // (offline, busy, let go of by a download: not what the list showed)
+                    known.insert(it.key(), UnsharedInfo{false, it->file.size, it->file.mtime.toMSecsSinceEpoch(), true});
+            } else {   // a shared file below it: a folder whose walk went into it (by the rules of its shared folder)
+                for (QString a = parentDir(it.key()); !a.isEmpty(); a = parentDir(a))
+                    if (set.contains(a)) {
+                        known.insert(a, UnsharedInfo{true, -1, -1, true});
+                        break;
+                    }
+            }
+            it = eraseEntryLocked(it);
         }
     }
-    dequeue([&](const QString &q) { return isUnder(q, p); });
+    QStringList look;
+    for (const QString &p : std::as_const(ps)) {
+        if (m_keptOut.contains(p)) continue;
+        if (const auto k = known.constFind(p); k != known.cend()) m_unsharedInfo.insert(p, *k);
+        else look << p;
+    }
+    lookUnsharedSoon(look);
+    dequeue([&set](const QString &q) { return underAny(q, set); });
     pushRemovalNow();
+    return true;
 }
 
 // [ui-j] deleted from the disk (Shared Files ▸ Delete File...): gone from the index at once, no exclusion
@@ -671,8 +728,212 @@ void Library::reshareFile(const QString &path)
     const QString p = normPath(path);
     if (m_excluded.remove(p)) {
         m_dao->setExcluded(p, false);
+        m_unsharedInfo.remove(p);   // [unshared-617]
+        forgetKeptOut({p});
         startScan();
     }
+}
+
+// [unshared-617] Share Again (Shared Files): the paths leave the unshared ones in one transaction; until a scan that
+// started after this has listed the shares, unsharedPaths() gives them as shared again (the page shows them as waiting
+// for their hashes, not as gone and back)
+void Library::shareAgain(const QStringList &paths)
+{
+    QStringList ps;
+    int kept = 0;
+    for (const QString &x : paths)
+        if (const QString p = normPath(x); m_excluded.contains(p) && !ps.contains(p)) {
+            // [unshared-617] round 2: never what OctoMX keeps out (a torrent only over I2P): the list is no guard (a row
+            // shown before the torrent became "only", until the page's next reload; the script verb)
+            if (m_keptOut.contains(p)) ++kept;
+            else ps << p;
+        }
+    if (kept > 0) {
+        qCInfo(lcLibrary) << "Share Again left out files and folders of torrents that run only over I2P:" << kept;
+        emit foldersChanged();   // (the page's stale rows go at its reload)
+    }
+    if (ps.isEmpty()) return;
+    for (const QString &p : std::as_const(ps)) {
+        m_excluded.remove(p);
+        const UnsharedInfo info = m_unsharedInfo.take(p);
+        if (info.listable && !m_keptOut.contains(p)) m_againInfo.insert(p, info);
+    }
+    forgetKeptOut(ps);
+    m_dao->setExcluded(ps, false);
+    qCInfo(lcLibrary) << "shared again by the user:" << ps.size() << "files and folders";
+    emit foldersChanged();
+    startScan();
+}
+
+void Library::forgetKeptOut(const QStringList &paths)
+{
+    for (const QString &p : paths)
+        if (m_keptOut.remove(p)) KvStore(m_db).remove(QStringLiteral("libraryKeptOut"), p);
+}
+
+int Library::keepOut(const QString &path)
+{
+    const QString p = normPath(path);
+    if (p.isEmpty() || (m_keptOut.contains(p) && m_excluded.contains(p))) return 0;
+    m_keptOut.insert(p);   // marked before it is unshared: the page never sees it unmarked
+    KvStore(m_db).put(QStringLiteral("libraryKeptOut"), p, QByteArrayLiteral("1"));
+    if (m_excluded.contains(p)) {   // unshared already (by the user, or by an older version): not listed from now on
+        if (m_unsharedInfo.remove(p)) emit foldersChanged();
+        return 1;
+    }
+    unshareNow({p}, true);
+    return 2;
+}
+
+void Library::releaseKeptOut(const QStringList &paths)
+{
+    QStringList released;
+    for (const QString &x : paths)
+        if (const QString p = normPath(x); m_keptOut.contains(p)) released << p;
+    if (released.isEmpty()) return;
+    forgetKeptOut(released);
+    QStringList look;
+    for (const QString &p : std::as_const(released))
+        if (m_excluded.contains(p)) look << p;
+    lookUnsharedSoon(look);   // (foldersChanged when the look has answered)
+}
+
+QStringList Library::unsharedToLook() const
+{
+    QStringList out;
+    out.reserve(m_excluded.size());
+    for (const QString &p : m_excluded)
+        if (!m_keptOut.contains(p)) out << p;
+    return out;
+}
+
+Library::UnsharedRules Library::unsharedRules() const
+{
+    UnsharedRules r;
+    r.folders = effectiveFolders();
+    r.patterns = compilePatterns(m_settings->sl(keys::library::ExcludePatterns));
+    r.hidden = m_settings->b(keys::library::ShareHidden);
+    r.typeIds = sharedTypes();
+    r.otherExt = otherExtensions();
+    r.unlisted = m_settings->b(keys::library::ShareUnlistedTypes);
+    return r;
+}
+
+// [unshared-617] on the scan's thread: whether each unshared path is there, a folder, its size and time, and whether the
+// rules of the scan would share it if it were not unshared (only those are greyed rows: Share Again would do nothing for
+// the others). Not there: not in the answer
+QHash<QString, Library::UnsharedInfo> Library::lookUnshared(const QStringList &paths, const UnsharedRules &rules,
+                                                            const std::atomic<bool> *cancel, std::atomic<qint64> *counter)
+{
+    QHash<QString, UnsharedInfo> out;
+    for (const QString &p : paths) {
+        if (cancel && cancel->load()) break;
+        if (counter) ++*counter;
+        const QFileInfo fi(p);
+        if (!fi.exists()) continue;
+        UnsharedInfo u;
+        u.folder = fi.isDir();
+        QString root;   // the shared folder whose walk would reach it
+        for (const SharedFolder &f : rules.folders)
+            if (p != f.path && isUnder(p, f.path) && (f.recursive || (!u.folder && parentDir(p) == f.path))) {
+                root = f.path;
+                break;
+            }
+        bool ok = !root.isEmpty();
+        if (u.folder) {
+            ok = ok && !fi.isSymLink();   // (the scan does not follow a linked folder)
+        } else {
+            const QString name = fi.fileName();
+            u.size = fi.size();
+            u.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+            ok = ok && fi.isFile() && fi.isReadable() && u.size > 0 && !octomxWorkFile(name)
+                 && fileMatchesSharedTypes(name, rules.typeIds, rules.otherExt, rules.unlisted);
+            for (const QRegularExpression &re : rules.patterns)
+                ok = ok && !re.match(name).hasMatch();
+        }
+        if (ok && !rules.hidden)   // the path and every folder between it and its shared folder, as the scan skips them
+            for (QString q = p; ok && q != root && isUnder(q, root); q = parentDir(q)) {
+                const QFileInfo qi(q);
+                ok = !qi.fileName().startsWith(QLatin1Char('.')) && !qi.isHidden();
+            }
+        u.listable = ok;
+        out.insert(p, u);
+    }
+    return out;
+}
+
+void Library::lookUnsharedSoon(const QStringList &paths)
+{
+    if (paths.isEmpty() || !m_started || m_stopped) return;
+    QPointer<Library> self(this);
+    const UnsharedRules rules = unsharedRules();
+    std::atomic<qint64> *counter = &m_unsharedLooked;   // (a member: the pool, declared after it, waits for its tasks)
+    m_scanPool.start([self, paths, rules, counter, state = m_look] {
+        const QHash<QString, UnsharedInfo> looked = lookUnshared(paths, rules, &state->stop, counter);
+        // [mine-614j] the flag and the post under one lock with stop(): never a post after stop() has returned
+        std::lock_guard<std::mutex> l(state->mutex);
+        if (state->stop.load()) return;
+        QMetaObject::invokeMethod(qApp, [self, paths, looked] {
+            if (self && !self->m_stopped) self->tookUnsharedLook(paths, looked);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void Library::tookUnsharedLook(const QStringList &asked, const QHash<QString, UnsharedInfo> &looked)
+{
+    bool changed = false;
+    for (const QString &p : asked) {
+        if (!m_excluded.contains(p) || m_keptOut.contains(p)) continue;   // shared again (or kept out) meanwhile
+        const auto l = looked.constFind(p);
+        if (l == looked.cend()) {
+            changed = m_unsharedInfo.remove(p) > 0 || changed;   // not there (any more)
+            continue;
+        }
+        const auto have = m_unsharedInfo.constFind(p);
+        if (have != m_unsharedInfo.cend() && *have == *l) continue;
+        m_unsharedInfo.insert(p, *l);
+        changed = true;
+    }
+    if (changed) emit foldersChanged();
+}
+
+void Library::keptOutKnown()
+{
+    if (m_keptOutKnown) return;
+    m_keptOutKnown = true;
+    if (m_keptOutWait) emit foldersChanged();   // the page lists them now
+}
+
+QList<UnsharedPath> Library::unsharedPaths() const
+{
+    if (keptOutWaits()) return {};   // [unshared-617] round 2: the engine has not said yet that its marks are made
+    QList<UnsharedPath> out;
+    const QList<SharedFolder> roots = effectiveFolders();
+    auto held = [&roots](const QString &p, bool folder) {
+        for (const SharedFolder &f : roots)
+            if (p != f.path && isUnder(p, f.path) && (f.recursive || (!folder && parentDir(p) == f.path))) return true;
+        return false;
+    };
+    auto make = [](const QString &p, const UnsharedInfo &i, bool again) {
+        UnsharedPath u;
+        u.path = p;
+        u.folder = i.folder;
+        u.size = i.folder ? -1 : i.size;
+        if (i.mtimeMs > 0) u.mtime = QDateTime::fromMSecsSinceEpoch(i.mtimeMs);
+        u.again = again;
+        return u;
+    };
+    for (auto it = m_unsharedInfo.cbegin(); it != m_unsharedInfo.cend(); ++it) {
+        const QString &p = it.key();
+        if (!it->listable || !m_excluded.contains(p) || m_keptOut.contains(p)) continue;
+        bool inside = false;   // below another unshared folder: that folder's row stands for it
+        for (QString a = parentDir(p); !a.isEmpty() && !inside; a = parentDir(a)) inside = m_excluded.contains(a);
+        if (!inside && held(p, it->folder)) out << make(p, *it, false);
+    }
+    for (auto it = m_againInfo.cbegin(); it != m_againInfo.cend(); ++it)
+        if (!m_excluded.contains(it.key()) && held(it.key(), it->folder)) out << make(it.key(), *it, true);
+    std::sort(out.begin(), out.end(), [](const UnsharedPath &a, const UnsharedPath &b) { return a.path < b.path; });
+    return out;
 }
 
 QStringList Library::excludedPaths() const
@@ -718,7 +979,7 @@ void Library::excludeFolder(const QString &path, bool excluded)
     if (excluded) {
         unshareFile(path);
     } else {
-        reshareFile(path);
+        shareAgain({path});   // [unshared-617] (was reshareFile: the folder was gone from the list until the scan)
     }
     emit foldersChanged();
 }
@@ -795,6 +1056,7 @@ void Library::startScan()
     const bool unlisted = m_settings->b(keys::library::ShareUnlistedTypes);
     const QString dbPath = m_db->path();
     std::atomic<bool> *cancel = &m_cancel;
+    const auto listedHook = m_listedHook;   // [rehash-617] tests
     QSet<QString> busy;   // [up-1] files running downloads still write: not hashed, not shared
     QHash<qint64, QList<FileIdentity>> held;   // [del-611]
     {
@@ -803,10 +1065,31 @@ void Library::startScan()
         held = m_held;
     }
     m_db->flush(); // make our deferred hash results visible to the scanner's connection
+    // [unshared-617] the unshared paths are looked at first (a few stats each), the answer before the walk ends
+    const QStringList unsharedAsk = unsharedToLook();
+    std::atomic<qint64> *unsharedLooked = &m_unsharedLooked;
+    const std::shared_ptr<LookState> lookState = m_look;   // [unshared-617] round 2 ([mine-614j])
+    QPointer<Library> self(this);
 
     m_scanWatcher.setFuture(QtConcurrent::run(&m_scanPool, [=]() -> ScanResult * {
         background::lowerThread(background::Level::Low);
         auto *res = new ScanResult;
+        if (!unsharedAsk.isEmpty()) {
+            UnsharedRules ur;
+            ur.folders = folders;
+            ur.patterns = patterns;
+            ur.hidden = hidden;
+            ur.typeIds = typeIds;
+            ur.otherExt = otherExt;
+            ur.unlisted = unlisted;
+            const QHash<QString, UnsharedInfo> answer = lookUnshared(unsharedAsk, ur, cancel, unsharedLooked);
+            // [mine-614j] the flag and the post under one lock with stop(): never a post after stop() has returned
+            std::lock_guard<std::mutex> l(lookState->mutex);
+            if (!cancel->load() && !lookState->stop.load())
+                QMetaObject::invokeMethod(qApp, [self, unsharedAsk, answer] {
+                    if (self && !self->m_stopped) self->tookUnsharedLook(unsharedAsk, answer);
+                }, Qt::QueuedConnection);
+        }
         QSet<QString> dirsSeen;   // [hash-1] (a list was searched for every folder)
         const QString conn = QStringLiteral("mxlib-scan-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         QHash<QString, LibraryRecord> cache;
@@ -879,7 +1162,21 @@ void Library::startScan()
                     item.path = path;
                     item.size = fi.size();
                     item.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
+                    if (listedHook) item.mtimeMs = listedHook(path, item.mtimeMs);
                     const auto c = cache.constFind(path);
+                    // [rehash-617] on Windows the listing's size and time are the directory entry's (FindNextFile),
+                    // while a reading stores what the file itself says (QFileInfo of the path: GetFileAttributesEx).
+                    // On NTFS the two can differ for a long time (the directory entry "may not be current", as
+                    // Microsoft says of FindFirstFile; another system's driver may leave it so): such a file was read
+                    // again at every scan. Not the same as the cache: the file itself is asked, the source the cache
+                    // was written from. A file that really changed differs there too
+                    if (c != cache.constEnd() && (c->size != item.size || c->mtimeMs != item.mtimeMs)) {
+                        const QFileInfo own(path);
+                        if (own.isFile()) {
+                            item.size = own.size();
+                            item.mtimeMs = own.lastModified().toMSecsSinceEpoch();
+                        }
+                    }
                     // [share-ed2k] B4 and from one eD2k part up (9,728,000 bytes) its part hashes: without them no
                     // hashset request is answered, and an eMule asks for the hashset before it asks for a slot
                     if (c != cache.constEnd() && c->size == item.size && c->mtimeMs == item.mtimeMs
@@ -1232,6 +1529,9 @@ void Library::onScanDone()
         }
     }
     entriesChanged();   // [iss-64]
+    // [unshared-617] shared again before this scan started: it listed them (or they are not there to share)
+    for (auto it = m_againInfo.begin(); it != m_againInfo.end();)
+        it = underAny(it.key(), m_scanExcluded) ? std::next(it) : m_againInfo.erase(it);
     for (const QString &p : std::as_const(toQueue)) {
         if (m_queued.contains(p)) continue;
         m_queued.insert(p);
@@ -1800,7 +2100,11 @@ void Library::queueChangedLater(const QString &path)
             m_changedTries.remove(path);
             return;
         }
-        if (fi.lastModified().msecsTo(QDateTime::currentDateTime()) < minuteMs() / 6) {   // still being written
+        // still being written. [rehash-617] A time in the future says nothing of that (written under another clock: the
+        // other system of a dual boot, a clock set right later): it was taken as written a moment ago until the clock
+        // got there, hours in which the file was not offered. Read now: a change during the read is seen as before
+        const qint64 ageMs = fi.lastModified().msecsTo(QDateTime::currentDateTime());
+        if (ageMs >= 0 && ageMs < minuteMs() / 6) {
             queueChangedLater(path);
             return;
         }
@@ -2832,7 +3136,9 @@ void Library::dropUnheldRestrictions()
         bool held = false;
         for (const SharedFolder &f : roots)
             if (isUnder(x, f.path)) { held = true; break; }
-        if (!held) unheld << x;
+        // what OctoMX keeps out itself (a torrent only over I2P) stays for as long as its mark does: its folder shared
+        // again in this session must not offer it (the mark goes with the torrent, the entry at the next look here)
+        if (!held && !m_keptOut.contains(x)) unheld << x;
     }
     forgetExcluded(unheld, "no shared folder holds them");
     dropUnheldDriveNotes();
@@ -2850,7 +3156,11 @@ void Library::dropUnheldRestrictions()
 void Library::forgetExcluded(const QStringList &paths, const char *why)
 {
     if (paths.isEmpty()) return;
-    for (const QString &p : paths) m_excluded.remove(p);
+    for (const QString &p : paths) {
+        m_excluded.remove(p);
+        m_unsharedInfo.remove(p);   // [unshared-617]
+    }
+    forgetKeptOut(paths);
     {
         QMutexLocker l(&m_forget->m);
         for (const QString &p : paths) m_forget->keep.remove(p);

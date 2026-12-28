@@ -703,11 +703,11 @@ private slots:
             [&] { QTRY_VERIFY_WITH_TIMEOUT(done, 20000); }();
             return got;
         };
-        const int before = i1.n->kad()->requestsAnswered() + i2.n->kad()->requestsAnswered();
+        const quint64 before = i1.n->kad()->requestsAnswered() + i2.n->kad()->requestsAnswered();
         Kad::Result r = store();
         QCOMPARE(r.stored, 1);
         QCOMPARE(r.judged, 1);
-        QCOMPARE(i1.n->kad()->requestsAnswered() + i2.n->kad()->requestsAnswered(), before + 1);   // one index node
+        QCOMPARE(i1.n->kad()->requestsAnswered() + i2.n->kad()->requestsAnswered(), before + 1u);   // one index node
         r = store(true);
         QCOMPARE(r.stored, 0);
         QCOMPARE(r.judged, 1);                         // REJECTED: any node would answer so; stored as far as it goes

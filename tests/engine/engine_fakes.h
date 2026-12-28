@@ -81,6 +81,18 @@ struct SourceConfig {
     qint64 pauseAt = -1;
     int    availAllAfterMs = 0;   // [aich-616] r3 avail holds until this long after it opened, then it has everything
     int    pauseMs = 0;
+    // [rev-aich-617 r2] reviewer: a request touching one of these ranges gets nothing and never ends (it times out)
+    QList<QPair<qint64, qint64>> stallRanges;
+    // [rev-aich-617 r3] reviewer: a request touching one of these ranges drops the connection (state Failed)
+    QList<QPair<qint64, qint64>> failRanges;
+    // [rev-aich-617 r4] reviewer: each request ends "not available" once it has sent this many bytes of it (-1: off)
+    qint64 naAfterBytes = -1;
+    // [aich-617] r5 a request touching one of these goes back "not available" with givingBack() true, as an ed3k source
+    // gives its requests back when its turn passes to another download of the same user
+    QList<QPair<qint64, qint64>> giveBackRanges;
+    int    holdGiveBackMs = 0;               // [aich-617] r6 > 0: holds each request this long, sends nothing, gives it back
+                                             // for later (an ed3k source waiting for its turn: 40 s)
+    bool   announceOnRefusal = false;        // [aich-617] r5 with missingStays: announces its (same) map after each refusal
     bool   ignoreCancel = false;
     qint64 size() const { return gen ? genSize : qint64(data.size()); }
 };
@@ -90,6 +102,8 @@ struct SourceStats {                         // outlives the source (the engine 
     SourceConfig cfg;
     QList<QPair<qint64, qint64>> requests;   // as received
     int cancelCount = 0;
+    int givenBack = 0;                       // [aich-617] r5 giveBackRanges
+    QList<qint64> givenBackAt;               // [aich-617] r6 the offsets of the requests given back
     qint64 served = 0;
     QString closeCode, closeText;            // [up-1] RangeSource::setCloseReason before close()
     int notAvailable = 0;                    // [up-1] requests answered "Range not available"
@@ -173,12 +187,51 @@ public:
             QTimer::singleShot(0, this, [this, offset, length] { emit requestFinished(offset, length, false, QStringLiteral("no ranges")); });
             return;
         }
+        for (const auto &m : std::as_const(cfg.failRanges))   // [rev-aich-617 r3]
+            if (offset < m.second && offset + length > m.first) {
+                QTimer::singleShot(0, this, [this] { m_jobs.clear(); m_tick.stop(); setState(Failed); });
+                return;
+            }
+        for (const auto &m : std::as_const(cfg.stallRanges))   // [rev-aich-617 r2]
+            if (offset < m.second && offset + length > m.first) return;
+        if (cfg.holdGiveBackMs > 0) {   // [aich-617] r6 Busy meanwhile, as an ed3k source waiting for its turn
+            const int gen = m_holdGen;
+            ++m_held;
+            setState(Busy);
+            QTimer::singleShot(cfg.holdGiveBackMs, this, [this, offset, length, gen] {
+                if (gen != m_holdGen) return;   // cancelled or closed meanwhile
+                ++stats->givenBack;
+                stats->givenBackAt << offset;
+                if (--m_held == 0 && m_jobs.isEmpty() && m_state == Busy) setState(Ready);
+                m_givingBack = true;
+                const QPointer<TestSource> self(this);
+                emit requestFinished(offset, length, false, rangeNotAvailableError());
+                if (self) m_givingBack = false;
+            });
+            return;
+        }
+        for (const auto &m : std::as_const(cfg.giveBackRanges))   // [aich-617] r5
+            if (offset < m.second && offset + length > m.first) {
+                ++stats->givenBack;
+                stats->givenBackAt << offset;
+                QTimer::singleShot(0, this, [this, offset, length] {
+                    m_givingBack = true;
+                    const QPointer<TestSource> self(this);
+                    emit requestFinished(offset, length, false, rangeNotAvailableError());
+                    if (self) m_givingBack = false;
+                });
+                return;
+            }
         for (const auto &m : std::as_const(cfg.missing)) {
             if (offset >= m.second || offset + length <= m.first) continue;
             ++stats->notAvailable;
             if (cfg.missingStays) {
                 stats->notAvailableAt << QDateTime::currentMSecsSinceEpoch();
-                QTimer::singleShot(0, this, [this, offset, length] { emit requestFinished(offset, length, false, rangeNotAvailableError()); });
+                QTimer::singleShot(0, this, [this, offset, length] {
+                    const QPointer<TestSource> self(this);
+                    emit requestFinished(offset, length, false, rangeNotAvailableError());
+                    if (self && cfg.announceOnRefusal) emit availabilityChanged();   // [aich-617] r5
+                });
                 return;
             }
             QList<QPair<qint64, qint64>> av;
@@ -212,11 +265,15 @@ public:
     {
         ++stats->cancelCount;
         if (cfg.ignoreCancel) return;   // [rev-aich-616] r2
+        ++m_holdGen;   // [aich-617] r6
+        m_held = 0;
         m_jobs.clear();
         if (m_state == Busy) setState(Ready);
     }
     void close() override
     {
+        ++m_holdGen;   // [aich-617] r6
+        m_held = 0;
         m_jobs.clear();
         m_tick.stop();
         setState(Closed);
@@ -232,6 +289,7 @@ public:
         return !cfg.aichRoot.isEmpty() && cfg.aichRoot == root && !m_aichPending
                && (m_state == Ready || m_state == Busy || m_state == Queued) && m_openedAt.isValid() && m_openedAt.elapsed() >= cfg.aichAfterMs;
     }
+    bool givingBack() const override { return m_givingBack; }   // [aich-617] r5
     bool aichRootSaid(const QByteArray &root) const override { return !cfg.aichRoot.isEmpty() && cfg.aichRoot == root; }   // [aich-616] r2
     bool askAichRecovery(qint64 part, const QByteArray &root) override
     {
@@ -248,6 +306,9 @@ public:
 
 private:
     struct Job { qint64 off = 0, len = 0, pos = 0; bool misbehaved = false; };
+    bool m_givingBack = false;   // [aich-617] r5
+    int m_holdGen = 0;           // [aich-617] r6 holdGiveBackMs: a request held before a cancel or close is not given back
+    int m_held = 0;              // [aich-617] r6 requests held now
     void pump()
     {
         if (m_jobs.isEmpty()) { m_tick.stop(); return; }
@@ -272,6 +333,12 @@ private:
                 if (!m_pauseClock.isValid()) m_pauseClock.start();
                 if (m_pauseClock.elapsed() < cfg.pauseMs) return;
                 m_pauseDone = true;
+            }
+            if (cfg.naAfterBytes >= 0 && j.pos - j.off >= cfg.naAfterBytes && j.pos < limitEnd) {   // [rev-aich-617 r4]
+                const Job done = m_jobs.takeFirst();
+                ++stats->notAvailable;
+                emit requestFinished(done.off, done.len, false, rangeNotAvailableError());
+                continue;
             }
             if (j.pos >= limitEnd) {
                 const Job done = m_jobs.takeFirst();
@@ -300,7 +367,7 @@ private:
             emit data(at, part);
             if (!guard) return;
         }
-        if (m_jobs.isEmpty() && m_state == Busy) setState(Ready);
+        if (m_jobs.isEmpty() && m_held == 0 && m_state == Busy) setState(Ready);
     }
     void setState(State s)
     {
@@ -417,6 +484,9 @@ struct FakeTorrent {
     QBitArray downloading;               // [ui-i] the pieces the simulated peers send in the next step
     int checksDone = 0;                  // [ver-1] rechecks that ended (TorrentSnapshot::checksDone)
     qint64 dropSerial = 0;               // [drop-612] TorrentSnapshot::dropSerial: the answers given to dropFiles()
+    QMap<int, QString> origPaths;        // [readd-617] r6 TorrentSnapshot::origPaths (files[i].path: where it is)
+    bool renaming = false;               // [readd-617] r6 TorrentSnapshot::renaming
+    bool namesUntold = false;            // [readd-617] r6 TorrentSnapshot::namesUntold
     int numPieces() const { return int((payload.size() + pieceLength - 1) / pieceLength); }
 };
 
@@ -441,6 +511,10 @@ public:
     double maxReservedShareReceiving = 0;   // [rare-604] the same while peers send and the snapshot counts none
     QList<int> injectedOk, injectedBad;
     QStringList rechecks;
+    QList<QStringList> rowsTold;                                // [readd-617] r6 torrentsWithRows, each call
+    QList<QPair<QString, QMap<int, QString>>> namesConfirmed;   // [readd-617] r6 torrentNamesTaken, each call
+    void torrentsWithRows(const QStringList &ids) override { rowsTold << ids; }
+    void torrentNamesTaken(const QString &id, const QMap<int, QString> &names) override { namesConfirmed << qMakePair(id, names); }
 
     // Create a torrent over files (name, bytes). Returns its id.
     QString makeTorrent(const QString &name, const QList<QPair<QString, QByteArray>> &files, int pieceLength)
@@ -593,10 +667,18 @@ public:
         w.savePath = wordsLeft.take(id);
         return w;
     }
+    // [unshared-617] round 3: a session that tells of its torrents only later (the real plugin: from its worker's reports,
+    // later still on the I2P side): no snapshot until giveSnapshots()
+    bool holdSnapshots = false;
+    void giveSnapshots()
+    {
+        holdSnapshots = false;
+        for (const QString &id : active.keys()) emit events->torrentChanged(id);
+    }
     TorrentSnapshot snapshot(const QString &id) const override
     {
         TorrentSnapshot s;
-        if (!active.contains(id)) return s;
+        if (!active.contains(id) || holdSnapshots) return s;
         const FakeTorrent &t = active.value(id);
         s.id = id;
         s.savePath = t.savePath;
@@ -618,6 +700,9 @@ public:
         s.have = t.have;
         if (!t.paused) s.downloading = t.downloading;   // [ui-i] nothing arrives while paused
         s.files = t.files;
+        s.origPaths = t.origPaths;       // [readd-617] r6
+        s.renaming = t.renaming;
+        s.namesUntold = t.namesUntold;
         bool all = true;
         for (int i = 0; i < s.files.size(); ++i) {
             const bool w = t.wanted.isEmpty() || t.wanted.contains(i);

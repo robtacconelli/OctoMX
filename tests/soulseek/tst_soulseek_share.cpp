@@ -345,7 +345,8 @@ private slots:
         QTest::addColumn<int>("state");   // of the first upload's row after the slot went on, -1: queued again
         QTest::newRow("no answer to the request") << int(Taker::NoAnswer) << 300000 << -1;
         QTest::newRow("no offset on the file connection") << int(Taker::NoOffset) << 300000 << -1;
-        QTest::newRow("takes no byte") << int(Taker::NoRead) << 48000000 << int(mx::TransferState::TimedOut);
+        // [ed2kslots-617] r2 back in the queue (mx/upload_stall.h), not ended: it is asked again after its hold
+        QTest::newRow("takes no byte") << int(Taker::NoRead) << 48000000 << -1;
         QTest::newRow("has everything, does not close") << int(Taker::NoClose) << 300000 << int(mx::TransferState::Transferring);
     }
     void idleSlotsAreGivenBack()

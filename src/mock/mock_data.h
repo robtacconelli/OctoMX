@@ -64,6 +64,7 @@ QString downloadsRoot();
 QList<SharedFolder> sharedFolders();
 QList<SharedFile> sharedFiles();
 QList<SharedFile> demoFilesFor(const QString &root);   // the demo content of one of the two roots above
+QList<UnsharedPath> demoUnshared();   // [unshared-617] what the demo user stopped sharing (greyed in Shared Files)
 
 QList<BrowseEntry> browseFiles(const UserRef &u);
 QVariantMap whois(const UserRef &u);

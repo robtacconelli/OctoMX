@@ -35,12 +35,15 @@ static void append(const char *line)
 }
 
 // the part octomx-i2p plays: reads its options, tells its state, ends with stdin ([i2p-3] or, hung, never)
-static int router(bool hung)
+static int router(bool hung, bool old = false)
 {
     std::string line;
     append("start");
     while (std::getline(std::cin, line) && !line.empty() && line != "\r") append(line.c_str());
-    std::puts("sam 4321\nstate routers=90 in=3 out=3 transit=0 online=1 clock=ok net=ok");
+    if (old)   // [limit-617] r2 an octomx-i2p of before 6.17: passed= only
+        std::puts("sam 4321\nstate routers=90 in=3 out=3 transit=0 online=1 clock=ok net=ok passed=300");
+    else
+        std::puts("sam 4321\nstate routers=90 in=3 out=3 transit=0 online=1 clock=ok net=ok passed=300 received=1000 sent=2000");
     std::fflush(stdout);
     while (hung) {
         append("beat");
@@ -103,11 +106,16 @@ private slots:
         QTRY_VERIFY(i.ready());
         QCOMPARE(i.samPort(), quint16(4321));
         QCOMPARE(i.samHost(), QStringLiteral("127.0.0.1"));
+        QCOMPARE(i.routerTraffic().received, 1000);   // [limit-617] its bytes, as it says them
+        QVERIFY(i.routerTraffic().inOut);
         s.setValue(QString(k::i2p::Enabled), false);
         QTRY_COMPARE(i.status().state, mx::I2pStatus::Off);
         QTRY_VERIFY(seen().endsWith("end\n"));
         s.setValue(QString(k::i2p::Enabled), true);
         QTRY_VERIFY(i.ready());
+        QCOMPARE(i.routerTraffic().received, 2000);   // [limit-617] the first router's and the second one's
+        QCOMPARE(i.routerTraffic().sent, 4000);
+        QCOMPARE(i.routerTraffic().passed, 600);
         // it ends by itself: told, and started again
         s.setValue(QString(k::i2p::PassKBps), 99);
         QTRY_COMPARE(i.status().state, mx::I2pStatus::Error);
@@ -181,6 +189,57 @@ private slots:
 
     // OctoMX is killed: the router ends by itself
     // [i2p-3] closing with a router that hangs: endRouter() kills it after its grace, before the networks end
+    // [limit-617] r2 an older router says passed= only: its in and out are not known (the traffic line says nothing of
+    // them), not 0
+    void olderRouterWithoutInOut()
+    {
+        mx::SimpleSettings s;
+        mx::I2p i(&s, m_dir);
+        i.setProgram(QCoreApplication::applicationFilePath(), {QStringLiteral("--router-old")});
+        i.setActive(true);
+        QVERIFY(!i.routerTraffic().ran && !i.routerTraffic().running);   // [limit-617] r3 none ran yet
+        s.setValue(QString(k::i2p::Enabled), true);
+        QTRY_VERIFY(i.ready());
+        QTRY_COMPARE(i.routerTraffic().passed, 300);
+        QVERIFY(!i.routerTraffic().inOut);
+        QVERIFY(i.routerTraffic().ran && i.routerTraffic().running);   // [limit-617] r3
+        i.setActive(false);
+        QTRY_COMPARE(i.status().state, mx::I2pStatus::Off);
+        QVERIFY(!i.routerTraffic().inOut);   // the router that ended: still not known
+        QVERIFY(i.routerTraffic().ran && !i.routerTraffic().running);   // [limit-617] r3 stopped after it ran
+    }
+
+    // [limit-617] r3 an older router after a newer one: the sums of in and out would lack its bytes, so they are no
+    // longer said (r2 kept them once a run had said them); a newer one after it does not bring them back
+    void olderRouterAfterNewer()
+    {
+        mx::SimpleSettings s;
+        mx::I2p i(&s, m_dir);
+        setUp(i);
+        i.setActive(true);
+        s.setValue(QString(k::i2p::Enabled), true);
+        QTRY_VERIFY(i.ready());
+        QTRY_VERIFY(i.routerTraffic().inOut);
+        s.setValue(QString(k::i2p::Enabled), false);
+        QTRY_COMPARE(i.status().state, mx::I2pStatus::Off);
+        QVERIFY(i.routerTraffic().inOut);   // the newer one that ended
+        i.setProgram(QCoreApplication::applicationFilePath(), {QStringLiteral("--router-old")});
+        s.setValue(QString(k::i2p::Enabled), true);
+        QTRY_VERIFY(i.ready());
+        QTRY_COMPARE(i.routerTraffic().passed, 600);
+        QVERIFY(!i.routerTraffic().inOut);   // the older one runs
+        s.setValue(QString(k::i2p::Enabled), false);
+        QTRY_COMPARE(i.status().state, mx::I2pStatus::Off);
+        QVERIFY(!i.routerTraffic().inOut);   // and ended
+        setUp(i);
+        s.setValue(QString(k::i2p::Enabled), true);
+        QTRY_VERIFY(i.ready());
+        QTRY_COMPARE(i.routerTraffic().passed, 900);
+        QVERIFY(!i.routerTraffic().inOut);   // the older run is still in the sums
+        i.setActive(false);
+        QTRY_COMPARE(i.status().state, mx::I2pStatus::Off);
+    }
+
     void hungRouterIsKilled()
     {
         mx::SimpleSettings s;
@@ -218,6 +277,7 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     if (app.arguments().contains(QStringLiteral("--router"))) return router(false);
     if (app.arguments().contains(QStringLiteral("--router-hung"))) return router(true);
+    if (app.arguments().contains(QStringLiteral("--router-old"))) return router(false, true);   // [limit-617] r2
     if (app.arguments().value(1) == QLatin1String("--owner")) return owner(app.arguments().value(2));
     TstI2pRouter t;
     return QTest::qExec(&t, argc, argv);

@@ -487,6 +487,16 @@ struct SharedFile {
     // folder it is downloaded into. The core gives a network only files whose bit is clear here
     quint32   netsOff = 0;
 };
+// [unshared-617] a file or folder below a shared folder that the user stopped sharing (Shared Files > Un-share File,
+// Un-share Folder of a sub folder), or that the user shared again and the library has not listed yet
+// (LibraryService::unsharedPaths). What is known of it without reading its content
+struct UnsharedPath {
+    QString   path;                // spelled as LibraryService::files() spells paths
+    bool      folder = false;      // a whole folder (its content is not listed: the library does not look into it)
+    qint64    size = -1;           // -1: not known (a folder: never)
+    QDateTime mtime;               // invalid: not known
+    bool      again = false;       // shared again (shareAgain), not listed by the library yet: shown as waiting for hashing
+};
 
 // ---------------------------------------------------------------- network status
 enum class ConnState : int { Disabled = 0, Disconnected, Connecting, Connected, Error };
@@ -507,6 +517,23 @@ struct NetworkStatus {
     int       searchesPerMinute = 0;   // [res-1] searches of other users this network answered with our files (last 60 s; the core fills it)
 };
 // A row for the "protocol networks" list (servers, bootstrap nodes, hubs...)
+// [maps-618] Why a row of the server list can or cannot be removed (ServerEntry::removeReason). Only the web search
+// indexes say it; every other network: None. Decided by the plugin from the files as they are when the list is built
+// (and again when Remove is pressed: a refused or failed Remove leaves its reason in the row at once)
+enum class RemoveReason : quint8 {
+    None = 0,               // not said (another network)
+    Removable,              // Remove deletes removeFile: it holds this one definition and nothing else (isStatic is set)
+    BuiltIn,                // an index of the program; no file of the user changes it
+    BuiltInChangedByAFile,  // an index of the program that a file of the user changes (removeFile: the last that does)
+    SharesItsFile,          // removeFile defines other indexes too
+    FileHoldsMore,          // removeFile holds more than this definition: a key or a note beside it, or the same id twice
+    InTwoFiles,             // more than one file of the user names it (removeFile: the first)
+    InMainFile,             // it is defined in providers.json (removeFile), which is never deleted
+    NotAPlainFile,          // removeFile or the folder of the definitions is a link or a junction, or is not where it seems
+    Gone,                   // no file of the user defines it any more
+    DeleteFailed,           // Remove was pressed and removeFile could not be deleted: removeError says why
+};
+
 struct ServerEntry {
     Net       net = Net::Unknown;
     QString   id;                  // unique within the network ("host:port")
@@ -523,6 +550,11 @@ struct ServerEntry {
     bool      ownName = false;
     bool      ownDescription = false;
     qint64    nodes = -1;          // [added by core-5] DHT rows (BitTorrent, Kad, Rats): nodes known
+    // [maps-618] web search indexes: why Remove is offered or not, the file it is about by its name only (no folder:
+    // for the tip), and DeleteFailed: the system's words (an outside text)
+    RemoveReason removeReason = RemoveReason::None;
+    QString   removeFile;
+    QString   removeError;
 };
 
 // [added by glue-2] the numbers behind the title bar / "Connection Status" box, so the UI does not

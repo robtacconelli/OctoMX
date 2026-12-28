@@ -12,6 +12,7 @@
 #include "mx/log_text.h"
 #include "mx/net_policy.h"
 #include "mx/settings_keys.h"
+#include "mx/trackers.h"   // [wt-617] isWebTorrentTracker
 #include "mx/ui_text.h"
 
 #include <QtConcurrent/QtConcurrentRun>
@@ -383,7 +384,8 @@ QStringList DiagnosticsManager::hostsFor(const NetFacts &n) const
     switch (n.plugin->net()) {
     case Net::BitTorrent:
         for (const QString &s : m_settings->sl(keys::bt::DhtBootstrapNodes)) addUrl(s);
-        for (const QString &s : m_settings->sl(keys::bt::ExtraTrackers)) addUrl(s);
+        for (const QString &s : m_settings->sl(keys::bt::ExtraTrackers))
+            if (!isWebTorrentTracker(s) || m_settings->b(keys::bt::Webtorrent)) addUrl(s);   // [wt-617] not looked up while not used
         if (m_torrents)
             for (const QString &id : m_torrents->torrents()) {
                 if (m_torrents->torrentI2pMode(id) == I2pMode::Only) continue;   // [i2p-1] nothing of a hidden torrent is looked up

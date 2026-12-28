@@ -177,7 +177,11 @@ int Ed2kPlugin::importServers(const QByteArray &data)
 {
     if (!m_core->servers()) return -1;
     QList<ServerInfo> list;
-    if (!parseServerMetDownload(data, &list) || list.isEmpty()) return -1;
+    int refused = 0;
+    const bool read = parseServerMetDownload(data, &list, nullptr, &refused);
+    if (refused)   // [maps-3] review M2
+        emit logMessage(QStringLiteral("eD2k: %1 servers of the list had a host name that cannot be one and were left out").arg(QString::number(refused)));
+    if (!read || list.isEmpty()) return -1;
     m_core->servers()->mergeServers(list, true);
     m_core->servers()->save();
     emit serversChanged();

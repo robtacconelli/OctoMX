@@ -10,6 +10,7 @@
 #include "gnut_browse.h"
 #include "gnut_connection.h"
 #include "gnut_hostcache.h"
+#include "gnut_map.h"   // [maps-1]
 #include "gnut_qrp.h"
 #include "gnut_source.h"
 #include "gnut_trace.h"
@@ -22,7 +23,9 @@
 #include <QtCore/QHash>
 #include <QtCore/QPointer>
 #include <QtCore/QSet>
+#include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
+#include <atomic>
 #include <memory>
 
 class QNetworkAccessManager;
@@ -75,6 +78,11 @@ public:
     mx::PluginDiagnostics diagnostics() const override;
     QList<mx::MemoryUse> memoryUse() const override;   // [iss-11]
     void recheckConnectivity() override;
+    // [maps-1] gnut_map.cpp
+    bool hasMap() const override { return true; }
+    mx::NetworkMap networkMap() const override;
+    QList<mx::MapCounter> mapCounters() const override;
+    void forgetMapRuns() override { m_mapSearches.clear(); }
 
     // ---- introspection for tests / probe
     QVariantMap debugStats() const;
@@ -106,6 +114,9 @@ public:
         int reachableEvidenceMs = 30 * 60000;
         int connectBackWaitMs = 90000;
         int proxyRetryMs = 5 * 60000;
+        // [ed2kslots-617] r2 an upload whose downloader takes too little: the window, the first hold (mx/upload_stall.h)
+        qint64 stallMs = mx::kStallWindowMs;
+        qint64 stallHoldMs = mx::kStallHoldMs;
     } timing;
 
     // ---- ServeHost
@@ -130,6 +141,11 @@ public:
     void noteIncomingHttp(const HostPort &peer, const QString &what) override;
     void noteFileRequest(const mx::SharedFile &f) override;          // [share-gnut]
     void noteFileBytes(const mx::SharedFile &f, qint64 bytes) override;
+    qint64 stallWindowMs() const override { return timing.stallMs; }          // [ed2kslots-617] r2
+    bool slotWanted(const UploadSession *s) override;
+    void uploadStalled(UploadSession *s, qint64 taken, qint64 ms) override;
+    bool slowWanted(const UploadSession *s) override;                                    // [ed2kslots-617] r2
+    void uploadSlow(UploadSession *s, qint64 takenBps, qint64 partBps, qint64 ms) override;
 
     // ---- SourceHost
     HostPort selfAddress() const override;
@@ -181,6 +197,9 @@ private:
     void onUdpReadyRead();
     void learnExternalIp(UltrapeerConnection *c);
     QList<UltrapeerConnection *> connectedUps() const;
+    // [maps-618] the push proxies a peer named, as far as OctoMX asks them (pushProxiesKept()): our external address is
+    // private (a LAN, a test), or unknown while every connected ultrapeer is on a private network
+    QList<HostPort> pushProxiesKept(const QList<HostPort> &proxies) const;
     void sendVendor(UltrapeerConnection *c, const QByteArray &vendor, quint16 id, quint16 version,
                     const QByteArray &body, const QByteArray &guid = QByteArray());
     // gnut_search.cpp
@@ -307,6 +326,11 @@ private:
     struct ThexEntry { QByteArray dime; QByteArray root; bool computing = false; qint64 lastUse = 0; };
     QHash<QByteArray, ThexEntry> m_thex;       // by sha1
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+    // [upwin-617] false from the destructor on: read by the THEX jobs on their thread, which stop at the next chunk;
+    // the plugin's own pool waits for them as it goes (QThreadPool's destructor): they read through the library, which
+    // may go right after the plugin (the global pool waited for nothing)
+    std::shared_ptr<std::atomic<bool>> m_thexAlive = std::make_shared<std::atomic<bool>>(true);
+    QThreadPool m_thexPool;
     QHash<QByteArray, QList<HostPort>> m_altLocs;
     // uploads
     QSet<UploadSession *> m_slotHolders;
@@ -319,6 +343,16 @@ private:
     void dropUnshared();                 // [net-3] stop uploads / queue places of files no longer shared
     void sortUploadQueue();
     QHash<QString, qint64> m_uploadBlocked;   // [glue-3] slot key (ip/file) → refused until (s) after a local cancel
+    // [ed2kslots-617] r2 slot keys whose downloader took too little (UploadSession::checkStall): queued, no slot before
+    // untilMs (m_stallClock); slowAtMs: its slot last went by the slow rule (no strike: its own fixed hold in untilMs)
+    struct StallHold { mx::StallStrikes strikes; qint64 untilMs = 0; qint64 slowAtMs = mx::kSlowNever; };
+    QHash<QString, StallHold> m_stallHolds;
+    QElapsedTimer m_stallClock;
+    mx::StallFreed m_stallFreed;
+    bool stallHeld(const QString &key) const;
+    int queuedWanting(const UploadSession *s, int *fresh);   // [ed2kslots-617] r2 slotWanted(), slowWanted()
+    void forgetStallHolds(qint64 now);
+    mx::SlowGap m_slowGap;
     QList<QueueEntry> m_uploadQueue;
     QHash<QString, QPointer<UploadSession>> m_uploads;   // uploadId → session
     QSet<UploadSession *> m_sessions;
@@ -355,6 +389,11 @@ private:
     int m_answeredSinceLog = 0, m_hitsSinceLog = 0;   // [iss-6] for the summary line
     Stats m_statsLogged;                              // [share-gnut] the counters at the last summary line
     qint64 m_answeredLogSecs = 0;
+    // [maps-1] gnut_map.h
+    std::shared_ptr<MessageCounts> m_messageCounts = std::make_shared<MessageCounts>();
+    MapSearches m_mapSearches;
+    mutable QByteArray m_mapCells;                    // the search table in parts, made again for a new generation
+    mutable quint32 m_mapCellsOf = 0;
 };
 
 } // namespace mx::gnut

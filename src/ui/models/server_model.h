@@ -1,57 +1,106 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// OctoMX UI: model of the "Other Protocol Networks" list (UI_SPEC §3.1.2 / §8.2): one top-level
-// row per network ("[eD2k]  Ready (512341 users, ...)"), its servers / bootstrap nodes as children
-// ("[eMule Security No1]  45.82.80.155:5687  Ready (...)"). Rows coloured by connection state.
+// OctoMX UI: the list of one network's tab on the Networks page (docs/designs/network-maps/tabs.md): one row per
+// server, bootstrap node, peer or index the network reports (NetworkService::servers) and, [maps-1], per node of its
+// map. A server and a node with the same id are one row. Rows coloured by connection state.
+//
+// A row is its id, over every merge: the selection, the current row and the place of the list stay. Unsorted, the rows
+// are in the order the network reports them: its servers in their order (eD2k: most users first, UI_SPEC 8.2), then the
+// nodes of its map that are no server. A merge tells the views only what changed: rows gone and rows new, each run of
+// them at once; one move of the others when the network put them in another order; and for the rows that stay, one
+// dataChanged per run of rows, with the roles that changed, only where a cell's text, sort value or colour changed. A
+// field no column shows (the time a node was last heard, mostly) changes nothing on the screen.
 #pragma once
 
-#include <QtCore/QAbstractItemModel>
-
+#include <QtCore/QAbstractTableModel>
 #include <QtCore/QHash>
 
-#include "mx/diagnostics.h"
-#include "mx/types.h"
+#include <functional>
 
-namespace mx {
-class NetworkService;
-}
+#include <QtGui/QColor>
+
+#include "mx/network_map.h"
+#include "mx/types.h"
+#include "ui/kit/address_privacy.h"   // the columns of the map views hide addresses with it
 
 namespace mx::ui {
 
-class ServerModel : public QAbstractItemModel {
+struct NetRow {
+    QString id;
+    bool hasServer = false;
+    bool hasNode = false;
+    mx::ServerEntry server;      // when hasServer
+    mx::MapNode node;            // when hasNode
+    mx::Net net = mx::Net::Unknown;   // the network of the list (row_names.h: how its name reads); Unknown: server.net
+};
+
+// a column of the list. text: what it shows; sort: what it is sorted by (empty = the text); color: empty = the row's
+struct RowColumn {
+    QString title;
+    int width = 100;             // design pixels
+    bool right = false;          // numbers
+    bool fill = false;           // takes the room that is left
+    std::function<QString(const NetRow &)> text;
+    std::function<QVariant(const NetRow &)> sort;
+    std::function<QColor(const NetRow &)> color;
+};
+
+class ServerModel : public QAbstractTableModel {
     Q_OBJECT
 public:
-    explicit ServerModel(mx::NetworkService *net, QObject *parent = nullptr);
+    explicit ServerModel(QObject *parent = nullptr);
 
-    QModelIndex index(int row, int column, const QModelIndex &parent = QModelIndex()) const override;
-    QModelIndex parent(const QModelIndex &child) const override;
-    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
-    int columnCount(const QModelIndex &parent = QModelIndex()) const override { Q_UNUSED(parent); return 1; }
+    void setNet(mx::Net n) { m_net = n; }   // the network of the rows (NetRow::net)
+    void setColumns(const QList<RowColumn> &columns);
+    // which nodes of the map get a row (default: all)
+    void setNodeFilter(std::function<bool(const mx::MapNode &)> f) { m_nodeFilter = std::move(f); }
+    void setServers(const QList<mx::ServerEntry> &servers);   // NetworkService::servers of the network
+    void setNodes(const QList<mx::MapNode> &nodes);           // the nodes of its map
+
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override { return parent.isValid() ? 0 : int(m_rows.size()); }
+    int columnCount(const QModelIndex &parent = QModelIndex()) const override { return parent.isValid() ? 0 : int(m_columns.size()); }
     QVariant data(const QModelIndex &index, int role) const override;
+    QVariant headerData(int section, Qt::Orientation o, int role) const override;
 
-    bool isNetworkRow(const QModelIndex &i) const { return i.isValid() && i.internalId() == 0; }
-    mx::Net netAt(const QModelIndex &i) const;
-    mx::ServerEntry serverAt(const QModelIndex &i) const;   // invalid net for network rows
-    QModelIndex indexOfNet(mx::Net n) const;
+    NetRow rowAt(const QModelIndex &i) const { return i.isValid() ? m_rows.value(i.row()) : NetRow(); }
+    QModelIndex indexOf(const QString &id) const;
+    const QList<NetRow> &rows() const { return m_rows; }
 
     static QString serverStatusText(const mx::ServerEntry &e);
-    static QString networkRowText(const mx::NetworkStatus &s, bool enabled);
-    // [fw-ui] the same, with the words a connected network whose port is closed adds ("firewalled")
-    static QString networkRowText(const mx::NetworkStatus &s, bool enabled, const mx::ShownText &reachWords);
-    // [fw-ui] what the Connection Test knows of the networks that others cannot reach (DiagnosticsService::reachNotes):
-    // the words in their rows and the rows' tool tips
-    void setReachNotes(const QList<mx::ReachNote> &notes);
-    mx::ReachNote reachNote(mx::Net n) const { return m_reach.value(n); }
-
-public slots:
-    void reloadAll();
+    // [rev2] a server as the screen may show it: its name, its own words (description), the system's words of a failed
+    // Remove and the name of its file come from outside (a server.met, the server's ident, a vendor string, the disk) and
+    // follow the rule of mapText (one line, no direction marks or invisible characters, at most kMapTextMax); a text of
+    // ours (ownName, ownDescription) is left as it is (translated where it is shown). Every list of the page takes its
+    // servers through it (setServers), and so do the other readers of NetworkService::servers in the interface
+    static mx::ServerEntry shownServer(const mx::ServerEntry &e);
+    static QColor stateColor(mx::ConnState s);
+    // [6.17] the server's or the node's name, in one line, by the rule of its network (row_names.h): what the tree, the
+    // name column of a network's view and Server Messages show
+    static QString rowName(const NetRow &r);
+    static QString nodeName(mx::Net n, const mx::MapNode &node);   // the same of a node of the network's map
+    static QString rowAddress(const NetRow &r);    // hidden while Hide Addresses is on
+    // the state of a network in words ("Connected to 3 ultrapeers"): a network's tab, a row of Overview. [fw-ui]
+    // reachWords: what a connected network whose port is closed adds ("firewalled")
+    static QString networkStateText(const mx::NetworkStatus &s, bool enabled, const mx::ShownText &reachWords = {});
 
 private:
-    void reloadServers(mx::Net n);
-    void updateNetwork(const mx::NetworkStatus &st);
-    mx::NetworkService *m_net;
-    QList<mx::NetworkStatus> m_nets;
-    QList<QList<mx::ServerEntry>> m_servers;   // parallel to m_nets
-    QHash<mx::Net, mx::ReachNote> m_reach;     // [fw-ui]
+    QString textOf(const NetRow &r, int column) const;
+    QVariant sortOf(const NetRow &r, int column) const;
+    QColor colorOf(const NetRow &r, int column) const;
+    // the columns and roles in which `now` shows something else than `before`; first < 0: nothing
+    struct Change {
+        int first = -1, last = -1;
+        QList<int> roles;
+    };
+    Change changeOf(const NetRow &before, const NetRow &now) const;
+    void merge();
+
+    mx::Net m_net = mx::Net::Unknown;
+    QList<RowColumn> m_columns;
+    QList<mx::ServerEntry> m_servers;
+    QList<mx::MapNode> m_nodes;
+    std::function<bool(const mx::MapNode &)> m_nodeFilter;
+    QList<NetRow> m_rows;
+    QHash<QString, int> m_rowOf;   // id -> row
 };
 
 } // namespace mx::ui

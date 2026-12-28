@@ -175,3 +175,24 @@ entrambe: "%n file" / "%n file", "%n fonte" / "%n fonti".
 
 Ogni voce di uno stesso menu o finestra ha una lettera diversa dopo "&". Si sceglie una lettera della
 parola italiana, preferibilmente l'iniziale; se è già usata, un'altra lettera della stessa parola.
+
+## Le mappe della pagina Reti (6.18)
+
+| Inglese | Italiano | Note |
+|---|---|---|
+| network maps | mappe di rete | "Mappe di rete: ..." nei colori delle impostazioni |
+| lookup (Kad, DHT, ed3k) | ricerca, ricerca nella rete | come "Ricerca DHT"; il tipo di ricerca Kad "Search" è "Cerca", come gli altri tipi all'infinito ("Trova fonti", "Pubblica file") |
+| to ask (un nodo, un server, un indice) | interpellare | "Non ancora interpellato", "Interpellati"; mai "richiesto" |
+| contact (Kad) | contatto | come "Contatti Kad" delle impostazioni |
+| routing table, bucket, zone (Kad) | tabella di routing, bucket, zona | "bucket" invariato; "Zona al bit %1" |
+| target (di una ricerca) | obiettivo | "bit in comune con l'obiettivo" |
+| bits shared (con il tuo ID) | bit in comune | |
+| bootstrap router | router di avvio | come "nodi di avvio" |
+| records, entries (tenuti per gli altri) | voci | "memorizza %1 voci" |
+| slot (di upload, della tabella di ricerca) | slot | invariato, come "slot di upload"; "posto" solo per "holds a place for you" |
+| parent (Soulseek, albero di ricerca) | nodo padre | |
+| files that fit (una ricerca) | file corrispondenti | come "File corrispondenti" di Gnutella |
+| Last heard | Ultimo segnale | |
+| you called / they called (chi ha aperto il collegamento) | da te / dall'altro | colonna "Aperto" |
+| built-in index, definition file (ricerca web) | indice incluso, file di definizione | |
+| Connection Status, Network Identity | Stato della connessione, Identità in rete | riquadri della Panoramica |

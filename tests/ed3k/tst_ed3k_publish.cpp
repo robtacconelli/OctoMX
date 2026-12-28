@@ -10,10 +10,21 @@
 
 namespace {
 
+// [ed3kidle-617] r3: a port that is free now and stays free while a profile restarts on it: below every system's
+// range of ports handed out to "any port" (Linux from 32768, macOS and Windows from 49152), so no other program's
+// socket takes it meanwhile, from a range of this entry's own (MX_TEST_PORT_BASE, ctest), never the same one twice.
+// [ed3kidle-617] r4: run by hand (no MX_TEST_PORT_BASE), from 17000 to 19999: outside the ctest entries' 21000 to
+// 28999 and the I2P router's 20001 to 49000 (src/i2p_router/main.cpp), above the 16xxx ports other suites name
 quint16 freePort()
 {
-    QUdpSocket s;
-    return s.bind(QHostAddress::LocalHost, 0) ? s.localPort() : 0;
+    static int next = qEnvironmentVariableIntValue("MX_TEST_PORT_BASE");
+    if (next < 1024 || next > 30000) next = 17000 + int(QCoreApplication::applicationPid() % 3) * 1000;
+    for (int tries = 0; tries < 1000; ++tries) {
+        const quint16 p = quint16(next++);
+        QUdpSocket s;
+        if (s.bind(QHostAddress::LocalHost, p)) return p;
+    }
+    return 0;
 }
 
 // a profile that can be started again: the same data directory (identity, roots, publish.dat) and UDP port
@@ -504,7 +515,12 @@ private slots:
             Node::s_nowShift += 15 * 60 * 1000;
             u.p->node()->adoptForTests(k % 2 ? b : a);
             u.pub()->addressChanged();
-            QTest::qWait(1500);                                // [ed3k-614c-t] 2.5 -> 1.5 s: a store begins within 1 s
+            // [rev-ed3kidle-617 r3] the pass this change begins (within 1 s) runs to its end before the next change, as
+            // on an idle machine: a fixed 1.5 s left it on its way under load, and the next change found it running
+            QTest::qWait(1000);
+            if (!QTest::qWaitFor([&] { return !u.pub()->busyForTests() && (u.sourcesStored(u.roots) || u.pub()->sourceDueIn(u.roots.first()) > 0); },
+                                 10000))
+                qInfo("rev2: change %d: the pass still running after 10 s", k);   // [ed3kidle-617] r4: said, not ignored
             if (!u.sourcesStored(u.roots)) worst = qMax(worst, u.pub()->sourceDueIn(u.roots.first()));
             qInfo("rev2: change %d (to %s): stored for it %d, next store in %lld min, source lookups so far %d", k, k % 2 ? "B" : "A",
                   int(u.sourcesStored(u.roots)), u.pub()->sourceDueIn(u.roots.first()) / 60000, u.pub()->sourceLookupsForTests() - s0);

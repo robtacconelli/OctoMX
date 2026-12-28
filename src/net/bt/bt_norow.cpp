@@ -548,7 +548,7 @@ void Worker::takeLeftWord(Torrent &t)
         for (std::size_t i = 0; i < fp.size(); ++i)
             out.written << (i < prio.size() && prio[i] == lt::dont_download ? 0 : qint64(fp[i]));
     }
-    post([sink = m_sink, id = t.id, out] { sink->wLeftWord(id, out); });
+    post([sink = m_sink, id = t.id, out] { sink->wLeftWord(id, out); });   // [readd-617] for its own delete: never dropped
 }
 
 void Worker::takeRowBack(const QString &id, quint64 seq)
@@ -626,7 +626,7 @@ void Worker::checkRowless()
             if (fate == FileFate::Deleted || fate == FileFate::Changed) {
                 qCInfo(lcBt) << "torrent" << kv.first << "without its row ends:" << userText(QFileInfo(it.key()).fileName())
                              << (fate == FileFate::Changed ? "was changed" : "was deleted");
-                post([sink = m_sink, id = kv.first, path = it.key()] { sink->wRowlessEnded(id, path); });
+                postFor(kv.second, [sink = m_sink, id = kv.first, path = it.key()] { sink->wRowlessEnded(id, path); });
                 end = true;
             }
         }
@@ -849,6 +849,15 @@ void BtPlugin::removeLeftPartFiles(const QStringList &folders, const QStringList
 bool BtPlugin::holdsTorrent(const QString &id) const
 {
     return m_snap.contains(id) || (m_hidden && m_hidden->m_snap.contains(id));
+}
+
+// [readd-617] r5: TorrentBackend::torrentsWithRows, to both sides (each keeps its own notes)
+void BtPlugin::torrentsWithRows(const QStringList &ids)
+{
+    if (m_hidden)
+        m_hidden->torrentsWithRows(ids);
+    Worker *w = m_worker;
+    toWorker([w, ids] { w->torrentsWithRows(ids); });
 }
 
 bool BtPlugin::takeRowBack(const QString &id)

@@ -7,7 +7,7 @@
 #   --out        where the finished pictures go (default docs/screenshots)
 #   --only       comma separated picture names or groups (default: all):
 #                  live: networks, search, transfers, transfers-light, bandwidth (real networks, about 9 min)
-#                  demo: chat, connection-test, wizard (built-in demo data, about 1 min)
+#                  demo: chat, connection-test, wizard, network-maps (built-in demo data, about 1 min)
 #   --win-build  the Windows cross build to photograph (default build/win, must be built)
 #   --xvnc       X display number for the private Xvnc (default: the first free one from 70 to 99)
 #   --keep       keep the work folder (build/shots-readme/run: profiles, logs, full screen grabs)
@@ -28,7 +28,7 @@
 # grey bar (see redact). Look at every picture at full size before committing it.
 #
 # The title bar of every picture shows the program icon, so after a logo change run it without
-# --only (or --only demo for the three pictures that do not need the networks, the wizard shows
+# --only (or --only demo for the four pictures that do not need the networks, the wizard shows
 # the logo large).
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -55,7 +55,7 @@ WIN_BUILD=$(realpath -m "$WIN_BUILD")
 [ -f "$WIN_BUILD/bin/octomx.exe" ] || { echo "error: $WIN_BUILD/bin/octomx.exe not found (ninja -C build/win)" >&2; exit 1; }
 
 LIVE_SHOTS="networks search transfers transfers-light bandwidth"
-DEMO_SHOTS="chat connection-test wizard"
+DEMO_SHOTS="chat connection-test wizard network-maps"
 WANT=" "
 for w in ${ONLY//,/ }; do
     case "$w" in
@@ -475,6 +475,11 @@ if wanted wizard; then
         "move-window mainWindow 2000 1200" "move-window setupWizard $WIN_X $WIN_Y" "wait 500" "snap wizard"
 fi
 
+if wanted network-maps; then
+    # the Network Maps tab with the map of Kad (demo data: every address is an example address)
+    session netmaps demo "$DEMO_SET" 120 \
+        "move-window mainWindow $WIN_X $WIN_Y" "page networks" "wait 300" "subtab kad" "wait 1500" "snap network-maps"
+fi
 # ---- live pictures (real networks)
 if any_wanted $LIVE_SHOTS; then
     W=$(wpath "$RUN/live/prof/incoming"); W=${W//\\//}

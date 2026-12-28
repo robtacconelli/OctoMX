@@ -1065,7 +1065,7 @@ void ChatPage::showChannelList()
     if (!m_list) {
         m_list = new ChannelListView(core(), m_stack);
         m_stack->addWidget(m_list);
-        connect(m_list, &ChannelListView::joinRequested, this, &ChatPage::join);
+        connect(m_list, &ChannelListView::joinRequested, this, [this](const QString &room) { join(room); });
         connect(m_list, &ChannelListView::statusChanged, this, [this] {
             if (m_stack->currentWidget() == m_list)
                 emit statusChanged();
@@ -1121,9 +1121,9 @@ void ChatPage::showListChannelsMenu()
     menu->popup(b->mapToGlobal(QPoint(0, b->height())));
 }
 
-void ChatPage::join(const QString &roomIdOrName)
+void ChatPage::join(const QString &roomIdOrName, const QString &shownName)
 {
-    const QString r = roomIdOrName.trimmed();
+    const QString r = shownName.isEmpty() ? roomIdOrName.trimmed() : roomIdOrName;
     if (r.isEmpty())
         return;
     for (ChatRoomView *v : std::as_const(m_rooms))
@@ -1138,7 +1138,7 @@ void ChatPage::join(const QString &roomIdOrName)
         return;
     }
     m_pendingJoins << r.toLower();
-    setTransientStatus(tr("Joining %1...").arg(r));
+    setTransientStatus(tr("Joining %1...").arg(shownName.isEmpty() ? r : shownName));
     core()->chat()->joinRoom(r);
 }
 

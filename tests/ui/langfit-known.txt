@@ -36,3 +36,7 @@ box-ed3k-node-lists	UNTRANSLATED	qt_msgbox_buttonbox/QPushButton text "Cancel"
 dlg-shared-leave	UNTRANSLATED	qt_msgbox_buttonbox/QPushButton text "Yes"
 wizard-welcome	UNTRANSLATED	QWidget/wiz
 wizard-wizScreenName	UNTRANSLATED	QWidget/wizBack
+# [maps-1] two networks on the chooser of Network Maps: names, the same in every language (their tool tips start with the name);
+# the walk meets the chooser first with OctoMX chosen
+main-networks-octomx	UNTRANSLATED	networkMapsTabs/subtab_rats
+main-networks-octomx	UNTRANSLATED	networkMapsTabs/subtab_web

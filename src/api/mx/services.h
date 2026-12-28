@@ -9,11 +9,13 @@
 #pragma once
 
 #include <QtCore/QObject>
+#include <QtCore/QSet>
 #include <functional>
 #include "mx/diagnostics.h"
 #include "mx/trackers.h"
 #include "mx/publish_info.h"
 #include "mx/folder_nets.h"   // [net-611]
+#include "mx/network_map.h"   // [maps-1]
 #include "mx/types.h"
 #include "mx/ui_text.h"
 
@@ -98,7 +100,16 @@ public:
     virtual void pingUser(const UserRef &u) { Q_UNUSED(u) }
     // [i2p-1] the I2P router (mx/i2p.h); null: this core has none. Its changed() tells when the state changed
     virtual I2p *i2p() const { return nullptr; }
+    // [maps-1] the maps of the Networks page (mx/network_map.h), [maps-2] by MapId: a network's, or I2P's
+    virtual QList<MapId> maps() const { return {}; }                         // those there are
+    // instead of those named before. One caller, the Networks page; a map watched now is read at once
+    virtual void watchMaps(const QSet<MapId> &maps) { Q_UNUSED(maps) }
+    virtual NetworkMap networkMap(MapId m) const { Q_UNUSED(m) return {}; }  // as last read; empty while not watched
+    virtual MapHistory mapHistory(MapId m) const { Q_UNUSED(m) return {}; }  // the counters of the last hour
 signals:
+    void networkMapChanged(mx::MapId m);                                     // [maps-1] at most once a second
+    void mapRunsForgotten();                 // [maps-618] the search history was cleared: no map keeps a search (forgetMapRuns)
+    void networkMapHistoryChanged(mx::MapId m);   // [maps-618] mapHistory(m) of a watched map got a value (every 10 s)
     void networkChanged(const mx::NetworkStatus &st);
     void overallChanged();
     void serversChanged(mx::Net n);
@@ -477,6 +488,18 @@ public:
     // [net-611] removeFolder(folder) would forget something the user chose: networks switched off below it, or files
     // and folders unshared below it (that no other shared folder holds). The interface asks first then
     virtual bool forgetsWithFolder(const QString &folder) const { Q_UNUSED(folder) return false; }
+    // [unshared-617] issue 76: what the user stopped sharing (unshareFile, excludeFolder(path, true)) below a shared folder
+    // and that is on the disk, for the greyed rows of Shared Files: a folder once (nothing below it), never what the
+    // Shared File Types or the other rules leave out anyway, never what OctoMX itself keeps out (the files of a torrent
+    // that runs only over I2P). Also what shareAgain() gave back and the library has not listed yet (again = true).
+    // Cheap: nothing is read from the disk on the caller's thread (sizes and times come from the library's own looks).
+    // foldersChanged() comes when it changed. Default: none.
+    virtual QList<UnsharedPath> unsharedPaths() const { return {}; }
+    // [unshared-617] these paths of unsharedPaths() are shared again: the library looks at them as at new files (a scan,
+    // the hashing). Default: excludeFolder(path, false) for each
+    virtual void shareAgain(const QStringList &paths) { for (const QString &p : paths) excludeFolder(p, false); }
+    // [unshared-617] unshareFile() for many paths at once (one pass, one write). Default: unshareFile() for each
+    virtual void unshareFiles(const QStringList &paths) { for (const QString &p : paths) unshareFile(p); }
 signals:
     void foldersChanged();
     void filesChanged();

@@ -215,8 +215,20 @@ private slots:
             QStringLiteral("dblclick-row searchResults 12"),
             QStringLiteral("wait 50"),
             QStringLiteral("page networks"),
-            QStringLiteral("subtab other"),
-            QStringLiteral("context-menu serverList 1"),
+            QStringLiteral("subtab wpn"),   // [maps-1] the name of 6.13: Overview
+            QStringLiteral("expect-subtab networks overview"),
+            QStringLiteral("context-menu networkList 1"),
+            QStringLiteral("close-menus"),
+            QStringLiteral("subtab ed2k"),
+            QStringLiteral("expect-subtab networks ed2k"),   // [27 Dec] Network Maps with eD2k chosen
+            QStringLiteral("expect-subtab networks maps"),
+            QStringLiteral("expect-subtab networks 2"),      // its place on the strip: Overview, Protocol Networks, Network Maps
+            QStringLiteral("context-menu serverList_ed2k 1"),
+            QStringLiteral("close-menus"),
+            QStringLiteral("subtab other"),                  // the name of 6.16: Protocol Networks
+            QStringLiteral("expect-subtab networks protocol"),
+            QStringLiteral("expand-row serverList 2"),
+            QStringLiteral("context-menu serverList 3"),
             QStringLiteral("close-menus"),
             QStringLiteral("hotlist on"),
             QStringLiteral("page transfers"),

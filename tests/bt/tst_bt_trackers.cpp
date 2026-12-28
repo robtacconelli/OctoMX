@@ -125,9 +125,10 @@ private slots:
 void TstBtTrackers::addresses()
 {
     for (const char *good : {"http://tracker.example.org/announce", "https://tracker.example.org:8443/a/b?passkey=1", "udp://tracker.example.org:1337",
-                             "UDP://[2001:db8::1]:80/announce", "http://b\xc3\xbc" "cher.example/announce"})
+                             "UDP://[2001:db8::1]:80/announce", "http://b\xc3\xbc" "cher.example/announce",
+                             "wss://tracker.example.org", "ws://tracker.example.org:8000/announce"})   // [wt-617] WebTorrent
         QVERIFY2(trackerError(QString::fromUtf8(good)).isEmpty(), good);
-    for (const char *bad : {"", "tracker.example.org", "ftp://tracker.example.org", "wss://tracker.example.org", "http://", "http:///announce",
+    for (const char *bad : {"", "tracker.example.org", "ftp://tracker.example.org", "wsx://tracker.example.org", "http://", "http:///announce",
                             "udp://tracker.example.org", "http://tracker.example.org:99999/announce", "http://a b.example/announce", "javascript:1"})
         QVERIFY2(!trackerError(QString::fromUtf8(bad)).isEmpty(), bad);
     QCOMPARE(trackerKey(QStringLiteral("HTTP://Tracker.example.org:80/announce/")), trackerKey(QStringLiteral("http://tracker.example.org/announce")));

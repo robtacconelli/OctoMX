@@ -180,8 +180,9 @@ void TstBtAutoTrackers::pastedBox()
         "wss://tracker.example.org\tftp://d.example/x udp://no-port.example\n"
         "\n"));
     QCOMPARE(r.urls, (QStringList{QStringLiteral("udp://tracker.example.org:1337/announce"), QStringLiteral("http://a.example/announce"),
-                                  QStringLiteral("https://b.example:8443/announce"), QStringLiteral("udp://c.example:6969")}));
-    QCOMPARE(r.ignored, 4 + 3);   // "Open" "trackers," "updated" "daily:"; wss:// (no WebTorrent), ftp://, udp:// without a port
+                                  QStringLiteral("https://b.example:8443/announce"), QStringLiteral("udp://c.example:6969"),
+                                  QStringLiteral("wss://tracker.example.org")}));
+    QCOMPARE(r.ignored, 4 + 2);   // "Open" "trackers," "updated" "daily:"; ftp://, udp:// without a port ([wt-617] wss:// is a tracker)
     QCOMPARE(r.twice, 2);
     const AutoTrackers none = autoTrackersFromText(QStringLiteral(" \n\n;;\t\n"));
     QVERIFY(none.urls.isEmpty());

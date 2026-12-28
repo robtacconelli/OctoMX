@@ -6,6 +6,7 @@
 #include "mx/net_policy.h"
 #include "mx/plugin.h"
 #include "mx/ui_text.h"
+#include "mx/upload_stall.h"
 
 #include <QtNetwork/QHostAddress>
 
@@ -15,6 +16,11 @@ namespace mx::ed2k {
 
 static constexpr qint64 kMaxDataQueue = 3 * 1024 * 1024;
 static constexpr qint64 kMaxSocketBacklog = 256 * 1024;
+// [ed2kslots-617] under the upload limit no more than a quarter of a second of the upload's part of the limit waits in
+// our socket's own buffer (Qt's, above the system's), from this up to kMaxSocketBacklog: the system's send buffer
+// keeps the line busy, ours only holds what the peer has not taken. With 256 KiB there a peer that stops reading held
+// 260 KiB (the "unsent" of the upload line) charged to the limit, and all of it came at once when it read again
+static constexpr qint64 kLimitedBacklog = 64 * 1024;
 
 Ed2kConnection::Ed2kConnection(QObject *parent) : QObject(parent)
 {
@@ -200,10 +206,110 @@ void Ed2kConnection::clearDataQueue()
     m_dataQueued = 0;
 }
 
+qint64 Ed2kConnection::systemUnsent() const
+{
+    // [ed2kslots-617] the bytes in the system's send queue (not sent, or sent and not acknowledged): as much as the
+    // system tells (mx::systemUnsent: on Windows those not acknowledged only, nothing before Windows 10 1703)
+    const qint64 told = mx::systemUnsent(m_sock);
+    if (!mx::systemTellsNothing()) return told;
+    // [upwin-617] where it tells nothing: once all the peer asked for was handed to the system, all handed since its
+    // last request, until it asks again. A downloader asks again once blocks it asked for arrived (eMule as the second
+    // of three ends, aMule as each ends, aMule among themselves once all ended, one at a time near a file's end), never
+    // before one ended: while any of what it asked is still ours to send (to read, queued here, in our socket buffer)
+    // nothing waits for it, however long a block takes at its part of the limit. Before, all the system took counted
+    // as taken: its buffers took the 3 blocks a client had asked for (540 KiB; under Wine, Linux's grow to megabytes),
+    // nothing waited, and neither the stall rule nor the slow rule saw a client that stopped reading or read 1.5 KiB/s
+    if (m_moreAsked || !m_dataQ.isEmpty() || socketBacklog() > 0) return told;
+    return qMax(told, m_bytesOut - m_receiptOut);
+}
+
+void Ed2kConnection::requestReceived()
+{
+    m_receiptOut = m_bytesOut - socketBacklog();
+}
+
+qint64 Ed2kConnection::unsentKnown() const
+{
+    return socketBacklog() + mx::systemUnsent(m_sock);
+}
+
+qint64 Ed2kConnection::bytesTaken() const
+{
+    // [upwin-617] as far as the system tells (unsentKnown()): where it tells nothing, what a peer owes a request for
+    // waits for it (unsentBytes(): the stall rule's data that waits) and still counts as taken, so that the measure
+    // never goes back. Taken back at each request, it started the slow rule's window again every time: a peer slower
+    // than its part that asked more often than the window was never judged
+    return m_bytesOut - unsentKnown();
+}
+
+qint64 Ed2kConnection::unsentBytes() const
+{
+    return socketBacklog() + systemUnsent();
+}
+
+qint64 Ed2kConnection::flowShare() const
+{
+    return m_limiter && !exemptPeer() ? m_limiter->flowShareBps(mx::RateLimiter::Up, mx::Net::ED2K, this) : 0;
+}
+
+// [ed2kslots-617] r2 what may wait for the peer in the system's queue while it takes all it gets: sent and not
+// acknowledged yet, its part of the limit (or with no limit what it took in the last second) times the round trip.
+// Half a second of that, at least mx::kStallInFlight: with 32 KiB a healthy upload at 300 KiB/s on a round trip of 200
+// to 600 ms (60 to 180 KiB unacknowledged) was booked to the socket in the upload line
+qint64 Ed2kConnection::inFlightAllowance() const
+{
+    return mx::inFlightAllowance(flowShare(), m_takenBps);   // [ed2kslots-617] r3 the one rule of every network
+}
+
+void Ed2kConnection::refreshUpWait()
+{
+    // [ed2kslots-617] r2 what the peer took in the last second (inFlightAllowance())
+    const qint64 taken = bytesTaken();
+    if (m_takenClock.isValid()) {
+        const qint64 ms = m_takenClock.restart();
+        // [ed2kslots-617] r3 after a gap of the clock (mx::sampleGap): not known
+        if (ms > mx::kSampleGapMs) m_takenBps = 0;
+        else if (ms > 0) m_takenBps = qMax<qint64>(0, taken - m_takenLast) * 1000 / ms;
+    } else {
+        m_takenClock.start();
+    }
+    m_takenLast = taken;
+    // [ed2kslots-617] r3 the wait so far booked now, once a second while it uploads: a gap of the clock (the computer
+    // slept, the program stood still) lies between two of these and is booked to nothing (bookUpWait())
+    bookUpWait();
+    // [ed2kslots-617] nothing of ours queued but what was sent still waits for the peer: the peer, not a request of it.
+    // Asked once a second (UploadManager::tick): the system's queue empties without telling
+    if (m_state != Open || !m_dataQ.isEmpty()) return;
+    const bool waiting = unsentBytes() > inFlightAllowance();
+    if (m_upWait == UpWait::Data && waiting) upWait(UpWait::Socket);
+    else if (m_upWait == UpWait::Socket && !waiting) upWait(UpWait::Data);
+}
+
 void Ed2kConnection::pump()
 {
     if (m_state != Open || !m_crypt.ready()) return;
-    while (!m_dataQ.isEmpty() && m_sock->bytesToWrite() < kMaxSocketBacklog) {
+    // [ed2kslots-617] our socket buffer reached its cap: nothing more until the peer took what waits in it. Before, a
+    // packet was added whenever 10 KiB had gone (a peer that reads 1 KiB/s asked the limiter every 10 s, was refused
+    // while the others took the tokens, and was counted as wanting its part of the limit for 300 ms after each refusal:
+    // the "part 300" of a slot that moved 5 KiB/s); now it asks again for a batch, and takes it
+    if (m_socketFull) {
+        if (m_sock->bytesToWrite() > 0) {
+            if (!m_dataQ.isEmpty()) upWait(UpWait::Socket);
+            return;
+        }
+        m_socketFull = false;
+    }
+    const int limit = m_limiter && !exemptPeer() ? m_limiter->limitBps(mx::RateLimiter::Up) : 0;
+    // [ed2kslots-617] r2 the system's send buffer is left to the system (its autotuning): set, it was capped at
+    // net.core.wmem_max on Linux (212992 by default) and no longer grown, and one upload on a round trip of 200 ms
+    // stayed at 1 to 2 MiB/s, also after the limit was gone. A peer that stops reading has at most the blocks it asked
+    // for outstanding (eMule: 3 of 180 KiB), and a system does not grow the buffer before a peer at zero window
+    const qint64 cap = limit > 0 ? qBound<qint64>(kLimitedBacklog, flowShare() / 4, kMaxSocketBacklog) : kMaxSocketBacklog;
+    while (!m_dataQ.isEmpty()) {
+        if (m_sock->bytesToWrite() >= cap) {
+            m_socketFull = true;
+            break;
+        }
         const qint64 need = m_dataQ.head().first.size();
         if (m_limiter && m_upCredit < need && !exemptPeer()) {
             // [slots-615] while the limit holds the data back only the pacer's retry asks again: a write done, a packet
@@ -230,8 +336,12 @@ void Ed2kConnection::pump()
         emit dataSent(item.second);
         if (m_state == Closed) return;
     }
-    if (!m_upHeld && (!m_limiter || m_upCredit >= (m_dataQ.isEmpty() ? 0 : m_dataQ.head().first.size()) || exemptPeer()))
-        upWait(m_dataQ.isEmpty() ? UpWait::Data : UpWait::Socket);
+    // [ed2kslots-617] what the data waits for now. Before, a socket that filled up after the limit had held the data
+    // back stayed booked to the limit (the credit short of the next packet, or still held for the pacer's retry) as long
+    // as it stayed full: every slot of the #69 log that moved 0 to 50 KiB in 10 s with 260 KiB unsent read "waited for
+    // the limit 100 %, the socket 0 %"
+    if (m_socketFull) upWait(UpWait::Socket);
+    else if (m_dataQ.isEmpty()) upWait(unsentBytes() > inFlightAllowance() ? UpWait::Socket : UpWait::Data);
 }
 
 void Ed2kConnection::pumpHeld()
@@ -243,17 +353,31 @@ void Ed2kConnection::pumpHeld()
 void Ed2kConnection::upWait(UpWait w)
 {
     if (w == m_upWait) return;
-    const qint64 ms = m_upWaitSince.isValid() ? m_upWaitSince.restart() : (m_upWaitSince.start(), 0);
+    bookUpWait();
+    m_upWait = w;
+}
+
+// [ed2kslots-617] r3 the time since the last booking goes to what the data waited for, unless it is a gap of the clock
+// (over mx::kSampleGapMs: the uploads book once a second, refreshUpWait()): nothing is known of a gap, and booked to the
+// socket it read as a client that took nothing for minutes after the computer slept
+void Ed2kConnection::bookUpWait()
+{
+    if (!m_upWaitSince.isValid()) {
+        m_upWaitSince.start();
+        return;
+    }
+    const qint64 ms = m_upWaitSince.restart();
+    if (ms > mx::kSampleGapMs) return;
     if (m_upWait == UpWait::Limit) m_upWaits.limitMs += ms;
     else if (m_upWait == UpWait::Socket) m_upWaits.socketMs += ms;
     else if (m_upWait == UpWait::Data) m_upWaits.dataMs += ms;
-    m_upWait = w;
 }
 
 Ed2kConnection::UpWaits Ed2kConnection::upWaits() const
 {
     UpWaits w = m_upWaits;
-    const qint64 ms = m_upWaitSince.isValid() ? m_upWaitSince.elapsed() : 0;   // the wait going on now, so far
+    qint64 ms = m_upWaitSince.isValid() ? m_upWaitSince.elapsed() : 0;   // the wait going on now, so far
+    if (ms > mx::kSampleGapMs) ms = 0;   // [ed2kslots-617] r3 a gap (bookUpWait())
     if (m_upWait == UpWait::Limit) w.limitMs += ms;
     else if (m_upWait == UpWait::Socket) w.socketMs += ms;
     else if (m_upWait == UpWait::Data) w.dataMs += ms;
@@ -295,6 +419,7 @@ void UploadPacer::retry()
 void Ed2kConnection::onBytesWritten(qint64)
 {
     if (!m_dataQ.isEmpty()) pump();
+    else if (m_sock->bytesToWrite() == 0) m_socketFull = false;   // [ed2kslots-617]
 }
 
 void Ed2kConnection::onReadyRead()

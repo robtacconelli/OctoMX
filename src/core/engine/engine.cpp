@@ -557,6 +557,59 @@ struct DownloadEngine::Private : public engine::EngineHost {
     {
         return ctx.profileDir.isEmpty() ? QString() : QDir(ctx.profileDir).filePath(QStringLiteral("renames"));
     }
+    // [unshared-617] round 2: the tops every other download that runs only over I2P keeps out (the library's spelling)
+    QSet<QString> keptOutByOthers(const Download *except) const
+    {
+        QSet<QString> held;
+        for (Download *x : list)
+            if (x != except && x->hidden())
+                for (const QString &t : x->keptOutTops()) held.insert(Library::normPathOf(t));
+        return held;
+    }
+    void releaseKeptOut(const Download *self, const QStringList &tops) override
+    {
+        if (!ctx.library || tops.isEmpty()) return;
+        const QSet<QString> held = keptOutByOthers(self);
+        QStringList go;
+        for (const QString &t : tops)
+            if (!held.contains(Library::normPathOf(t))) go << t;
+        if (go.size() < tops.size())
+            qCInfo(lcEngine) << "kept out of the shares still, for another torrent only over I2P:" << int(tops.size() - go.size()) << "paths";
+        ctx.library->releaseKeptOut(go);
+    }
+    // [unshared-617] round 2: at the load, before Shared Files lists unshared files: every torrent that runs only over I2P
+    // (finished, paused and queued ones too: their own marking runs only at their metadata, completion, move or mode
+    // change) has its files marked from what is known without the session; a mark no such torrent has any more goes (a
+    // torrent removed while "only", one the session no longer keeps "only": followSession); then the library may list.
+    // A record that cannot be read: nothing is known of its torrent, the library lists nothing in this session
+    void keptOutAtLoad()
+    {
+        Library *lib = ctx.library;
+        if (!lib) return;
+        int unread = 0;
+        QSet<QString> held;
+        for (Download *x : std::as_const(list)) {
+            if (x->stateUnread()) ++unread;
+            if (!x->hidden()) continue;
+            for (const QString &t : x->keptOutTops()) {
+                lib->keepOut(t);
+                held.insert(Library::normPathOf(t));
+            }
+        }
+        if (unread > 0) {
+            qCWarning(lcEngine) << "the stored state of" << unread
+                                << "downloads could not be read: Shared Files lists no unshared files in this session";
+            return;
+        }
+        QStringList stale;
+        for (const QString &p : lib->keptOutPaths())
+            if (!held.contains(p)) stale << p;
+        if (!stale.isEmpty()) {
+            qCInfo(lcEngine) << "files kept out for torrents only over I2P that are no longer:" << stale.size() << "paths released";
+            lib->releaseKeptOut(stale);
+        }
+        lib->keptOutKnown();
+    }
     // [iss-12] a name another download or torrent uses in that folder, now or once it is done
     bool pathUsedByOther(const Download *self, const QString &absPath) const override
     {
@@ -2742,7 +2795,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
         if (inBackend && !rowless) removingTorrents.insert(torrentId);
         if (waitTorrent) be->wantLeftWord(torrentId);   // [own2-612] before stopForRemoval takes it out
         if (keep && finished && inBackend && !rowless) leftParts.insert(torrentId, be->snapshot(torrentId).savePath);   // [seed-611]
+        bool claimsAbsent = false;   // [readd-617] r6 (G2)
+        if (be)
+            for (const QString &t : d->claimedTorrents()) claimsAbsent = claimsAbsent || (!t.isEmpty() && !be->torrents().contains(t));
+        // [unshared-617] round 2: a torrent only over I2P leaves the list (its files kept or deleted): they are no longer
+        // kept out for it (a kept file is a greyed row the user may share again), save what another such torrent has
+        const QStringList keptOutTops = d->hidden() && !rowless ? d->keptOutTops() : QStringList();
         d->stopForRemoval(keep, rowless);
+        releaseKeptOut(d, keptOutTops);
         if (rowless)
             qCInfo(lcEngine) << "removed" << id << userText(name) << "from the list: its torrent" << torrentId.left(8)
                              << "goes on seeding without its row";
@@ -2767,6 +2827,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         }
         list.removeAll(d);
         byId.remove(id);
+        if (claimsAbsent) tellTorrentRows();   // [readd-617] r6 (G2)
         withhold(id, torrentId, incomplete, !inBackend || rowless, keep, gaps);   // [del-611] [seed-611] a finished torrent writes none of them
         dirty.remove(id);
         lastEmit.remove(id);
@@ -2858,6 +2919,13 @@ struct DownloadEngine::Private : public engine::EngineHost {
             if (Download *d = findByTorrent(id)) d->torrentReAdd();
             return;
         }
+        // [readd-617] the report of an earlier add of the id, removed by something that does not wait for it here (a
+        // promotion's candidate, Verify File's take-back, a stream, the library clean-up) after the id was added again:
+        // the add since is still in the backend, the download that holds it keeps it
+        if (ctx.torrents && ctx.torrents->holdsTorrent(id)) {
+            qCInfo(lcEngine) << "torrent" << id.left(8) << "an earlier add of it left the backend; the add since stays";
+            return;
+        }
         if (Download *d = findByTorrent(id); d && !d->isFinished()) d->onTorrentRemoved();
     }
     // [seed-611] step 2. At the start, once the rows, the kept downloads, the withheld files and the deletes of the last
@@ -2870,6 +2938,30 @@ struct DownloadEngine::Private : public engine::EngineHost {
     // - one that goes on without its row (TorrentSnapshot::noRow: its note in the backend): left as it is;
     // - none of these: a torrent that lost its row (a crash between the database and the note, a notes file that is
     //   gone, cut, damaged, unreadable or of a later version): its row comes back. Nothing runs that nobody sees
+    // [seed-611] the torrents the rows own or take up once they run
+    QSet<QString> claimedTorrentIds() const
+    {
+        QSet<QString> ids;
+        for (const Download *x : std::as_const(list))
+            for (const QString &t : x->claimedTorrents()) ids.insert(t);
+        ids.remove(QString());
+        return ids;
+    }
+    // [readd-617] r6 (review G2): a row of a torrent the backend does not have went (the backend is not asked to remove
+    // it, Download::stopForRemoval): what the backend keeps for that torrent's next add (TorrentBackend::torrentsWithRows)
+    // goes now, not at the next start. Once per turn of the event loop (a removal of many rows)
+    bool rowsTellQueued = false;
+    void tellTorrentRows()
+    {
+        if (rowsTellQueued || !ctx.torrents) return;
+        rowsTellQueued = true;
+        QMetaObject::invokeMethod(q, [this] {
+            rowsTellQueued = false;
+            if (!ctx.torrents) return;
+            const QSet<QString> ids = claimedTorrentIds();
+            ctx.torrents->torrentsWithRows(QStringList(ids.cbegin(), ids.cend()));
+        }, Qt::QueuedConnection);
+    }
     void reconcileTorrents()
     {
         TorrentBackend *be = ctx.torrents;
@@ -2878,16 +2970,19 @@ struct DownloadEngine::Private : public engine::EngineHost {
         QSet<QString> leaving;
         for (const KeptDownload &k : std::as_const(kept)) {
             if (k.rec.hashes.btih.size() == 20) leaving.insert(QString::fromLatin1(k.rec.hashes.btih.toHex()));
-            const QString t = QCborValue::fromCbor(k.rec.engineState).toVariant().toMap().value(QStringLiteral("torrentId")).toString();
+            // [unshared-617] a state that does not parse is not read further (Download::restoreState: Qt 6.12 crashed in
+            // toVariant() on a text whose length runs past the end)
+            QCborParserError perr;
+            const QCborValue state = QCborValue::fromCbor(k.rec.engineState, &perr);
+            const QString t = perr.error == QCborError::NoError ? state.toVariant().toMap().value(QStringLiteral("torrentId")).toString() : QString();
             if (!t.isEmpty()) leaving.insert(t);
         }
         for (const PendingDelete &p : std::as_const(pendingDeletes)) leaving.insert(p.torrentId);
         leaving += lastDeletes;
         leaving += withheldTorrents;
         leaving.remove(QString());
-        QSet<QString> claimedIds;   // once: a start with thousands of rows and torrents
-        for (const Download *x : std::as_const(list))
-            for (const QString &t : x->claimedTorrents()) claimedIds.insert(t);
+        const QSet<QString> claimedIds = claimedTorrentIds();   // once: a start with thousands of rows and torrents
+        be->torrentsWithRows(QStringList(claimedIds.cbegin(), claimedIds.cend()));   // [readd-617] r5
         int back = 0, taken = 0, left = 0;
         for (const QString &id : be->torrents()) {
             if (removingTorrents.contains(id) || lookAgain.contains(id)) continue;
@@ -3656,6 +3751,9 @@ DownloadEngine::DownloadEngine(const EngineContext &ctx, QObject *parent)
             if (d->ctx.library) d->ctx.library->findByHash(file, &f);   // where it lies (a finished download has moved)
             d->uploadTotals->add(file, bytes, f.path);
         });
+    // [unshared-617] round 2: Shared Files lists no unshared file before start() has marked what torrents only over I2P
+    // keep out (Private::keptOutAtLoad)
+    if (ctx.library) ctx.library->waitForKeptOut();
     d->threadPool.setMaxThreadCount(4);
     d->threadPool.setExpiryTimeout(30000);
     d->tickTimer.setInterval(250);
@@ -3791,6 +3889,7 @@ void DownloadEngine::start()
         for (const QFileInfo &fi : QDir(rd).entryInfoList({QStringLiteral("*.renaming")}, QDir::Files))
             if (!d->byId.contains(fi.completeBaseName())) QFile::remove(fi.absoluteFilePath());
     qCInfo(lcEngine) << "engine: restored" << d->list.size() << "downloads";
+    d->keptOutAtLoad();   // [unshared-617] round 2
     d->rowsRead = true;   // [ask-612] the names gate answers from now on
     // [api-2] removals that waited for a move when OctoMX was closed: done now, after loading (queued),
     // by the same rule as any removal (finished then: as finished; partial: as partial)

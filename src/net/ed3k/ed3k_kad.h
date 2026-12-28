@@ -64,6 +64,9 @@ public:
     int records() const { return m_records; }                   // records kept for the quota only included
     int quotaHeld() const;                                     // of them, kept for the quota only (tests)
     qint64 bytes() const { return m_bytes; }                   // what the records take in the heap
+    // [ed3kcount-617] live records held, by Traffic::recordSlot of their kind, and the bytes counted for them; walks
+    // every record (for the line every 10 minutes and tests)
+    void heldByKind(qint64 *count, qint64 *bytes) const;
     int verified() const { return m_verified; }                // signature checks made (tests)
     // asked before each signature check (the publisher's host); false: the record is answered BUSY
     std::function<bool(const QByteArray &host)> mayVerify;
@@ -169,6 +172,7 @@ public:
     void dialEd2kPeer(const QByteArray &obfId, const Endpoint &ep);
     int ed2kAsked() const { return m_ed2kAsked; }
     void startedAgoForTests(qint64 ms) { m_startedAt -= ms; }
+    void answeredForTests(quint64 n) { m_answered = n; }   // [maps-3] review L3
 
     int contacts() const;                                      // routers in the table
     int seedDials() const { return m_seedDials; }              // [ed3k-12] first-contact candidates dialled since the start
@@ -181,6 +185,7 @@ public:
     struct Result {
         QList<Contact> closest;
         int stored = 0, refused = 0, judged = 0, declined = 0;
+        int full = 0;                                          // [maps-1] responsible nodes that took nothing and said FULL
         bool anyResponsible = false;
         bool settled() const { return judged > 0 || declined >= 4; }
     };
@@ -202,6 +207,8 @@ public:
     int failures(const QByteArray &id) const;                  // tests
     QByteArray ownRoutingForTests() const { return ownRouting(); }
     void insertForTests(const Contact &c) { insert(c, false); }
+    bool wouldInsertForTests(const Contact &c, bool dialledIn) const { return wouldInsert(c, dialledIn); }   // [ed3kidle-617]
+    int dialBacks() const { return m_dialBacks; }               // [ed3kidle-617] verification dials begun (10.2)
     void removeForTests(const QByteArray &id)
     {
         for (int i = int(m_table.size()) - 1; i >= 0; --i)
@@ -222,7 +229,7 @@ public:
     qint64 nextFirstContactInForTests() const { return m_nextSeeds - Node::now(); }
     void setPassiveForTests() { m_passive = true; }          // no lookups or dials of its own
     std::function<void(const QByteArray &id)> dialHookForTests;   // [ed3k-614d] every node a first contact or redial dials
-    int requestsAnswered() const { return m_answered; }
+    quint64 requestsAnswered() const { return m_answered; }   // [maps-3] review L3: a counter of a node that runs for years
     // a clock that runs on while the computer sleeps, unlike Node::now() (10.2 "resume from sleep")
     static qint64 awakeNow();
     static inline qint64 s_sleepForTests = 0;                 // ms added to awakeNow(): a sleep that never happened
@@ -282,6 +289,10 @@ public:
     qint64 answerBytesPerHost() const;
     qint64 answerBytesPerSite() const { return qMax(kSiteHosts * answerBytesPerHost(), answerBytesPerMinute() / kSiteShare); }
     qint64 answeredBytes() const { return m_loadBytes; }      // in the last minute
+    // [maps-1] the table as the map shows it: place is the first 8 bytes of the contact's distance from the own routing
+    // ID the table is ordered by; checked: when its Hello or its last KadAnswer came (Node::now); due: checkDue()
+    struct TableRow { Contact c; QByteArray place; int fails = 0; qint64 checked = 0, dueAt = 0; };   // [maps-3] dueAt: checkDue() from then on
+    QList<TableRow> tableRows() const;
     int answersCounted() const { return int(m_load.size()); }   // in the last minute (tests)
     qint64 answeredBytesTo(const Endpoint &e) const;           // to its host in the last minute, BUSY answers too (tests)
 signals:
@@ -299,15 +310,23 @@ private:
     QList<QPointer<QuicConn>> m_ed2kConns;                     // dials of eD2k peers whose Hello has not come yet
     void askLikeLanPeer(QuicConn *c, const HelloMsg &h);
     int m_ed2kAsked = 0;
+    int m_dialBacks = 0;                                       // [ed3kidle-617]
     qint64 m_startedAt = 0, m_shippedAt = 0, m_lastFetch = -1;
     int m_seedPending = 0, m_fetches = 0;
     bool m_shippedUsed = false, m_fetchOn = false;
     // spread: once due (60 min after it was verified) a contact is asked again after a random 0 to 60 min (10.2,
     // spec 334c62b)
-    struct Entry { Contact c; int fails = 0; qint64 verified = 0, failedAt = 0, spread = 0; bool dialledIn = false, held = false; };
+    struct Entry { Contact c; int fails = 0; qint64 verified = 0, failedAt = 0, spread = 0; bool dialledIn = false, held = false;
+                   qint64 checked = 0; };                     // [maps-1] verified is also moved to plan the next check
     static qint64 randomSpread();
+    bool checkDue(const Entry &e, qint64 t) const;            // [maps-3] the tick's rule: asked again (and "check due")
     void verifyDialIn(QuicConn *c);                            // 10.2: our own connection to one that dialled in
     QHash<QByteArray, qint64> m_verifyIn;                      // node ID -> when its verification dial began
+    // [ed3kidle-617] node ID -> when it was last dialled back and how often (at most kDialBackMemory): not again for 5
+    // minutes after the first check, an hour after more; forgotten 2 hours after the last, and when our address changes
+    struct DialBack { qint64 at = 0; int checks = 0; };
+    QHash<QByteArray, DialBack> m_dialedBack;
+    bool wouldInsert(const Contact &c, bool dialledIn) const;   // insert() would take it now
     QByteArray ownRouting() const;
     QByteArray routing(const Contact &c) const { return routingId(c.id, c.ep, m_node->named()); }
     void insert(const Contact &c, bool dialledIn);
@@ -352,7 +371,8 @@ private:
     QSet<QByteArray> m_keptIndex;                              // [ed3k-614d] kept nodes seen as index nodes
     qint64 m_heard = 0, m_quietFrom = 0, m_lastTick = 0;      // m_lastTick on awakeNow()        // 10.2: last sign of a working network, silence counted from
     QSet<QByteArray> m_failedSites;                            // sites of failed attempts since then
-    int m_selfLookups = 0, m_answered = 0, m_refreshes = 0;
+    int m_selfLookups = 0, m_refreshes = 0;
+    quint64 m_answered = 0;
     bool m_running = false, m_offline = false, m_passive = false;
     bool m_ended = false;                                      // [hot-603] stopped: lookups neither run nor start
 };

@@ -7,6 +7,7 @@
 #include <chrono>
 
 #include "mx/log_text.h"
+#include "mx/net_policy.h"
 
 namespace mx {
 
@@ -128,7 +129,7 @@ void ProbeJob::onHeadFinished()
         TypedText err;
         const QUrl next = m_redir.next(m_url, r, m_cfg, &err);
         if (!next.isValid()) { finish(false, err, true); return; }
-        sendHead(next);
+        follow(next, &ProbeJob::sendHead);
         return;
     }
     if (st >= 200 && st < 300) {
@@ -232,7 +233,7 @@ void ProbeJob::onGetFinished()
         TypedText err;
         const QUrl next = m_redir.next(m_url, r, m_cfg, &err);
         if (!next.isValid()) { finish(false, err, true); return; }
-        sendGet(next);
+        follow(next, &ProbeJob::sendGet);
         return;
     }
     onGetData();
@@ -244,6 +245,21 @@ void ProbeJob::onGetFinished()
     }
     if (m_getStatus == 200 || m_getStatus == 206) { finish(true); return; }
     finish(false, m_getStatus ? MX_TT("Unexpected HTTP %1").num(m_getStatus) : describeErrorTyped(r));
+}
+
+// [maps-618] a redirect is followed at once, or, from the internet to a name of the internet, once the name was looked
+// up and leads nowhere on this computer or its network (a permanent failure, as the other refused redirects)
+void ProbeJob::follow(const QUrl &next, void (ProbeJob::*send)(const QUrl &))
+{
+    if (!netpolicy::hopNeedsLookup(m_url, next, m_cfg.namesByProxy)) {
+        (this->*send)(next);
+        return;
+    }
+    netpolicy::lookUpHop(next, this, [this, next, send](bool ok) {
+        if (m_finished) return;
+        if (!ok) { finish(false, redirectedHomeRefused(), true); return; }
+        (this->*send)(next);
+    });
 }
 
 void ProbeJob::finish(bool ok, const TypedText &error, bool permanent)

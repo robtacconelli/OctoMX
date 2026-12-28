@@ -57,7 +57,7 @@ FERRY="Gooseberry Big Band - Moonlit"
 
 shot networks_ref1    1024x689 '{"identity/primaryConnection":true,"ui/chatWarningDisabled":true}' "page networks" "subtab wpn" "wait 200"
 shot networks_649     647x542  "$NW" "page networks" "subtab wpn" "wait 200"
-shot networks_other   1024x689 "$NW" "page networks" "subtab other" "wait 200"
+shot networks_ed2k    1024x689 "$NW" "page networks" "subtab ed2k" "wait 200"
 shot search_idle      1024x714 "$MP3" "page search" "type searchText Linux" "key searchText Return" "wait 300"
 shot search_artist      841x660  "$MP3" "${ARTIST[@]}"
 shot search_nonmp3    1024x714 "$NW" "page search" "type searchText health" "key searchText Return" "wait 600" "expand-row searchResults 0" "select-row searchResults 1" "wait 100"

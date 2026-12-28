@@ -26,6 +26,7 @@ namespace mx::ui {
 
 class SaveFolderBox;
 class FreeSpace;   // [ask-files]
+class PushButton;
 
 class ChangeNameDialog : public QDialog {
     Q_OBJECT
@@ -53,7 +54,15 @@ class ServerDialog : public QDialog {
     Q_OBJECT
 public:
     ServerDialog(const QString &title, QWidget *parent = nullptr);
-    void setNetwork(mx::Net n);
+    struct Choice {
+        mx::Net net;
+        QString title;
+        int port = 0;                // its usual port: the port field starts with it
+    };
+    // the networks a server can be on, `current` chosen; another one moves it there (Edit) or adds it there (Add)
+    void setNetworks(const QList<Choice> &choices, mx::Net current);
+    // [maps-1] one link instead of network, name, host and port (ed3k)
+    void setByLink();
     void setAddress(const QString &a);
     void setName(const QString &n);
     mx::Net network() const;
@@ -61,10 +70,15 @@ public:
     QString name() const;
 
 private:
+    void layoutRows();
+    QList<Choice> m_choices;
+    int m_chosen = -1;
+    QLabel *m_netLabel, *m_nameLabel, *m_hostLabel, *m_portLabel;
     QComboBox *m_net;
     QLineEdit *m_name;
     QLineEdit *m_host;
     QLineEdit *m_port;
+    PushButton *m_ok, *m_cancel;
 };
 
 // "Add Link": paste magnet: / ed2k:// / http(s):// links (one per line) or browse for .torrent files.

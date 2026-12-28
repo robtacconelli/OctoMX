@@ -10,6 +10,7 @@
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
+#include <QtGui/QActionGroup>
 #include <QtGui/QClipboard>
 #include <QtGui/QDesktopServices>
 #include <QtGui/QGuiApplication>
@@ -90,7 +91,9 @@ SharedPage::SharedPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     });
     connect(core->settings(), &Settings::changed, this, [this](const QString &key, const QVariant &) {
         if (key == keys::library::HashPaused) updatePause();
+        else if (key == keys::ui::SharedShow) applyShow();   // [unshared-617]
     });
+    m_show = int(SharedFilesModel::showFromId(core->settings()->s(keys::ui::SharedShow)));
 
     m_model = new SharedFilesModel(this);
     m_proxy = new SharedProxy(this);
@@ -221,7 +224,7 @@ void SharedPage::reload()
     const int scroll = m_list->verticalScrollBar()->value();
 
     LibraryService *lib = core()->library();
-    m_model->setContent(lib->folders(), lib->files());
+    m_model->setContent(lib->folders(), lib->files(), lib->unsharedPaths(), SharedFilesModel::Show(m_show));   // [unshared-617]
     if (m_list->header()->sortIndicatorSection() >= 0)
         m_proxy->sort(m_list->header()->sortIndicatorSection(), m_list->header()->sortIndicatorOrder());
     if (m_list->header()->sortIndicatorSection() == shared::Published)
@@ -271,7 +274,62 @@ QStringList SharedPage::statusFields() const
         f << coreText(m_scan);   // [lang-1] the library's English status (its own texts are tr() already)
     else if (n > 0 && m_model->hashedCount() < n)
         f << tr("%1 of %n file(s) hashed", nullptr, n).arg(QString::number(m_model->hashedCount()));
+    // [unshared-617] not every row shown (Show): said, so that a short list does not puzzle
+    if (m_show == int(SharedFilesModel::Show::Shared))
+        //: [unshared-617] Shared Files, status bar while Show > Only Shared Files is chosen in the list's context menu
+        f << tr("Only shared files are shown");
+    else if (m_show == int(SharedFilesModel::Show::Unshared))
+        f << (m_model->unsharedCount() > 0
+                  //: [unshared-617] Shared Files, status bar while Show > Only Files Not Shared is chosen in the list's context menu
+                  ? tr("Only files that are not shared are shown")
+                  //: [unshared-617] the same, when the user has stopped sharing nothing (the list is empty)
+                  : tr("Only files that are not shared are shown, and there are none"));
     return f;
+}
+
+void SharedPage::setShow(int show)
+{
+    const auto s = SharedFilesModel::Show(qBound(0, show, int(SharedFilesModel::Show::Unshared)));
+    core()->settings()->setValue(keys::ui::SharedShow, SharedFilesModel::showId(s));
+    applyShow();
+}
+
+void SharedPage::applyShow()
+{
+    const int now = int(SharedFilesModel::showFromId(core()->settings()->s(keys::ui::SharedShow)));
+    if (now == m_show)
+        return;
+    m_show = now;
+    reload();   // (keeps the expanded folders, the selection and the place)
+}
+
+// [unshared-617] Show: three entries, one checked; the same on rows and on the empty area
+void SharedPage::addShowMenu(QMenu *menu)
+{
+    //: [unshared-617] Shared Files, context menu: the sub menu that chooses which rows the list shows
+    QMenu *sub = menu->addMenu(tr("Show"));
+    sub->setObjectName(QStringLiteral("sharedShowMenu"));
+    sub->menuAction()->setObjectName(QStringLiteral("actShow"));
+    selmenu::notRows(sub->menuAction());
+    auto *group = new QActionGroup(sub);
+    struct E { SharedFilesModel::Show show; const char *text; const char *name; };
+    const E entries[] = {
+        //: [unshared-617] Shared Files > Show: every row (the default)
+        {SharedFilesModel::Show::All, QT_TR_NOOP("All Files"), "actShowAll"},
+        //: [unshared-617] Shared Files > Show: the files that are shared, as the list was before
+        {SharedFilesModel::Show::Shared, QT_TR_NOOP("Only Shared Files"), "actShowShared"},
+        //: [unshared-617] Shared Files > Show: only the greyed rows, the files and folders the user stopped sharing
+        {SharedFilesModel::Show::Unshared, QT_TR_NOOP("Only Files Not Shared"), "actShowUnshared"},
+    };
+    for (const E &e : entries) {
+        const int v = int(e.show);
+        QAction *a = sub->addAction(tr(e.text), this, [this, v] { setShow(v); });
+        a->setObjectName(QString::fromLatin1(e.name));
+        a->setCheckable(true);
+        a->setChecked(m_show == v);
+        group->addAction(a);
+        selmenu::notRows(a);
+    }
 }
 
 // [pubview] every file's answer is fetched in steps (the model), then the rows are sorted by what is cached
@@ -427,6 +485,8 @@ void SharedPage::activate(const QModelIndex &vi)
     }
     if (const SharedFile *f = m_model->fileAt(si))
         QDesktopServices::openUrl(QUrl::fromLocalFile(f->path));
+    else if (const QString u = m_model->unsharedPath(si); !u.isEmpty())   // [unshared-617] a greyed file: Open File
+        launch(true, u);
 }
 
 void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
@@ -438,77 +498,132 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
     if (!si.isValid()) {
         selmenu::notRows(menu->addAction(tr("Share Folder..."), this, &SharedPage::shareFolder));
         selmenu::notRows(menu->addAction(tr("Refresh"), core()->library(), &LibraryService::rescan));
+        menu->addSeparator();
+        addShowMenu(menu);   // [unshared-617]
         tips::explainMenu(menu);
         menu->popup(globalPos);
         return;
     }
     // [iss-3] the rows every entry acts on: the selection when the clicked row is part of it (folders by
     // their folder, files by their path), else the clicked row
-    QStringList folders, files, all;
+    // [unshared-617] the greyed rows apart (Share Again acts on them, nothing else does); n counts the shared ones
+    QStringList folders, files, all, greyed;
     const bool inSel = m_list->selectionModel()->isSelected(vi.sibling(vi.row(), 0));
     const QModelIndexList rows = inSel ? m_list->selectedSourceRows() : QModelIndexList{si.sibling(si.row(), 0)};
     for (const QModelIndex &s : rows) {
-        if (m_model->isFolderRow(s))
+        if (m_model->isUnsharedRow(s))
+            greyed << m_model->unsharedPath(s);
+        else if (m_model->isFolderRow(s))
             folders << m_model->folderKey(s);
         else if (const SharedFile *sf = m_model->fileAt(s))
             files << sf->path;
     }
     all = folders + files;
     const int n = int(all.size());
+    // [unshared-617] what a Delete may take: the shared files, and the folders deleteRule() allows (round 3: one pass for
+    // the whole menu, whatever the selection)
+    QStringList deletable;
+    if (m_show != int(SharedFilesModel::Show::Unshared)) {
+        const DeleteRule rule = deleteRule();
+        for (const QString &k : std::as_const(folders))
+            if (rule.allows(k)) deletable << k;
+        deletable << files;
+    }
+    const int nd = int(deletable.size());
+    const bool oneFolder = nd == 1 && !files.contains(deletable.first());
+    const int picked = int(rows.size());   // the rows selected (one-row entries)
     auto unshareAll = [this, folders, files] {
         if (!SharedNets::confirmLeaving(this, core()->library(), folders))   // [net-611]
             return;
-        for (const QString &p : files)
-            core()->library()->unshareFile(p);
+        core()->library()->unshareFiles(files);   // [unshared-617] at once (the rows turn grey)
         for (const QString &k : folders)
             unshareFolderKey(k);
         reloadSoon();
     };
-    if (m_model->isFolderRow(si)) {
+    auto unshareText = [n, &folders] {
+        return n > 1 ? (folders.isEmpty() ? tr("Un-share %n Files", nullptr, n) : tr("Un-share %n Items", nullptr, n))
+                     : (folders.isEmpty() ? tr("Un-share File") : tr("Un-share Folder"));
+    };
+    // [unshared-617] the greyed rows of the selection shared again (they show as waiting for their hashes at once)
+    auto addShareAgain = [this, menu, &greyed] {
+        if (greyed.isEmpty())
+            return;
+        //: [unshared-617] Shared Files, context menu of a greyed row (a file or folder the user stopped sharing): share it again
+        QAction *again = menu->addAction(tr("Share Again"), this, [this, greyed] {
+            core()->library()->shareAgain(greyed);
+            reloadSoon();
+        });
+        again->setObjectName(QStringLiteral("actShareAgain"));
+        selmenu::targets(again, greyed);
+    };
+    if (m_model->isUnsharedRow(si)) {   // [unshared-617] a greyed row: open it, share again; nothing that needs a shared file
+        const QString path = m_model->unsharedPath(si);
+        if (m_model->isFolderRow(si)) {
+            QAction *open = menu->addAction(tr("Open Folder"), this, [this, path] { launch(false, path); });
+            selmenu::oneRow(open, picked);
+        } else {
+            QAction *open = menu->addAction(tr("Open File"), this, [this, path] { launch(true, path); });
+            open->setObjectName(QStringLiteral("actOpenFile"));
+            selmenu::oneRow(open, picked);
+            if (picked == 1)
+                menu->setDefaultAction(open);
+            QAction *show = menu->addAction(tr("Open Containing Folder"), this, [this, path] { launch(false, path); });
+            show->setObjectName(QStringLiteral("actShowInFolder"));
+            selmenu::oneRow(show, picked);
+        }
+        menu->addSeparator();
+        if (n > 0)   // the shared rows of the selection
+            selmenu::targets(menu->addAction(unshareText(), this, unshareAll), all);
+        addShareAgain();
+    } else if (m_model->isFolderRow(si)) {
         const QModelIndex first = vi.sibling(vi.row(), 0);
         const bool exp = m_list->isExpanded(first);
         const QString key = m_model->folderKey(si);
         QAction *e = menu->addAction(exp ? tr("Collapse") : tr("Expand"), this, [this, first, exp] { m_list->setExpanded(first, !exp); });
         e->setEnabled(m_model->hasChildren(si));
-        selmenu::oneRow(e, n);
-        if (n == 1)
+        selmenu::oneRow(e, picked);
+        if (picked == 1)
             menu->setDefaultAction(e);
         menu->addSeparator();
-        selmenu::oneRow(menu->addAction(tr("Open Folder"), this, [this, key] { launch(false, key); }), n);
+        selmenu::oneRow(menu->addAction(tr("Open Folder"), this, [this, key] { launch(false, key); }), picked);
         // [pubview] the networks this folder's files are published on
         QAction *where = menu->addAction(PublishDialog::tr("Where Is This Shared?"), this, [this, key] { showPublished(key, true); });
         where->setObjectName(QStringLiteral("actWhereShared"));
         //: Shared Files, context menu of a folder: the tool tip of "Where Is This Shared?"
         where->setToolTip(tr("Show per network how many files of this folder other users can find there, and which ones not and why"));
-        selmenu::oneRow(where, n);
+        selmenu::oneRow(where, picked);
         SharedNets::addMenu(menu, core(), folders, [this](const QString &t) { mainWindow()->showNotice(t); });   // [net-611]
-        addOtherTorrentFiles(menu, key, n);   // [after-files]
+        addOtherTorrentFiles(menu, key, picked);   // [after-files]
         menu->addSeparator();
         selmenu::targets(menu->addAction(n > 1 ? tr("Un-share %n Items", nullptr, n) : tr("Un-share Folder"), this, unshareAll), all);
-        // [ui-j] the folder (or the selection it belongs to) from the disk
-        QAction *del = menu->addAction(n > 1 ? tr("Delete %n Items...", nullptr, n) : tr("Delete Folder..."), this, [this, all] { deleteSelected(all); });
-        del->setObjectName(QStringLiteral("actDeleteFolder"));
-        selmenu::targets(del, all);
-        del->setToolTip(tr("Delete the files of this folder that the list shows from the disk, permanently, and the folder when "
-                           "it is empty then; it also leaves the share. You are asked first."));   // [del-611]
+        addShareAgain();   // [unshared-617] the greyed rows of the selection
+        // [ui-j] the folder (or the selection it belongs to) from the disk; [unshared-617] round 2: only what shows shared files
+        if (nd > 0) {
+            QAction *del = menu->addAction(nd > 1 ? tr("Delete %n Items...", nullptr, nd) : oneFolder ? tr("Delete Folder...") : tr("Delete File..."),
+                                           this, [this, deletable] { deleteSelected(deletable); });
+            del->setObjectName(nd == 1 && !oneFolder ? QStringLiteral("actDeleteFile") : QStringLiteral("actDeleteFolder"));   // round 3
+            selmenu::targets(del, deletable);
+            del->setToolTip(tr("Delete the shared files of this folder that the list shows from the disk, permanently, and the folder "
+                               "when it is empty then; it also leaves the share. You are asked first."));   // [del-611]
+        }
     } else if (const SharedFile *f = m_model->fileAt(si)) {
         const SharedFile file = *f;
         // [ui-e] Open File / Open Containing Folder (the file selected in the file manager)
         QAction *open = menu->addAction(tr("Open File"), this, [this, file] { launch(true, file.path); });
         open->setObjectName(QStringLiteral("actOpenFile"));
-        selmenu::oneRow(open, n);
-        if (n == 1)
+        selmenu::oneRow(open, picked);
+        if (picked == 1)
             menu->setDefaultAction(open);
         QAction *show = menu->addAction(tr("Open Containing Folder"), this, [this, file] { launch(false, file.path); });
         show->setObjectName(QStringLiteral("actShowInFolder"));
-        selmenu::oneRow(show, n);
+        selmenu::oneRow(show, picked);
         // [pubview] the networks this file is published on, in words
         QAction *where = menu->addAction(PublishDialog::tr("Where Is This Shared?"), this, [this, file] { showPublished(file.path, false); });
         where->setObjectName(QStringLiteral("actWhereShared"));
         //: Shared Files, context menu of a file: the tool tip of "Where Is This Shared?"
         where->setToolTip(tr("Show per network whether other users can find this file there, since when, and why not"));
-        selmenu::oneRow(where, n);
-        addOtherTorrentFiles(menu, file.path, n);   // [after-files]
+        selmenu::oneRow(where, picked);
+        addOtherTorrentFiles(menu, file.path, picked);   // [after-files]
         menu->addSeparator();
         // [iss-3] the links and names of every selected file, one per line
         QStringList magnets, ed2ks, ed3ks, names, magnetKeys, ed2kKeys, ed3kKeys, seeds, seedKeys;
@@ -561,12 +676,15 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
                                                : tr("Un-share File"),
                                          this, unshareAll),
                          all);
+        addShareAgain();   // [unshared-617] the greyed rows of the selection
         // [ui-j] the file (or the selection) from the disk
-        QAction *del = menu->addAction(n > 1 ? tr("Delete %n Items...", nullptr, n) : tr("Delete File..."), this, [this, all] { deleteSelected(all); });
+        QAction *del = menu->addAction(nd > 1 ? tr("Delete %n Items...", nullptr, nd) : tr("Delete File..."), this, [this, deletable] { deleteSelected(deletable); });
         del->setObjectName(QStringLiteral("actDeleteFile"));
-        selmenu::targets(del, all);
+        selmenu::targets(del, deletable);   // [unshared-617] round 2
         del->setToolTip(tr("Delete the file from the disk, permanently; it also leaves the share. You are asked first."));   // [del-611]
     }
+    menu->addSeparator();
+    addShowMenu(menu);   // [unshared-617]
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);
 }
@@ -646,37 +764,42 @@ void SharedPage::message(const QString &title, const QString &text)
 void SharedPage::deleteSelected(const QStringList &only)
 {
     // the rows: a folder row is its folder, a file row its file
+    // [unshared-617] a greyed row (a file or folder the user stopped sharing) is never deleted here, by Del, by the menu
+    // or in a selection with shared rows: deletes get their own review
+    auto greyed = [this](const QString &p) {
+        return m_model->isUnsharedRow(m_model->fileIndex(p)) || m_model->isUnsharedRow(m_model->folderIndex(p));
+    };
+    // [unshared-617] round 2: with Show > Only Files Not Shared the page deletes nothing (no shared file is shown)
+    if (m_show == int(SharedFilesModel::Show::Unshared))
+        return;
     QList<shdel::Item> items;
     if (!only.isEmpty()) {
         for (const QString &p : only)
-            items << shdel::Item{p, QFileInfo(p).isDir()};
+            if (!greyed(p))
+                items << shdel::Item{p, QFileInfo(p).isDir()};
     } else {
         for (const QModelIndex &s : m_list->selectedSourceRows()) {
+            if (m_model->isUnsharedRow(s))
+                continue;
             if (m_model->isFolderRow(s))
                 items << shdel::Item{m_model->folderKey(s), true};
             else if (const SharedFile *f = m_model->fileAt(s))
                 items << shdel::Item{f->path, false};
         }
     }
+    // [del-611] a folder: only the files the list shows in it and below it go (not what the filter leaves out);
+    // [unshared-617] a folder that shows none is deleted only if deleteRule() allows it (round 3: it holds no greyed row)
     if (items.isEmpty())
         return;
-    // [del-611] a folder: only the files the list shows in it and below it go (not what the filter leaves out)
-    for (shdel::Item &it : items) {
-        if (!it.folder)
-            continue;
-        const QString base = QDir::cleanPath(QDir::fromNativeSeparators(it.path));
-        for (int row = 0; row < m_model->rowCount(); ++row) {
-            const QModelIndex fi = m_model->index(row, 0);
-            const QString key = QDir::cleanPath(QDir::fromNativeSeparators(m_model->folderKey(fi)));
-            if (key != base && !key.startsWith(base.endsWith(QLatin1Char('/')) ? base : base + QLatin1Char('/')))
-                continue;
-            for (const QString &f : m_model->filesInFolder(m_model->folderKey(fi))) {
-                const QModelIndex view = m_list->mapFromSource(m_model->fileIndex(f));
-                if (view.isValid() && !m_list->isFilteredOut(view))
-                    it.shown << f;
-            }
+    QList<shdel::Item> showNone;   // [unshared-617] round 2: the folders deleteRule() does not allow
+    const DeleteRule rule = deleteRule();
+    for (shdel::Item &it : items)
+        if (it.folder) {
+            it.shown = shownSharedFiles(it.path);
+            if (it.shown.isEmpty() && !rule.allows(it.path))
+                showNone << it;
         }
-    }
+    items.removeIf([&rule](const shdel::Item &it) { return it.folder && it.shown.isEmpty() && !rule.allows(it.path); });
     // what must never go, from the core
     shdel::Context ctx;
     LibraryService *lib = core()->library();
@@ -703,6 +826,15 @@ void SharedPage::deleteSelected(const QStringList &only)
         shdel::Busy b{u.savePath, u.savePath.isEmpty() ? u.name : QFileInfo(u.savePath).fileName(), u.size, u.peer.name, true};
         ctx.busy << b;
     }
+    // [unshared-617] round 2: what may never be deleted is said as before, also of a folder that shows no shared file
+    if (!showNone.isEmpty()) {
+        if (const QString why = shdel::plan(showNone, ctx).refusal; !why.isEmpty()) {
+            message(tr("Cannot Delete"), why);
+            return;
+        }
+    }
+    if (items.isEmpty())
+        return;
     const shdel::Plan plan = shdel::plan(items, ctx);
     if (!plan.refusal.isEmpty()) {
         message(tr("Cannot Delete"), plan.refusal);
@@ -737,13 +869,103 @@ void SharedPage::deleteSelected(const QStringList &only)
     if (r.changed > 0)
         notice += QLatin1Char(' ') + tr("%n file(s) changed after the question and were not deleted.", nullptr, r.changed);
     if (plan.others > 0)
-        notice += QLatin1Char(' ') + tr("%n other file(s) that the list did not show stay on the disk.", nullptr, plan.others);
+        notice += QLatin1Char(' ') + tr("%n other file(s) that are not shared or that the list did not show stay on the disk.", nullptr, plan.others);
     mainWindow()->showNotice(notice);
+}
+
+// [unshared-617] round 3: the rule of Delete for folder rows, made in one pass over the rows (the menu of a Select All of
+// thousands of folders asked shownSharedFiles() of each, which walks every folder row). A folder row may be deleted when
+// it shows a shared file in it or below it, or when nothing in it or below it is a greyed row (an empty share, one whose
+// files the text filter hides: as before, the share goes, with the folder when it is empty); not one that shows no shared
+// file and holds greyed rows: deleting it would remove the share and orphan the user's unshares below it
+namespace {
+QString ruleKey(const QString &path) { return QDir::cleanPath(QDir::fromNativeSeparators(path)); }
+void withParents(QSet<QString> &set, QString k)
+{
+    while (!k.isEmpty() && !set.contains(k)) {
+        set.insert(k);
+        const int slash = int(k.lastIndexOf(QLatin1Char('/')));
+        if (slash < 0) break;
+        // the top is "/" or, on Windows, "D:/" (a shared drive's own row), never "" or "D:"
+        const QString up = slash == 0 ? QStringLiteral("/") : slash == 2 && k.at(1) == QLatin1Char(':') && k.at(0).isLetter() ? k.left(3) : k.left(slash);
+        if (up == k) break;
+        k = up;
+    }
+}
+} // namespace
+
+bool SharedPage::DeleteRule::allows(const QString &folderKey) const
+{
+    const QString k = ruleKey(folderKey);
+    return shows.contains(k) || !holdsGreyed.contains(k);
+}
+
+SharedPage::DeleteRule SharedPage::deleteRule() const
+{
+    DeleteRule r;
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        const QString key = m_model->folderKey(m_model->index(row, 0));
+        for (const QString &f : m_model->filesInFolder(key)) {
+            const QModelIndex view = m_list->mapFromSource(m_model->fileIndex(f));
+            if (view.isValid() && !m_list->isFilteredOut(view)) {
+                withParents(r.shows, ruleKey(key));
+                break;
+            }
+        }
+    }
+    for (const UnsharedPath &u : m_model->unsharedList())   // every greyed row, whatever is shown
+        withParents(r.holdsGreyed, ruleKey(u.folder ? u.path : QFileInfo(u.path).path()));
+    return r;
+}
+
+QStringList SharedPage::shownSharedFiles(const QString &folderKey, bool first) const
+{
+    QStringList shown;
+    const QString base = QDir::cleanPath(QDir::fromNativeSeparators(folderKey));
+    const QString below = base.endsWith(QLatin1Char('/')) ? base : base + QLatin1Char('/');
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        const QModelIndex fi = m_model->index(row, 0);
+        const QString key = QDir::cleanPath(QDir::fromNativeSeparators(m_model->folderKey(fi)));
+        if (key != base && !key.startsWith(below))
+            continue;
+        for (const QString &f : m_model->filesInFolder(m_model->folderKey(fi))) {
+            const QModelIndex view = m_list->mapFromSource(m_model->fileIndex(f));
+            if (view.isValid() && !m_list->isFilteredOut(view)) {
+                shown << f;
+                if (first)
+                    return shown;
+            }
+        }
+    }
+    return shown;
 }
 
 bool SharedPage::scriptCommand(const QString &verb, const QStringList &args, QString *error)
 {
     // share-folder <path> [norecurse] | unshare-folder <path> | rescan
+    // [unshared-617] unshare-file <path> | share-again <path> | shared-show all|shared|unshared
+    if (verb == QLatin1String("unshare-file") || verb == QLatin1String("share-again")) {
+        if (args.isEmpty()) {
+            *error = QStringLiteral("usage: %1 <path>").arg(verb);
+            return true;
+        }
+        const QString path = args.join(QLatin1Char(' '));
+        if (verb == QLatin1String("unshare-file"))
+            core()->library()->unshareFiles({path});
+        else
+            core()->library()->shareAgain({path});
+        reloadSoon();
+        return true;
+    }
+    if (verb == QLatin1String("shared-show")) {
+        const QString id = args.value(0);
+        if (id != SharedFilesModel::showId(SharedFilesModel::showFromId(id))) {
+            *error = QStringLiteral("usage: shared-show all|shared|unshared");
+            return true;
+        }
+        setShow(int(SharedFilesModel::showFromId(id)));
+        return true;
+    }
     if (verb == QLatin1String("share-folder")) {
         QStringList a = args;
         bool rec = true;

@@ -47,6 +47,11 @@ public:
     PluginDiagnostics diagnostics() const override;
     void recheckConnectivity() override;
     void portMappingChanged(const PortMapping &m) override;
+    void logTrafficKinds() override;                           // [ed3kcount-617]
+    QVariantMap debugInfo() const override;                    // [ed3kcount-617] counterMap() and "started"
+    bool hasMap() const override { return true; }              // [maps-1] ed3k_map.cpp
+    NetworkMap networkMap() const override;
+    QList<MapCounter> mapCounters() const override;   // [maps-3] ed3k_map.cpp
     Node *node() const { return m_node.get(); }                // tests
     SourceHub *hub() const { return m_hub.get(); }             // tests
     Uploads *uploads() const { return m_uploads.get(); }       // tests
@@ -87,7 +92,7 @@ private:
     };
     // [ed3k-avail] a download's source lookups: `gap` doubles from a minute to 15 (lookups at 0, 1, 3, 7 and 15 min,
     // then every 15), never two within a minute (`last`)
-    struct Wanted { QByteArray root; qint64 next = 0, gap = 0, last = 0; bool running = false; };
+    struct Wanted { QByteArray root; QString name; qint64 next = 0, gap = 0, last = 0; bool running = false; };
     static SearchSource sourceOf(const PeerAddr &p);
     void answerPage(quint32 id, const KadRequestMsg &op, const KadAnswerMsg &a, QuicConn *from, int page);
     void addHits(quint32 id, const KadRequestMsg &op, const KadAnswerMsg &a, const QByteArray &node);
@@ -98,6 +103,14 @@ private:
     void saveBad() const;
     void tick();
     void useNodesSetting();
+    QList<Contact> addedNodes() const;                         // [maps-1] the user's own, also while the network is off
+    // [maps-3] review M1: a node the running node takes (Kad::addSeed): its address can be used on this network and it
+    // is not this computer. One rule for adding, for the setting and for the rows, on and off
+    enum class Refused { No, NotALink, Address, Own };
+    Refused refused(const Contact &c) const;
+    void dropRefusedNodes();                                   // out of the setting (a profile of before, an edit by hand)
+    void sayRefused(Refused why);                              // [maps-3] review L1: counted, one log line a turn (an import adds many)
+    int m_refusedSaid[4] = {};
     std::shared_ptr<Identity> loadIdentity();
     PluginContext m_ctx;
     QString m_network;
@@ -131,7 +144,11 @@ private:
     qint64 m_lastEd2kDial = -1;
     int m_ed2kDials = 0;
     qint64 m_wireDown = 0, m_wireUp = 0, m_fileDown = 0, m_fileUp = 0;
+    // [ed3kcount-617] what the node counts by kind, kept over its restarts (since the program's start, as the traffic line)
+    std::shared_ptr<Counters> m_counters = std::make_shared<Counters>();
+    HeldAndOwn heldAndOwn() const;
     bool m_started = false;
+    mutable qint64 m_wallOffset = 0;                           // [maps-1] ms since 1970 at Node::now() == 0
 };
 
 } // namespace mx::ed3k

@@ -11,6 +11,14 @@
 // The model is rebuilt from mx::LibraryService (folders() + files()) with setContent(); the page
 // keeps expansion and selection across rebuilds. SharedProxy sorts by ItemRole::SortRole.
 //
+// [unshared-617] issue 76: what the user stopped sharing (LibraryService::unsharedPaths()) stays in the list as greyed
+// rows (the list's inactive colour, slanted, a tool tip that says it is not shared): a file in its folder (name, size;
+// the columns that need its hashes empty), a sub folder as one folder row without children. fileAt() is null for them
+// (nothing that needs a shared file reaches them), isUnsharedRow() tells them. A path the user shared again and the
+// library has not listed yet is a shared file waiting for its hashes. The counts (fileCount, totalBytes, hashedCount,
+// a folder's tool tip) are of the shared files only, whatever is shown. Show: all rows, only the shared ones (the list
+// as before 6.17), only the greyed ones (with the folders they are in).
+//
 // [pubview] the Published column: per network a mark whose form tells the state (ui/publish_texts.h), the words in
 // its tool tip. Asked lazily: a file row asks the library (LibraryService::publishInfo, a few calls per network)
 // when it is drawn or pointed at, and keeps the answer kPublishFreshMs; a folder row shows the totals of the
@@ -51,10 +59,21 @@ public:
     QVariant data(const QModelIndex &index, int role) const override;
     QVariant headerData(int section, Qt::Orientation o, int role) const override;
 
+    enum class Show { All = 0, Shared, Unshared };   // [unshared-617]
+    static QString showId(Show s);                   // "all", "shared", "unshared" (ui/sharedShow)
+    static Show showFromId(const QString &id);       // anything else: All
+
     // Rebuild everything (model reset).
-    void setContent(const QList<mx::SharedFolder> &roots, const QList<mx::SharedFile> &files);
+    void setContent(const QList<mx::SharedFolder> &roots, const QList<mx::SharedFile> &files,
+                    const QList<mx::UnsharedPath> &unshared = {}, Show show = Show::All);
 
     bool isFolderRow(const QModelIndex &i) const { return i.isValid() && i.internalId() == 0; }
+    // [unshared-617] a greyed row: a file or folder the user stopped sharing
+    bool isUnsharedRow(const QModelIndex &i) const;
+    QString unsharedPath(const QModelIndex &i) const;   // its path as the library gave it (empty: not a greyed row)
+    int unsharedCount() const { return int(m_grey.size()); }   // greyed files and folders, whatever is shown
+    const QList<mx::UnsharedPath> &unsharedList() const { return m_grey; }   // [unshared-617] round 3: the same
+    Show show() const { return m_show; }
     // folder key of a folder row, or of the folder a file row belongs to
     QString folderKey(const QModelIndex &i) const;
     bool isSharedRoot(const QModelIndex &i) const;      // folder row that is a shared root
@@ -109,12 +128,18 @@ private:
     struct Folder {
         QString key;          // dirKey()
         QString display;      // native, trailing separator
-        QList<int> files;     // indexes into m_files
+        QList<int> files;     // indexes into m_files (the shared files: counts and sizes)
+        QList<int> kids;      // [unshared-617] the rows below it in their order: >= 0 m_files, < 0 m_grey (-1 - index)
         bool root = false;
         bool offline = false;  // [iss-47] B6 a shared folder that is not there now
+        int grey = -1;        // [unshared-617] an unshared folder: its index into m_grey
         qint64 bytes = 0;
     };
+    const mx::UnsharedPath *greyAt(const QModelIndex &i) const;
+    QVariant greyData(const mx::UnsharedPath &u, bool folderRow, int col, int role) const;
     QList<mx::SharedFile> m_files;
+    QList<mx::UnsharedPath> m_grey;   // [unshared-617]
+    Show m_show = Show::All;
     QList<Folder> m_folders;
     QHash<QString, int> m_rowOfDir;
     QHash<QString, int> m_fileOfPath;

@@ -757,7 +757,7 @@ QList<TransferInfo> downloads()
         dht.bytes = 1000000000;
         TransferSource web;
         web.net = Net::Http;
-        web.user = user(Net::Http, QStringLiteral("cdimage.debian.org"));
+        web.user = user(Net::Http, QStringLiteral("mirror.example.org"));
         web.connection = QStringLiteral("FTTH");
         web.rateBps = 61330;
         web.bytes = 157287936;
@@ -949,13 +949,15 @@ QList<NetworkStatus> networks()
         st.listenPort = 6699;
         return st;
     };
-    l << mk(Net::Overlay, ConnState::Connected, MX_TT("Ready (%1, %2)").arg(typedNoun(5, MX_TR("primary link"))).arg(/*: Networks, the OctoMX network's status: incoming links (the demo) */ MX_TN("%n incoming", "%n incoming", 12)), 5, 18234, 9123456);
+    // [maps-618] the links opened by others are said once, by the tab's map ("12 of 17 links opened by others")
+    l << mk(Net::Overlay, ConnState::Connected, MX_TT("Ready (%1)").arg(typedNoun(5, MX_TR("primary link"))), 5, 18234, 9123456);
     l << mk(Net::BitTorrent, ConnState::Connected, MX_TT("Ready (%1)").arg(typedNoun(412, MX_TR("DHT node"))), 412);
     l << mk(Net::ED2K, ConnState::Connected, MX_TT("Ready (%1, %2) High ID").arg(typedNoun(512341, MX_TR("user"))).arg(typedNoun(98123456, MX_TR("file"))), 1, 512341, 98123456);
     l << mk(Net::Kad, ConnState::Connected, MX_TT("Ready (firewalled: no, %1)").arg(typedNoun(1203, MX_TR("contact"))), 1203);
     l << mk(Net::Gnutella, ConnState::Connecting, MX_TN("Connecting... (%1 of %n ultrapeer)", "Connecting... (%1 of %n ultrapeers)", 3).num(2), 2);
     l << mk(Net::Http, ConnState::Connected, MX_TT("Ready"), 0);
-    l << mk(Net::Web, ConnState::Connected, MX_TT("Ready (%1)").arg(typedNoun(3, MX_TR("index source"))), 3);
+    // [maps-618] the plugin's words for the demo's 9 indexes (maps/demo_web.cpp): 8 are on, 6 of them answer
+    l << mk(Net::Web, ConnState::Connected, MX_TN("%1 of %n index responding", "%1 of %n indexes responding", 8).num(6), 6);
     return l;
 }
 
@@ -977,15 +979,18 @@ QList<ServerEntry> servers()
     };
     l << mk(Net::Overlay, QStringLiteral("seed1"), QStringLiteral("seed1.octomx.example:6699"), ConnState::Connected, 18234);
     l << mk(Net::Overlay, QStringLiteral("seed2"), QStringLiteral("seed2.octomx.example:6699"), ConnState::Connected);
-    l << mk(Net::BitTorrent, QStringLiteral("BitTorrent DHT"), QStringLiteral("router.bittorrent.com:6881"), ConnState::Connected);
-    l << mk(Net::BitTorrent, QStringLiteral("BitTorrent DHT"), QStringLiteral("dht.transmissionbt.com:6881"), ConnState::Connected);
+    l << mk(Net::BitTorrent, QStringLiteral("BitTorrent DHT"), QStringLiteral("dht1.example.net:6881"), ConnState::Connected);
+    l << mk(Net::BitTorrent, QStringLiteral("BitTorrent DHT"), QStringLiteral("dht2.example.net:6881"), ConnState::Connected);
     l << mk(Net::ED2K, QStringLiteral("eMule Security No1"), QStringLiteral("45.82.80.155:5687"), ConnState::Connected, 512341, 98123456);
     l << mk(Net::ED2K, QStringLiteral("DonkeyServer No2"), QStringLiteral("198.51.100.10:4661"), ConnState::Connecting);
     l << mk(Net::ED2K, QStringLiteral("GrupoTS Server"), QStringLiteral("203.0.113.5:4232"), ConnState::Disconnected);
-    l << mk(Net::Kad, QStringLiteral("Kad"), QStringLiteral("(kad)"), ConnState::Connected);
-    l << mk(Net::Gnutella, QStringLiteral("ultrapeer"), QStringLiteral("192.0.2.44:6346"), ConnState::Connected);
-    l << mk(Net::Gnutella, QStringLiteral("ultrapeer"), QStringLiteral("192.0.2.91:6346"), ConnState::Connected);
-    l << mk(Net::Gnutella, QStringLiteral("ultrapeer"), QStringLiteral("198.51.100.200:6346"), ConnState::Connecting);
+    // [maps-618] B1 no row "Kad" / "(kad)": the Kad plugin has none (its rows are the bootstrap nodes and the contacts,
+    // maps/demo_kad.cpp), and under Hide Addresses its made-up address "(kad)" was the only "hidden" of the program's own
+    // [6.17] named as the plugin names them (gnut_plugin.cpp): by the program the ultrapeer said (the one of its node on
+    // the map, maps/demo_gnutella.cpp), by its address while it has said none
+    l << mk(Net::Gnutella, QStringLiteral("Quillnet/1.2.2 (2022-02-25; GTK2; Linux x86_64)"), QStringLiteral("192.0.2.44:6346"), ConnState::Connected);
+    l << mk(Net::Gnutella, QStringLiteral("Ferngate/6.0.2"), QStringLiteral("192.0.2.91:6346"), ConnState::Connected);
+    l << mk(Net::Gnutella, QStringLiteral("198.51.100.200:6346"), QStringLiteral("198.51.100.200:6346"), ConnState::Connecting);
     return l;
 }
 
@@ -1311,6 +1316,20 @@ QList<SharedFile> demoFilesFor(const QString &root)
 QList<SharedFile> sharedFiles()
 {
     return demoFilesFor(sharedRoot()) + demoFilesFor(downloadsRoot());
+}
+
+// [unshared-617] a file beside shared ones and a sub folder of the demo's shared folder, unshared by the demo user
+QList<UnsharedPath> demoUnshared()
+{
+    const QString sep = QDir::separator();
+    UnsharedPath f;
+    f.path = sharedRoot() + sep + QStringLiteral("Captain Lentil") + sep + QStringLiteral("Captain Lentil - Unfinished Basement Dub.mp3");
+    f.size = 4718213;
+    f.mtime = QDateTime(QDate(2026, 1, 1), QTime(12, 0), QTimeZone::UTC);
+    UnsharedPath d;
+    d.path = sharedRoot() + sep + QStringLiteral("Home Recordings");
+    d.folder = true;
+    return {f, d};
 }
 
 QList<BrowseEntry> browseFiles(const UserRef &u)

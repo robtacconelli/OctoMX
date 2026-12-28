@@ -69,6 +69,8 @@ inline const Proof kProofs[] = {
     {"bt/webSeeds", "test", "tests/netpolicy/tst_netsettings_bt.cpp", "webSeedsUsedOrNot", ""},   // [net-3]
     {"bt/allowMultipleConnectionsPerIp", "test", "tests/netpolicy/tst_netsettings.cpp", "btSessionSettingsReachLibtorrent", ""},   // [net-2]
     {"bt/validateHttpsTrackers", "test", "tests/netpolicy/tst_netsettings.cpp", "btSessionSettingsReachLibtorrent", ""},   // [net-2]
+    {"bt/webtorrent", "test", "tests/bt/tst_bt_webtorrent.cpp", "exchangeOverWebRtcOnly", ""},   // [wt-617]
+    {"bt/webtorrentStun", "test", "tests/bt/tst_bt_webtorrent.cpp", "stunOnlyWhenNamed", ""},   // [wt-617]
     {"i2p/enabled", "test", "tests/i2p/tst_i2p_router.cpp", "startsStopsAndRestarts", ""},   // [i2p-1]
     {"i2p/ownRouter", "test", "tests/i2p/tst_i2p_router.cpp", "ownRouter", ""},
     {"i2p/passTraffic", "test", "tests/i2p/tst_i2p_router.cpp", "optionsAndLimits", ""},
@@ -348,6 +350,9 @@ inline const Proof kProofs[] = {
     {"ui/fontDynamic", "test", "tests/ui/tst_uid_fonts.cpp", "dynamicFontResizesListsLive", ""},
     {"ui/fontLarge", "test", "tests/ui/tst_uid_fonts.cpp", "largeFontChangesHeadline", ""},
     {"ui/colorSchemeFile", "internal", "", "", "last colour scheme file loaded or saved"},
+    {"ui/networksTab", "internal", "src/ui/pages/networks_page.cpp", "ui::NetworksTab", "the tab of the Networks page shown at exit"},   // [maps-1]
+    {"ui/networksMap", "internal", "src/ui/pages/networks_page.cpp", "ui::NetworksMap", "the network chosen on Network Maps at exit"},
+    {"ui/networkMapHideAddresses", "test", "tests/ui/tst_network_tabs.cpp", "hiddenAddresses", ""},   // [maps-1]
     {"ui/hotlistVisible", "internal", "src/ui/main_window.cpp", "\"ui/hotlistVisible\"", "Hotlist pane open at exit"},
     {"ui/hotlistConfirmRemove", "internal", "src/ui/hotlist_pane.cpp", "\"ui/hotlistConfirmRemove\"", "Hotlist pane: confirm removing (its menu switch)"},
     {"ui/chatOpenRooms", "internal", "src/ui/pages/chat_page.h", "\"ui/chatOpenRooms\"", "chat rooms open at exit, joined again"},

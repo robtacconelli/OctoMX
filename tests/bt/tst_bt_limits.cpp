@@ -9,13 +9,17 @@
 // [bw-2] two real transfers through one download budget: libtorrent (a seeder on 127.0.0.1) and the
 // HTTP plugin (a local HTTP server) at once. The limit holds in every second, not only on average.
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QMutex>
 #include <QtCore/QTimer>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
 
+#include <atomic>
 #include <memory>
+#include <thread>
 
 #include "bt_test_util.h"
+#include "bt_plugin_impl.h"   // [limit-617] r3 setStopHoldMsForTests()
 #include "fresh_report.h"   // [flaky-1]
 #include "core/rate_limiter.h"
 #ifdef MX_HAVE_HTTP
@@ -92,7 +96,303 @@ private slots:
     void initTestCase() { mx::registerMetaTypes(); }
     void seederObeysSharedUploadLimit();
     void bitTorrentPlusHttpEverySecond();   // [bw-2]
+    void reportsEndOnEveryPath();           // [limit-617] r2
+    void endBeforeSlowStop();               // [limit-617] r3
+    void noBytesAfterTheEnd();              // [limit-617] r4
+    void hungWorkerHeld();                  // [limit-617] r4
 };
+
+// [limit-617] r2 the shared upload limit holds BitTorrent's last report of its uploads until the next one, however late
+// (a loaded machine): the plugin must say when its reports end, on every path where they do. Stopped (also BitTorrent
+// switched off: NetworkManager::stopPlugin() stops it), its rates set by hand, the plugin gone. After a stop no more
+// reports come (the paused session's stats go on); after a start again they do
+namespace {
+struct CountingLimiter : mx::CoreRateLimiter {
+    CountingLimiter() : mx::CoreRateLimiter(nullptr) {}
+    int reports = 0, ends = 0;
+    void reportFlows(Dir d, mx::Net net, int flows) override
+    {
+        if (d == Up && net == mx::Net::BitTorrent) ++reports;
+        mx::CoreRateLimiter::reportFlows(d, net, flows);
+    }
+    void reportEnd(Dir d, mx::Net net) override
+    {
+        if (d == Up && net == mx::Net::BitTorrent) ++ends;
+        mx::CoreRateLimiter::reportEnd(d, net);
+    }
+};
+}   // namespace
+
+void TstBtLimits::reportsEndOnEveryPath()
+{
+    const QString root = freshDir(QStringLiteral("limits-end"));
+    CountingLimiter lim;
+    lim.setLimits(0, 200 * 1024);
+    {
+        Node a(root + QStringLiteral("/a"), /*limitLan*/ true);
+        a.limiter = &lim;
+        a.create();
+        QVERIFY(a.start());
+        QTRY_VERIFY_WITH_TIMEOUT(lim.reports >= 3, 20000);   // its reports run (every 100 ms)
+        QCOMPARE(lim.ends, 0);
+        a.plugin->stop();
+        QCOMPARE(lim.ends, 1);   // stopped: said at once
+        const int after = lim.reports;
+        QTest::qWait(600);
+        QCOMPARE(lim.reports, after);   // and no more reports while it is stopped
+        QVERIFY(a.start());
+        QTRY_VERIFY_WITH_TIMEOUT(lim.reports >= after + 3, 20000);   // started again: they run again
+        QCOMPARE(lim.ends, 1);
+        a.ctl->setRateLimits(0, 0);   // its rates by hand from now on
+        QCOMPARE(lim.ends, 2);
+        QTest::qWait(300);   // a report already on its way may still come
+        const int manual = lim.reports;
+        QTest::qWait(600);
+        QCOMPARE(lim.reports, manual);
+        a.ctl->setRateLimits(0, 1024 * 1024);   // told once
+        QCOMPARE(lim.ends, 2);
+    }
+    {
+        Node b(root + QStringLiteral("/b"), /*limitLan*/ true);
+        b.limiter = &lim;
+        b.create();
+        QVERIFY(b.start());
+        const int before = lim.reports;
+        QTRY_VERIFY_WITH_TIMEOUT(lim.reports >= before + 3, 20000);
+        b.destroy();   // the plugin goes away (not stopped first)
+        QCOMPARE(lim.ends, 3);
+    }
+}
+
+// [limit-617] r3 stop() tells the end of its reports BEFORE it saves the resume data (goOffline(): up to 2 minutes on a
+// slow disk, libtorrent paused meanwhile), not after: BitTorrent's part of the limit is not held for nobody all that
+// time. BitTorrent held as 4 parts that want more (fed here, as the plugin's reports would), the plugin's own reports
+// left out; stop() takes 3 s (the hook); an upload of another network asks from a thread of its own meanwhile (the main
+// thread waits in stop()) and has the whole limit within a second of the stop
+namespace {
+struct HeldLimiter : mx::CoreRateLimiter {
+    HeldLimiter() : mx::CoreRateLimiter(nullptr) {}
+    std::atomic<qint64> endAtMs{-1};
+    QElapsedTimer clock;
+    void reportFlows(Dir, mx::Net, int) override {}   // the plugin's own: left out (its session has no peers)
+    void reportWaiting(Dir, mx::Net, qint64) override {}
+    void reportEnd(Dir d, mx::Net net) override
+    {
+        if (d == Up && net == mx::Net::BitTorrent && clock.isValid()) endAtMs = clock.elapsed();
+        mx::CoreRateLimiter::reportEnd(d, net);
+    }
+};
+}   // namespace
+
+void TstBtLimits::endBeforeSlowStop()
+{
+#ifndef MX_TEST_HOOKS
+    QSKIP("needs MX_TEST_HOOKS");
+#endif
+    const QString root = freshDir(QStringLiteral("limits-slowstop"));
+    HeldLimiter lim;
+    const int limit = 200 * 1024;
+    lim.setLimits(0, limit);
+    Node a(root + QStringLiteral("/a"), /*limitLan*/ true);
+    a.limiter = &lim;
+    a.create();
+    QVERIFY(a.start());
+#ifdef MX_TEST_HOOKS
+    static_cast<mx::bt::BtPlugin *>(a.plugin.get())->setStopHoldMsForTests(3000);
+#endif
+    // BitTorrent moves its budget with 4 peers that want more, for 1.5 s
+    QElapsedTimer t;
+    t.start();
+    qint64 last = 0;
+    while (t.elapsed() < 1500) {
+        QTest::qWait(100);
+        const qint64 now = t.elapsed();
+        const int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        const qint64 n = qint64(double(budget) * double(now - last) / 1000.0);
+        lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+        lim.mx::CoreRateLimiter::reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 4);
+        lim.mx::CoreRateLimiter::reportWaiting(mx::RateLimiter::Up, mx::Net::BitTorrent, 262144);
+        last = now;
+    }
+    // another network's upload, from its own thread, during the stop
+    std::atomic<bool> run{true};
+    QList<qint64> by100(80, 0);
+    lim.clock.start();
+    std::thread other([&] {
+        int key = 0;
+        while (run) {
+            const qint64 now = lim.clock.elapsed();
+            const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, mx::Net::Gnutella, &key, 16384);
+            if (now / 100 < by100.size()) by100[int(now / 100)] += n;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    QTest::qWait(500);   // it gets its part beside BitTorrent's 4
+    const qint64 stopAt = lim.clock.elapsed();
+    a.plugin->stop();
+    const qint64 stopEnd = lim.clock.elapsed();
+    run = false;
+    other.join();
+    auto kbs = [&](qint64 fromMs, qint64 toMs) {
+        qint64 n = 0;
+        for (qint64 i = fromMs / 100; i < toMs / 100 && i < by100.size(); ++i) n += by100[int(i)];
+        return double(n) / (double(toMs - fromMs) / 1000.0) / 1024;
+    };
+    qInfo("SLOWSTOP stop() took %lld ms, its end told after %lld ms; the other upload KiB/s: before %.1f, from 1 s after the stop to its end %.1f of %d",
+          stopEnd - stopAt, lim.endAtMs.load() - stopAt, kbs(0, stopAt), kbs(stopAt + 1000, stopEnd), limit / 1024);
+    QVERIFY2(stopEnd - stopAt >= 2500, "the hook did not hold stop()");
+    QVERIFY2(lim.endAtMs >= 0 && lim.endAtMs - stopAt <= 1000, "the end of BitTorrent's reports came late in stop()");
+    QVERIFY2(kbs(stopAt + 1000, stopEnd) >= 0.9 * limit / 1024, "BitTorrent's part was held for nobody while stop() saved the resume data");
+}
+
+// [limit-617] r4 a seeder (a) with the core's limiter uploading to a downloader (b) on 127.0.0.1: the torrent's id
+namespace {   // used by the rows that need MX_TEST_HOOKS
+[[maybe_unused]] QString seedTo(Node &a, Node &b, const QString &root, qint64 size)
+{
+    const QString src = root + QStringLiteral("/share/octomx-limits-r4.bin");
+    makeFile(src, size, 11);
+    QString err;
+    if (!a.be->seedLocalFile(src, &err) || !QTest::qWaitFor([&] { return !a.seeded.isEmpty(); }, 60000)) return {};
+    const QString id = a.seeded.begin().value();
+    if (!QTest::qWaitFor([&] { return a.snap(id).state == mx::TransferState::Seeding; }, 20000)) return {};
+    if (b.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:%1&dn=x").arg(id), {}, root + QStringLiteral("/b-dl"), false, {}, &err) != id) return {};
+    b.ctl->addPeer(id, a.endpoint());
+    if (!QTest::qWaitFor([&] { return b.metadata.contains(id); }, 20000)) return {};
+    b.be->resumeTorrent(id);
+    b.ctl->addPeer(id, a.endpoint());
+    if (!QTest::qWaitFor([&] { return b.snap(id).totalDone > 0; }, 20000)) return {};
+    return id;
+}
+[[maybe_unused]] mx::bt::BtPlugin *btOf(Node &n) { return static_cast<mx::bt::BtPlugin *>(n.plugin.get()); }
+}   // namespace
+
+// [limit-617] r4 stop() pauses libtorrent BEFORE it tells the upload limit that its reports end: no byte of a peer goes
+// out after the end is told (told first, libtorrent sent outside the limit until the worker got to its pause: here
+// the 3 s of the hook). A real transfer at 300 KiB/s; from the moment the end is told, a thread of the test reads what
+// the downloader's libtorrent has received from the seeder, until the connection is gone
+namespace {
+struct EndWatchLimiter : mx::CoreRateLimiter {
+    EndWatchLimiter() : mx::CoreRateLimiter(nullptr) {}
+    std::function<void()> onEnd;
+    void reportEnd(Dir d, mx::Net net) override
+    {
+        if (d == Up && net == mx::Net::BitTorrent && onEnd) std::exchange(onEnd, nullptr)();
+        mx::CoreRateLimiter::reportEnd(d, net);
+    }
+};
+}   // namespace
+
+void TstBtLimits::noBytesAfterTheEnd()
+{
+#ifndef MX_TEST_HOOKS
+    QSKIP("needs MX_TEST_HOOKS");
+#else
+    const QString root = freshDir(QStringLiteral("limits-afterend"));
+    EndWatchLimiter lim;
+    const int limit = 300 * 1024;
+    lim.setLimits(0, limit);
+    Node a(root + QStringLiteral("/a"), /*limitLan*/ true), b(root + QStringLiteral("/b"), /*limitLan*/ true);
+    a.limiter = &lim;
+    a.create();
+    b.create();
+    QVERIFY(a.start());
+    QVERIFY(b.start());
+    const QString id = seedTo(a, b, root, 32 * 1024 * 1024);
+    QVERIFY(!id.isEmpty());
+    QTest::qWait(3000);   // it moves at the limit
+    btOf(a)->setStopHoldMsForTests(3000);
+    const QString seeder = a.endpoint();
+    auto fromSeeder = [&]() -> qint64 {   // b's libtorrent: what came from a so far on its connection (-1: none)
+        for (const auto &p : btOf(b)->peerBytesForTests(id))
+            if (p.remote == seeder) return p.received;
+        return -1;
+    };
+    std::atomic<qint64> atEnd{-2}, last{-1};
+    std::atomic<bool> watching{false};
+    std::thread watch;
+    lim.onEnd = [&] {   // the main thread, in stop()
+        atEnd = fromSeeder();
+        last = atEnd.load();
+        watching = true;
+        watch = std::thread([&] {   // b lives longer than this thread (joined below)
+            QElapsedTimer t;
+            t.start();
+            while (t.elapsed() < 6000) {
+                const qint64 n = fromSeeder();
+                if (n < 0) break;   // the connection is gone
+                last = n;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+    };
+    QElapsedTimer t;
+    t.start();
+    a.plugin->stop();
+    const qint64 stopMs = t.elapsed();
+    if (watch.joinable()) watch.join();
+    QVERIFY2(watching, "the end of BitTorrent's reports was not told in stop()");
+    const qint64 after = atEnd < 0 ? 0 : last - atEnd;
+    qInfo("AFTEREND stop() took %lld ms; the downloader had %lld KiB from the seeder when the end was told, %lld bytes more after it",
+          stopMs, qMax<qint64>(0, atEnd.load()) / 1024, after);
+    QVERIFY2(stopMs >= 2500, "the hook did not hold stop()");
+    QVERIFY2(after <= 64 * 1024, qPrintable(QStringLiteral("libtorrent sent %1 bytes after the end of its reports was told").arg(after)));
+#endif
+}
+
+// [limit-617] r4 BitTorrent's worker hangs (16 s here, the hook) while libtorrent's own threads go on sending what they
+// were last handed: after kWorkerLostMs (10 s) the plugin sets libtorrent's upload limit from the main thread to a
+// twentieth of the limit, and once the worker answers again its budget is applied again. The seeder's own counter of
+// the peer (its libtorrent, asked from the main thread) at 400 KiB/s, BitTorrent alone
+void TstBtLimits::hungWorkerHeld()
+{
+#ifndef MX_TEST_HOOKS
+    QSKIP("needs MX_TEST_HOOKS");
+#else
+    const QString root = freshDir(QStringLiteral("limits-hung"));
+    mx::CoreRateLimiter lim(nullptr);
+    QTimer tick;
+    tick.setInterval(1000);
+    connect(&tick, &QTimer::timeout, &lim, &mx::CoreRateLimiter::tick);
+    tick.start();
+    const int limit = 400 * 1024;
+    lim.setLimits(0, limit);
+    Node a(root + QStringLiteral("/a"), /*limitLan*/ true), b(root + QStringLiteral("/b"), /*limitLan*/ true);
+    a.limiter = &lim;
+    a.create();
+    b.create();
+    QVERIFY(a.start());
+    QVERIFY(b.start());
+    const QString id = seedTo(a, b, root, 32 * 1024 * 1024);
+    QVERIFY(!id.isEmpty());
+    QTest::qWait(3000);
+    auto sent = [&] {
+        qint64 n = 0;
+        for (const auto &p : btOf(a)->peerBytesForTests(id)) n += p.sent;
+        return n;
+    };
+    constexpr int kHangMs = 16000, kEndMs = 24000;
+    QList<qint64> at;   // every 250 ms from the hang
+    QElapsedTimer t;
+    t.start();
+    btOf(a)->hangWorkerForTests(kHangMs);
+    while (t.elapsed() < kEndMs) {
+        at << sent();
+        QTest::qWait(250);
+    }
+    auto kbs = [&](int fromMs, int toMs) {
+        const int i = qMin<int>(fromMs / 250, at.size() - 1), j = qMin<int>(toMs / 250, at.size() - 1);
+        return j > i ? double(at[j] - at[i]) / (double(j - i) * 0.25) / 1024 : 0.0;
+    };
+    QStringList secs;
+    for (int s2 = 0; s2 + 1 < kEndMs / 1000; ++s2) secs << QString::number(kbs(s2 * 1000, s2 * 1000 + 1000), 'f', 0);
+    const double hung = kbs(2000, 9500), held = kbs(11500, 15500), back = kbs(kHangMs + 2500, kEndMs - 500);
+    qInfo("HUNG the seeder's KiB/s by second from the hang: %s; hung %.0f, held %.0f (a twentieth of the limit: %d), back %.0f", qPrintable(secs.join(QLatin1Char(' '))),
+          hung, held, limit / 20 / 1024, back);
+    QVERIFY2(hung >= 0.6 * limit / 1024, "libtorrent did not go on sending while its worker hung (the row measures nothing)");
+    QVERIFY2(held <= 2.0 * limit / 20 / 1024 + 8, "libtorrent was not held while its worker hung");
+    QVERIFY2(back >= 0.6 * limit / 1024, "libtorrent did not get its budget again once its worker answered");
+#endif
+}
 
 void TstBtLimits::seederObeysSharedUploadLimit()
 {

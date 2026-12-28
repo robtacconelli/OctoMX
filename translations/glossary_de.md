@@ -284,6 +284,30 @@ Die sieben Zustände sind feste Wörter, überall genau so (Spalte „Zustand“
 | asked for %n times / last asked for %1 ago | %n-mal angefragt / zuletzt angefragt vor %1 | |
 | %n times a file waits on a network or is kept from it | %n Fall / %n Fälle, in dem/denen eine Datei in einem Netzwerk wartet oder ausgeschlossen ist | |
 
+## Karten der Seite „Netzwerke“ (6.18)
+
+| Englisch | Deutsch | Anmerkungen |
+|---|---|---|
+| map (Networks page) | Karte | in den Einstellungen „Karten der Netzwerke: ...“, nie „Netzwerkkarte“ (das ist der Netzwerkadapter) |
+| routing table, bucket, zone (Kad) | Routing-Tabelle, Bucket, Zone | „Zone bei Bit %1“, „Zonen ab Bit %1“ |
+| contact (Kad) | Kontakt | der Kontakt: „%n weiterer“ |
+| bits shared (with your ID / the target) | gemeinsame Bits | „mit Ihrer ID gemeinsame Bits“, „mit dem Ziel gemeinsame Bits“ |
+| hop (Gnutella) | Sprung, Sprünge | wie bei I2P: „Sprünge: %1, über %2“ |
+| find peers / find node / announce / ping (DHT) | Peers suchen / Knoten suchen / melden / Ping | „announce“ wie „an die DHT gemeldet“ |
+| in use / spare (Plätze eines Buckets) | belegt / Reserve | „%1 von %n Plätzen belegt“, „Reserveknoten“ |
+| slot (Suchtabelle, QRP) | Platz | der Upload-Slot bleibt „Slot“: „freier Slot“, „Gibt einen freien Slot an“ |
+| you called / they called (wer die Verbindung aufbaute) | von Ihnen / von außen | Spalte „Aufgebaut“ |
+| relayed / relayed user | über Relay / vermittelter Benutzer | |
+| parent, search tree, level, branch (Soulseek) | übergeordneter Benutzer, Suchbaum, Ebene, Zweig | |
+| Last heard | Zuletzt gemeldet | |
+| Waiting / Answers (Zählspalten einer Abfrage) | Wartend / Antworten | die Zustände bleiben „wartet“, „Wartet“ |
+| For (Spalte: wonach eine Abfrage sucht) | Ziel | |
+| Says ... / not told (Angaben der Gegenseite) | Gibt ... an / nicht angegeben | |
+| over 2 h / over 1 h / under 1 h | über 2 h / über 1 h / unter 1 h | |
+| %1 d ago | vor %1 T | wie „vor %1 h“ |
+| definition, definition file, provider id (Webindizes) | Definition, Definitionsdatei, Provider-ID | „wird endgültig gelöscht“ |
+| Connection Status / Network Identity | Verbindungsstatus / Netzwerkidentität | Rahmen der Seite „Netzwerke“ |
+
 ## Namen, die nicht übersetzt werden
 
 OctoMX, WinMX, BitTorrent, eD2k, ed3k, eMule, Kad, Gnutella, OpenNap, Soulseek, I2P, DHT, UPnP, NAT-PMP, HTTP, TLS,

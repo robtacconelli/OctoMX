@@ -31,6 +31,11 @@ constexpr int kBucket = 10, kAlpha = 3, kPerAnswer = 16, kStoreRecords = 256;   
 // the site of a host's key (groupKey): 3 of its 4 bytes, or 6 of the 8 of IPv6 and the mark
 QByteArray siteOf(const QByteArray &host) { return host.size() == 9 ? host.left(6) + '6' : host.left(3); }
 constexpr qint64 kMin = 60 * 1000;
+// [ed3kidle-617] a node dialled back (10.2 "Contacts that dialled in") and still not in the table is dialled back again
+// 5 minutes later (one lost packet should not keep a router out for an hour), then not before an hour, the time a table
+// contact stays verified (10.2 "Maintenance"); so many node IDs are remembered at most (about 130 KB)
+constexpr qint64 kDialBackRetry = 5 * kMin, kDialBackHold = 60 * kMin;
+constexpr int kDialBackMemory = 4096;
 qint64 nowSec() { return QDateTime::currentSecsSinceEpoch(); }
 qint64 minute() { return 60 * Node::second(); }             // the waits of 10.2 (shorter in tests)
 
@@ -123,6 +128,23 @@ QByteArray RecordStore::page(QByteArrayView a, QByteArrayView b) const
     in.append(a.data(), a.size());
     in.append(b.data(), b.size());
     return H("ed3k v1 page", in, 16);
+}
+
+void RecordStore::heldByKind(qint64 *count, qint64 *bytes) const
+{
+    for (const Sources &x : m_sources)
+        for (const Source &s : x.byNode) {
+            ++count[Traffic::recordSlot(int(Kind::Source))];
+            bytes[Traffic::recordSlot(int(Kind::Source))] += s.bytes;
+        }
+    for (const Keyword &k : m_files)
+        for (const QList<Entry> &l : k.byRoot)
+            for (const Entry &e : l) {
+                if (e.quotaOnly) continue;
+                ++count[Traffic::recordSlot(int(Kind::Keyword))];
+                bytes[Traffic::recordSlot(int(Kind::Keyword))] += e.bytes;
+            }
+    m_kinds->heldByKind(count, bytes);
 }
 
 void RecordStore::count(const QByteArray &host, const QByteArray &site, int bytes, int d)
@@ -738,19 +760,25 @@ QByteArray Kad::ownRouting() const
     return e.isValid() ? routingId(m_node->id(), e, m_node->named()) : m_node->id();
 }
 
+// [ed3kidle-617] the checks of insert() without inserting: the identity churn rule and the limits of the table
+bool Kad::wouldInsert(const Contact &c, bool dialledIn) const
+{
+    const QByteArray host = groupKey(c.ep, Group::Host);
+    if (m_removedHosts.value(host, 0) > Node::now() && m_removedIds.value(host) != c.id) return false;
+    return fits(c, dialledIn, m_routing.isEmpty() ? ownRouting() : m_routing);
+}
+
 void Kad::insert(const Contact &c, bool dialledIn)
 {
     for (const Entry &e : std::as_const(m_table))
         if (e.c.id == c.id && e.c.ep == c.ep) return;          // a Hello verifies nothing: only a KadAnswer (10.2)
     m_table.removeIf([&](const Entry &e) { return e.c.id == c.id; });           // it moved
-    const QByteArray host = groupKey(c.ep, Group::Host);
-    if (m_removedHosts.value(host, 0) > Node::now() && m_removedIds.value(host) != c.id) return;
     if (m_routing.isEmpty()) m_routing = ownRouting();
-    if (!fits(c, dialledIn, m_routing)) return;
+    if (!wouldInsert(c, dialledIn)) return;
     Entry e;
     e.c = c;
     e.dialledIn = dialledIn;
-    e.verified = Node::now();
+    e.verified = e.checked = Node::now();
     e.spread = randomSpread();
     m_table << e;
     emit changed();
@@ -835,10 +863,16 @@ void Kad::failed(const Contact &c)
 void Kad::worked(const QByteArray &id)
 {
     for (Entry &e : m_table)
-        if (e.c.id == id) { e.fails = 0; e.held = false; e.verified = Node::now(); e.spread = randomSpread(); }
+        if (e.c.id == id) { e.fails = 0; e.held = false; e.verified = e.checked = Node::now(); e.spread = randomSpread(); }
 }
 
 qint64 Kad::randomSpread() { return qint64(QRandomGenerator::global()->bounded(60 * 60)) * Node::second(); }
+
+// [maps-3] 60 min and its spread after it was verified (refreshSoon() moves both), not within 5 min of a failure
+bool Kad::checkDue(const Entry &e, qint64 t) const
+{
+    return t - e.verified >= 60 * minute() + e.spread && !(e.fails && t - e.failedAt < 5 * minute());
+}
 
 qint64 Kad::dueInForTests(const QByteArray &id) const
 {
@@ -877,7 +911,10 @@ qint64 Kad::verifiedForTests(const QByteArray &id) const
 
 void Kad::ageForTests(qint64 ms)
 {
-    for (Entry &e : m_table) e.verified -= ms;
+    for (Entry &e : m_table) {
+        e.verified -= ms;
+        e.checked -= ms;
+    }
 }
 
 void Kad::heard()
@@ -1037,6 +1074,24 @@ void Kad::verifyDialIn(QuicConn *c)
     const qint64 t = Node::now();
     m_verifyIn.removeIf([t](const auto &it) { return t - it.value() > kMin; });
     if (m_verifyIn.contains(id) || m_verifyIn.size() >= 64) return;   // a few at a time
+    // [ed3kidle-617] the check is for inserting (10.2 "Contacts that dialled in"): none for a node the table would not
+    // take now (its bucket full, its dialled-in half full, the diversity limits, the churn rule), and one an hour for
+    // a node it would take: a check that failed or could not insert is not repeated at every connection the node
+    // opens. Before, a resident open node dialled back 21 of its 57 connections in a minute, 98 % of its own dials
+    if (!wouldInsert({id, c->remote()}, true)) return;
+    m_dialedBack.removeIf([t](const auto &it) { return t - it.value().at > 2 * kDialBackHold; });
+    const auto known = m_dialedBack.constFind(id);
+    if (known != m_dialedBack.cend() && t - known->at < (known->checks < 2 ? kDialBackRetry : kDialBackHold)) return;
+    if (known == m_dialedBack.cend() && m_dialedBack.size() >= kDialBackMemory) {   // the oldest goes
+        auto oldest = m_dialedBack.begin();
+        for (auto it = m_dialedBack.begin(); it != m_dialedBack.end(); ++it)
+            if (it->at < oldest->at) oldest = it;
+        m_dialedBack.erase(oldest);
+    }
+    DialBack &b = m_dialedBack[id];
+    b.at = t;
+    ++b.checks;
+    ++m_dialBacks;
     m_verifyIn.insert(id, t);
     PeerAddr p;
     p.id = id;
@@ -1046,13 +1101,16 @@ void Kad::verifyDialIn(QuicConn *c)
     m_node->reach(p, [self, id, in](QuicConn *out) {
         if (!self) return;
         self->m_verifyIn.remove(id);
-        // our own connection was the check: closed once done while the peer's one lives (one connection, 4.6)
-        if (out && in && !in->isClosed() && out != in.data()) out->close(CloseNormal);
+        // our own connection was the check: closed once done while the peer's one lives (one connection, 4.6).
+        // [ed3kidle-617] r5: not when another caller got it too (the endpoint shares one per address, and reach()
+        // hands out a running one): it is left to the one-connection rule, which closes the second unused one
+        if (out && in && !in->isClosed() && out != in.data() && !self->m_node->usedByOthers(out)) out->close(CloseNormal);
     }, 10000, true);
 }
 
 void Kad::ownAddressChanged()
 {
+    m_dialedBack.clear();                                      // [ed3kidle-617] what failed from the old one may pass now
     m_nextSelf = 0;
     routingMaybeChanged();
 }
@@ -1263,7 +1321,7 @@ void Kad::maintain()
         }
     }
     for (Entry &e : m_table) {                                 // one old contact at a time is asked again, with a request
-        if (t - e.verified < 60 * minute() + e.spread || (e.fails && t - e.failedAt < 5 * minute())) continue;
+        if (!checkDue(e, t)) continue;
         e.verified = t - 55 * minute();
         e.spread = 0;
         PeerAddr p;
@@ -1366,6 +1424,7 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
         const qint64 n = frameBodyBytes(f);
         if (m_rate.count("b" + host, now) + n > answerBytesPerHost()) return x->error(Err::Busy, retryAfter);
         m_rate.add("b" + host, now, n);
+        m_node->quic()->counters()->recordsBusySent += a.results.size();   // [ed3kcount-617]
         x->sendFrame(f, true);
     };
     // the host first, then its site with what its hosts may still send: a host past its own limit takes nothing
@@ -1403,6 +1462,11 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
             m_loadBytes += n;
             m_rate.add("B" + host, now, n);
             m_rate.add("S" + site, now, n);
+        }
+        Counters *k = m_node->quic()->counters();               // [ed3kcount-617] store results we give
+        for (quint64 v : std::as_const(a.results)) {
+            k->recordsBusySent += v == quint64(BusyResult);
+            k->recordsDeclinedSent += v == quint64(Declined);
         }
         x->sendFrame(f, true);
     };
@@ -1463,7 +1527,11 @@ void Kad::answer(Exchange *x, QuicConn *c, const KadRequestMsg &m)
     const bool kept = kind == int(Kind::Source) || kind == int(Kind::Keyword) || (KindStore::stores(kind) && m_node->actsAsRouter());
     const bool known = kind == int(Kind::None) || kept;
     const bool keywordTooDeep = kind == int(Kind::Keyword) && m.search && m.level > 15;
-    if (!m_store || !known || keywordTooDeep || !responsibleFor(m.target)) return send(a);
+    if (!m_store || !known || keywordTooDeep || !responsibleFor(m.target)) {
+        // [ed3kcount-617] records offered or asked for that this node does not keep: a walk passing by, or a kind it lacks
+        if (records) ++(m.store ? m_node->quic()->counters()->notResponsibleStores : m_node->quic()->counters()->notResponsibleFetches);
+        return send(a);
+    }
     a.responsible = true;
     const qint64 t = nowSec();
     if (kind == int(Kind::Keyword)) a.load = m_store->load(m.target);                // 10.8, every answer
@@ -1761,6 +1829,7 @@ void Lookup::finish()
         if (c.state != Answered || !c.responsible || !(c.index || set.contains(i))) continue;
         r.anyResponsible = true;
         ++(c.stored ? r.stored : r.refused);
+        r.full += !c.stored && c.results.contains(quint64(Full));
         r.judged += c.judged;
         r.declined += c.declined;
     }

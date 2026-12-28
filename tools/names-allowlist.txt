@@ -27,6 +27,8 @@ L :: tools/release/files/install-desktop-entry.sh :: ^OLD=\$DATA/applications/wi
 2 :: src/api/mx/legacy_names.h :: kLegacy(AppName|Database|DownloadFolder|FontFamily|NetName) = "(WinMX|winmx\.db|WinMX Tahoma)";|/WinMX|"WinMX"\)|legacy winmx\.db :: the legacy names a copy installed before 5.0 left: profile folder, winmx.db, Downloads/WinMX, font family, network name
 2 :: src/api/types.cpp :: "winmx": the legacy name|QLatin1String\("winmx"\) :: netFromName() still understands the legacy network name (stored lists, scripts)
 2 :: src/ui/pages/networks_page.cpp :: QLatin1String\("winmx"\) :: script name of the legacy tab still understood
+2 :: tests/ui/tst_network_tabs.cpp :: \{"wpn", "winmx", "overview", "0"\} :: the test that the script name of the legacy tab is still understood
+2 :: tests/ui/tst_protocol_tab.cpp :: Name\{"winmx", "overview"\} :: the test that the script name of the legacy tab still opens Overview (the three tabs)
 2 :: src/api/update_install.cpp :: QStringLiteral\("winmx\.exe"\)|QStringLiteral\("winmx"\), QStringLiteral\("bin/winmx"\) :: legacy starter files kept in place by the updater (legacyStarterFiles())
 2 :: src/api/mx/update_install.h :: `WinMX-<v>-<platform>`, with `winmx\.exe`, resp\. `winmx` \+ `bin/winmx` :: names the legacy package layout whose starter files the updater keeps
 2 :: docs/RELEASE.md :: `WinMX-<v>-<platform>`|`winmx\.exe`, resp\. `winmx` \+ `bin/winmx` :: the same, for maintainers

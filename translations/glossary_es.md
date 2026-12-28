@@ -281,6 +281,14 @@ las dos: "%n archivo" / "%n archivos", "%n fuente" / "%n fuentes".
 | piezas contadas sin sustantivo ("%n known", "%n failed") | el género de lo que cuentan según el comentario: fuentes, copias, descargas y conexiones en femenino ("conocida(s)", "confirmada(s)", "activa(s)", "rechazada(s)"); pares, intentos de conexión, archivos, paquetes y trackers en masculino |
 | singular sin número | "¿Eliminar este elemento del disco?", "... y una nota más." |
 | plural igual al inglés ("%n bytes", "%n torrents") | se lista en same_es.txt |
+| lookup (DHT, Kad, ed3k) | consulta: "Consultas DHT en curso", "para las consultas"; "search" sigue siendo "búsqueda" |
+| routing table / bucket / zone (Kad) | tabla de enrutamiento / bucket / zona |
+| contact (Kad) | contacto |
+| firewalled (leyendas de los mapas, poco sitio) | con firewall; en frases sigue "detrás de un firewall" |
+| slot de la tabla de búsqueda (QRP) | casilla; el slot de subida sigue siendo "slot" |
+| search tree, parent (Soulseek) | árbol de búsqueda, padre |
+| Seen for / Known for / Online for / Open for (columnas de duración) | Visto durante / Tiempo conocido / Tiempo en línea / Tiempo abierta |
+| Direction (entrante/saliente) | Sentido (no "Dirección", que es la address) |
 
 ## Teclas de acceso (&)
 

@@ -198,7 +198,8 @@ QString base32(const QByteArray &in)
 {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     QString out;
-    int buffer = 0, bits = 0;
+    quint32 buffer = 0;                                       // [ed3kidle-617] r3: unsigned, only the bits not written yet
+    int bits = 0;
     for (unsigned char c : in) {
         buffer = (buffer << 8) | c;
         bits += 8;
@@ -206,6 +207,7 @@ QString base32(const QByteArray &in)
             out.append(QLatin1Char(alphabet[(buffer >> (bits - 5)) & 31]));
             bits -= 5;
         }
+        buffer &= (1u << bits) - 1;
     }
     if (bits > 0)
         out.append(QLatin1Char(alphabet[(buffer << (5 - bits)) & 31]));

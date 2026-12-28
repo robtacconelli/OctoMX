@@ -3,12 +3,35 @@
 #include "ed2k_io.h"
 #include "ed2k_opcodes.h"
 #include "ed2k_tags.h"
+#include "mx/map_limits.h"
 #include "mx/ui_text.h"
 
 #include <QtCore/QRegularExpression>
+#include <QtCore/QUrl>
+#include <QtNetwork/QHostAddress>
 #include <zlib.h>
 
 namespace mx::ed2k {
+
+bool usableHostName(const QString &host, QString *ascii)
+{
+    QString h = host;
+    if (h.startsWith(QLatin1Char('[')) && h.endsWith(QLatin1Char(']'))) h = h.mid(1, h.size() - 2);
+    if (QHostAddress a; !h.isEmpty() && a.setAddress(h)) {
+        if (ascii) *ascii = h;
+        return true;
+    }
+    // 253 in all, and so short that "host:port" is an id a map can hold (mx/map_limits.h): the row and its node are one
+    const QByteArray ace = QUrl::toAce(h);
+    if (ace.isEmpty() || ace.size() > qMin(253, kMapTextMax - 6)) return false;
+    for (const QByteArray &label : ace.split('.')) {
+        if (label.isEmpty() || label.size() > 63 || label.startsWith('-') || label.endsWith('-')) return false;
+        for (const char c : label)
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return false;
+    }
+    if (ascii) *ascii = QString::fromLatin1(ace);
+    return true;
+}
 
 QString ServerInfo::address() const
 {
@@ -16,8 +39,9 @@ QString ServerInfo::address() const
     return QStringLiteral("%1:%2").arg(ipToString(ip)).arg(port);
 }
 
-bool parseServerMet(const QByteArray &data, QList<ServerInfo> *out, QString *error)
+bool parseServerMet(const QByteArray &data, QList<ServerInfo> *out, QString *error, int *refused)
 {
+    if (refused) *refused = 0;
     Reader r(data);
     const quint8 hdr = r.u8();
     if (!r.ok() || (hdr != 0x0E && hdr != 0xE0)) {
@@ -62,6 +86,24 @@ bool parseServerMet(const QByteArray &data, QList<ServerInfo> *out, QString *err
             else if (t.is("files")) { s.files = quint32(t.num); }
             else if (t.is("mxstatic")) { s.isStatic = t.num != 0; }
             else if (t.is("mxchosen")) { s.chosen = t.num != 0; }   // [share-ed2k] issue 55
+        }
+        // [maps-3] review M2/M3: a host name as a server can have one, or the entry is not one (see the header)
+        if (!s.dynHost.isEmpty()) {
+            QString ascii;
+            bool dotted = false;
+            const quint32 ip = ipFromString(s.dynHost, &dotted);
+            if (dotted && ip) {                                 // a dotted address is that address: one entry
+                if (!s.ip) s.ip = ip;
+                s.dynHost.clear();
+            } else if (!dotted && usableHostName(s.dynHost, &ascii)) {
+                s.dynHost = ascii;
+            } else {
+                s.dynHost.clear();
+                if (!s.ip && s.port) {
+                    if (refused) ++*refused;
+                    continue;
+                }
+            }
         }
         if (s.port == 0 || (s.ip == 0 && s.dynHost.isEmpty())) continue;
         list.append(s);
@@ -127,14 +169,15 @@ static bool gunzip(const QByteArray &in, QByteArray *out)
     return true;
 }
 
-bool parseServerMetDownload(const QByteArray &data, QList<ServerInfo> *out, QString *error)
+bool parseServerMetDownload(const QByteArray &data, QList<ServerInfo> *out, QString *error, int *refused)
 {
+    if (refused) *refused = 0;
     if (data.size() >= 2 && quint8(data[0]) == 0x1F && quint8(data[1]) == 0x8B) {
         QByteArray plain;
         if (!gunzip(data, &plain)) { if (error) *error = MX_TR("corrupt gzip"); return false; }
-        return parseServerMet(plain, out, error);
+        return parseServerMet(plain, out, error, refused);
     }
-    return parseServerMet(data, out, error);
+    return parseServerMet(data, out, error, refused);
 }
 
 bool isKnownBadServer(const ServerInfo &s)

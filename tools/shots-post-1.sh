@@ -79,7 +79,7 @@ for c in "100:1024x768:100:1024x714" "200:3840x2160:200:2048x1428"; do
         S=$(base $th "")
         d="theme/${th}_${tag}"
         shot "${d}_networks_wpn"   "$screen" "$scale" "$size" "$S" "page networks" "subtab wpn" "wait 200"
-        shot "${d}_networks_other" "$screen" "$scale" "$size" "$S" "page networks" "subtab other" "wait 200"
+        shot "${d}_networks_ed2k"  "$screen" "$scale" "$size" "$S" "page networks" "subtab ed2k" "wait 200"
         shot "${d}_shared"         "$screen" "$scale" "$size" "$S" "page shared" "wait 200"
         shot "${d}_chat_list"      "$screen" "$scale" "$size" "$S" "page chat" "wait 300"
         shot "${d}_chat_room"      "$screen" "$scale" "$size" "$S" "page chat" "join Linux Users" "wait 500"

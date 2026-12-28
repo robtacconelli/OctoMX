@@ -9,6 +9,7 @@
 #include "gnut_http.h"
 #include "gnut_util.h"
 #include "mx/plugin.h"
+#include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QObject>
@@ -66,6 +67,18 @@ public:
     // [share-gnut] round 2: the downloader is ourselves (its X-Node is one of our endpoints, its
     // X-FW-Node-Info names our GUID): not served
     virtual bool isSelf(const HostPort &a, const QByteArray &guid) const { Q_UNUSED(a) Q_UNUSED(guid) return false; }
+    // [ed2kslots-617] r2 the rule of mx/upload_stall.h: its window (tests shorten it); whether a queued download could
+    // have the slot of `s` (one of ours, or with the shared slots one of another network); the downloader of `s` took
+    // `taken` bytes in `ms` while data waited for it: its slot goes, and its key (address and file) gets none before its
+    // hold
+    virtual qint64 stallWindowMs() const { return mx::kStallWindowMs; }
+    virtual bool slotWanted(const UploadSession *s) { Q_UNUSED(s) return false; }
+    virtual void uploadStalled(UploadSession *s, qint64 taken, qint64 ms) { Q_UNUSED(s) Q_UNUSED(taken) Q_UNUSED(ms) }
+    // [ed2kslots-617] r2 the slow rule of mx/upload_stall.h: whether the slot of `s` may go by it now (a queued download
+    // could start, one of them not given back so lately; one slot a minute); its downloader took `takenBps` of its part
+    // of `partBps` over `ms`: its slot goes, its key gets none before the rule's fixed hold
+    virtual bool slowWanted(const UploadSession *s) { Q_UNUSED(s) return false; }
+    virtual void uploadSlow(UploadSession *s, qint64 takenBps, qint64 partBps, qint64 ms) { Q_UNUSED(s) Q_UNUSED(takenBps) Q_UNUSED(partBps) Q_UNUSED(ms) }
 };
 
 class UploadSession : public QObject {
@@ -85,6 +98,7 @@ public:
     const mx::TransferInfo &transferInfo() const { return m_info; }   // [glue-3] for queue rows
     QString slotKey() const { return m_slotKey; }                       // [glue-3] "ip/sha1" of the last request
     void pumpHeld();                                    // [slots-615] the plugin's retry: asks the limiter again
+    const mx::StallWatch &stallWatch() const { return m_stall; }   // [ed2kslots-617] r3 its booking (tests)
 
 signals:
     void finished();                                    // connection gone; deleteLater() follows
@@ -103,6 +117,8 @@ private:
     void endUpload(mx::TransferState st, const mx::TypedText &text);
     void report(bool force);
     void closeNow();
+    qint64 unsent() const;   // [ed2kslots-617] r2 written and not taken yet: our socket's buffer and the system's
+    void checkStall();       // [ed2kslots-617] r2 once a second while it holds a slot
 
     ServeHost *m_host;
     QTcpSocket *m_sock;
@@ -128,6 +144,12 @@ private:
     mx::TransferInfo m_info;
     bool m_done = false;
     bool m_held = false;     // [slots-615] waits for the plugin's retry: nothing else asks the limiter meanwhile
+    mx::StallWatch m_stall;  // [ed2kslots-617] r2
+    mx::SlowWatch m_slow;    // [ed2kslots-617] r2 from the slot on
+    mx::TakenRate m_rate;    // [ed2kslots-617] r3 what the downloader took in the last second (mx::inFlightAllowance)
+    // [ed2kslots-617] r3 how long it has held its slot without the downloader taking a byte (gaps of the clock left out)
+    qint64 m_noTakeMs = 0, m_noTakeLastMs = -1, m_noTakeTaken = -1;
+    QElapsedTimer m_clock;
 };
 
 } // namespace mx::gnut

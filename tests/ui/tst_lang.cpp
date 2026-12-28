@@ -39,6 +39,7 @@
 #include "ui/kit/translation.h"
 #include "ui/kit/widgets.h"
 #include "ui/models/server_model.h"
+#include "ui/models/network_list_model.h"
 #include "ui/restart.h"
 #include "ui/script_driver.h"
 #include "ui/update_ui.h"
@@ -291,18 +292,23 @@ private slots:
         };
         translation::setLanguage(QStringLiteral("en"));
         coretext::clearCache();
-        const QString rowEn = ServerModel::networkRowText(st, true);
+        // [maps-1] the row of ed3k on the Overview of the Networks page: its name and its state
+        const NetworkListModel rows(m_core->network());
+        QVERIFY(rows.indexOf(Net::Ed3k).isValid());
+        const QString nameEn = rows.indexOf(Net::Ed3k).data().toString(), rowEn = ServerModel::networkStateText(st, true);
         QStringList en;
         for (const TypedText &t : texts)
             en << coreText(t);
-        QCOMPARE(rowEn, QStringLiteral("[ed3k (preview)]  Connected (14 nodes, 1 index node)"));
+        QCOMPARE(nameEn, QStringLiteral("ed3k (preview)"));
+        QCOMPARE(rowEn, QStringLiteral("Connected (14 nodes, 1 index node)"));
         for (const char *c : {"it", "ru", "fr"}) {
             const QString code = QString::fromLatin1(c);
             QVERIFY(translation::setLanguage(code));
             coretext::clearCache();
-            const QString row = ServerModel::networkRowText(st, true);
-            qInfo().noquote() << code << "Networks row:" << row;
-            QVERIFY2(row != rowEn && !row.contains(QLatin1String("preview")) && !row.contains(QLatin1String("Connected")), qPrintable(row));
+            const QString name = rows.indexOf(Net::Ed3k).data().toString(), row = ServerModel::networkStateText(st, true);
+            qInfo().noquote() << code << "Networks row:" << name << row;
+            QVERIFY2(name != nameEn && !name.contains(QLatin1String("preview")), qPrintable(name));
+            QVERIFY2(row != rowEn && !row.contains(QLatin1String("Connected")), qPrintable(row));
             for (int i = 0; i < texts.size(); ++i) {
                 const QString t = coreText(texts.at(i));
                 qInfo().noquote() << code << ":" << t;

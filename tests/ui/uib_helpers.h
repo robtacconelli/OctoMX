@@ -15,8 +15,16 @@
 #include "ui/kit/colors.h"
 #include "ui/kit/theme.h"
 #include "ui/main_window.h"
+#include "ui/pages/networks/server_source.h"
 
 namespace uib {
+
+// [6.17] what the core said changed in its lists reaches the Networks page one turn of the event loop later (ServerSource
+// tells it once per turn, however often the core said it): delivered now
+inline void settleServers(mx::Core *core)
+{
+    QCoreApplication::sendPostedEvents(mx::ui::ServerSource::of(core->network()), QEvent::MetaCall);
+}
 
 struct App {
     mx::Core *core = nullptr;

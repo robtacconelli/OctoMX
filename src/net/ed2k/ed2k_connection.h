@@ -97,6 +97,21 @@ public:
     };
     UpWaits upWaits() const;
     qint64 socketBacklog() const { return m_sock ? m_sock->bytesToWrite() : 0; }   // [limit-616] r2 written, not yet sent
+    // [ed2kslots-617] what the peer has not taken yet: our socket buffer and the system's send queue (not sent or not
+    // acknowledged; on Windows the unacknowledged part; [upwin-617] where the system tells nothing, what the peer owes
+    // a request for: systemUnsent()); and the bytes it took, of all we sent (as far as the system tells: unsentKnown())
+    qint64 unsentBytes() const;
+    qint64 bytesTaken() const;
+    // [upwin-617] where the system tells nothing of what waits in it (mx::systemTellsNothing), the peer's requests are
+    // the receipts (systemUnsent()): one came (OP_REQUESTPARTS, or its slot started); whether it asked for data not
+    // queued here yet (UploadManager: blocks to read, a read under way); and what waits as far as our socket buffer and
+    // the system really tell (what a dropped connection takes with it)
+    void requestReceived();
+    void setMoreAsked(bool more) { m_moreAsked = more; }
+    qint64 unsentKnown() const;
+    void refreshUpWait();   // [ed2kslots-617] once a second: nothing of ours queued, sent data still waiting for the peer
+    qint64 inFlightAllowance() const;   // [ed2kslots-617] r2 what may wait for a peer that takes all (unacknowledged)
+    bool limitExempt() const { return exemptPeer(); }   // [ed2kslots-617] the upload line: a peer the limit does not hold
 
     // pump throttled data (also called by a shared timer)
     void pump();
@@ -118,6 +133,8 @@ private:
     void writeWire(const QByteArray &plain, qint64 payloadBytes = 0);
     void meterOut(qint64 payloadBytes);   // [glue-3] accounts m_bytesOut growth
     bool exemptPeer() const;              // [bw-1] LAN peer while bandwidth/limitLan is off
+    qint64 systemUnsent() const;          // [ed2kslots-617]
+    qint64 flowShare() const;             // [ed2kslots-617] r2 its part of the upload limit now (0: none, no limit)
     void flushCryptOutput();
     void finish(const QString &reason, bool graceful = false);
 
@@ -130,6 +147,9 @@ private:
     mx::RateLimiter *m_meter = nullptr;
     QPointer<UploadPacer> m_pacer;   // [slots-615]
     bool m_upHeld = false;           // [slots-615] the limit holds the data back: the pacer's retry asks again
+    bool m_socketFull = false;       // [ed2kslots-617] our socket buffer reached its cap: no more before it is empty
+    qint64 m_takenBps = 0, m_takenLast = 0;   // [ed2kslots-617] r2 what the peer took in the last second (refreshUpWait)
+    QElapsedTimer m_takenClock;
     const mx::Settings *m_policy = nullptr;
     qint64 m_bytesOutMetered = 0;
     QQueue<QPair<QByteArray, qint64>> m_dataQ;
@@ -137,10 +157,13 @@ private:
     qint64 m_upCredit = 0;
     enum class UpWait { None, Limit, Socket, Data };   // [limit-616] what the queued data waits for now
     void upWait(UpWait w);
+    void bookUpWait();   // [ed2kslots-617] r3 the time since the last booking to what the data waited for (not a gap)
     UpWait m_upWait = UpWait::None;
     QElapsedTimer m_upWaitSince;
     UpWaits m_upWaits;
     qint64 m_bytesIn = 0, m_bytesOut = 0;
+    qint64 m_receiptOut = 0;   // [upwin-617] handed to the system before the peer's last request (requestReceived)
+    bool m_moreAsked = false;  // [upwin-617] setMoreAsked
     qint64 m_idleTimeoutMs = 60000;
     qint64 m_connectTimeoutMs = 30000;
     QElapsedTimer m_activity, m_connectClock;

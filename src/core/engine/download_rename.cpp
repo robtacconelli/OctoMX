@@ -884,6 +884,11 @@ void Download::syncTorrentNames()
         persist(true);
         markDirty(true);
     }
+    // [readd-617] r6 (review G3): names the backend took at an add (where an earlier add left the files) are confirmed
+    // only from here, once the row has them; while it renames, is removed or completes (the returns above) or has no row,
+    // they stay untold and every later report of the torrent (onTorrentChanged) comes here again
+    if (sn.namesUntold && m_fileNames == names)
+        be->torrentNamesTaken(m_torrentId, m_fileNames);
 }
 
 void Download::giveTorrentNames(const QString &id)

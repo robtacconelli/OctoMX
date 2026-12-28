@@ -7,6 +7,7 @@
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QRandomGenerator>
+#include <QtCore/QThread>
 
 namespace gnuttest {
 
@@ -51,6 +52,7 @@ QByteArray FileLibrary::read(const mx::FileHashes &h, qint64 offset, qint64 leng
     QFile file(f.path);
     if (!file.open(QIODevice::ReadOnly) || !file.seek(offset)) return {};
     const QByteArray d = file.read(length);
+    if (const int ms = readDelayMs.load(); ms > 0) QThread::msleep(ulong(ms));   // [upwin-617]
     QMutexLocker l(&m_mx);
     m_read += d.size();
     return d;

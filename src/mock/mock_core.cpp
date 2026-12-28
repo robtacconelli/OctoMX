@@ -16,7 +16,9 @@
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
+#include <QtNetwork/QHostAddress>
 
+#include "mock/maps/demo_maps.h"
 #include "mock/mock_data.h"
 #include "mx/download_order.h"
 #include "mx/file_names.h"   // [iss-12]
@@ -82,8 +84,13 @@ class MockNetwork : public NetworkService {
 public:
     MockNetwork(Settings *s, bool frozen, QObject *parent) : NetworkService(parent), m_settings(s), m_frozen(frozen)
     {
-        m_nets = mock::networks();
+        m_nets = mock::demoNetworks();
         m_servers = mock::servers();
+        for (const NetworkStatus &st : std::as_const(m_nets))   // [maps-1]
+            for (ServerEntry e : demo(mapIdOf(st.net)).servers) {
+                e.net = st.net;
+                m_servers << e;
+            }
         if (m_settings->s(keys::identity::ScreenName).isEmpty())
             m_settings->setValue(keys::identity::ScreenName, QStringLiteral("OctoMXUser_60512"));
         // server messages: the MOTD of the connected eD2k server is there from the start; without
@@ -255,6 +262,95 @@ public:
         }
         return true;
     }
+    // [maps-1] a demo network's map: the same data at every start; its times stand still from the start of the demo core
+    // (a demo shows one moment), [maps-2] each network made once per core
+    const mock::DemoNetwork &demo(MapId m) const
+    {
+        auto it = m_demo.constFind(m);
+        if (it == m_demo.constEnd()) it = m_demo.insert(m, mock::demoNetwork(m));
+        return it.value();
+    }
+    QList<MapId> maps() const override
+    {
+        QList<MapId> l;
+        for (const NetworkStatus &st : m_nets)
+            if (demo(mapIdOf(st.net)).map)
+                l << mapIdOf(st.net);
+        if (demo(MapId::I2p).map)
+            l << MapId::I2p;
+        return l;
+    }
+    void watchMaps(const QSet<MapId> &maps) override
+    {
+        const QSet<MapId> before = m_watchedMaps;
+        m_watchedMaps = maps;
+        for (MapId m : maps)
+            if (!before.contains(m))
+                emit networkMapChanged(m);
+    }
+    NetworkMap networkMap(MapId id) const override
+    {
+        const mock::DemoNetwork &d = demo(id);
+        if (!m_watchedMaps.contains(id) || !d.map || (id != MapId::I2p && status(netOf(id)).state == ConnState::Disabled))
+            return {};
+        NetworkMap m = d.map(mapNow());
+        m.id = id;
+        m.taken = mapNow();
+        if (m_runsForgotten) m.runs.clear();
+        if (m_mapChange) m_mapChange(m);
+        return m;
+    }
+    void insertServer(const ServerEntry &e)
+    {
+        m_servers << e;
+        emit serversChanged(e.net);
+    }
+    void setMapChange(std::function<void(NetworkMap &)> change)
+    {
+        m_mapChange = std::move(change);
+        for (MapId m : QSet<MapId>(m_watchedMaps)) emit networkMapChanged(m);
+    }
+    // [maps-618] what NetworkManager::forgetMapRuns does when the search history is cleared: no map keeps a search (the
+    // demo's runs stay away until the next search, which brings them back: a demo shows one moment)
+    void forgetMapRuns()
+    {
+        m_runsForgotten = true;
+        for (MapId m : QSet<MapId>(m_watchedMaps)) emit networkMapChanged(m);
+        emit mapRunsForgotten();
+    }
+    void searched()
+    {
+        if (!m_runsForgotten) return;
+        m_runsForgotten = false;
+        for (MapId m : QSet<MapId>(m_watchedMaps)) emit networkMapChanged(m);
+    }
+    MapHistory mapHistory(MapId id) const override
+    {
+        const mock::DemoNetwork &d = demo(id);
+        MapHistory h = d.history ? d.history(mapNow()) : MapHistory();
+        // [maps-618] the values a test added (mockAddMapHistoryValue): each one a new step at the end, the oldest step goes;
+        // a series without a value of its own (key -1: every series) repeats its last one
+        for (const QMap<int, qint64> &step : m_historyAdded.value(id))
+            for (auto it = h.series.begin(); it != h.series.end(); ++it) {
+                QList<qint64> &v = it.value();
+                const qint64 next = step.value(it.key(), step.value(-1, v.isEmpty() ? 0 : v.constLast()));
+                if (!v.isEmpty()) v.removeFirst();
+                v << next;
+            }
+        return h;
+    }
+    // [maps-618] what MapHub does every 10 seconds: a map's history has one value more, and the core says so of a watched
+    // map (historyChanged). The map stays as it was. false: the map has no history
+    bool addMapHistoryValue(MapId id, int counter, qint64 value)
+    {
+        const mock::DemoNetwork &d = demo(id);
+        if (!d.history) return false;
+        m_historyAdded[id] << QMap<int, qint64>{{counter, value}};
+        if (m_watchedMaps.contains(id)) emit networkMapHistoryChanged(id);
+        return true;
+    }
+    void forgetAddedHistory() { m_historyAdded.clear(); }
+    qint64 mapNow() const { return m_mapNow; }
     void pingUser(const UserRef &u) override
     {
         // overlay / eD2k / Gnutella peers answer; swarm sources and unknown users do not
@@ -318,7 +414,7 @@ public:
     }
     void connectAll() override
     {
-        const QList<NetworkStatus> base = mock::networks();
+        const QList<NetworkStatus> base = mock::demoNetworks();
         for (NetworkStatus &s : m_nets)
             if (isEnabled(s.net))
                 setState(s.net, ConnState::Connecting, MX_TR("Connecting..."));
@@ -341,9 +437,12 @@ public:
     {
         m_settings->setValue(keys::enabledKey(n), on);
         setState(n, on ? ConnState::Disconnected : ConnState::Disabled, on ? MX_TR("Not connected") : MX_TR("Disabled"));
+        if (m_watchedMaps.contains(mapIdOf(n))) emit networkMapChanged(mapIdOf(n));   // [maps-1]
     }
     bool isEnabled(Net n) const override
     {
+        if (demo(mapIdOf(n)).status)   // [maps-1] on in the demo, whatever the default of the setting is
+            return status(n).state != ConnState::Disabled;
         const QString k = keys::enabledKey(n);
         return k.isEmpty() ? false : m_settings->value(k).toBool();
     }
@@ -351,7 +450,7 @@ public:
     {
         setState(n, ConnState::Connecting, MX_TR("Connecting..."));
         const NetworkStatus b = [n] {
-            for (const NetworkStatus &s : mock::networks())
+            for (const NetworkStatus &s : mock::demoNetworks())
                 if (s.net == n)
                     return s;
             return NetworkStatus();
@@ -380,6 +479,25 @@ public:
         e.address = address;
         e.name = name.isEmpty() ? address : name;
         e.isStatic = true;
+        if (n == Net::Ed3k) {   // [maps-618] as Ed3kPlugin: the row of a node link is its node, by its id
+            QString id, ep;
+            for (const QString &item : address.trimmed().mid(10).split(QLatin1Char('&'))) {
+                if (item.startsWith(QLatin1String("id="))) id = item.mid(3).toLower();
+                if (item.startsWith(QLatin1String("ep="))) ep = item.mid(3);
+            }
+            // a node the public network cannot use (an address of this computer or of a local network) is refused and
+            // only said in the log, as the plugin does
+            const QHostAddress a(ep.section(QLatin1Char(':'), 0, 0));
+            if (id.size() != 32 || a.isLoopback() || a.isPrivateUse() || a.isLinkLocal() || a.isNull()) return;
+            m_servers.removeIf([&id](const ServerEntry &x) { return x.net == Net::Ed3k && x.id == id; });   // it moved
+            e.id = id;
+            e.address = ep;
+            e.name = id.left(12);
+        }
+        if (n == Net::Web) {   // [maps-618] an installed definition: a file of its own, by its name only
+            e.removeReason = RemoveReason::Removable;
+            e.removeFile = address.section(QLatin1Char('/'), -1).section(QLatin1Char('\\'), -1);
+        }
         m_servers << e;
         emit serversChanged(n);
     }
@@ -387,6 +505,18 @@ public:
     {
         for (int i = 0; i < m_servers.size(); ++i)
             if (m_servers[i].net == n && m_servers[i].id == id) {
+                ServerEntry &e = m_servers[i];
+                // [maps-618] Web: the plugin decides again when Remove is pressed. The demo refuses what is not
+                // Removable (the row keeps its reason) and fails to delete a file whose name starts with "locked"
+                // (the row says DeleteFailed and the system's words), as a read-only file would
+                if (n == Net::Web && e.removeReason != RemoveReason::Removable && e.removeReason != RemoveReason::None)
+                    break;
+                if (n == Net::Web && e.removeFile.startsWith(QLatin1String("locked"))) {
+                    e.removeReason = RemoveReason::DeleteFailed;
+                    e.removeError = QStringLiteral("Permission denied");
+                    e.isStatic = false;
+                    break;
+                }
                 m_servers.removeAt(i);
                 break;
             }
@@ -439,18 +569,25 @@ private:
     QList<NetworkStatus> m_nets;
     QList<ServerEntry> m_servers;
     QList<ServerMessage> m_messages;
+    QSet<MapId> m_watchedMaps;   // [maps-1]
+    bool m_runsForgotten = false;   // [maps-618] forgetMapRuns()
+    std::function<void(NetworkMap &)> m_mapChange;   // [6.17] tests: mockSetMapChange
+    qint64 m_mapNow = QDateTime::currentMSecsSinceEpoch();
+    mutable QHash<MapId, mock::DemoNetwork> m_demo;   // [maps-2]
+    QHash<MapId, QList<QMap<int, qint64>>> m_historyAdded;   // [maps-618] addMapHistoryValue
 };
 
 // ----------------------------------------------------------------------------------- search
 class MockSearch : public SearchService {
 public:
-    MockSearch(Settings *st, bool frozen, QObject *parent) : SearchService(parent), m_settings(st), m_frozen(frozen)
+    MockSearch(Settings *st, bool frozen, MockNetwork *net, QObject *parent) : SearchService(parent), m_settings(st), m_frozen(frozen), m_net(net)
     {
         m_history = {QStringLiteral("velorine"), QStringLiteral("linux"), QStringLiteral("gooseberry"),
                      QStringLiteral("big buck bunny")};
     }
     quint32 startSearch(SearchQuery q) override
     {
+        m_net->searched();   // [maps-618]
         q.id = ++m_next;
         QList<int> batch;
         QList<SearchHit> hits = mock::searchHits(q, &batch);
@@ -777,7 +914,11 @@ public:
     bool isRunning(quint32 id) const override { return m_searches.value(id).running; }
     QList<SearchHit> hits(quint32 id) const override { return m_searches.value(id).hits; }
     QStringList history() const override { return m_history; }
-    void clearHistory() override { m_history.clear(); }
+    void clearHistory() override
+    {
+        m_history.clear();
+        m_net->forgetMapRuns();   // [maps-618] as SearchManager::clearHistory: the maps keep the last searches too
+    }
 
 private:
     struct Search {
@@ -788,6 +929,7 @@ private:
     };
     Settings *m_settings;
     bool m_frozen;
+    MockNetwork *m_net;
     quint32 m_next = 0;
     QHash<quint32, Search> m_searches;
     QStringList m_history;
@@ -1909,6 +2051,32 @@ public:
     {
         m_excluded = m_settings->value(QStringLiteral("mock/libraryExcluded")).toStringList();
         m_excludedFolders = m_settings->value(QStringLiteral("mock/libraryExcludedFolders")).toStringList();
+        // [unshared-617] what the user stopped sharing, shown greyed; a new demo profile starts with a file and a folder
+        const QVariant unshared = m_settings->value(QStringLiteral("mock/libraryUnshared"));
+        if (unshared.isValid() && !unshared.isNull()) {
+            for (const QVariant &v : unshared.toList()) {
+                const QVariantMap m = v.toMap();
+                UnsharedPath u;
+                u.path = m.value(QStringLiteral("path")).toString();
+                u.size = m.value(QStringLiteral("size"), -1).toLongLong();
+                if (const qint64 ms = m.value(QStringLiteral("mtime")).toLongLong(); ms > 0)
+                    u.mtime = QDateTime::fromMSecsSinceEpoch(ms);
+                if (!u.path.isEmpty())
+                    m_unshared << u;
+            }
+        } else {
+            for (const UnsharedPath &u : mock::demoUnshared()) {
+                if (u.folder) {
+                    const QString d = QDir::cleanPath(QDir::fromNativeSeparators(u.path));
+                    if (!m_excludedFolders.contains(d))
+                        m_excludedFolders << d;
+                    continue;
+                }
+                m_unshared << u;
+                if (!m_excluded.contains(u.path))
+                    m_excluded << u.path;
+            }
+        }
         const QVariant stored = m_settings->value(QStringLiteral("mock/libraryFolders"));
         QList<SharedFolder> folders;
         if (stored.isValid() && !stored.isNull()) {
@@ -1966,7 +2134,7 @@ public:
             m_excludedFolders << p;
         else
             m_excludedFolders.removeAll(p);
-        m_settings->setValue(QStringLiteral("mock/libraryExcludedFolders"), m_excludedFolders);
+        persistUnshared();   // [unshared-617]
         emit filesChanged();
     }
     QStringList excludedFolders() const override { return m_excludedFolders; }
@@ -2246,13 +2414,93 @@ public:
     {
         for (int i = 0; i < m_files.size(); ++i)
             if (m_files[i].path == path) {
-                m_files.removeAt(i);
+                const SharedFile f = m_files.takeAt(i);
                 if (!m_excluded.contains(path))
                     m_excluded << path;
-                m_settings->setValue(QStringLiteral("mock/libraryExcluded"), m_excluded);
+                // [unshared-617] what the list knew of it stays for its greyed row
+                m_unshared.removeIf([&path](const UnsharedPath &u) { return u.path == path; });
+                UnsharedPath u;
+                u.path = path;
+                u.size = f.size;
+                u.mtime = f.mtime;
+                m_unshared << u;
+                persistUnshared();
                 emit filesChanged();
                 return;
             }
+    }
+    // [unshared-617] like the real library: a file or a folder below a shared folder, not inside an unshared folder
+    QList<UnsharedPath> unsharedPaths() const override
+    {
+        QList<UnsharedPath> out;
+        for (const UnsharedPath &u : m_unshared) {
+            SharedFile f;
+            f.path = u.path;
+            if (coveredByOther(u.path) && visible(f))
+                out << u;
+        }
+        for (const QString &d : m_excludedFolders) {
+            bool held = false, inside = false;
+            for (const SharedFolder &f : m_folders) {
+                QString root = QDir::cleanPath(QDir::fromNativeSeparators(f.path));
+                held = held || (f.recursive && d.startsWith(root + QLatin1Char('/')));
+            }
+            for (const QString &o : m_excludedFolders)
+                inside = inside || d.startsWith(o + QLatin1Char('/'));
+            if (!held || inside)
+                continue;
+            UnsharedPath u;
+            u.path = QDir::toNativeSeparators(d);
+            u.folder = true;
+            out << u;
+        }
+        return out;
+    }
+    void shareAgain(const QStringList &paths) override
+    {
+        bool changed = false;
+        for (const QString &p : paths) {
+            const QString c = QDir::cleanPath(QDir::fromNativeSeparators(p));
+            if (m_excludedFolders.removeAll(c) > 0) {
+                changed = true;
+                continue;
+            }
+            for (int i = 0; i < m_unshared.size(); ++i) {
+                if (QDir::cleanPath(QDir::fromNativeSeparators(m_unshared.at(i).path)) != c)
+                    continue;
+                const UnsharedPath u = m_unshared.takeAt(i);
+                m_excluded.removeAll(u.path);
+                SharedFile f;   // waits for its hashes, as a new file
+                f.path = u.path;
+                f.name = QFileInfo(u.path).fileName();
+                f.size = qMax<qint64>(0, u.size);
+                f.mtime = u.mtime;
+                f.type = mediaTypeForFileName(f.name);
+                f.hashed = false;
+                addFile(f);
+                changed = true;
+                break;
+            }
+        }
+        if (!changed)
+            return;
+        persistUnshared();
+        if (!m_frozen) {
+            if (!m_hashTimer.isActive())
+                m_hashTimer.start();
+        } else {   // the frozen demo has no hasher: hashed a moment later
+            QTimer::singleShot(400, this, [this] {
+                for (SharedFile &f : m_files)
+                    if (!f.hashed) {
+                        f.hashed = true;
+                        f.hashes.ed2k = QCryptographicHash::hash(f.path.toUtf8(), QCryptographicHash::Md4);
+                    }
+                emit scanProgress(int(m_files.size()), int(m_files.size()), QString());
+                emit filesChanged();
+            });
+        }
+        emit foldersChanged();
+        emit filesChanged();
     }
 
 private:
@@ -2284,6 +2532,15 @@ private:
             if (!f.hashed)
                 ++n;
         return n;
+    }
+    void persistUnshared()   // [unshared-617] with the excluded paths and folders (the demo's own are not stored until then)
+    {
+        m_settings->setValue(QStringLiteral("mock/libraryExcluded"), m_excluded);
+        m_settings->setValue(QStringLiteral("mock/libraryExcludedFolders"), m_excludedFolders);
+        QVariantList l;
+        for (const UnsharedPath &u : std::as_const(m_unshared))
+            l << QVariantMap{{QStringLiteral("path"), u.path}, {QStringLiteral("size"), u.size}, {QStringLiteral("mtime"), u.mtime.isValid() ? u.mtime.toMSecsSinceEpoch() : qint64(0)}};
+        m_settings->setValue(QStringLiteral("mock/libraryUnshared"), l);
     }
     void persist()
     {
@@ -2399,6 +2656,7 @@ private:
     QList<SharedFile> m_files;
     QStringList m_excluded;
     QStringList m_excludedFolders;
+    QList<UnsharedPath> m_unshared;   // [unshared-617] unshared files, with what was known of them
     FolderNets m_nets;   // [net-611]
     QList<Pending> m_pending;
     QTimer m_scanTimer;
@@ -3045,7 +3303,7 @@ public:
              typed(it("bittorrent.dns", "Name lookups (DNS)", m_lastTest.isValid() ? DiagLevel::Ok : DiagLevel::Unknown, QStringLiteral("Not tested")),
                    m_lastTest.isValid() ? MX_TN("%n of %1 resolve", "%n of %1 resolve", 8).num(8) : TypedText(), typedNoun(8, MX_TR("host name"))),
              typed(it("bittorrent.dht", "DHT", DiagLevel::Ok, QStringLiteral("412 nodes")), TypedText(), MX_TN("%n answer received", "%n answers received", 18342)),
-             it("bittorrent.udptracker.tracker.opentrackr.org:1337", "UDP tracker tracker.opentrackr.org:1337",
+             it("bittorrent.udptracker.tracker.example.org:1337", "UDP tracker tracker.example.org:1337",
                 m_lastTest.isValid() ? DiagLevel::Ok : DiagLevel::Unknown, checked)});
         net(Net::ED2K, DiagLevel::Limited, QStringLiteral("Works, not reachable from the internet"),
             {it("ed2k.state", "State", DiagLevel::Ok, QStringLiteral("Connected"),
@@ -3079,11 +3337,16 @@ public:
         net(Net::Overlay, DiagLevel::Ok, QStringLiteral("Works, reachable from the internet"),
             {it("octomx.state", "State", DiagLevel::Ok, QStringLiteral("Connected"), countNoun(5, MX_TR("peer"))),
              it("octomx.reach.tcp", "Reachable from the internet (TCP)", DiagLevel::Ok, QStringLiteral("Yes"), QStringLiteral("other OctoMX users connected to us over TCP"))});
-        // [set-1] one index that does not answer: the demo shows every level of the Connection Test colours
-        net(Net::Web, DiagLevel::Limited, MX_TR("Works, one index does not answer"),
-            {it("web.state", "State", DiagLevel::Ok, QStringLiteral("Connected"), countNoun(3, MX_TR("index source"))),
-             it("web.index.3", "Index index3.example", DiagLevel::Broken, MX_TR("Fails"),   // red in the demo (Settings > Colors)
+        // [set-1] indexes that do not answer: the demo shows every level of the Connection Test colours. [maps-618] As the
+        // Web demo's list (demo_web.cpp): 9 indexes, 8 on, 6 answering; Old Harbour and My Index fail
+        net(Net::Web, DiagLevel::Limited, MX_TR("Works, two indexes do not answer"),
+            {typed(it("web.state", "State", DiagLevel::Ok, QStringLiteral("Connected")), TypedText(),
+                   MX_TN("%1 of %n index responding", "%1 of %n indexes responding", 8).num(6)),
+             it("web.index.old-harbour", "Index Old Harbour", DiagLevel::Broken, MX_TR("Fails"),   // red in the demo (Settings > Colors)
                 MX_TR("%1 in a row: %2").arg(countNoun(3, MX_TR("failure")), QStringLiteral("timed out after 20 s")),
+                MX_TR("This torrent index does not answer: it may be down or blocked by your provider. The other indexes still work.")),
+             it("web.index.my-index", "Index My Index", DiagLevel::Unknown, MX_TR("Fails"),
+                MX_TR("%1 in a row: %2").arg(countNoun(1, MX_TR("failure")), QStringLiteral("connection refused")),
                 MX_TR("This torrent index does not answer: it may be down or blocked by your provider. The other indexes still work."))});
         for (const TransferInfo &t : m_tr->downloads()) {
             if (t.diagnosis.isEmpty()) continue;
@@ -3104,7 +3367,7 @@ public:
                         << it("dl.known", "Peers known", DiagLevel::Unknown, QStringLiteral("0 peers (0 seeds)"))
                         << typed(it("dl.dht", "DHT lookup", DiagLevel::Limited, QString(), QStringLiteral("412 nodes in the routing table")),
                                  MX_TN("%n lookup returned %1", "%n lookups returned %1", 3).arg(typedNoun(0, MX_TR("peer"))), TypedText())
-                        << it("dl.tracker", "Tracker tracker.opentrackr.org", DiagLevel::Ok, QStringLiteral("Works, 0 peers"));
+                        << it("dl.tracker", "Tracker tracker.example.org", DiagLevel::Ok, QStringLiteral("Works, 0 peers"));
             else if (t.id == QLatin1String("d3"))
                 d.items << it("dl.known", "Peers known", DiagLevel::Ok, QStringLiteral("80 peers (31 seeds)"), QStringLiteral("from trackers 64, DHT 22"))
                         << typed(it("dl.connect", "Connections", DiagLevel::Ok, QString()),
@@ -3194,7 +3457,7 @@ public:
         m_settings->setRuntimeDefault(QString(keys::transfers::IncomingDir),
                                       QDir(profile.isEmpty() ? QDir::tempPath() : profile).filePath(QStringLiteral("incoming")));
         m_network = new MockNetwork(m_settings, opt.frozen, this);
-        m_search = new MockSearch(m_settings, opt.frozen, this);
+        m_search = new MockSearch(m_settings, opt.frozen, m_network, this);
         m_transfers = new MockTransfers(m_settings, profile, opt.frozen, this);
         m_library = new MockLibrary(m_settings, opt.frozen, this);
         m_chat = new MockChat(m_settings, opt.frozen, this);
@@ -3247,6 +3510,28 @@ bool mockSetHotlistOnline(Core *core, const QString &name, bool online)
 {
     auto *u = core ? dynamic_cast<MockUsers *>(core->users()) : nullptr;
     return u && u->setOnline(name, online);
+}
+
+// [maps-618]
+bool mockAddMapHistoryValue(Core *core, MapId map, int counter, qint64 value)
+{
+    auto *n = core ? dynamic_cast<MockNetwork *>(core->network()) : nullptr;
+    return n && n->addMapHistoryValue(map, counter, value);
+}
+
+void mockSetMapChange(Core *core, std::function<void(NetworkMap &)> change)
+{
+    if (auto *n = core ? dynamic_cast<MockNetwork *>(core->network()) : nullptr) n->setMapChange(std::move(change));
+}
+
+void mockInsertServer(Core *core, const ServerEntry &e)
+{
+    if (auto *n = core ? dynamic_cast<MockNetwork *>(core->network()) : nullptr) n->insertServer(e);
+}
+
+void mockForgetMapHistoryValues(Core *core)
+{
+    if (auto *n = core ? dynamic_cast<MockNetwork *>(core->network()) : nullptr) n->forgetAddedHistory();
 }
 
 // [parent-files]

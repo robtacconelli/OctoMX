@@ -11,6 +11,9 @@
 
 namespace mx::web {
 
+// the key of SearchSource::extra that names the index a source came from (the merger and the map read it)
+inline constexpr QLatin1StringView kProviderKey{"provider"};
+
 QStringList defaultAdultKeywords();
 
 // Media type of a record: provider category mapping, else file extension of the name, else the

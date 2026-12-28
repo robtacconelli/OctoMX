@@ -1520,11 +1520,11 @@ private slots:
             {QRegularExpression(QStringLiteral("\\bshowMessage\\b")), {plainText},
              "mx::ui::trayNotice() (escaped unless the notification service said it reads no markup)"},
             // a label measured before it is polished still guesses its format (Qt polishes in sizeHint, not here):
-            // remove_dialogs, exist_dialogs and legal_notice measure WrapLabel (it draws plain text itself), the Hotlist
-            // hint is made plain where it is created
+            // remove_dialogs, exist_dialogs, legal_notice and the Networks page's Overview measure WrapLabel (it draws plain
+            // text itself), the Hotlist hint is made plain where it is created
             {QRegularExpression(QStringLiteral("(->|\\.)heightForWidth\\(")),
              {QStringLiteral("ui/dialogs/remove_dialogs.cpp"), QStringLiteral("ui/dialogs/exist_dialogs.cpp"), QStringLiteral("ui/dialogs/legal_notice.cpp"),
-              QStringLiteral("ui/hotlist_pane.cpp")},
+              QStringLiteral("ui/hotlist_pane.cpp"), QStringLiteral("ui/pages/networks/overview_tab.cpp")},
              "a layout (it polishes first), or setTextFormat(Qt::PlainText) where the label is made, then add the file here"},
             // a window title with a value: "[*]" in it would be taken as the place of the "modified" mark. The main
             // window, the remove boxes and the server dialog put only OctoMX's own words there

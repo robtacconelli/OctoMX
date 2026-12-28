@@ -9,5 +9,7 @@ endif()
 # [set-1] every setting does what its label says: behaviour tests of the windows' settings, the colours
 mx_ui_test(tst_set1)
 mx_ui_test(tst_set1_colors)
+# [maps-3] each colour of the maps drawn at every scale: 26 s here among other suites, far more on a slow runner
+set_tests_properties(ui_tst_set1_colors PROPERTIES TIMEOUT 900)
 # [set-2] the search field of the Settings window
 mx_ui_test(tst_set2)

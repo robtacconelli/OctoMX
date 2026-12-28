@@ -42,6 +42,7 @@ QString rate(qint64 bytesPerSecond);         // "6.51 KB/s", "1.25 MB/s" (exactS
 QString rateLong(qint64 bytesPerSecond);     // status lines: "449 KB/s" / exact: "460 540 bytes per second"
 QString etaText(int seconds);                // Time Left: "44 s", "4 min 34 s", "19 min", "3 h 12 min", "2 d 3 h"
 QString dateTime(const QDateTime &t);        // the system locale's short date + time
+QString timeOfDay(qint64 msSinceEpoch);      // [maps-618] the system locale's short time of a moment ("14:05", "2:05 PM")
 
 // Elide `text` on the right with three ASCII dots ("..."), the way Win32 DT_END_ELLIPSIS does.
 QString elide(const QString &text, const QFontMetrics &fm, int width);

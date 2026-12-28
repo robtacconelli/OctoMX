@@ -616,6 +616,7 @@ void OverlayPlugin::onPeerConnected(const RatsPeer &p)
     st.transport = p.transport;   // [diag-1]
     st.connectedMs = nowMs();
     st.lastRxMs = st.connectedMs;
+    st.lastHeardMs = st.connectedMs;   // [maps-3]
     st.lastPingMs = 0;
     st.hello = false;
     st.presenceSyncLeft = kPresenceSyncMax;   // [i2p-3]
@@ -780,6 +781,7 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
     u.nodeId = nodeId;
     u.xpub = QByteArray::fromHex(x.toLatin1());
     u.files = static_cast<int>(qBound(qint64(0), jInt(o, "files", 0), qint64(10000000)));
+    u.filesTold = o.value(QLatin1String("files")).isDouble();   // [maps-2]
     u.conn = cleanText(jStr(o, "conn", 24), 24);
     u.client = cleanText(jStr(o, "client", 32) + QLatin1Char(' ') + jStr(o, "ver", 16), 48);
     u.sinceMs = jInt(o, "since", 0);
@@ -956,6 +958,7 @@ void OverlayPlugin::onBytes(const QString &nodeId, const QString &channel, const
     }
     pit->lastRxMs = nowMs();
     if (channel == QLatin1String(kDataChannel)) {
+        pit->lastHeardMs = pit->lastRxMs;   // [maps-3]
         if (!hiddenMode()) onDataFrame(nodeId, bytes);
         return;
     }
@@ -971,6 +974,7 @@ void OverlayPlugin::onBytes(const QString &nodeId, const QString &channel, const
         QJsonObject o;
         if (!decodeControl(bytes, &o, 64 * 1024)) return;
         if (jStr(o, "t", 16) == QLatin1String("hello")) {
+            pit->lastHeardMs = pit->lastRxMs;   // [maps-3]
             onHello(nodeId, o);
         } else if (pit->early.size() < 64) {
             pit->early << bytes;
@@ -979,6 +983,8 @@ void OverlayPlugin::onBytes(const QString &nodeId, const QString &channel, const
     }
     QJsonObject o;
     if (!decodeControl(bytes, &o)) return;
+    // [maps-3] the map's "last heard" of a link: a keepalive is no message (mx/maps/octomx_map.h)
+    if (const QString t = jStr(o, "t", 32); t != QLatin1String("ping") && t != QLatin1String("pong")) pit->lastHeardMs = pit->lastRxMs;
     handleControl(nodeId, o);
 }
 
@@ -1063,6 +1069,7 @@ void OverlayPlugin::publishSigned(const QString &topic, const QJsonObject &body)
     }
     m_seen.insert(jStr(body, "id", 64));
     m_node->publish(topic, env);
+    countMessage(topic, true);   // [maps-1]
 }
 
 void OverlayPlugin::subscribeTopic(const QString &topic, int maxBytes)
@@ -1081,6 +1088,7 @@ void OverlayPlugin::onTopic(const QString &topic, const QString &, const QByteAr
     if (!parseEnvelope(topic, data, maxBytesForTopic(topic), true, &uid, &body)) return;
     if (uid == m_userId || !speaks(topic)) return;
     if (!m_seen.insert(jStr(body, "id", 64))) return;
+    countMessage(topic, false);   // [maps-1]
     notePeerClock(uid, jInt(body, "ts", 0));   // [i2p-1]
     if (topic == QLatin1String(kTopicPresence)) {
         const QString t = jStr(body, "t", 16);
@@ -1240,6 +1248,7 @@ bool OverlayPlugin::onPresence(const QString &userId, const QJsonObject &b, bool
     const QString conn = cleanText(jStr(b, "conn", 24), 24);
     const bool changed = files != u.files || conn != u.conn;
     u.files = files;
+    u.filesTold = b.value(QLatin1String("files")).isDouble();   // [maps-2]
     u.conn = conn;
     u.client = cleanText(jStr(b, "client", 32) + QLatin1Char(' ') + jStr(b, "ver", 16), 48);
     u.sinceMs = jInt(b, "since", 0);

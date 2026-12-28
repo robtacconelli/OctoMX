@@ -360,7 +360,7 @@ private slots:
     {
         Settings *s = m_app.core->settings();
         s->setValue(keys::identity::Connection, QStringLiteral("FTTH"));
-        QCOMPARE(s->i(keys::transfers::MaxUploads), 16);
+        QCOMPARE(s->i(keys::transfers::MaxUploads), 24);   // [slots-617] was 16
         QCOMPARE(s->i(keys::queue::MaxLength), 800);
         // a value the user chose is kept when the type changes again
         s->setValue(keys::transfers::MaxDownloads, 77);
@@ -368,6 +368,23 @@ private slots:
         QCOMPARE(s->i(keys::transfers::MaxUploads), 48);
         QCOMPARE(s->i(keys::transfers::MaxDownloads), 77);
         QCOMPARE(s->value(keys::ui::ConnectionDefaults).toString(), QStringLiteral("10 Gbit+"));
+        // [slots-617] a profile of 6.16 or older keeps its number while the type stays (FTTH had 16), follows the
+        // table when the type changes, and a number the user chose is kept then too
+        s->setValue(keys::identity::Connection, QStringLiteral("FTTH"));
+        QCOMPARE(s->i(keys::transfers::MaxUploads), 24);
+        s->setValue(keys::transfers::MaxUploads, 16);   // as 6.16 left it
+        QCOMPARE(mx::ui::applyConnectionDefaults(s), QStringList());
+        QCOMPARE(s->i(keys::transfers::MaxUploads), 16);
+        s->setValue(keys::identity::Connection, QStringLiteral("10 Gbit+"));
+        QCOMPARE(s->i(keys::transfers::MaxUploads), 48);   // 16 was the old table's FTTH, not the user's
+        s->setValue(keys::identity::Connection, QStringLiteral("Cable"));
+        QCOMPARE(s->i(keys::transfers::MaxUploads), 16);
+        s->setValue(keys::transfers::MaxUploads, 10);   // Cable as 6.16 left it
+        s->setValue(keys::identity::Connection, QStringLiteral("FTTC"));
+        QCOMPARE(s->i(keys::transfers::MaxUploads), 12);
+        s->setValue(keys::transfers::MaxUploads, 5);    // the user's own
+        s->setValue(keys::identity::Connection, QStringLiteral("DSL"));
+        QCOMPARE(s->i(keys::transfers::MaxUploads), 5);
     }
 
     void completedDownloadNotifies()

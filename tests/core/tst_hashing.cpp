@@ -462,6 +462,35 @@ private slots:
         QCOMPARE(t.lib->sharedFiles().first().hashes.sha1, QCryptographicHash::hash(randomBytes(6 * MB, 90) + more, QCryptographicHash::Sha1));
         QCOMPARE(t.lib->hashRuns(), 2);
     }
+
+    // [rehash-617] the same with a time 5.5 hours ahead after the change (written under a clock off by the time zone, the
+    // other system of a dual boot): it was taken as still being written until the clock got there, and the file was not
+    // offered for hours. Read again as a file with a past time is
+    void changedWhileReadFutureTime()
+    {
+        qputenv("MX_TEST_MINUTE_MS", "600");
+        const auto back = qScopeGuard([] { qunsetenv("MX_TEST_MINUTE_MS"); });
+        Lib t;
+        const QString path = t.file(QStringLiteral("ahead.bin"));
+        writeFile(path, randomBytes(6 * MB, 92));
+        t.settings.setValue(keys::library::HashLimit, 1);
+        t.start();
+        QTRY_COMPARE_WITH_TIMEOUT(t.lib->hashRuns(), 1, 30000);
+        const QByteArray more = randomBytes(MB, 93);
+        {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::Append));
+            f.write(more);
+            f.flush();
+            QVERIFY(f.setFileTime(QDateTime::currentDateTimeUtc().addSecs(5 * 3600 + 1800), QFileDevice::FileModificationTime));
+        }
+        t.settings.setValue(keys::library::HashLimit, 0);
+        // the first try after 300 ms, the next ones after 600, 1200, 2400 ms...: well within 10 s
+        QTRY_VERIFY_WITH_TIMEOUT(t.lib->hashRuns() >= 2 && t.lib->sharedFiles().size() == 1, 10000);
+        QVERIFY(t.lib->waitIdle(60000));
+        QCOMPARE(t.lib->sharedFiles().first().size, 7 * MB);
+        QCOMPARE(t.lib->hashRuns(), 2);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestHashing)

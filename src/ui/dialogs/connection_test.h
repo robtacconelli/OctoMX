@@ -74,6 +74,7 @@ private:
     void openLogFolder();
     void checkOnline();
     void updateButtons();
+    QString shown(const QString &text);   // a text as the window shows it (the box "Hide my IP addresses"); not const: the mask numbers what it meets
     QColor levelColor(mx::DiagLevel l) const;
     QList<QStandardItem *> makeRow(const QString &id, const QString &check, const QString &result, const QString &details,
                                    mx::DiagLevel level, const QString &explain, bool group);
@@ -88,6 +89,7 @@ private:
     QStandardItemModel *m_model;
     QPlainTextEdit *m_explain;
     QCheckBox *m_hide;
+    QStringList m_pageAddresses;        // [rev2] the addresses the Networks page hides (while its Hide Addresses is on)
     mx::NetworkRedactor m_windowMask;   // [ui-h] the same masking in the window while m_hide is ticked ([res-1] the whole rule)
     PushButton *m_test, *m_online, *m_copy, *m_save, *m_logs, *m_close;
     QString m_selected;      // id of the selected row (kept across refreshes)

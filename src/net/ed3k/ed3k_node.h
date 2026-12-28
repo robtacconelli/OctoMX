@@ -89,6 +89,11 @@ public:
         bool leafOfOurs = false;       // it holds one here
         bool asked = false;            // a reservation was asked for
         qint64 since = 0, lastUse = 0;
+        int handedOut = 0;             // [ed3kidle-617] r5: reach() callers given it
+        // [maps-1] for the map only: how long the last KadRequest or Relay took to its answer (-1: none yet), and the
+        // relay that introduced both sides (9.5); empty: reached directly
+        int answerMs = -1;
+        QByteArray helper;
     };
     using Answer = std::function<void(int type, const QByteArray &body)>;     // type -1: failed
     using Connected = std::function<void(QuicConn *c)>;                        // null: not reached
@@ -114,6 +119,10 @@ public:
     const Session *session(QuicConn *c) const;
     QuicConn *connectionTo(const QByteArray &id, bool dialledOnly = false) const;
     void touch(QuicConn *c);                          // keeps it from being closed as idle
+    // [ed3kidle-617] r5: c serves more than the one reach() caller asking: another caller was given it, an exchange
+    // runs on it, or a dial still running holds it (the endpoint shares one per address)
+    bool usedByOthers(QuicConn *c) const;
+    int failedDialsForTests(const Endpoint &e) const;   // [ed3kidle-617] r5: within the hour, from that host
 
     Endpoint ownEndpoint() const;                     // what we advertise; invalid when not known
     Endpoint adopted() const { return m_adopted; }
@@ -131,6 +140,10 @@ public:
     bool sourceReachable() const;                     // 10.4 "Unreachable source"
     void setMappedPort(quint16 external) { m_mapped = external; }
     int sessions() const { return int(m_sessions.size()); }
+    const QHash<QuicConn *, Session> &sessionMap() const { return m_sessions; }   // [maps-1]
+    int testsWithoutProbe() const { return m_testsWithoutProbe; }                 // [maps-1] reach tests in a row no PROBE came for
+    void setTestsWithoutProbeForTests(int n) { m_testsWithoutProbe = n; }        // [maps-3]
+    int relayCapacity() const { return m_opt.indexNode ? 200 : m_opt.relaySlots; }   // [maps-3] leaves it relays for at most
     int incomingCount() const { return m_incoming; }
     void recheckReachability();
     // 9.2 "Address moved": a local address change, the end of offline or a resume from sleep (10.2) opens a
@@ -161,6 +174,7 @@ public:
     bool unreachableForTests(const QByteArray &id) const { return m_unreachable.value(id, 0) > now(); }
     void markUnreachableForTests(const QByteArray &id) { m_unreachable.insert(id, now() + 30 * 60000); }
     int handshakesForTests() const;                             // connections whose handshake still runs
+    int requestsRetried() const { return m_requestsRetried; }   // [ed3kidle-617] on a new connection after CLOSED
     QList<quint64> punchNoncesForTests(const QByteArray &id) const;   // of the dial to that peer, oldest first
     void unaskedForTests(const QByteArray &site) { m_unasked.insert(site, now()); }   // a connection we did not ask for
     void ageForTests(qint64 ms);                                // evidence and reports as if that much older
@@ -210,6 +224,7 @@ private:
     void addConn(QuicConn *c);
     void onStream(QuicConn *c, QuicStream *s);
     void dispatch(Exchange *x, QuicConn *c, int type, const QByteArray &body);
+    static void countAnswer(QuicStream *q, int type, QByteArrayView body);   // [ed3kcount-617]
     void helloReceived(QuicConn *c, const HelloMsg &h);
     HelloMsg ownHello(QuicConn *c) const;
     void onPunch(Exchange *x, QuicConn *c, const PunchMsg &p);
@@ -234,10 +249,12 @@ private:
     // third audit, transport 2: a relay's BUSY to a Punch holds for (R, T) on the node, not on one dial
     QHash<QByteArray, qint64> m_relayBusy;                     // relay ID + target ID -> until
     qint64 m_busyPunches = -1;
+    QHash<QByteArray, QPair<QByteArray, qint64>> m_introduced;  // [maps-1] node ID -> the relay that asked us to open for it, when
     int m_punchesAsked = 0, m_probeDials = 0;
     QHash<QByteArray, qint64> m_bans;                          // node ID -> until
     // new connections per node ID and host, reach tests and PROBEs, punches: per key and minute, O(1) a request
     RateCounter m_rate;
+    int m_requestsRetried = 0;                                  // [ed3kidle-617]
     QHash<QByteArray, QList<qint64>> m_failedDials;
     QHash<QByteArray, Report> m_reports;                       // site -> what it sees as our address
     QHash<QByteArray, qint64> m_sentTo;                        // host -> last time we dialled it
@@ -281,12 +298,16 @@ public:
     QList<quint64> nonces() const { return m_nonceList; }
     static constexpr int kLife = 120000;
 private:
-    void dial(const Endpoint &to, int timeoutMs);
+    void dial(const Endpoint &to, int timeoutMs, const QByteArray &helper = {});   // [maps-1] helper: the relay of the punch
     void dialAnswer(const Endpoint &to, int timeoutMs);   // the relay's answer: a silent dial to it starts again
     void punch();
     void nextRelay(bool declined);     // this relay of the try did not give a way
     void finish(QuicConn *c);
     void checkOver();
+    bool heldByOther(const QuicConn *c) const;   // [ed3kidle-617] r4: another dial got it too (one per address)
+public:
+    bool holds(const QuicConn *c) const;         // [ed3kidle-617] r5: running, and c is one of its handshakes
+private:
     Node *m_node;
     PeerAddr m_peer;
     bool m_outbound = false;           // only a connection it dialled finishes it
@@ -294,6 +315,7 @@ private:
     // 9.5 (spec 334c62b): a try asks T's listed relays in turn until one answers with an endpoint, a fresh nonce
     // each; a try ends when every one was asked
     int m_relay = 0, m_tries = 0, m_inTry = 0;
+    QByteArray m_asked;                // [maps-1] the relay asked last
     // third audit, transport 2: a PROBE counts only with the nonce of the punch running, before its answer or
     // within 5 s after it; at most one PROBE source per family and punch
     quint64 m_nonce = 0;

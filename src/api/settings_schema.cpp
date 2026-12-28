@@ -288,6 +288,8 @@ QList<SettingDef> buildSchema()
     B.b(bt::WebSeeds, true, "Use web seeds");
     B.b(bt::AllowMultipleConnectionsPerIp, false, "Allow several connections from the same IP");
     B.b(bt::ValidateHttpsTrackers, true, "Validate HTTPS tracker certificates");
+    B.b(bt::Webtorrent, false, "WebTorrent: also connect to browsers (WebRTC)");   // [wt-617]
+    B.s(bt::WebtorrentStun, QString(), "STUN server for WebTorrent (host:port, empty = none)");   // [wt-617]
 
     // ---- [i2p-1] I2P
     B.b(i2p::Enabled, false, "Use I2P");
@@ -731,12 +733,17 @@ QList<SettingDef> buildSchema()
     B.s(ui::FontDynamic, QStringLiteral("Tahoma,8"), "Dynamic font");
     B.s(ui::FontLarge, QStringLiteral("Tahoma,10"), "Large font");
     add(B, ui::ColorSchemeFile, SettingType::Path, QString(), "Colour scheme file");
+    B.s(ui::NetworksTab, QStringLiteral("overview"), "Tab of the Networks page");   // [maps-1]
+    B.s(ui::NetworksMap, QStringLiteral("octomx"), "Network chosen on the tab Network Maps");
+    B.b(ui::NetworkMapHideAddresses, false, "Hide addresses and IDs on the Networks page");
     B.b(ui::HotlistVisible, false, "Hot List pane visible");
     B.b(ui::HotlistConfirmRemove, false, "Confirm before removing Hot List users");
     B.sl(ui::ChatOpenRooms, QStringList(), "Chat rooms open at exit");
     B.b(ui::ChatHoldOpenAfterPart, false, "Keep a chat room window open after leaving the room");
     B.b(ui::ChatWarningDisabled, false, "Do not show the chat room warning");
     B.s(ui::LastShareDir, QString(), "Last folder chosen in Share Folder");
+    B.e(ui::SharedShow, QStringLiteral("all"), L({"all", "shared", "unshared"}), "Files shown on the Shared Files page");   // [unshared-617]
+    B.hide();   // (chosen in the page's own menu, Show)
     // [ui-e]
     B.e(ui::Scale, QStringLiteral("auto"), L({"auto", "100", "125", "150", "175", "200", "250", "300"}),
         "Interface size", L({"Automatic", "100 %", "125 %", "150 %", "175 %", "200 %", "250 %", "300 %"}), true);
@@ -847,6 +854,17 @@ QList<SettingDef> buildSchema()
     B.c(colors::GraphServerIn, "#80ff00", "Graph: server traffic (incoming)");
     B.c(colors::GraphServerOut, "#00ff00", "Graph: server traffic (outgoing)");
     B.c(colors::GraphOther, "#ff0000", "Graph: other");
+    B.c(colors::MapGood, "#00ff00", "Network maps: a node that answers, is linked, gave results"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapKnown, "#0080c0", "Network maps: second best: known, older, nothing new, passed on"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapWaiting, "#ffff00", "Network maps: asked or connecting, no answer yet"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapBad, "#ff0000", "Network maps: failed, no answer"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapIdle, "#808080", "Network maps: not asked, unknown, gone; quiet words of a picture"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapYou, "#ffff00", "Network maps: this computer and what it sent"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapThey, "#00ffff", "Network maps: a link the other side opened; a node you go through"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapTarget, "#00ffff", "Network maps: what a lookup looks for"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapRelayed, "#ff8000", "Network maps: a link through another user"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapFound, "#ff00ff", "Network maps: a node that gave results or stored them"); B.hide();   // [maps-3] not on the Appearance page yet
+    B.c(colors::MapBusy, "#ff00ff", "Network maps: busy, full; a user of the Hot List"); B.hide();   // [maps-3] not on the Appearance page yet
     B.c(colors::StatusLedOn, "#00ff00", "Connection indicator: on");
     B.c(colors::StatusLedOff, "#000000", "Connection indicator: off");
     B.c(colors::StatusLedConnecting, "#ffff00", "Connection indicator: connecting");
@@ -990,6 +1008,11 @@ static const QHash<QString, QString> &lightColorTable()
             // the Networks status lamp is a little traffic light: the same in both themes
             {"colors/statusLedOn", "#00ff00"}, {"colors/statusLedOff", "#000000"},
             {"colors/statusLedConnecting", "#ffff00"}, {"colors/statusLedError", "#ff0000"},
+            // [maps-3] the network maps: the hues of the graph colours, dark enough for a text of a list (4.5:1 on the list and on
+            // the selection, tst_theme): a view colours its rows with them
+            {"colors/mapGood", "#006000"}, {"colors/mapKnown", "#00508c"}, {"colors/mapWaiting", "#6e4a00"}, {"colors/mapBad", "#a00000"},
+            {"colors/mapIdle", "#575757"}, {"colors/mapYou", "#6e4a00"}, {"colors/mapThey", "#005a66"}, {"colors/mapTarget", "#005a66"},
+            {"colors/mapRelayed", "#8a3a00"}, {"colors/mapFound", "#7a0a7a"}, {"colors/mapBusy", "#7a0a7a"},
             {"colors/newsBackground", "#ffffff"}, {"colors/newsText", "#6e4a00"}, {"colors/newsLink", "#900090"},
             {"colors/suspectText", "#7a3a3a"},
         };

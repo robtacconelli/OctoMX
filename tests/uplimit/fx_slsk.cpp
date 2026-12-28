@@ -4,7 +4,9 @@
 #include "uplimit_fixture.h"
 
 #include "../soulseek/soulseek_node.h"
+#include "slsk_upload.h"
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QTimer>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
@@ -37,8 +39,14 @@ public:
     bool tokenRead = false, ok = false;
     qint64 size = 0, received = 0, slowBps = 0, allowance = 0;
     QTimer slowTick;
+    // [ed2kslots-617] r2 the ms after its first data at which it stops reading the file connection (it stays open)
+    qint64 stopReadAfterMs = -1;
+    QElapsedTimer since;
+    QTimer phase;
+    bool paused = false;
 
-    Taker(const QString &who, FakeServer &srv, quint16 uploaderPort, qint64 slow) : name(who), slowBps(slow)
+    Taker(const QString &who, FakeServer &srv, quint16 uploaderPort, qint64 slow, qint64 stopAfter = -1)
+        : name(who), slowBps(slow), stopReadAfterMs(stopAfter)
     {
         if (!fl.listen(QHostAddress::LocalHost, 0)) return;
         FakeServer::User u;
@@ -60,6 +68,7 @@ public:
     }
     ~Taker() override { qDeleteAll(accepted); }
     qint64 got() override { return received; }
+    qint64 unread() override { return f ? f->bytesAvailable() + kernelUnread(f->socketDescriptor()) : -1; }
     void queue(const QString &path) { p.write(frame32(peer::QueueUpload, Writer().str(path).d)); }
     void messages(QTcpSocket *s, In &x)
     {
@@ -93,6 +102,8 @@ public:
             if (f) return;   // one file connection at a time here
             f = s;
             x.raw = x.r.takeRest();
+        } else if (paused && s == f) {
+            return;
         } else if (slowBps > 0 && tokenRead) {
             const qint64 n = qMin<qint64>(allowance, s->bytesAvailable());
             if (n > 0) { x.raw += s->read(n); allowance -= n; }
@@ -104,6 +115,13 @@ public:
             x.raw.remove(0, 4);   // the token of the transfer
             tokenRead = true;
             s->write(QByteArray(8, '\0'));   // from the start
+            since.start();
+            if (stopReadAfterMs >= 0) {   // 128 KiB: above the loopback's segment size
+                s->setReadBufferSize(4096);
+                s->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 131072);
+                QObject::connect(&phase, &QTimer::timeout, s, [this] { paused = since.elapsed() >= stopReadAfterMs; });
+                phase.start(20);
+            }
             if (slowBps > 0) {
                 s->setReadBufferSize(4096);
                 s->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
@@ -146,6 +164,15 @@ public:
         plugin->timing.queueFirstAskMs = 200;
         plugin->timing.queueAskMs = 1500;
         plugin->timing.requeueMs = 300;
+        if (stallWindowMs > 0) {   // [ed2kslots-617] r2
+            plugin->timing.slotStallMs = stallWindowMs;
+            plugin->timing.slotStallHoldMs = stallHoldMs;
+        }
+        clock.start();
+        QObject::connect(plugin.get(), &mx::NetworkPlugin::logMessage, plugin.get(), [this](const QString &t) {
+            log.append({qint64(clock.elapsed()), t});
+            if (onLog) onLog(t);
+        });
         plugin->init(gnuttest::makeContext(&s, &lib, lim, dir));
         const QString file = dir + QStringLiteral("/share/Films/") + kName;
         QDir().mkpath(QFileInfo(file).path());
@@ -158,10 +185,30 @@ public:
     Down *add(const DownOpts &o) override
     {
         if (o.exempt) return nullptr;   // not here
-        takers.push_back(std::make_unique<Taker>(QStringLiteral("taker%1").arg(takers.size()), srv, plugin->port(), o.slowBps));
+        takers.push_back(std::make_unique<Taker>(QStringLiteral("taker%1").arg(takers.size()), srv, plugin->port(), o.slowBps, o.stopReadAfterMs));
         if (!takers.back()->ok) return nullptr;
         takers.back()->queue(QStringLiteral("OctoMX\\Films\\") + kName);
         return takers.back().get();
+    }
+    void stallTimes(qint64 windowMs, qint64 holdMs) override
+    {
+        stallWindowMs = windowMs;
+        stallHoldMs = holdMs;
+    }
+    // [ed2kslots-617] r2 it asks for the file again (QueueUpload, as the programs do when told the upload failed): 1 when
+    // its file waits in the uploader's queue (asked again, it keeps its place)
+    QList<std::pair<qint64, qint64>> linkBooking() override { return plugin->uploads()->linkBooking(); }   // [ed2kslots-617] r3
+    int askAgain(Down *d) override
+    {
+        for (const auto &t : takers) {
+            if (t.get() != d) continue;
+            t->queue(QStringLiteral("OctoMX\\Films\\") + kName);
+            QTest::qWait(500);
+            for (const mx::TransferInfo &r : plugin->uploads()->rows())
+                if (r.peer.id == t->name) return r.state == mx::TransferState::Queued ? 1 : 0;
+            return 0;
+        }
+        return -1;
     }
 
     FakeServer srv;
@@ -170,6 +217,8 @@ public:
     std::unique_ptr<SoulseekPlugin> plugin;
     QString dir;
     std::vector<std::unique_ptr<Taker>> takers;
+    QElapsedTimer clock;
+    qint64 stallWindowMs = 0, stallHoldMs = 0;
 };
 
 } // namespace

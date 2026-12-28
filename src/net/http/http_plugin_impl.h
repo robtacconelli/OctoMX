@@ -27,6 +27,10 @@ public:
     void start() override;
     void stop() override;
     NetworkStatus status() const override { return m_status; }
+    // [maps-1] http_map.cpp: the web servers of this session are the map's nodes and the rows of the tab "Http" (servers()
+    // has none). Nothing is told by itself: the map is read while somebody looks
+    bool hasMap() const override { return true; }
+    NetworkMap networkMap() const override;
     RangeSource *openSource(const QString &downloadId, const FileHashes &h, qint64 size,
                             const SearchSource &src) override;
 
@@ -40,9 +44,25 @@ public:
     void removeSource(HttpRangeSource *s);
     void reportHints(const QString &downloadId, const QUrl &self, const QStringList &mirrors, const FileHashes &hashes);
     void log(const QString &text) { emit logMessage(text); }
+    // [maps-1] http_map.cpp: what the tab "Http" of the Networks page lists
+    void serverUsed(const QUrl &url, const QUrl &from = QUrl());   // from: who sent us there (a redirect)
+    void serverFailed(const QUrl &url, const TypedText &why);
+    void serverGave(const QUrl &url);
 
 private:
     void setStatus(ConnState st, const TypedText &text);
+    // [maps-1] a server of this session, in memory only
+    static constexpr int kMaxServersSeen = 500;
+    struct ServerSeen {
+        QString key, name;           // httpHostKey(); the host as it is shown
+        int errors = 0;
+        TypedText lastError;         // cleared when a request succeeds
+        bool gave = false, passedOn = false;
+        quint64 firstUsed = 0, lastUsed = 0;
+    };
+    ServerSeen &seen(const QUrl &url);
+    QHash<QString, ServerSeen> m_seen;   // by key; the map has them in the order of their first use
+    quint64 m_useCount = 0;
     PluginContext m_ctx;
     NetworkStatus m_status;
     QNetworkAccessManager *m_nam = nullptr;

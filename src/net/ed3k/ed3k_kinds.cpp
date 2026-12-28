@@ -713,6 +713,18 @@ int KindStore::quotaHeldForTests() const
     return n;
 }
 
+void KindStore::heldByKind(qint64 *count, qint64 *bytes) const
+{
+    for (auto it = m_buckets.cbegin(); it != m_buckets.cend(); ++it) {
+        const int slot = Traffic::recordSlot(it.key().isEmpty() ? 0 : int(quint8(it.key().at(0))));   // bucketKey(): kind first
+        for (const Item &x : it->items) {
+            if (x.quotaOnly) continue;
+            ++count[slot];
+            bytes[slot] += x.bytes;
+        }
+    }
+}
+
 void KindStore::add(const QByteArray &bk, Bucket &b, const QByteArray &id, const Item &e)
 {
     m_rs.count(e.host, e.site, e.bytes, 1);

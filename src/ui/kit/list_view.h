@@ -47,6 +47,16 @@ public:
 
     // geometry of the tree decoration inside a column-0 cell (default: Search / Transfers layout)
     static QRect expanderRect(const QRect &cell, int boxX = 3);
+    // [maps-618] F-8 the colour a cell's text is drawn in: its own (the model's, else colors/listText); a selected row's
+    // plain text in colors/listSelectedText, and with `plainSelection` every text of a selected row (the state colour
+    // stays readable in the word of the State column), and at 4.5:1 at least: black or white where the theme's
+    // colors/listSelectedText reads worse on colors/listSelectedBackground
+    // [maps-618] B6 with plainSelection and the row's background (`back`, valid): a colour that reads at less than 4.5:1
+    // on it is made lighter or darker, in its own hue, until it does; a dim grey (dimmedFont()) until 7:1
+    static QColor textColor(const QColor &own, bool selected, bool plainSelection, const QColor &back = QColor());
+    // [maps-618] B6 a grey other than the list's text colour (a row that is off or not used): dim by its slant, italic,
+    // not by a low contrast
+    static bool dimmedFont(const QColor &own, const QColor &back);
     static constexpr int kTreeMargin = 21;   // text starts this far right in tree mode
 
 private:
@@ -100,12 +110,28 @@ public:
     // [ui-h] the smallest width of a column from what it shows: the widest of `texts` in the row font
     // (plus the cell padding), kept up to date when the fonts change. Wins over kMinColumn, also
     // when the list is too narrow (the list's minimum width grows instead: see minimumListWidth()).
-    void setMinimumColumnTexts(int column, const QStringList &texts);
+    // [uig-617] `lead`: design pixels the delegate draws in front of the text (the box of the Networks page's list)
+    void setMinimumColumnTexts(int column, const QStringList &texts, int lead = 0);
     // the width the visible columns need at least (their minimum widths + frame + scroll bar)
     int minimumListWidth() const;
     // [ui-h] the background colour key of this list (default colors/listBackground; the chat user
     // list uses colors/chatUserListBackground)
     void setBackgroundKey(const QString &key);
+    // [maps-618] F-8 a selected row in the theme's selected text colour, whatever colour its cells have (the lists of the
+    // Networks page, where grey and red rows are the usual case); the classic lists keep their state colours (default)
+    void setPlainSelection(bool on);
+    bool plainSelection() const { return m_plainSelection; }
+    // [maps-618] F-13 more room (device pixels) after the numbers of the last visible column, so that they do not run
+    // into the scroll bar beside them (the lists of the Networks page); the classic lists keep their 5 px (0)
+    void setLastColumnRoom(int px);
+    int lastColumnRoom() const { return m_lastColumnRoom; }
+    // [maps-618] B5 an untouched list (the default widths, no layout of the user) gives a column that would cut a text
+    // room from the columns that have more than their texts need, as far as they have it; again when the rows change.
+    // Call after setModel(). The lists of the Networks page; the classic lists keep their widths (default)
+    void setContentFit(bool on);
+    // the width the texts of a column need now: the widest cell (icon, font and the margins the delegate draws) and the
+    // header's title; tests and setContentFit()
+    int contentWidth(int column) const;
     QString backgroundKey() const { return m_backgroundKey; }
     // [ui-e] columns hidden until the user shows them (header right-click ▸ column chooser)
     void setDefaultHiddenColumns(const QList<int> &columns);
@@ -184,6 +210,7 @@ protected:
 
 private:
     friend class MxHeaderView;
+    friend class MxItemDelegate;   // [maps-618] visibleColumns() for the room of the last column
     void scheduleSave();
     void updateRowHeightSilently();   // [theme-1]
     QModelIndex lastVisibleRow() const;
@@ -238,8 +265,15 @@ private:
     bool m_treeMode = false;
     QList<int> m_defaultWidths;
     QHash<int, QStringList> m_minTexts;                     // [ui-h] setMinimumColumnTexts
+    QHash<int, int> m_minTextLead;                          // [uig-617] its `lead` (design px)
     mutable QHash<int, int> m_minTextWidth;                 // [ui-h] cache (cleared on font change)
     QString m_backgroundKey = QStringLiteral("colors/listBackground");   // [ui-h]
+    bool m_plainSelection = false;   // [maps-618] F-8
+    int m_lastColumnRoom = 0;        // [maps-618] F-13
+    bool m_contentFit = false;       // [maps-618] B5
+    QTimer *m_fitTimer = nullptr;
+    mutable QHash<int, int> m_contentNeed;   // contentWidth() by column (and whether it is the last), until the rows change
+    int measureContent(int column) const;
     mx::Settings *m_settings = nullptr;
     QString m_stateName;
     QTimer *m_saveTimer = nullptr;

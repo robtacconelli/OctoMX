@@ -3,6 +3,8 @@
 #include "i2p_node.h"
 
 #include "mx/i2p.h"
+#include "mx/maps/i2p_map.h"
+#include "overlay_plugin_impl.h"
 #include "ovl_util.h"
 
 #include <QtCore/QCryptographicHash>
@@ -86,8 +88,38 @@ I2pNode::I2pNode(mx::I2p *i2p, QObject *parent) : RatsNode(parent), m_i2p(i2p)
 {
     m_tick.setInterval(1000);
     connect(&m_tick, &QTimer::timeout, this, &I2pNode::tick);
-    if (i2p) connect(i2p, &mx::I2p::changed, this, &I2pNode::update);
+    if (!i2p) return;
+    connect(i2p, &mx::I2p::changed, this, &I2pNode::update);
 }
+
+// [maps-1] the links of this node in the list of the I2P tab. [maps-618] Asked by the plugin (mapI2pContacts), no
+// longer handed to I2p; NetworkManager::i2pMap() admits only addresses inside I2P
+QList<mx::MapNode> I2pNode::mapContacts() const
+{
+    QList<mx::MapNode> l;
+    for (const auto &p : std::as_const(m_peers)) {
+        mx::MapNode n;
+        n.id = p->id;
+        n.address = p->address;
+        mx::i2pmap::Node d;
+        d.kind = mx::i2pmap::Kind::Contact;
+        d.inbound = p->inbound;
+        d.linkedSince = p->sinceMs;
+        n.detail = d;
+        l << n;
+    }
+    return l;
+}
+
+QList<mx::MapNode> i2pMapContacts(const RatsNode *node)
+{
+    if (const auto *i2p = qobject_cast<const I2pNode *>(node)) return i2p->mapContacts();
+    if (const auto *both = qobject_cast<const BothNode *>(node)) return both->mapContacts();
+    return {};
+}
+
+// [maps-618] OverlayPlugin's one map hook for I2P (overlay_plugin_impl.h), here beside the node it reads
+QList<MapNode> OverlayPlugin::mapI2pContacts() const { return i2pMapContacts(node()); }
 
 I2pNode::~I2pNode() { I2pNode::stop(); }
 
@@ -400,6 +432,7 @@ void I2pNode::onFrame(const std::shared_ptr<Link> &l, char type, const QByteArra
             const bool mine = !l->inbound;
             if (mine != (m_nodeId < l->id)) return dropLink(l, QStringLiteral("double"));
         }
+        l->sinceMs = nowMs();
         m_peers.insert(l->id, l);
         m_contacts[l->address].seenMs = nowMs();
         if (old) {

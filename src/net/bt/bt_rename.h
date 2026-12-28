@@ -39,6 +39,12 @@ QString shownName(const lt::file_storage &fs, const QMap<int, QString> &names);
 void noteNamesIn(TorrentSnapshot &s, const lt::file_storage &fs, const QString &ownName, const QMap<int, QString> &names);
 // '/' separators, no "./", no trailing '/'
 QString cleanRel(const QString &path);
+// [readd-617] r6: a path for a file of a torrent that a rename or a note of left names gives: relative, inside the save
+// folder, and each part of it either one the torrent has already (the part at the same place of a path of `keep`: its
+// own path, where it is now) or a name the Windows name rules take as it is (mx::names::problem() None, on every system:
+// no ':' (a drive "C:x", a stream), no trailing dot or space, no reserved device name, no '\', not the form of a working
+// file). badPart: the part that breaks them (empty: not relative or outside)
+bool pathKeepsNameRules(const QString &rel, const QStringList &keep, QString *badPart = nullptr);
 // [iss-12] what the engine is told when files of a torrent got free names (told: "a.bin" as "a (2).bin", ...;
 // empty: nothing)
 QString namesNotice(const QStringList &told);

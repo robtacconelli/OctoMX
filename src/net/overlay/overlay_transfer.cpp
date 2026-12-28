@@ -618,10 +618,14 @@ void OverlayPlugin::reportWaiting()
     QHash<QString, int> userActive;
     for (const UploadSession *s : m_uploads)
         if (s->active) ++userActive[s->userId];
-    int n = 0;
-    for (const UploadSession *s : m_uploadQueue)
-        if (userActive.value(s->userId) < perUser) ++n;
-    m_slots->setWaiting(Net::Overlay, n, 5000);   // a push network: it takes a free slot at once
+    int n = 0, fresh = 0;
+    const qint64 now = nowMs();
+    for (const UploadSession *s : m_uploadQueue) {
+        if (userActive.value(s->userId) >= perUser || stallHeld(s->nodeId, now)) continue;   // [ed2kslots-617] r2 not a held one
+        ++n;
+        if (!mx::slowRecently(m_upLinks.value(s->nodeId).slowAtMs, now)) ++fresh;
+    }
+    m_slots->setWaiting(Net::Overlay, n, 5000, fresh);   // a push network: it takes a free slot at once
 }
 
 namespace {
@@ -738,10 +742,12 @@ void OverlayPlugin::onGetOpen(const QString &nodeId, const QJsonObject &o)
     const bool small = bypass > 0 && file.size <= bypass;
     Q_UNUSED(active)
     const bool room = maxUp > 0 && slotFree();
-    if (maxUp > 0 && userActive < perUser && (room || small)) {
+    // [ed2kslots-617] r2 a node that lost a slot for taking too little is queued until its hold ends
+    if (maxUp > 0 && userActive < perUser && (room || small) && !stallHeld(nodeId, nowMs())) {
         s->active = true;
         s->startedMs = nowMs();
         takeSlot(s, !room);   // [net-3] the small file bypass goes beyond the total
+        if (room) m_stallFreed.taken();   // [ed2kslots-617] r2
         m_uploads.insert(key, s);
         sendSlot(this, s, QStringLiteral("ready"));
         reportUpload(s, true);
@@ -787,12 +793,20 @@ void OverlayPlugin::promoteQueue()
     for (const UploadSession *s : m_uploads)
         if (s->active) { ++active; ++userActive[s->userId]; }
     bool changed = false;
+    const qint64 now = nowMs();
     reportWaiting();   // [net-3] the pool weighs who waits before it says whether a slot is ours
     for (int i = 0; i < m_uploadQueue.size() && (m_slots ? maxUp > 0 && m_slots->available(Net::Overlay) > 0 : active < maxUp);) {
         UploadSession *s = m_uploadQueue[i];
         if (userActive.value(s->userId) >= perUser) { ++i; continue; }
+        if (stallHeld(s->nodeId, now)) {   // [ed2kslots-617] r2 passed over until its hold ends (uploadsTick asks again)
+            const qint64 until = m_upLinks.value(s->nodeId).holdUntilMs;
+            m_stallWakeMs = m_stallWakeMs > 0 ? qMin(m_stallWakeMs, until) : until;
+            ++i;
+            continue;
+        }
         m_uploadQueue.removeAt(i);
         takeSlot(s, false);
+        m_stallFreed.taken();   // [ed2kslots-617] r2
         s->active = true;
         s->startedMs = s->lastActivityMs = nowMs();
         ++active;
@@ -1009,7 +1023,9 @@ void OverlayPlugin::pumpUpload(UploadSession *s)
                 if (n <= 0) return throttleUpload(s);
             }
             const qint64 off = r.off + r.sent;
-            sendDataFrame(s->nodeId, makeDataFrame(s->sid, r.rq, off, s->buf.constData() + s->bufPos, n));
+            const QByteArray frame = makeDataFrame(s->sid, r.rq, off, s->buf.constData() + s->bufPos, n);
+            sendDataFrame(s->nodeId, frame);
+            m_upLinks[s->nodeId].handed += frame.size();   // [ed2kslots-617] r2 linkTaken()
             if (m_ctx.limiter && exempt) m_ctx.limiter->accountExempt(RateLimiter::Up, Net::Overlay, 0, n);   // [bw-1] the frame's wire is not charged
             else if (m_ctx.limiter) m_ctx.limiter->accountTraffic(RateLimiter::Up, Net::Overlay, 0, n);   // [glue-3] wire counted by RatsNode
             s->bufPos += n;
@@ -1220,7 +1236,13 @@ void OverlayPlugin::uploadsTick()
             s->rateWindowBytes = 0;
             s->rateWindowStart = now;
         }
-        if (s->active && s->reqs.empty() && !s->reading && now - s->lastActivityMs > m_t.uploadIdleMs) {
+        if (s->active && closeIfStalled(s, now)) continue;   // [ed2kslots-617] r2
+        // [ed2kslots-617] r2 and the downloader has what was sent (one that has not cannot ask yet: if it takes nothing,
+        // that is closeIfStalled()'s)
+        qint64 backlog = -1;
+        linkTaken(s->nodeId, &backlog);
+        const bool drained = backlog >= 0 ? backlog <= mx::kStallInFlight : isWritable(s->nodeId);
+        if (s->active && s->reqs.empty() && !s->reading && drained && now - s->lastActivityMs > m_t.uploadIdleMs) {
             closeUpload(s, QStringLiteral("idle"), true);   // the downloader stopped asking: "Finished"
             continue;
         }
@@ -1232,6 +1254,126 @@ void OverlayPlugin::uploadsTick()
         }
         reportUpload(s, false);
     }
+    // [ed2kslots-617] r2 a held request's hold ended: it may take a free slot now. Nodes without uploads forget their
+    // count once their hold and the strikes' memory are past
+    if (m_stallWakeMs > 0 && now >= m_stallWakeMs) {
+        m_stallWakeMs = 0;
+        promoteQueue();
+    }
+    if (!m_upLinks.isEmpty()) {
+        QSet<QString> busy;
+        for (const UploadSession *s : std::as_const(m_uploads)) busy.insert(s->nodeId);
+        for (auto it = m_upLinks.begin(); it != m_upLinks.end();)
+            it = !busy.contains(it.key()) && it->holdUntilMs <= now && now - it->strikes.lastMs > mx::kStallMemoryMs ? m_upLinks.erase(it) : std::next(it);
+    }
+}
+
+// [ed2kslots-617] r2 what the node took (RatsNode::linkStats, sampled once a second): the bytes its link acknowledged
+// where librats knows them (UDP, TCP under Linux; all the link's traffic: the uploads' and the control messages', which
+// is small), else the upload bytes handed to its link less what librats still holds for it (its own queue: what the
+// system holds unsent or unacknowledged then counts as taken, up to its send buffer). Nothing known (-1 in *backlog): all
+// that was handed counts, and the link stops taking more when librats' queue for it is full (2 MiB): then a node that
+// stops taking is seen up to that much later
+qint64 OverlayPlugin::linkTaken(const QString &nodeId, qint64 *backlog) const
+{
+    const RatsNode::LinkStats l = m_node ? m_node->linkStats(nodeId) : RatsNode::LinkStats();
+    if (backlog) *backlog = l.backlog;
+    if (l.delivered > 0) return l.delivered;
+    return m_upLinks.value(nodeId).handed - qMax<qint64>(0, l.backlog);
+}
+
+QList<std::pair<qint64, qint64>> OverlayPlugin::linkBooking() const
+{
+    QList<std::pair<qint64, qint64>> l;
+    for (const UploadSession *s : std::as_const(m_uploads))
+        if (s->active) l.append({s->stall.sampledMs(), s->stall.linkTotalMs()});
+    return l;
+}
+
+bool OverlayPlugin::stallHeld(const QString &nodeId, qint64 now) const
+{
+    const auto it = m_upLinks.constFind(nodeId);
+    return it != m_upLinks.constEnd() && it->holdUntilMs > now;
+}
+
+// queued requests of other nodes that could take the slot of `s` (below their user's limit, not held), or with the shared
+// slots downloads of another network that wait; in *fresh those of them the slow rule did not give back lately
+int OverlayPlugin::queuedWanting(const UploadSession *s, int *fresh)
+{
+    const int perUser = qBound(1, setting(QString(keys::transfers::MaxUploadsPerUser), 2).toInt(), 100);
+    QHash<QString, int> userActive;
+    for (const UploadSession *u : std::as_const(m_uploads))
+        if (u->active) ++userActive[u->userId];
+    const qint64 now = nowMs();
+    int waiting = 0;
+    *fresh = 0;
+    for (const UploadSession *q : std::as_const(m_uploadQueue)) {
+        if (q->nodeId == s->nodeId || userActive.value(q->userId) >= perUser || stallHeld(q->nodeId, now)) continue;
+        ++waiting;
+        if (!mx::slowRecently(m_upLinks.value(q->nodeId).slowAtMs, now)) ++*fresh;
+    }
+    if (m_slots)
+        for (int n = 0; n <= int(LastNet); ++n)
+            if (Net(n) != Net::Overlay) {
+                waiting += m_slots->waiting(Net(n));
+                *fresh += m_slots->freshWaiting(Net(n));
+            }
+    return waiting;
+}
+
+// one could take the slot, and not one a slot given back a moment ago waits for already
+bool OverlayPlugin::slotWanted(const UploadSession *s)
+{
+    int fresh = 0;
+    return queuedWanting(s, &fresh) > m_stallFreed.pending(nowMs(), 5000);
+}
+
+// mx/upload_stall.h: the node took too little of what waited for it, for the link and not for the limit, and a queued
+// download could have the slot. The slot is closed with the reason "slow": the downloader re-opens (every version does
+// that for any reason but "cancelled") and is queued behind those that waited, with no slot before its hold. Nothing
+// is dropped (no count to correct, unlike the other networks): what was handed to the link stays in librats' queue for
+// that node and is sent while the link lives. [ed2kslots-617] r2 The slow rule the same way: under a tenth of its part
+// of the limit over its window (not a LAN peer the limit does not hold: no part), one slot a minute, one of those that
+// could have it not given back so lately; no strike, its fixed hold
+bool OverlayPlugin::closeIfStalled(UploadSession *s, qint64 now)
+{
+    qint64 backlog = -1;
+    const qint64 taken = linkTaken(s->nodeId, &backlog);
+    const bool limited = m_ctx.limiter && !lanPeer(this, s->nodeId);
+    // [ed2kslots-617] r3 in flight: mx::inFlightAllowance, the one rule of every network (before: a fixed 32 KiB)
+    const qint64 share = limited ? m_ctx.limiter->flowShareBps(RateLimiter::Up, Net::Overlay, s) : 0;
+    const qint64 rate = s->rate.sample(now, taken);
+    const bool onLink = backlog >= 0 ? backlog > mx::inFlightAllowance(share, rate) : !isWritable(s->nodeId);
+    const bool stalled = s->stall.sample(now, taken, !s->reqs.empty() || onLink, onLink, m_t.uploadStallMs) && slotWanted(s);
+    const qint64 part = limited ? m_ctx.limiter->evenPartBps(RateLimiter::Up) : 0;
+    bool slow = s->slow.sample(now, taken, part, onLink, mx::slowTimes().windowMs) && !stalled && m_slowGap.due(now);
+    if (slow) {
+        int fresh = 0;
+        const int waiting = queuedWanting(s, &fresh);
+        slow = fresh > 0 && waiting > m_stallFreed.pending(now, 5000);
+    }
+    if (!stalled && !slow) return false;
+    UpLink &l = m_upLinks[s->nodeId];
+    m_stallFreed.freed(now);
+    if (stalled) {
+        const qint64 hold = l.strikes.next(now, m_t.uploadStallHoldMs);
+        l.holdUntilMs = now + hold;
+        Q_EMIT logMessage(QStringLiteral("OctoMX overlay: an upload went back to the queue: its downloader took %1 bytes in %2 s while "
+                                         "data waited for it; no slot for it for %3 s")
+                              .arg(QString::number(s->stall.takenInWindow(taken)), QString::number(s->stall.windowMs(now) / 1000),
+                                   QString::number(hold / 1000)));
+    } else {
+        l.holdUntilMs = qMax(l.holdUntilMs, now + mx::slowTimes().holdMs);
+        l.slowAtMs = now;
+        m_slowGap.released(now);
+        Q_EMIT logMessage(QStringLiteral("OctoMX overlay: a slow upload went back to the queue: its downloader took %1 KiB/s of its "
+                                         "part of %2 KiB/s over %3 s; no slot for it for %4 s")
+                              .arg(QString::number(double(s->slow.takenBps()) / 1024, 'f', 1),
+                                   QString::number(double(s->slow.partBps()) / 1024, 'f', 1), QString::number(s->slow.spanMs() / 1000),
+                                   QString::number((l.holdUntilMs - now) / 1000)));
+    }
+    closeUpload(s, QStringLiteral("slow"), true, TransferState::TimedOut, MX_TT("Timed Out"));
+    return true;
 }
 
 } // namespace mx::ovl

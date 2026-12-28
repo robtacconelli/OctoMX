@@ -3,6 +3,7 @@
 
 #include <QtCore/QMetaMethod>
 
+#include <cmath>
 #include <functional>
 
 #include <QtCore/QAbstractProxyModel>
@@ -44,6 +45,157 @@ QSize MxItemDelegate::sizeHint(const QStyleOptionViewItem &opt, const QModelInde
 {
     const QString t = idx.data(Qt::DisplayRole).toString();
     return QSize(opt.fontMetrics.horizontalAdvance(t) + S(8), m_view->rowHeight());
+}
+
+namespace {
+// the colour in its own hue and saturation, lighter or darker until it reads at `target` on `back` (the way that can
+// reach it)
+QColor readable(const QColor &fg, const QColor &back, double target)
+{
+    // asked for every cell at every paint, of a few colours: kept (painting happens in the GUI thread only)
+    static QHash<QPair<quint64, int>, QRgb> known;
+    const QPair<quint64, int> key{(quint64(fg.rgba()) << 32) | back.rgba(), int(target * 10)};
+    if (const auto it = known.constFind(key); it != known.cend()) return QColor::fromRgba(it.value());
+    if (known.size() > 512) known.clear();
+    if (Colors::contrast(fg, back) >= target) {
+        known.insert(key, fg.rgba());
+        return fg;
+    }
+    const bool darkBack = Colors::contrast(QColor(Qt::white), back) >= Colors::contrast(QColor(Qt::black), back);
+    float h, s, l, a;
+    fg.getHslF(&h, &s, &l, &a);
+    // a search between the colour as it is and white (black): the first lightness that reads
+    float lo = l, hi = darkBack ? 1.0f : 0.0f;
+    QColor best = darkBack ? QColor(Qt::white) : QColor(Qt::black);
+    for (int i = 0; i < 16; ++i) {
+        const float mid = (lo + hi) / 2;
+        const QColor c = QColor::fromHslF(h < 0 ? 0 : h, s, mid, a);
+        if (Colors::contrast(c, back) >= target) {
+            best = c;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    known.insert(key, best.rgba());
+    return best;
+}
+} // namespace
+
+bool MxItemDelegate::dimmedFont(const QColor &own, const QColor &back)
+{
+    // a grey other than the list's text: a row that is off or not used
+    return own.isValid() && back.isValid() && own.hslSaturationF() < 0.15f && own != color(keys::colors::ListText);
+}
+
+QColor MxItemDelegate::textColor(const QColor &own, bool selected, bool plainSelection, const QColor &back)
+{
+    // [maps-618] B6 a colour of a state at 4.5:1 at least; a dim grey (hard to read at 4.5:1 on a dark list) at 7:1, and
+    // the row is told dim by its slant (dimmedFont())
+    if (!selected && plainSelection && back.isValid() && own.isValid()) return readable(own, back, dimmedFont(own, back) ? 7.0 : 4.5);
+    const QColor fg = own.isValid() ? own : color(keys::colors::ListText);
+    // [ui-h] colors/listSelectedText: the plain text of a selected row (state colours stay, as in the original WinMX);
+    // [maps-618] F-8 every text of it where the list asks so
+    if (selected && plainSelection) {
+        // a list that asks for it reads at 4.5:1 at least: where the theme's pair does not (Classic: white on its grey,
+        // 3.9:1) the one of black and white that reads better on the theme's background
+        const QColor text = color(keys::colors::ListSelectedText), back = color(keys::colors::ListSelectedBackground);
+        if (Colors::contrast(text, back) >= 4.5) return text;
+        return Colors::contrast(QColor(Qt::black), back) >= Colors::contrast(QColor(Qt::white), back) ? QColor(Qt::black) : QColor(Qt::white);
+    }
+    // [unshared-617] the inactive grey (a greyed row of Shared Files, a file waiting for its hashes) was the grey of the
+    // Classic selection itself: unreadable on a selected row. It is the plain selected text there (the slant still tells)
+    if (selected && (fg == color(keys::colors::ListText) || fg == color(ckeys::ListInactive)))
+        return color(keys::colors::ListSelectedText);
+    return fg;
+}
+
+void MxListView::setPlainSelection(bool on)
+{
+    m_plainSelection = on;
+    viewport()->update();
+}
+
+void MxListView::setLastColumnRoom(int px)
+{
+    m_lastColumnRoom = qMax(0, px);
+    viewport()->update();
+}
+
+void MxListView::setContentFit(bool on)
+{
+    m_contentFit = on;
+    if (on && !m_fitTimer && model()) {
+        // the rows change many times a second on a busy tab: one new layout after them
+        m_fitTimer = new QTimer(this);
+        m_fitTimer->setSingleShot(true);
+        m_fitTimer->setInterval(0);
+        connect(m_fitTimer, &QTimer::timeout, this, [this] { if (m_contentFit && m_autoFill) autoFill(); });
+        // what the texts need is measured again once after the rows changed (a list of 2,000 rows: some ms), not at every
+        // layout of the columns (a resize, the scroll bar)
+        const auto later = [this] {
+            m_contentNeed.clear();
+            m_fitTimer->start();
+        };
+        connect(model(), &QAbstractItemModel::modelReset, m_fitTimer, later);
+        connect(model(), &QAbstractItemModel::rowsInserted, m_fitTimer, later);
+        connect(model(), &QAbstractItemModel::rowsRemoved, m_fitTimer, later);
+        connect(model(), &QAbstractItemModel::dataChanged, m_fitTimer, later);
+        connect(model(), &QAbstractItemModel::layoutChanged, m_fitTimer, later);
+        connect(verticalScrollBar(), &QScrollBar::valueChanged, m_fitTimer, later);   // other rows on the screen
+    }
+    autoFill();
+}
+
+int MxListView::contentWidth(int column) const
+{
+    const QAbstractItemModel *m = model();
+    if (!m || column < 0 || column >= m->columnCount()) return 0;
+    const QList<int> visible = visibleColumns();
+    const int key = column * 2 + (!visible.isEmpty() && visible.last() == column ? 1 : 0);   // the last column has more room
+    if (const auto it = m_contentNeed.constFind(key); it != m_contentNeed.cend()) return it.value();
+    const int need = measureContent(column);
+    m_contentNeed.insert(key, need);
+    return need;
+}
+
+int MxListView::measureContent(int column) const
+{
+    const QAbstractItemModel *m = model();
+    const QFontMetrics base(font());
+    const QString head = m->headerData(column, Qt::Horizontal, Qt::DisplayRole).toString();
+    // the header's title with the margins the style draws (6 px each side, ui/kit/classic_style.cpp CE_HeaderLabel)
+    int need = head.isEmpty() ? 0 : QFontMetrics(header()->font()).horizontalAdvance(head) + S(12);
+    const QList<int> shown = visibleColumns();
+    const bool last = !shown.isEmpty() && shown.last() == column;
+    // a long list: its first rows and those on the screen say enough (2,000 rows measured after every change would cost
+    // more than the paint of the list)
+    const int first = qMin(m->rowCount(), 200);
+    const QModelIndex top = indexAt(QPoint(0, 0)), bottom = indexAt(QPoint(0, viewport()->height() - 1));
+    const int from = top.isValid() ? qMax(first, top.row()) : first;
+    const int to = !top.isValid() ? first : bottom.isValid() ? bottom.row() + 1 : qMin(m->rowCount(), from + 100);
+    QList<int> rows;
+    for (int r = 0; r < first; ++r) rows << r;
+    for (int r = from; r < to; ++r) rows << r;
+    for (const int r : std::as_const(rows)) {
+        const QModelIndex i = m->index(r, column);
+        const QString text = i.data(Qt::DisplayRole).toString();
+        if (text.isEmpty()) continue;
+        // as MxItemDelegate::paint() draws it: 2 px, the icon and its gap, the text, then 2 px (4 px after a number, and
+        // the room of the last column)
+        int w = S(2);
+        if (const QVariant deco = i.data(Qt::DecorationRole); deco.canConvert<QPixmap>())
+            if (const QPixmap pm = deco.value<QPixmap>(); !pm.isNull()) w += pm.width() + S(m_iconGap);
+        const QVariant fv = i.data(Qt::FontRole);
+        QFont f = fv.isValid() ? fv.value<QFont>() : font();
+        if (m_plainSelection && MxItemDelegate::dimmedFont(i.data(Qt::ForegroundRole).value<QColor>(), color(m_backgroundKey))) f.setItalic(true);
+        w += f == font() ? base.horizontalAdvance(text) : QFontMetrics(f).horizontalAdvance(text);
+        const QVariant al = i.data(Qt::TextAlignmentRole);
+        const bool right = al.isValid() && (Qt::Alignment(al.toInt()) & Qt::AlignRight);
+        w += right ? S(4) + (last ? m_lastColumnRoom : 0) : S(2);
+        need = qMax(need, w);
+    }
+    return need;
 }
 
 QRect MxItemDelegate::expanderRect(const QRect &cell, int boxX)
@@ -156,23 +308,30 @@ void MxItemDelegate::paint(QPainter *p, const QStyleOptionViewItem &opt, const Q
     const QVariant fv = idx.data(Qt::FontRole);
     if (fv.isValid())
         f = fv.value<QFont>();
+    // [maps-618] B6 a list with plain selection: every colour reads at 4.5:1 on the row (a dim grey made brighter is
+    // told by its slant)
+    const QColor own = idx.data(Qt::ForegroundRole).value<QColor>();
+    const bool selected = opt.state & QStyle::State_Selected;
+    const QColor back = m_view->plainSelection() && !selected ? color(m_view->backgroundKey()) : QColor();
+    if (back.isValid() && dimmedFont(own, back))
+        f.setItalic(true);
     p->setFont(f);
     const QFontMetrics fm(f);
 
-    QColor fg = idx.data(Qt::ForegroundRole).value<QColor>();
-    if (!fg.isValid())
-        fg = color(keys::colors::ListText);
-    // [ui-h] colors/listSelectedText: the plain text of a selected row (state colours stay, as in the original WinMX)
-    if ((opt.state & QStyle::State_Selected) && fg == color(keys::colors::ListText))
-        fg = color(keys::colors::ListSelectedText);
+    const QColor fg = textColor(own, selected, m_view->plainSelection(), back);
     const QString text = idx.data(Qt::DisplayRole).toString();
     const QVariant al = idx.data(Qt::TextAlignmentRole);
     const Qt::Alignment align = al.isValid() ? Qt::Alignment(al.toInt()) : Qt::Alignment(Qt::AlignLeft);
     const int hAlign = int(align & Qt::AlignHorizontal_Mask);
     // as in the original WinMX: numbers end 5 px before the column edge (measured), text starts 2 px after it
     QRect tr = trBase;
-    if (hAlign & Qt::AlignRight)
+    if (hAlign & Qt::AlignRight) {
         tr.setRight(r.right() - S(4));
+        if (m_view->lastColumnRoom() > 0) {   // [maps-618] F-13 the last visible column: clear of the scroll bar
+            const QList<int> shown = m_view->visibleColumns();
+            if (!shown.isEmpty() && shown.last() == idx.column()) tr.setRight(r.right() - S(4) - m_view->lastColumnRoom());
+        }
+    }
     const bool clip = idx.data(ClipRole).toBool();
 
     // progress bar (kit/piece_bar.h): the classic WinMX cell, a 6-px block, a 2-px gap, then a framed
@@ -345,6 +504,7 @@ MxListView::MxListView(QWidget *parent) : QTreeView(parent)
         }
     });
     connect(Colors::instance(), &Colors::changed, this, [this] {
+        m_contentNeed.clear();   // [maps-618] B5 a dim row is italic (MxItemDelegate::dimmedFont)
         QPalette p = palette();
         p.setColor(QPalette::Base, color(m_backgroundKey));
         p.setColor(QPalette::Window, color(m_backgroundKey));
@@ -361,6 +521,7 @@ MxListView::MxListView(QWidget *parent) : QTreeView(parent)
     // header heights grow with the font (the 11-px default keeps the measured 14 / 17 px)
     connect(Fonts::instance(), &Fonts::changed, this, [this] {
         m_minTextWidth.clear();   // [ui-h]
+        m_contentNeed.clear();    // [maps-618] B5
         setFont(dynamicFont());
         header()->setFont(normalFont());
         header()->setFixedHeight(headerHeightFor(normalFont()));
@@ -499,14 +660,15 @@ int MxListView::minimumColumnWidth(int column) const
             w = qMax(w, fm.horizontalAdvance(t));
         const QString head = model() ? model()->headerData(column, Qt::Horizontal, Qt::DisplayRole).toString() : QString();
         const int hw = head.isEmpty() ? 0 : QFontMetrics(header()->font()).horizontalAdvance(head) + S(8);
-        cached = m_minTextWidth.insert(column, qMax(w + S(6), hw));
+        cached = m_minTextWidth.insert(column, qMax(w + S(6) + S(m_minTextLead.value(column)), hw));
     }
     return qMax(base, cached.value());
 }
 
-void MxListView::setMinimumColumnTexts(int column, const QStringList &texts)
+void MxListView::setMinimumColumnTexts(int column, const QStringList &texts, int lead)
 {
     m_minTexts.insert(column, texts);
+    m_minTextLead.insert(column, lead);
     m_minTextWidth.clear();
     scheduleLayout();
 }
@@ -707,6 +869,24 @@ void MxListView::autoFill()
             }
             want << w;
         }
+    }
+    if (m_autoFill && m_contentFit) {
+        // [maps-618] B5 a column that would cut its texts takes what the others have beyond their own texts' need
+        QList<int> need;
+        double short_ = 0, spare = 0, sum = 0;
+        for (int k = 0; k < cols.size(); ++k) {
+            need << contentWidth(cols[k]);
+            sum += want[k];
+        }
+        // the shares as pixels of this width (the last column ends at the edge)
+        for (int k = 0; k < cols.size(); ++k) {
+            if (sum > 0) want[k] = want[k] * avail / sum;
+            (want[k] < need[k] ? short_ : spare) += std::abs(need[k] - want[k]);
+        }
+        const double move = qMin(short_, spare);
+        if (move > 0)
+            for (int k = 0; k < cols.size(); ++k)
+                want[k] += want[k] < need[k] ? (need[k] - want[k]) * move / short_ : -(want[k] - need[k]) * move / spare;
     }
     QList<int> mins;
     for (int c : cols)
@@ -1525,7 +1705,9 @@ void MxListView::mouseDoubleClickEvent(QMouseEvent *e)
 {
     const QModelIndex idx = rowIndexAt(e->position().toPoint());
     if (e->button() == Qt::LeftButton && idx.isValid()) {
-        emit rowActivated(idx.sibling(idx.row(), 0));
+        // [maps-1] a delegate that takes the double click (the switch box of the Networks page's Overview) opens nothing
+        if (!edit(indexAt(e->position().toPoint()), DoubleClicked, e))
+            emit rowActivated(idx.sibling(idx.row(), 0));
         return;
     }
     QTreeView::mouseDoubleClickEvent(e);

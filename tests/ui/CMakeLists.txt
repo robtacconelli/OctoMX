@@ -160,6 +160,15 @@ if(TARGET tst_search_batch)
 endif()
 # [fw-ui] what OctoMX tells a user whose ports are closed: the Connection Test's summary and levels, the Networks pages
 # (a real core with fake networks, the real main window)
+mx_ui_test(tst_network_tabs)   # [maps-1] one tab per network
+mx_ui_test(tst_protocol_tab)   # [27 Dec] the three tabs: Protocol Networks (6.16 restored) and Network Maps
+mx_ui_test(tst_server_model)   # [maps-1] the list of a network's tab: merges, order, selection, signals counted
+# [maps-1] what the maps are drawn with (tst_map_canvas) and one test per network's map (tst_map_<network>.cpp)
+file(GLOB MX_MAP_TESTS CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} tst_map_*.cpp)
+foreach(t IN LISTS MX_MAP_TESTS)
+    get_filename_component(t ${t} NAME_WE)
+    mx_ui_test(${t})
+endforeach()
 mx_ui_test(tst_fwui)
 if(TARGET tst_fwui)
     target_link_libraries(tst_fwui PRIVATE mxcore)

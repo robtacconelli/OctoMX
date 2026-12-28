@@ -4,6 +4,7 @@
 
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
+#include <QtCore/QDeadlineTimer>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QUrl>
 #include <QtCore/QXmlStreamReader>
@@ -15,6 +16,29 @@
 namespace mx::web {
 
 static constexpr int kMaxItems = 2000;
+
+// [maps-618] the budget of the parse running on this thread (parseResponse(), applyDetails())
+namespace {
+thread_local QDeadlineTimer t_budget(QDeadlineTimer::Forever);
+thread_local bool t_overBudget = false;
+bool overBudget()
+{
+    if (!t_overBudget && t_budget.hasExpired()) t_overBudget = true;
+    return t_overBudget;
+}
+struct Budget {
+    explicit Budget(int ms)
+    {
+        t_budget = ms < 0 ? QDeadlineTimer(QDeadlineTimer::Forever) : QDeadlineTimer(ms);
+        t_overBudget = false;
+    }
+    ~Budget()
+    {
+        t_budget = QDeadlineTimer(QDeadlineTimer::Forever);
+        t_overBudget = false;
+    }
+};
+} // namespace
 static constexpr int kMaxBody = 4 * 1024 * 1024;
 
 QString variantText(const QVariant &v)
@@ -172,13 +196,12 @@ static int toCount(const QString &s)
     return int(qMin<qint64>(v, 1 << 30));
 }
 
-static QString cleanUrl(const QString &u)
+// [maps-618] a link of a result is handed on (a double click downloads it, the engine fetches a .torrent by it): http(s)
+// or magnet only, after the entities are decoded, and from an index of the internet nothing on this computer or its
+// network (resultLink())
+static QString cleanUrl(const QString &u, mx::netpolicy::HostClass side)
 {
-    const QString s = decodeHtmlEntities(u.trimmed());
-    if (s.startsWith(QLatin1String("http://")) || s.startsWith(QLatin1String("https://"))
-        || s.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive))
-        return s;
-    return QString();
+    return resultLink(decodeHtmlEntities(u.trimmed()), side);
 }
 
 bool extractRecord(const ProviderDef &def, const ItemContext &ctx, TorrentRecord *out)
@@ -197,7 +220,7 @@ bool extractRecord(const ProviderDef &def, const ItemContext &ctx, TorrentRecord
     r.name = repairMojibake(decodeHtmlEntities(text("name"))).simplified();
     if (r.name.isEmpty()) return false;
 
-    r.magnet = cleanUrl(text("magnet"));
+    r.magnet = cleanUrl(text("magnet"), def.side);
     if (!r.magnet.startsWith(QLatin1String("magnet:"), Qt::CaseInsensitive)) r.magnet.clear();
     if (const FieldSpec *f = F("infoHash")) {
         const QString h = fieldText(*f, ctx);
@@ -229,7 +252,7 @@ bool extractRecord(const ProviderDef &def, const ItemContext &ctx, TorrentRecord
                            {QStringLiteral("@name"), r.name}};
     auto urlText = [&](const char *name) -> QString {
         const FieldSpec *f = F(name);
-        return f ? cleanUrl(fieldText(*f, ctx, &vars)) : QString();
+        return f ? cleanUrl(fieldText(*f, ctx, &vars), def.side) : QString();
     };
     r.torrentUrl = urlText("torrentUrl");
     r.httpUrl = urlText("httpUrl");
@@ -254,7 +277,7 @@ bool extractRecord(const ProviderDef &def, const ItemContext &ctx, TorrentRecord
         // walk the item-relative items path
         const QStringList segs = path.split(QLatin1Char('.'), Qt::SkipEmptyParts);
         std::function<void(const QVariant &, int, ItemContext)> walk = [&](const QVariant &cur, int i, ItemContext stack) {
-            if (r.files.size() >= def.files.maxFiles) return;
+            if (r.files.size() >= def.files.maxFiles || overBudget()) return;
             if (i == segs.size()) {
                 stack << cur;
                 RecordFile rf;
@@ -268,7 +291,7 @@ bool extractRecord(const ProviderDef &def, const ItemContext &ctx, TorrentRecord
                     && def.files.exclude.match(rf.path).hasMatch())
                     return;
                 if (def.files.size.valid()) rf.size = parseSize(fieldText(def.files.size, stack), def.decimalUnits);
-                if (def.files.url.valid()) rf.url = cleanUrl(fieldText(def.files.url, stack));
+                if (def.files.url.valid()) rf.url = cleanUrl(fieldText(def.files.url, stack), def.side);
                 r.files << rf;
                 return;
             }
@@ -419,7 +442,7 @@ static QList<ItemContext> collectRegexItems(const QString &text, const QString &
     if (!re.isValid()) { if (error) *error = TypedText::outside(re.errorString()); return out; }
     const QStringList names = re.namedCaptureGroups();
     auto it = re.globalMatch(text);
-    while (it.hasNext() && out.size() < kMaxItems) {
+    while (it.hasNext() && out.size() < kMaxItems && !overBudget()) {
         const auto m = it.next();
         QVariantMap item;
         item.insert(QStringLiteral("_"), m.captured(0));
@@ -431,8 +454,9 @@ static QList<ItemContext> collectRegexItems(const QString &text, const QString &
     return out;
 }
 
-ParseResult parseResponse(const ProviderDef &def, const QByteArray &body)
+ParseResult parseResponse(const ProviderDef &def, const QByteArray &body, int budgetMs)
 {
+    const Budget budget(budgetMs);
     ParseResult res;
     auto failed = [&res](const TypedText &why) { res.why = why; res.error = why.english(); return res; };
     if (body.size() > kMaxBody) return failed(MX_TT("response too large"));
@@ -475,6 +499,7 @@ ParseResult parseResponse(const ProviderDef &def, const QByteArray &body)
     res.ok = true;
     res.rawItems = items.size();
     for (const ItemContext &ctx : items) {
+        if (overBudget()) break;
         TorrentRecord r;
         if (extractRecord(def, ctx, &r)) {
             res.records << r;
@@ -483,11 +508,18 @@ ParseResult parseResponse(const ProviderDef &def, const QByteArray &body)
             ++res.skipped;
         }
     }
+    if (overBudget()) {   // [maps-618] nothing of a half read answer
+        res = ParseResult();
+        /*: Networks page and Connection Test, a web torrent index: its answer was not read because reading it took
+            longer than OctoMX allows (a pattern of the index's definition that is too slow for what the site sent) */
+        return failed(MX_TT("the answer took too long to read"));
+    }
     return res;
 }
 
-bool applyDetails(const ProviderDef &def, ItemContext ctx, const QByteArray &body, TorrentRecord *rec)
+bool applyDetails(const ProviderDef &def, ItemContext ctx, const QByteArray &body, TorrentRecord *rec, int budgetMs)
 {
+    const Budget budget(budgetMs);
     if (ctx.isEmpty()) return false;
     QString err;
     const QVariant doc = parseJsonVariant(body, &err);
@@ -496,7 +528,7 @@ bool applyDetails(const ProviderDef &def, ItemContext ctx, const QByteArray &bod
     item.insert(def.details.key, doc);
     ctx.last() = item;
     TorrentRecord r;
-    if (!extractRecord(def, ctx, &r)) return false;
+    if (!extractRecord(def, ctx, &r) || overBudget()) return false;
     r.extra = rec->extra;
     *rec = r;
     return true;

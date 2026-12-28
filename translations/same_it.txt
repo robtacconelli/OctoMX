@@ -7,6 +7,7 @@
 # names of networks, protocols, programs and their states
 OctoMX
 BitTorrent
+WebTorrent
 BitTorrent (DHT)
 BitTorrent %1 (%2 per torrent), eD2k %3
 Kad
@@ -175,3 +176,17 @@ VDSL
 (%n complete)
 # [ask-612] "name" in "folder": the same word in this language
 %1 in %2
+# the maps of the Networks page: names, units and words this language uses as they are
+ultrapeer
+Ping: %1
+Push
+Ping, pong
+ID %1, %2
+ID
+ping
+ID: %1
+Relay
+relay %1
+Peer
+Link:
+server

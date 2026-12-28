@@ -16,6 +16,7 @@ returns `SearchHit`s that the BitTorrent module downloads from the magnet / info
 | `transforms.*` | size parsing, info-hash (hex/base32/magnet), dates, HTML entities, magnets, bundle rule. |
 | `hit_builder.*` | record → `SearchHit`, query filter, adult filter, de-duplication (`HitMerger`). |
 | `web_plugin.cpp`, `web_search_plugin.h` | the `NetworkPlugin` facade. |
+| `web_map.*` | the map of the Networks page: notes of the last searches and the last day, in memory only. |
 | `providers/providers.json` | built-in providers, compiled in as `:/mx/web/providers.json`. |
 
 ## Where providers come from
@@ -35,7 +36,8 @@ A malformed provider is skipped and a log message is written. A malformed file n
 User toggles from the Networks page (`connectServer`/`disconnectServer`) are stored in the setting
 `web/providerEnabled` (`{id: bool}`). They override the `enabled` value from the files.
 `removeServer` deletes a user file under `providers.d/` that defines only that provider. Any other
-provider is disabled instead.
+provider is disabled instead. `ServerEntry::isStatic` is set for exactly the providers it deletes, so the
+Networks page offers Remove only for them.
 
 ### Which built-in providers are enabled by default (one place)
 
@@ -99,7 +101,8 @@ its name. An unknown profile name logs a warning and enables everything.
     "url": "https://archive.org/metadata/{identifier|urlencode}/files",
     "key": "details",                   // the parsed document is stored in the row under this key
     "maxItems": 8,                      // only for the first N rows of the first page
-    "timeoutMs": 8000
+    "timeoutMs": 8000,
+    "minIntervalMs": 250                // optional: between details requests (default: limits.minIntervalMs)
   },
   "categoryTypes": [ { "match": "^2\\d\\d$", "type": "video" } ],  // regex on `category` → MediaType
   "adultCategories": [ "^5\\d\\d$" ],   // regexes on `category`; such rows are dropped by search/adultFilter
@@ -108,6 +111,16 @@ its name. An unknown profile name logs a warning and enables everything.
   "trackers": [ "udp://..." ]           // trackers of this index, added to the magnets of its rows
 }
 ```
+
+One side only: an index is either of this computer or its network (LOCAL: loopback, private, link-local,
+unique local and carrier NAT addresses, `localhost`, names ending `.local`, `.lan`, `.home.arpa`, `.internal`,
+names without a dot) or of the internet (OUTSIDE: everything else); the classes are
+`mx::netpolicy::hostClass()` (src/api/mx/net_policy.h). The hosts of `request.url` and `details.url` are
+written out (no `{...}` between `://` and the first `/`, `?` or `#`) and of one class; `homepage` is not held
+to it (only the user opens it). Every request and redirect stays on that side (`sendWebRequest()`); a
+name is looked up first and not asked when it resolves to the other side (not with a proxy that looks
+names up). The results of an index of the internet carry no link and its magnets no tracker, web seed or
+peer on this computer or its network; a local index may link to the internet.
 
 Request placeholders: `{query}` is URL-encoded in the URL (per `spaceAs`) and raw in the body.
 `{query_raw}` is raw. `{query_json}` is a JSON string literal with quotes. The others are `{page}`,
@@ -230,6 +243,16 @@ Without filter/exclude, the list counts as complete. Then `numFiles` comes from 
   and so on up to 30 min.
 * `status()` is Connected when at least one provider answered in the last 30 minutes. Its text reads
   like "7 of 10 indexes responding".
+* [maps-618] Pace: the requests of one index (pages, next pages and the `details` requests of the first
+  page) wait in one queue: `limits.minIntervalMs` between their starts (`details.minIntervalMs` before a
+  details request, when the definition sets it), at most 2 at once. Details that
+  could not start within 10 s of their page are not asked (the rows come without them). The requests of
+  all indexes to one host: at most 6 at once (Qt's own number of connections per host), up to 256 more
+  wait their turn, beyond that a request is not sent ("not sent: too many requests to this site are
+  waiting").
+* [maps-618] Reading an answer (a page or a details answer) runs off the GUI thread and stops after
+  5 s ("the answer took too long to read"): a regex of a definition that backtracks over what a site
+  sent costs a thread at most that long. A details answer that runs out of time leaves its row as it was.
 * A health check runs 3 s after `start()` (`web/probeOnStart`) and every 10 minutes for providers
   not asked in the last 15 minutes.
 * Proxy: the `connection/proxy*` settings (http and socks5; Qt has no socks4) are applied to the

@@ -66,11 +66,19 @@ AddressKind classifyAddress(const QString &address)
     if (!s.contains(QLatin1Char(':')) && !quad.match(s).hasMatch()) return AddressKind::Invalid;
     QHostAddress a;
     if (!a.setAddress(s)) return AddressKind::Invalid;
+    return classifyAddress(a);
+}
+
+AddressKind classifyAddress(const QHostAddress &a0)
+{
+    QHostAddress a = a0;
     if (a.protocol() == QAbstractSocket::IPv6Protocol) {
         bool ok = false;
-        const QHostAddress v4(a.toIPv4Address(&ok));
-        if (ok) return classifyAddress(v4.toString());
+        const QHostAddress v4(a.toIPv4Address(&ok));   // IPv4-mapped (::ffff:a.b.c.d) and "::"
+        if (ok) a = v4;
     }
+    if (a.protocol() != QAbstractSocket::IPv4Protocol && a.protocol() != QAbstractSocket::IPv6Protocol)
+        return AddressKind::Invalid;
     if (a.isLoopback()) return AddressKind::Loopback;
     if (a.isLinkLocal()) return AddressKind::LinkLocal;
     if (a.protocol() == QAbstractSocket::IPv4Protocol) {

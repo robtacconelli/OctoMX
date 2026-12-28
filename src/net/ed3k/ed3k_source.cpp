@@ -704,6 +704,7 @@ void Ed3kSource::readMore()
             if (m_in.size) {
                 const QByteArray raw = m_x->reader.takeRaw(m_in.size - m_inData.size());
                 if (!raw.isEmpty()) m_lastBytes = Node::now();       // only block bytes are progress
+                if (m_node) m_node->quic()->counters()->fileData[0] += raw.size();   // [ed3kcount-617] Block payload taken
                 m_inData += raw;
                 if (m_inData.size() < qsizetype(m_in.size)) break;
                 blockComplete();
@@ -936,10 +937,12 @@ void Ed3kSource::giveBack(State st, const TypedText &text)
     m_reqs.clear();
     setState(st, text);                              // first, so the engine asks nothing more of it unless Ready
     const QPointer<Ed3kSource> self(this);
+    m_givingBack = true;                             // [aich-617] r5 not a refusal of their data: the engine holds nothing against it
     for (const Req &r : reqs) {
         emit requestFinished(r.off, r.len, false, rangeNotAvailableError());   // asked again where it can be
         if (!self) return;
     }
+    m_givingBack = false;
 }
 
 void Ed3kSource::holderSlot(bool has)

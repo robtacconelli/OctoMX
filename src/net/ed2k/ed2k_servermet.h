@@ -43,12 +43,20 @@ struct ServerInfo {
     QString id() const { return address(); }
 };
 
-// Parses a server.met (header 0x0E or 0xE0). Garbage entries are skipped; hostile counts bounded.
-bool parseServerMet(const QByteArray &data, QList<ServerInfo> *out, QString *error = nullptr);
+// Parses a server.met (header 0x0E or 0xE0). Garbage entries are skipped; hostile counts bounded. [maps-3] An entry
+// without an address whose host name cannot be one (usableHostName) is left out and counted in *refused; a host name of
+// an entry that has an address is dropped; a dotted address as host name is that address
+bool parseServerMet(const QByteArray &data, QList<ServerInfo> *out, QString *error = nullptr, int *refused = nullptr);
 QByteArray writeServerMet(const QList<ServerInfo> &servers);
 
 // server list as published on the web: plain server.met or gzip-compressed one (auto-detected)
-bool parseServerMetDownload(const QByteArray &data, QList<ServerInfo> *out, QString *error = nullptr);
+bool parseServerMetDownload(const QByteArray &data, QList<ServerInfo> *out, QString *error = nullptr, int *refused = nullptr);
+
+// [maps-3] review M2: a host name a server can have: an IPv4 or IPv6 address, or a DNS name (labels of letters, digits
+// and hyphens, 1 to 63 each, not beginning or ending with a hyphen, 253 in all and at most 194, so that "host:port" fits
+// an id of a map (mx/map_limits.h); a Unicode name by its ASCII form, which must be such a name). Anything else could
+// never resolve. *ascii: the form to keep (the ASCII one)
+bool usableHostName(const QString &host, QString *ascii);
 
 // Known fake / spy servers (by name or address); also rejects absurd entries.
 bool isKnownBadServer(const ServerInfo &s);

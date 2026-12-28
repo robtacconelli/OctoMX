@@ -11,8 +11,10 @@
 #include "../ed2k_search.h"
 #include "mx/types.h"
 
+#include <QtCore/QSet>
 #include <QtCore/QStringList>
 #include <map>
+#include <memory>
 
 namespace mx::ed2k::kad {
 
@@ -47,6 +49,7 @@ enum class LookupType { Node, NodeComplete, File, Keyword, StoreFile, StoreKeywo
 QString lookupTypeName(LookupType t);
 
 class Lookup;
+class LookupTrace;   // [maps-1] kad_trace.h
 class LookupHost {
 public:
     virtual ~LookupHost() = default;
@@ -62,6 +65,7 @@ public:
 class Lookup {
 public:
     Lookup(LookupType type, const KadId &target, const KadId &me, qint64 nowSecs, quint32 id);
+    ~Lookup();                              // [maps-3] out of line: LookupTrace is complete there
 
     LookupType type() const { return m_type; }
     const KadId &target() const { return m_target; }
@@ -70,7 +74,13 @@ public:
     int answers() const { return m_answers; }
     void addAnswers(int n = 1) { m_answers += n; }
     int requestsSent() const { return m_requests; }
+    // [maps-3] the nodes a request really went to: the host calls noteSent() after a send that left. requestsSent() also
+    // counts the requests the host held back (a store request to a node near its limit) or could not send, and a node
+    // asked twice twice; the map's "Asked" is this, as its steps
+    void noteSent(const KadId &id) { m_sentTo.insert(id); }
+    int nodesAsked() const { return int(m_sentTo.size()); }
     int responses() const { return int(m_responded.size()); }
+    int nodesAnswered() const { return int(m_answeredBy.size()); }   // [maps-3] the nodes whose KADEMLIA2_RES was taken, every type
     bool answered() const { return m_answered; }   // [kad-2] a KADEMLIA2_RES was taken (every type; responses() not for Node)
     bool stopping() const { return m_stopping; }
     qint64 created() const { return m_created; }
@@ -87,6 +97,8 @@ public:
     qint64 fileSize = 0;
     QString name;
     int load = 0, loadResponses = 0;
+    qint64 startedMs = 0;                   // [maps-1] ms since 1970
+    std::unique_ptr<LookupTrace> trace;     // [maps-1] the path of this lookup for the map; null = not recorded
 
     void start(LookupHost *host, const QList<KadPeer> &closest);
     // a KADEMLIA2_RES from ip:port (host order). Returns false if it was not expected / too large.
@@ -113,6 +125,8 @@ private:
     bool m_stopping = false;
     int m_answers = 0;
     int m_requests = 0;
+    QSet<KadId> m_sentTo;              // [maps-3] noteSent(); bounded by the contacts of the lookup
+    QSet<KadId> m_answeredBy;          // [maps-3] nodesAnswered(); only nodes asked (m_tried)
     std::map<KadId, KadPeer> m_possible, m_tried, m_best;
     std::map<KadId, bool> m_responded;
     bool m_askedMore = false;

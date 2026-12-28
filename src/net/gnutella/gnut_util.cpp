@@ -113,6 +113,19 @@ bool isBogonIp(quint32 ip)
 
 bool isRoutableIp(quint32 ip) { return !isPrivateIp(ip) && !isBogonIp(ip); }
 
+QList<HostPort> pushProxiesKept(const QList<HostPort> &proxies, bool onPrivateNetwork, const std::function<bool(const HostPort &)> &isSelf)
+{
+    QList<HostPort> out;
+    for (const HostPort &h : proxies) {
+        if (out.size() >= kMaxPushProxies) break;
+        if (!h.isValid() || isBogonIp(h.ip) || out.contains(h)) continue;
+        if (!onPrivateNetwork && !isRoutableIp(h.ip)) continue;
+        if (isSelf && isSelf(h)) continue;
+        out << h;
+    }
+    return out;
+}
+
 QString HostPort::toString() const { return ipToString(ip) + QLatin1Char(':') + QString::number(port); }
 
 HostPort HostPort::parse(const QString &s, quint16 defaultPort)

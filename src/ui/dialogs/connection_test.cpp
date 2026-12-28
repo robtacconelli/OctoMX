@@ -22,6 +22,7 @@
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
+#include "ui/kit/address_privacy.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/draw.h"
 #include "ui/kit/fit_layout.h"
@@ -34,6 +35,7 @@
 #include "ui/kit/widgets.h"
 #include "ui/main_window.h"
 #include "ui/models/roles.h"
+#include "ui/pages/networks/server_source.h"
 #include "ui/script_driver.h"
 
 namespace mx::ui {
@@ -140,6 +142,17 @@ ConnectionTestDialog::ConnectionTestDialog(mx::Core *core, QWidget *parent)
         m_core->settings()->setValue(QString(keys::diag::HideAddresses), on);
         refresh();
     });
+    // [rev2] the stricter of the two switches: while Hide Addresses of the Networks page is on, this window hides them
+    // too (the box ticked and greyed; its own setting is kept), and follows the page at once while it is open
+    const auto followPage = [this](bool redo) {
+        const bool page = hideAddresses();
+        const QSignalBlocker quiet(m_hide);
+        m_hide->setChecked(page || m_core->settings()->b(keys::diag::HideAddresses));
+        m_hide->setEnabled(!page);
+        if (redo) refresh();
+    };
+    followPage(false);
+    connect(AddressPrivacy::instance(), &AddressPrivacy::changed, this, [followPage] { followPage(true); });
 
     auto button = [this](const QString &text, const char *name, const QString &tip) {
         auto *b = new PushButton(text, this);
@@ -199,26 +212,32 @@ QList<QStandardItem *> ConnectionTestDialog::makeRow(const QString &id, const QS
 {
     const QColor c = levelColor(level);
     QList<QStandardItem *> row;
-    const bool hide = m_hide && m_hide->isChecked();
-    const QString ex = hide ? m_windowMask.redact(explain) : explain;
+    const QString ex = shown(explain);
     for (QString t : {check, result, details}) {
-        if (hide)
-            t = m_windowMask.redact(t);
+        t = shown(t);
         auto *it = new QStandardItem(t);
         it->setEditable(false);
         it->setData(c, Qt::ForegroundRole);
         it->setData(id, DiagIdRole);
         it->setData(ex, DiagExplainRole);
         it->setData(int(level), DiagLevelRole);
-        QString tip = ex.isEmpty() ? (details.isEmpty() ? result : details) : ex;
-        if (hide)
-            tip = m_windowMask.redact(tip);
+        const QString tip = ex.isEmpty() ? shown(details.isEmpty() ? result : details) : ex;
         it->setData(tip, Qt::ToolTipRole);
         if (group) it->setData(boldFont(), Qt::FontRole);
         row << it;
     }
     if (group || details.isEmpty()) row.at(1)->setData(true, OverflowRole);   // runs on over the empty Details cell
     return row;
+}
+
+QString ConnectionTestDialog::shown(const QString &text)
+{
+    // [res-1] with the box ticked every address and name of the own network (NetworkRedactor); [rev2] and while Hide
+    // Addresses of the Networks page is on (the box is ticked then) also every address the page hides (the rows of the
+    // networks: a tracker by its host name among them) and the addresses that remain in the free text
+    if (!m_hide || !m_hide->isChecked() || text.isEmpty())
+        return text;
+    return withoutPageAddresses(m_pageAddresses, m_windowMask.redact(text));
 }
 
 void ConnectionTestDialog::refresh()
@@ -250,7 +269,8 @@ void ConnectionTestDialog::refresh()
     }
     static_cast<Lamp *>(m_lamp)->setColor(levelColor(m_report.level));
     m_windowMask = NetworkRedactor(m_report.privateValues);   // [res-1]
-    const QString summary = m_hide && m_hide->isChecked() ? m_windowMask.redact(m_report.summary) : QString(m_report.summary);
+    m_pageAddresses = hideAddresses() ? ServerSource::of(m_core->network())->pageForms() : QStringList();   // [rev2] the one reader
+    const QString summary = shown(m_report.summary);
     const bool relayout = summary != m_summary->text();
     m_summary->setText(summary);
     m_summary->setToolTip(summary);
@@ -322,7 +342,7 @@ void ConnectionTestDialog::onSelection()
     const QModelIndex vi = m_list->currentIndex();
     if (!vi.isValid()) {
         m_explain->setPlainText(m_report.summary.isEmpty() ? QString()
-                                                           : tr("%1\n\nSelect a row to see what it means and what to do.").arg(m_report.summary));
+                                                           : tr("%1\n\nSelect a row to see what it means and what to do.").arg(shown(m_report.summary)));
         return;
     }
     const QModelIndex si = m_list->mapToSource(vi).siblingAtColumn(0);
@@ -336,7 +356,9 @@ QString ConnectionTestDialog::summaryText() const { return m_summary->text(); }
 QString ConnectionTestDialog::reportText() const
 {
     DiagnosticsService *d = m_core->diagnostics();
-    return diagReportText(d ? d->report() : DiagReport(), m_hide->isChecked());   // [lang-1] English, never the shown texts
+    const QString text = diagReportText(d ? d->report() : DiagReport(), m_hide->isChecked());   // [lang-1] English, never the shown texts
+    // [6.17] Copy Report and Save Report under Hide Addresses: without the addresses of the page's rows too, as the window
+    return hideAddresses() ? withoutPageAddresses(m_pageAddresses, text) : text;
 }
 
 void ConnectionTestDialog::updateButtons()
@@ -360,7 +382,7 @@ void ConnectionTestDialog::onTestProgress(int percent, const QString &step)
 {
     m_progress->setVisible(true);
     m_progress->setValue(percent);
-    m_progressText->setText(tr("Testing: %1").arg(step));
+    m_progressText->setText(tr("Testing: %1").arg(shown(step)));
     updateButtons();
 }
 

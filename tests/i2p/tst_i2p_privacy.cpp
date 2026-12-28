@@ -5,6 +5,7 @@
 
 #include <QtCore/QDirIterator>
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QJsonDocument>
 #include <QtCore/QProcess>
 #include <QtCore/QSemaphore>
 #include <QtCore/QUrlQuery>
@@ -22,6 +23,8 @@
 #include "http_plugin.h"
 #include "i2p_node.h"
 #include "mx/i2p.h"
+#include "mx/maps/bittorrent_map.h"
+#include "mx/maps/i2p_map.h"
 #include "overlay_plugin.h"
 #include "overlay_plugin_impl.h"
 
@@ -1617,6 +1620,43 @@ private slots:
         QCOMPARE(open.nothingFor(0), QString());
     }
 
+    // [readd-617] round 2, F8: moved to "only", back and to "only" again before the open session's worker took the first
+    // move: every add that moves is a quiet move of its own. The open session's reports of its two adds come in the
+    // order of the adds; neither may tell anyone that the torrent was removed (before, the second move took the place of
+    // the first in m_moving, and the first add's report was told as a removal), and the torrent runs over I2P at the end
+    void movedBackAndForthBeforeTheWorkerTookIt()
+    {
+        FakeSam sam;
+        World w(QStringLiteral("p8r"), sam.address());
+        const QString file = w.env.root + QStringLiteral("/seed/Sample Show - Episode 7.bin");
+        writeFile(file, randomBytes(200000, 41));
+        QString id, err;
+        const QByteArray t = torrentOf(file, QString(), &id);
+        w.up(false);
+        QCOMPARE(w.be->addTorrent(QString(), t, w.env.root + QStringLiteral("/seed"), true, {}, &err), id);   // never ran
+        QTRY_VERIFY_WITH_TIMEOUT(w.be->snapshot(id).hasMetadata, 60000);
+        auto *bt = static_cast<bt::BtPlugin *>(w.bt.get());
+        QStringList removed;
+        connect(qobject_cast<TorrentEvents *>(w.be->torrentEvents()), &TorrentEvents::torrentRemoved, this, [&](const QString &i) { if (i == id) removed << i; });
+        {
+            HeldWorker held(bt);
+            QVERIFY(held.wait());
+            QVERIFY(w.be->setTorrentI2pMode(id, I2pMode::Only));
+            QVERIFY(w.be->setTorrentI2pMode(id, I2pMode::Off));
+            QVERIFY(w.be->setTorrentI2pMode(id, I2pMode::Only));
+        }
+        const QString hiddenDir = w.env.root + QStringLiteral("/bt/i2p");
+        QTRY_VERIFY_WITH_TIMEOUT(w.be->torrentI2pMode(id) == I2pMode::Only
+                                     && recordOf(hiddenDir, id).value(QStringLiteral("startAfter")).toDouble() == 0, 60000);
+        bool done = false;
+        bt->afterSessionThread([&done] { done = true; });   // the open worker's reports are here
+        QTRY_VERIFY_WITH_TIMEOUT(done, 60000);
+        QVERIFY2(removed.isEmpty(), "a quiet move was told as a removal");
+        QCOMPARE(w.be->torrents().count(id), 1);
+        QCOMPARE(w.be->torrentI2pMode(id), I2pMode::Only);
+        QVERIFY(QFileInfo::exists(file));
+    }
+
     // [i2p-2] what the user set just before a move goes along although the worker has not got to it: the priority (the
     // record has it only then), the wanted files (the snapshot has them only then), a rename (the move waits for it:
     // refused while it runs, then the names go along)
@@ -1927,6 +1967,75 @@ private slots:
         other.removeAll(QStringLiteral("8.8.8.8:53"));   // a UDP socket "connected" to learn the local address: it sends nothing
         QVERIFY2(other.isEmpty(), qPrintable(QStringLiteral("also talked to: ") + other.join(QStringLiteral(", "))));
 #endif
+    }
+
+    // [maps-618] the maps of the Networks page show nothing of a torrent "only over I2P": the BitTorrent map (the DHT of
+    // the open session, watched, with the DHT on) has neither its info hash nor its name, the hidden session makes no
+    // map, the I2P map has no address of the normal network (not the torrent's open tracker), and no log line written
+    // while the maps are read names an I2P address
+    void mapsShowNothingOfAHiddenTorrent()
+    {
+        FakeSam sam;
+        Web tracker;
+        World w(QStringLiteral("p-maps"), sam.address());
+        w.env.settings.setValue(QString(keys::bt::Dht), true);
+        w.env.settings.setValue(QString(keys::bt::DhtBootstrapNodes), QStringList());
+        // a tracker of the normal network among those for I2P too, as a mistake of the user: the I2P map does not name it
+        w.env.settings.setValue(QString(keys::i2p::Trackers), QStringList{sam.tracker(), tracker.url(QStringLiteral("/announce"))});
+        const QString file = w.env.root + QStringLiteral("/seed/quiet harbour.bin");
+        writeFile(file, randomBytes(200000, 21));
+        QString id, err;
+        const QByteArray t = torrentOf(file, tracker.url(QStringLiteral("/announce")), &id);
+        w.up(false);
+        QCOMPARE(w.be->addTorrentI2p(QString(), t, w.env.root + QStringLiteral("/seed"), false, {}, I2pMode::Only, &err), id);
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces().isEmpty(), 40000);   // it runs inside I2P
+        static QStringList logged;
+        logged.clear();
+        const QtMessageHandler before = qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &m) { logged << m; });
+        w.bt->setMapWatched(true);
+        // the open session's DHT table ([maps-618] the map in a variable: a part is read from a map that lives on)
+        QTRY_VERIFY_WITH_TIMEOUT([&] { const NetworkMap now = w.bt->networkMap(); return now.detail.get<btmap::Figures>() != nullptr; }(), 20000);
+        const NetworkMap bt = w.bt->networkMap(), i2p = w.i2p->networkMap();
+        w.bt->setMapWatched(false);
+        qInstallMessageHandler(before);
+        // every text of both maps, those of the typed parts too ([maps-618]: the parts of I2P's map hold numbers only)
+        const auto texts = [](const NetworkMap &m) {
+            QStringList l;
+            for (const MapNode &n : m.nodes) {
+                l << n.id << n.address << n.name << QString::fromLatin1(n.place.toHex());
+                if (const auto *d = n.detail.get<btmap::Node>()) l << d->table << QString::fromLatin1(d->nodeId.toHex());
+            }
+            for (const MapRun &r : m.runs) {
+                l << r.id << r.subject << QString::fromLatin1(r.target.toHex());
+                if (const auto *d = r.detail.get<btmap::Run>()) l << d->table;
+            }
+            if (const auto *f = m.detail.get<btmap::Figures>())
+                for (const btmap::Table &t : f->tables) l << t.key << QString::fromLatin1(t.ownId.toHex());
+            return l.join(QLatin1Char('\n')).toLower();
+        };
+        const QString all = texts(bt) + texts(i2p);
+        QVERIFY2(!all.contains(id.toLower()), "the info hash is in a map");
+        QVERIFY2(!all.contains(QStringLiteral("quiet harbour")), "the name is in a map");
+        for (const MapRun &r : bt.runs) QVERIFY(r.target != QByteArray::fromHex(id.toLatin1()));
+        QVERIFY2(!texts(i2p).contains(QStringLiteral("127.0.0.1")) && !texts(i2p).contains(tracker.url(QString()).toLower()), qPrintable(texts(i2p)));
+        // the rows of the tab's list beside the map: nothing of the torrent's open tracker
+        for (const ServerEntry &e : w.bt->servers()) QVERIFY2(!e.address.contains(tracker.url(QString())), qPrintable(e.address));
+        // the hidden session is never asked for a map
+        bt::BtPlugin *hidden = static_cast<bt::BtPlugin *>(w.bt.get())->hiddenPlugin();
+        if (hidden) {
+            const NetworkMap none = hidden->networkMap();
+            QVERIFY(none.nodes.isEmpty() && !none.detail.get<btmap::Figures>());
+        }
+        // [maps-618] BitTorrent puts nothing on the I2P tab: its peers over I2P stay numbers inside its worker
+        QVERIFY(w.bt->mapI2pContacts().isEmpty());
+        if (hidden) QVERIFY(hidden->mapI2pContacts().isEmpty());
+        // the log of that time names no I2P address
+        QStringList dests;
+        for (const QByteArray &x : sam.sessions()) dests << QString::fromLatin1(sam.destinationOf(x).left(40));
+        for (const QString &line : std::as_const(logged)) {
+            QVERIFY2(!line.contains(QStringLiteral(".i2p")), qPrintable(line));
+            for (const QString &d : std::as_const(dests)) QVERIFY2(d.isEmpty() || !line.contains(d), qPrintable(line));
+        }
     }
 };
 

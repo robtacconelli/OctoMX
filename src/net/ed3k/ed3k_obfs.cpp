@@ -75,14 +75,23 @@ bool unmaskDatagram(const QByteArray &netId, const QByteArray &obfId, Direction 
 
 int MsgIds::pick(const QByteArray &to, qint64 now)
 {
-    if (m_used.size() > 4096)
-        m_used.removeIf([now](const auto &it) { return it.value().isEmpty() || now - it.value().last().first >= 3000; });
+    // [ed3kidle-617] r4: an ID is used again 4 s after, not 3: the receiver keeps an incomplete message until more than
+    // 3 s after its first piece (Reassembler::add), so with jitter a reused ID could meet it. 256 IDs in 4 s are 64
+    // messages in pieces a second towards one address; only the first two long-header packets of a type and connection
+    // go in pieces (QuicEndpoint::send), so even several handshakes a second to one node stay far below (beyond: whole)
+    constexpr qint64 kHold = 4000;
+    // [ed3kidle-617] r3: addresses of the last 4 s only, checked every 4 s (it kept up to 4,096: under forged sources,
+    // each its own port, a Retry to each, 0.7 MB that stayed)
+    if (m_used.size() > 4096 || now - m_pruned >= kHold) {
+        m_used.removeIf([now](const auto &it) { return it.value().isEmpty() || now - it.value().last().first >= kHold; });
+        m_pruned = now;
+    }
     auto &l = m_used[to];
-    l.removeIf([now](const QPair<qint64, int> &x) { return now - x.first >= 3000; });
+    l.removeIf([now](const QPair<qint64, int> &x) { return now - x.first >= kHold; });
     QList<int> free;
     for (int i = 0; i < 256; ++i) free << i;
     for (const auto &x : std::as_const(l)) free.removeOne(x.second);
-    // review of 0862668, Low 1 (4.4): 256 messages in 3 s, none is free: -1, and the message goes whole (MAY)
+    // review of 0862668, Low 1 (4.4): 256 messages in 4 s (r4), none is free: -1, and the message goes whole (MAY)
     if (free.isEmpty()) return -1;
     const int id = free.at(rnd(int(free.size())));
     l << qMakePair(now, id);

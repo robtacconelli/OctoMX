@@ -11,6 +11,7 @@
 // Edit Trackers of three torrents with different trackers (the reporter's case), the uploads, and the
 // other lists. A state chosen shows at once in the next menu; a refused one stays as it was.
 #include <QtCore/QDir>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
 #include <QtGui/QClipboard>
 #include <QtGui/QContextMenuEvent>
@@ -35,6 +36,8 @@
 #include "ui/kit/widgets.h"
 #include "ui/models/transfer_model.h"
 #include "ui/pages/chat_page.h"
+#include "ui/pages/shared_page.h"
+#include "ui/models/shared_model.h"
 #include "ui/pages/transfers_page.h"
 
 using namespace mx;
@@ -645,6 +648,10 @@ private slots:
     void sharedMenu()
     {
         m_app.mw->showPage(QStringLiteral("shared"));
+        // [unshared-617] the rule on the shared rows (Show > Only Shared Files: the demo's greyed rows are not listed; a
+        // selection with greyed rows, whose Share Again acts on them only: tst_shared_unshared)
+        m_app.core->settings()->setValue(keys::ui::SharedShow, QStringLiteral("shared"));
+        const auto showAll = qScopeGuard([this] { m_app.core->settings()->setValue(keys::ui::SharedShow, QStringLiteral("all")); });
         MxListView *l = list("sharedList");
         QTRY_VERIFY(l->visibleRowCount() > 2);
         l->expandAll();
@@ -671,6 +678,41 @@ private slots:
         QVERIFY(checkMenu(l, 2, plain(m->findChild<QAction *>(QStringLiteral("actDeleteFile")) ? m->findChild<QAction *>(QStringLiteral("actDeleteFile"))
                                                                                                : m->findChild<QAction *>(QStringLiteral("actDeleteFolder"))),
                           3));
+        uib::closeMenus();
+
+        // [unshared-617] round 2: the default view (Show > All Files) with the demo's greyed rows (a file, a folder), all
+        // selected: Un-share and Delete act on the shared rows (every folder there shows a shared file), Share Again on
+        // the greyed rows, and every entry on selected rows only
+        m_app.core->settings()->setValue(keys::ui::SharedShow, QStringLiteral("all"));
+        auto *page = qobject_cast<SharedPage *>(m_app.mw->page(QStringLiteral("shared")));
+        QVERIFY(page);
+        QTRY_COMPARE(page->model()->unsharedCount(), 2);
+        l->expandAll();
+        selectAll(l);
+        const QModelIndexList rows = l->selectedSourceRows();
+        const int all = int(rows.size());
+        int greyed = 0, sharedFile = -1;
+        for (const QModelIndex &r : rows)
+            greyed += page->model()->isUnsharedRow(r) ? 1 : 0;
+        for (int i = 0; i < l->visibleRowCount() && sharedFile < 0; ++i)
+            if (page->model()->fileAt(l->mapToSource(l->visibleRow(i)))) sharedFile = i;
+        QCOMPARE(greyed, 2);
+        QVERIFY(sharedFile >= 0);
+        m = rightClick(l, l->visibleRow(sharedFile));
+        QVERIFY(m);
+        QAction *delAll = m->findChild<QAction *>(QStringLiteral("actDeleteFile"));
+        QAction *again = m->findChild<QAction *>(QStringLiteral("actShareAgain"));
+        QAction *unshare = nullptr;
+        for (QAction *a : m->actions())
+            if (plain(a).startsWith(QStringLiteral("Un-share"))) unshare = a;
+        QCOMPARE(targetsOf(delAll).size(), all - greyed);   // the shared rows
+        QCOMPARE(targetsOf(unshare).size(), all - greyed);
+        QCOMPARE(targetsOf(again).size(), greyed);           // the greyed rows
+        QVERIFY(!targetsOf(delAll).intersects(targetsOf(again)));
+        const QSet<QString> everyRow = targetsOf(delAll) | targetsOf(again);
+        QCOMPARE(everyRow.size(), all);
+        const QStringList bad = walk(m, everyRow, all);
+        QVERIFY2(bad.isEmpty(), qPrintable(bad.join(QStringLiteral("; "))));
         uib::closeMenus();
     }
 
@@ -725,12 +767,19 @@ private slots:
     void networksMenu()
     {
         m_app.mw->showPage(QStringLiteral("networks"));
-        MxListView *l = list("serverList");
+        // [maps-1] the list of networks, then the list of every network's tab
+        Page *page = m_app.mw->page(QStringLiteral("networks"));
+        QVERIFY(page->selectSubTab(QStringLiteral("overview")));
+        MxListView *l = list("networkList");
         QTRY_VERIFY(l && l->visibleRowCount() > 3);
-        l->expandAll();
         selectAll(l);
-        const int n = l->selectionModel()->selectedRows(0).size();
-        QVERIFY(checkMenu(l, 1, QStringLiteral("Connect"), n));
+        QVERIFY(checkMenu(l, 1, QStringLiteral("Connect"), l->selectionModel()->selectedRows(0).size()));
+        uib::closeMenus();
+        QVERIFY(page->selectSubTab(QStringLiteral("ed2k")));
+        l = list("serverList_ed2k");
+        QTRY_VERIFY(l && l->visibleRowCount() > 2);
+        selectAll(l);
+        QVERIFY(checkMenu(l, 1, QStringLiteral("Connect"), l->selectionModel()->selectedRows(0).size()));
         uib::closeMenus();
     }
 

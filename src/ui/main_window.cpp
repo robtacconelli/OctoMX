@@ -5,6 +5,7 @@
 
 #include <memory>
 #include "ui/update_ui.h"
+#include "ui/kit/address_privacy.h"
 #include "ui/os_integration.h"
 #include "ui/tray.h"
 
@@ -122,6 +123,7 @@ MainWindow::MainWindow(mx::Core *core, QWidget *parent) : QWidget(parent), m_cor
     setAcceptDrops(true);
     migrateLegacySettings(core->settings());   // idempotent; the app also calls it before the wizard
     Fonts::instance()->attach(core->settings());   // Settings ▸ Appearance fonts, live
+    AddressPrivacy::instance()->attach(core->settings());   // [maps-1] "Hide Addresses" of the Networks page, live
     // [ui-e] transfer slots / queues follow the connection type (values the user set are kept)
     applyConnectionDefaults(core->settings());
     connect(core->settings(), &Settings::changed, this, [this](const QString &key) {

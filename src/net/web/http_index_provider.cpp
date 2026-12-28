@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "http_index_provider.h"
 #include "mx/log_text.h"
+#include "mx/profile_clock.h"
 #include "mx/ui_text.h"
 
+#include <algorithm>
+
 #include <QtConcurrent/QtConcurrentRun>
+#include <QtCore/QDeadlineTimer>
 #include <QtCore/QFutureWatcher>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QLoggingCategory>
 #include <QtCore/QUrl>
+#include <QtNetwork/QHostAddress>
+#include <QtNetwork/QHostInfo>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
 #include <QtNetwork/QNetworkRequest>
@@ -33,6 +39,7 @@ void SearchBackend::markOk(int latencyMs, int results)
     m_health.lastWhy.clear();
     m_health.lastKind = FailKind::None;
     m_health.lastResultCount = results;
+    m_day.note(true, ProfileClock::wallMs());   // [maps-1] [maps-3] the wall clock of the map (tests: one that is later)
     emit healthChanged();
 }
 
@@ -56,6 +63,7 @@ void SearchBackend::markFailed(const TypedText &error, int latencyMs, int minBac
     const qint64 secs = qMax<qint64>(minBackoffSec, backoffSecs(m_health.consecutiveFailures));
     m_health.backoffUntil = now.addSecs(secs);
     m_health.state = BackendState::BackingOff;
+    m_day.note(false, ProfileClock::wallMs());   // [maps-1] [maps-3] as in markOk()
     emit healthChanged();
 }
 
@@ -224,7 +232,7 @@ void HttpIndexProvider::search(const BackendQuery &q)
     j->started.start();
     m_jobs.insert(j->serial, j);
     const quint64 serial = j->serial;
-    enqueue(serial, [this, serial] { if (Job *jb = job(serial)) startPage(jb); });
+    enqueue(serial, [this, serial] { return startPageOf(serial); });
 }
 
 void HttpIndexProvider::probe()
@@ -246,7 +254,12 @@ void HttpIndexProvider::probe()
     j->started.start();
     m_jobs.insert(j->serial, j);
     const quint64 serial = j->serial;
-    enqueue(serial, [this, serial] { if (Job *jb = job(serial)) startPage(jb); });
+    enqueue(serial, [this, serial] { return startPageOf(serial); });
+}
+
+int HttpIndexProvider::probesOpen() const
+{
+    return int(std::count_if(m_jobs.cbegin(), m_jobs.cend(), [](const Job *j) { return j->probe; }));
 }
 
 void HttpIndexProvider::cancel(quint32 searchId)
@@ -290,32 +303,78 @@ void HttpIndexProvider::reportCut(Job *j, SearchCut::Reason reason, int limit)
     c.total = j->total;
     c.delivered = j->delivered;
     c.limit = limit;
-    qCInfo(lcWeb) << m_def.id << "search" << j->searchId << "more exist: reason" << int(reason) << "total" << j->total
+    qCInfo(lcWeb) << userText(m_def.id) << "search" << j->searchId << "more exist: reason" << int(reason) << "total" << j->total
                   << "delivered" << j->delivered << "pages" << j->pagesDone;
     emit cut(j->searchId, c);
 }
 
-void HttpIndexProvider::enqueue(quint64 serial, std::function<void()> fn)
+void HttpIndexProvider::enqueue(quint64 serial, std::function<bool()> fn, int intervalMs)
 {
-    m_queue.emplace_back(serial, std::move(fn));
+    m_queue.push_back(Queued{serial, std::move(fn), intervalMs});
     if (!m_gate.isActive()) m_gate.start(0);
+}
+
+bool HttpIndexProvider::startPageOf(quint64 serial)
+{
+    Job *j = job(serial);
+    if (!j) return false;
+    startPage(j);
+    return true;
 }
 
 void HttpIndexProvider::pumpQueue()
 {
-    // drop entries of cancelled jobs
-    while (!m_queue.empty() && !m_jobs.contains(m_queue.front().first)) m_queue.pop_front();
-    if (m_queue.empty()) return;
-    const qint64 since = m_lastRequest.isValid() ? m_lastRequest.elapsed() : LLONG_MAX;
-    if (since < m_def.minIntervalMs) {
-        m_gate.start(int(m_def.minIntervalMs - since));
-        return;
+    for (;;) {
+        // drop entries of cancelled jobs
+        while (!m_queue.empty() && !m_jobs.contains(m_queue.front().serial)) m_queue.pop_front();
+        if (m_queue.empty()) return;
+        if (m_running >= kMaxRunning) return;   // [maps-618] the end of one of them pumps again (send())
+        const auto gapOf = [this](const Queued &q) { return q.intervalMs >= 0 ? q.intervalMs : m_def.minIntervalMs; };
+        const qint64 since = m_lastRequest.isValid() ? m_lastRequest.elapsed() : LLONG_MAX;
+        const int gap = gapOf(m_queue.front());
+        if (since < gap) {
+            m_gate.start(int(gap - since));
+            return;
+        }
+        auto fn = std::move(m_queue.front().start);
+        m_queue.pop_front();
+        if (fn()) {   // a request went out: the next one waits its interval
+            m_lastRequest.start();
+            if (!m_queue.empty() && !m_gate.isActive()) m_gate.start(qMax(0, gapOf(m_queue.front())));
+            return;
+        }
     }
-    auto fn = std::move(m_queue.front().second);
-    m_queue.pop_front();
-    m_lastRequest.start();
-    fn();
-    if (!m_queue.empty() && !m_gate.isActive()) m_gate.start(qMax(0, m_def.minIntervalMs));
+}
+
+// ---------------------------------------------------------------- [maps-618] HostSlots
+bool HostSlots::acquire(const QString &host, QObject *owner, std::function<void()> start)
+{
+    Host &h = m_hosts[host];
+    if (h.running < kRunning && h.waiting.empty()) {
+        ++h.running;
+        start();
+        return true;
+    }
+    if (int(h.waiting.size()) >= kWaiting) return false;
+    h.waiting.emplace_back(owner, std::move(start));
+    return true;
+}
+
+void HostSlots::release(const QString &host)
+{
+    auto it = m_hosts.find(host);
+    if (it == m_hosts.end()) return;
+    if (it->running > 0) --it->running;
+    while (it->running < kRunning && !it->waiting.empty()) {
+        auto next = std::move(it->waiting.front());
+        it->waiting.pop_front();
+        if (!next.first) continue;   // given up while it waited
+        ++it->running;
+        next.second();               // may release() again (refused): `it` is looked up anew
+        it = m_hosts.find(host);
+        if (it == m_hosts.end()) return;
+    }
+    if (it->running == 0 && it->waiting.empty()) m_hosts.erase(it);
 }
 
 void meterReply(QNetworkReply *reply, mx::RateLimiter *limiter, qint64 requestBytes)
@@ -329,30 +388,210 @@ void meterReply(QNetworkReply *reply, mx::RateLimiter *limiter, qint64 requestBy
     });
 }
 
-QNetworkReply *HttpIndexProvider::send(const QNetworkRequest &reqIn, const QString &method, const QByteArray &body,
-                                       int maxBytes, std::function<void(QNetworkReply *, bool)> done)
+bool redirectAllowed(const QUrl &from, const QUrl &to)
 {
-    QNetworkRequest req = reqIn;
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    if (!isWebUrl(to)) return false;   // file:, qrc:, data: ... never
+    if (mx::netpolicy::hostClassOf(from) != mx::netpolicy::hostClassOf(to)) return false;   // one side only
+    return !(from.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0
+             && to.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) == 0);   // no less safe (as Qt's NoLessSafeRedirectPolicy)
+}
+
+WebRefusal webRefusal(const QUrl &url, const WebGate &gate)
+{
+    if (!isWebUrl(url)) return WebRefusal::NotWeb;
+    if (gate.hasSide && mx::netpolicy::hostClassOf(url) != gate.side) return WebRefusal::OtherSide;
+    return WebRefusal::None;
+}
+
+namespace {
+// [maps-618] the words of a request not sent because HostSlots::kWaiting requests wait for its host already
+TypedText hostBusyText()
+{
+    /*: Networks page and Connection Test, a web torrent index: OctoMX did not send this request because too many
+        requests of the user's indexes already wait for the same site (more than 256) */
+    return MX_TT("not sent: too many requests to this site are waiting");
+}
+
+void logRefusal(const WebGate &gate, WebRefusal why)
+{
+    if (gate.who.isEmpty()) return;
+    const bool outside = gate.side == mx::netpolicy::HostClass::Outside;
+    switch (why) {
+    case WebRefusal::NotWeb:
+        qCInfo(lcWeb) << userText(gate.who) << "not sent: not an http(s) link";
+        break;
+    case WebRefusal::OtherSide:
+    case WebRefusal::NameIsLocal:
+    case WebRefusal::NameIsOutside:
+        if (why == WebRefusal::NameIsLocal || (outside && why == WebRefusal::OtherSide))
+            qCInfo(lcWeb) << userText(gate.who) << "not sent: an index of the internet cannot ask this computer or its network";
+        else
+            qCInfo(lcWeb) << userText(gate.who) << "not sent: an index of this computer or its network cannot ask the internet";
+        break;
+    case WebRefusal::NameNotFound:
+        qCInfo(lcWeb) << userText(gate.who) << "not sent: the name was not found";
+        break;
+    case WebRefusal::HostBusy:
+        qCInfo(lcWeb) << userText(gate.who) << "not sent: too many requests wait for its host";
+        break;
+    case WebRefusal::None:
+        break;
+    }
+}
+
+// [maps-618] the words of a request refused for its side: those of a definition that mixes the two (provider_def.cpp)
+TypedText sidesText(const QString &id)
+{
+    return MX_TT("%1: an index cannot mix addresses of this computer or its network with addresses on the internet").user(id);
+}
+
+bool isAddress(const QString &host)
+{
+    QHostAddress a;
+    return a.setAddress(host);
+}
+} // namespace
+
+void lookUpSide(const QUrl &url, mx::netpolicy::HostClass side, QObject *ctx, std::function<void(WebRefusal)> then)
+{
+    using mx::netpolicy::HostClass;
+    if (mx::netpolicy::hostClassOf(url) != side) { then(WebRefusal::OtherSide); return; }
+    if (isAddress(url.host())) { then(WebRefusal::None); return; }
+    const int port = url.port(url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0 ? 443 : 80);
+    QHostInfo::lookupHost(url.host(), ctx, [then, port, side](const QHostInfo &hi) {
+        if (hi.error() != QHostInfo::NoError || hi.addresses().isEmpty()) { then(WebRefusal::NameNotFound); return; }
+        for (const QHostAddress &a : hi.addresses())
+            if (mx::netpolicy::addressClass(a, port) != side) {
+                then(side == HostClass::Outside ? WebRefusal::NameIsLocal : WebRefusal::NameIsOutside);
+                return;
+            }
+        then(WebRefusal::None);
+    });
+}
+
+void WebSending::abort()
+{
+    if (reply) reply->abort();
+    else deleteLater();   // still looking the name up: nothing was sent, nothing is called back
+}
+
+QNetworkReply *sendWebRequest(QNetworkAccessManager *nam, QNetworkRequest req, const QString &method, const QByteArray &body,
+                              const WebGate &gate, WebRefusal *why)
+{
+    const WebRefusal refused = nam ? webRefusal(req.url(), gate) : WebRefusal::NotWeb;
+    if (why) *why = refused;
+    if (refused != WebRefusal::None) {
+        logRefusal(gate, refused);
+        return nullptr;
+    }
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
     req.setMaximumRedirectsAllowed(5);
-    if (!m_env->userAgent.isEmpty()) req.setHeader(QNetworkRequest::UserAgentHeader, m_env->userAgent);
-    QNetworkReply *reply = method == QLatin1String("POST") ? m_env->nam->post(req, body) : m_env->nam->get(req);
-    meterReply(reply, m_env->limiter, req.url().toEncoded().size() + 300 + body.size());
-    auto tooLarge = std::make_shared<bool>(false);
-    connect(reply, &QNetworkReply::metaDataChanged, reply, [reply, maxBytes, tooLarge] {
-        const qint64 len = reply->header(QNetworkRequest::ContentLengthHeader).toLongLong();
-        if (len > maxBytes) { *tooLarge = true; reply->abort(); }
-    });
-    connect(reply, &QNetworkReply::downloadProgress, reply, [reply, maxBytes, tooLarge](qint64 got, qint64) {
-        if (got > maxBytes && !*tooLarge) { *tooLarge = true; reply->abort(); }
-    });
-    if (!m_env->verifyTls)
-        connect(reply, &QNetworkReply::sslErrors, reply, [reply](const QList<QSslError> &) { reply->ignoreSslErrors(); });
-    connect(reply, &QNetworkReply::finished, this, [reply, tooLarge, done] {
-        done(reply, *tooLarge);
-        reply->deleteLater();
+    QNetworkReply *reply = method == QLatin1String("POST") ? nam->post(req, body) : nam->get(req);
+    // where the request is now: Qt has set reply->url() to the target already when it asks (QNetworkReply::redirected)
+    auto at = std::make_shared<QUrl>(req.url());
+    QObject::connect(reply, &QNetworkReply::redirected, reply, [reply, at, gate](const QUrl &toIn) {
+        const QUrl to = at->resolved(toIn);
+        if (!redirectAllowed(*at, to)) {
+            if (mx::netpolicy::hostClassOf(*at) != mx::netpolicy::hostClassOf(to)) logRefusal(gate, WebRefusal::OtherSide);
+            reply->abort();   // finished with OperationCanceledError: nothing of the other place is read
+            return;
+        }
+        auto follow = [reply, at, to, gate](WebRefusal r) {
+            if (r != WebRefusal::None) {
+                logRefusal(gate, r);
+                reply->abort();
+                return;
+            }
+            *at = to;
+            emit reply->redirectAllowed();
+        };
+        if (gate.lookUp && !isAddress(to.host()))
+            lookUpSide(to, gate.hasSide ? gate.side : mx::netpolicy::hostClassOf(to), reply, follow);
+        else
+            follow(WebRefusal::None);
     });
     return reply;
+}
+
+WebSending *HttpIndexProvider::send(const QNetworkRequest &reqIn, const QString &method, const QByteArray &body, int maxBytes,
+                                    std::function<void(QNetworkReply *, bool, WebRefusal)> done, WebRefusal *why)
+{
+    QNetworkRequest req = reqIn;
+    if (!m_env->userAgent.isEmpty()) req.setHeader(QNetworkRequest::UserAgentHeader, m_env->userAgent);
+    WebGate gate;
+    gate.who = m_def.id;
+    gate.hasSide = true;
+    gate.side = m_def.side;
+    gate.lookUp = !m_env->namesByProxy;
+    const WebRefusal now = m_env->nam ? webRefusal(req.url(), gate) : WebRefusal::NotWeb;
+    if (why) *why = now;
+    if (now != WebRefusal::None) {   // [maps-618] nothing leaves
+        logRefusal(gate, now);
+        return nullptr;
+    }
+    auto *sending = new WebSending(this);
+    // [maps-618] on its way until it is gone (kMaxRunning): its end lets the queue go on
+    ++m_running;
+    connect(sending, &QObject::destroyed, this, [this] {
+        --m_running;
+        if (!m_queue.empty() && !m_gate.isActive()) m_gate.start(0);
+    });
+    const std::weak_ptr<HostSlots> hosts = m_env->hosts;
+    const QString hostKey = req.url().host().toLower();
+    auto refuse = [sending, done, gate](WebRefusal why) {   // only after a lookup or a wait: never during send()
+        logRefusal(gate, why);
+        sending->deleteLater();
+        done(nullptr, false, why);
+    };
+    // the request itself, once its host has a free slot (HostSlots)
+    auto fire = [this, sending, req, method, body, maxBytes, done, gate, hosts, hostKey, refuse] {
+        WebRefusal refused = WebRefusal::None;
+        QNetworkReply *reply = sendWebRequest(m_env->nam, req, method, body, gate, &refused);
+        if (!reply) {
+            if (const auto h = hosts.lock()) h->release(hostKey);
+            sending->deleteLater();
+            done(nullptr, false, refused);
+            return;
+        }
+        // the slot is given back when the reply ends, whoever still listens (reply as the context)
+        connect(reply, &QNetworkReply::finished, reply, [hosts, hostKey] {
+            if (const auto h = hosts.lock()) h->release(hostKey);
+        });
+        sending->reply = reply;
+        meterReply(reply, m_env->limiter, req.url().toEncoded().size() + 300 + body.size());
+        auto tooLarge = std::make_shared<bool>(false);
+        connect(reply, &QNetworkReply::metaDataChanged, reply, [reply, maxBytes, tooLarge] {
+            const qint64 len = reply->header(QNetworkRequest::ContentLengthHeader).toLongLong();
+            if (len > maxBytes) { *tooLarge = true; reply->abort(); }
+        });
+        connect(reply, &QNetworkReply::downloadProgress, reply, [reply, maxBytes, tooLarge](qint64 got, qint64) {
+            if (got > maxBytes && !*tooLarge) { *tooLarge = true; reply->abort(); }
+        });
+        if (!m_env->verifyTls)
+            connect(reply, &QNetworkReply::sslErrors, reply, [reply](const QList<QSslError> &) { reply->ignoreSslErrors(); });
+        connect(reply, &QNetworkReply::finished, this, [reply, tooLarge, done, sending] {
+            done(reply, *tooLarge, WebRefusal::None);
+            reply->deleteLater();
+            sending->deleteLater();
+        });
+    };
+    auto go = [sending, hosts, hostKey, fire, refuse](WebRefusal looked) {
+        if (looked != WebRefusal::None) { refuse(looked); return; }
+        const auto h = hosts.lock();
+        if (!h || !h->acquire(hostKey, sending, fire)) refuse(WebRefusal::HostBusy);
+    };
+    // [maps-618] a name is looked up before anything is sent (lookUpSide()); an address is not
+    if (gate.lookUp && !isAddress(req.url().host())) {
+        lookUpSide(req.url(), gate.side, sending, go);
+        return sending;
+    }
+    if (!m_env->hosts->acquire(hostKey, sending, fire)) {   // refused at once: nothing is called back
+        if (why) *why = WebRefusal::HostBusy;
+        logRefusal(gate, WebRefusal::HostBusy);
+        delete sending;
+        return nullptr;
+    }
+    return sending;
 }
 
 void HttpIndexProvider::startPage(Job *j)
@@ -365,7 +604,7 @@ void HttpIndexProvider::startPage(Job *j)
     }
     const QString url = expandRequest(j->def.url, j->def, j->q, j->page, true);
     QNetworkRequest req{QUrl(url, QUrl::TolerantMode)};
-    if (!req.url().isValid()) { finishJob(j, false, MX_TR("invalid URL")); return; }
+    if (!isWebUrl(req.url())) { finishJob(j, false, MX_TR("invalid URL")); return; }   // [maps-618] send() checks it again
     req.setTransferTimeout(j->def.timeoutMs);
     for (auto it = j->def.headers.constBegin(); it != j->def.headers.constEnd(); ++it)
         req.setRawHeader(it.key().toUtf8(), it.value().toUtf8());
@@ -378,17 +617,38 @@ void HttpIndexProvider::startPage(Job *j)
     const quint64 serial = j->serial;
     auto timer = std::make_shared<QElapsedTimer>();
     timer->start();
-    qCDebug(lcWeb) << m_def.id << "GET" << userText(req.url().toString(QUrl::RemoveUserInfo));
-    j->reply = send(req, j->def.method, body, j->def.maxBytes, [this, serial, timer](QNetworkReply *r, bool tooLarge) {
-        pageFinished(serial, r, tooLarge, timer->elapsed());
-    });
+    qCDebug(lcWeb) << userText(m_def.id) << "GET" << userText(req.url().toString(QUrl::RemoveUserInfo));
+    if (!j->probe && j->pagesDone == 0) emit asked(j->searchId);   // [maps-1]
+    WebRefusal refused = WebRefusal::None;
+    j->reply = send(req, j->def.method, body, j->def.maxBytes, [this, serial, timer](QNetworkReply *r, bool tooLarge, WebRefusal why) {
+        pageFinished(serial, r, tooLarge, why, timer->elapsed());
+    }, &refused);
+    if (!j->reply)   // [maps-618] refused by send()
+        finishJob(j, false, refused == WebRefusal::NotWeb     ? MX_TR("invalid URL")
+                            : refused == WebRefusal::HostBusy ? hostBusyText().english()
+                                                              : sidesText(m_def.id).english());
 }
 
-void HttpIndexProvider::pageFinished(quint64 serial, QNetworkReply *reply, bool tooLarge, qint64 latency)
+void HttpIndexProvider::pageFinished(quint64 serial, QNetworkReply *reply, bool tooLarge, WebRefusal refused, qint64 latency)
 {
     Job *j = job(serial);
     if (!j) return;
     j->reply = nullptr;
+    if (!reply) {   // [maps-618] not sent: refused after the lookup of its name
+        TypedText err;
+        FailKind kind = FailKind::Refused;
+        if (refused == WebRefusal::NameNotFound) {
+            kind = classifyFailure(int(QNetworkReply::HostNotFoundError), 0, QByteArray(), QByteArray(), &err);
+        } else if (refused == WebRefusal::HostBusy) {
+            kind = FailKind::SlowDown;
+            err = hostBusyText();
+        } else {
+            err = sidesText(m_def.id);
+        }
+        markFailed(err, int(latency), 0, kind);
+        finishJob(j, j->anyOk, err.english());
+        return;
+    }
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     if (tooLarge) {
         const TypedText err = MX_TT("response larger than %1").arg(mx::typedNoun(j->def.maxBytes, MX_TR("byte")));
@@ -408,7 +668,7 @@ void HttpIndexProvider::pageFinished(quint64 serial, QNetworkReply *reply, bool 
             minBackoff = qBound(300, ra, 3600);
         }
         markFailed(err, int(latency), minBackoff, kind);
-        qCInfo(lcWeb) << m_def.id << "failed:" << err.logged();
+        qCInfo(lcWeb) << userText(m_def.id) << "failed:" << err.logged();
         finishJob(j, j->anyOk, err.english());
         return;
     }
@@ -435,14 +695,14 @@ void HttpIndexProvider::parsed(quint64 serial, const ParseResult &res, qint64 la
             markFailed(MX_TT("refused by the site's bot protection"), int(latency), 0, FailKind::Protected);
         else
             markFailed(res.why, int(latency), 0, FailKind::Broken);
-        qCInfo(lcWeb) << m_def.id << "unparsable response:" << res.error;
+        qCInfo(lcWeb) << userText(m_def.id) << "unparsable response:" << userText(res.error);   // [maps-618] it may quote the response
         finishJob(j, j->anyOk, res.error);
         return;
     }
     j->anyOk = true;
     if (res.total >= 0) j->total = res.total;   // [iss-2]
     markOk(int(latency), res.records.size());
-    if (res.skipped > 0) qCDebug(lcWeb) << m_def.id << "skipped" << res.skipped << "of" << res.rawItems << "rows";
+    if (res.skipped > 0) qCDebug(lcWeb) << userText(m_def.id) << "skipped" << res.skipped << "of" << res.rawItems << "rows";
     if (j->probe) { finishJob(j, true, QString()); return; }
     // [iss-2] the details requests (one per item) only for the first page: later pages cost the index
     // one request each, not one per row
@@ -462,31 +722,68 @@ void HttpIndexProvider::runDetails(quint64 serial, QList<TorrentRecord> records,
         int pending = 0;
         int rawItems = 0;
         int hasNext = -1;
+        QDeadlineTimer window;
     };
     auto st = std::make_shared<State>();
     st->records = records;
     st->rawItems = rawItems;
     st->hasNext = hasNext;
+    // a request planned within the window (below) is not dropped because a timer fired late: the deadline has a second
+    // more; it ends those the queue held up (two running, slow answers)
+    st->window = QDeadlineTimer(kDetailsWindowMs + 1000);
+    // [maps-618] one details request after the other through the queue of the index, as its pages: the details interval
+    // (details.minIntervalMs, else limits.minIntervalMs) between their starts, at most kMaxRunning at once. Those that
+    // could not start within kDetailsWindowMs are not asked: the k-th can start at the earliest (k + 1) intervals after
+    // the page (less what passed)
+    const int gap = j->def.detailsIntervalMs();
+    const qint64 since = m_lastRequest.isValid() ? m_lastRequest.elapsed() : LLONG_MAX;
+    const qint64 first = since >= gap ? 0 : gap - since;
     const int n = qMin(j->def.details.maxItems, records.size());
+    auto ended = [this, serial, st] {
+        if (--st->pending == 0)
+            if (Job *jb = job(serial)) deliver(jb, st->records, st->rawItems, st->hasNext);
+    };
+    int skipped = 0;
     for (int i = 0; i < n; ++i) {
-        const QString url = expandTemplate(j->def.details.url, contexts.at(i));
-        QNetworkRequest req{QUrl(url, QUrl::TolerantMode)};
+        if (first + qint64(st->pending) * gap > kDetailsWindowMs) { skipped = n - i; break; }
+        // [maps-618] the template takes values of the response: the link is known only now, and send() refuses all
+        // but http(s)
+        QNetworkRequest req{QUrl(expandTemplate(j->def.details.url, contexts.at(i)), QUrl::TolerantMode)};
         if (!req.url().isValid()) continue;
         req.setTransferTimeout(j->def.details.timeoutMs);
-        st->pending++;
         const ItemContext ctx = contexts.at(i);
-        const ProviderDef def = j->def;
-        j->detailReplies << send(req, QStringLiteral("GET"), QByteArray(), j->def.maxBytes,
-                                 [this, serial, st, i, ctx, def](QNetworkReply *r, bool tooLarge) {
-            if (!tooLarge && r->error() == QNetworkReply::NoError) {
+        st->pending++;
+        enqueue(serial, [this, serial, st, i, ctx, req, ended]() -> bool {
+            Job *jb = job(serial);
+            if (!jb) return false;
+            if (st->window.hasExpired()) { ended(); return false; }   // its page waited long enough: without it
+            const ProviderDef def = jb->def;
+            WebSending *sending = send(req, QStringLiteral("GET"), QByteArray(), def.maxBytes,
+                                       [this, st, i, ctx, def, ended](QNetworkReply *r, bool tooLarge, WebRefusal) {
+                if (!r || tooLarge || r->error() != QNetworkReply::NoError) { ended(); return; }   // r: nullptr when refused after a lookup
+                // [maps-618] read off the GUI thread as a page is; the search or the index may be gone when it is done
                 const QByteArray body = r->readAll();
-                TorrentRecord rec = st->records.at(i);
-                if (applyDetails(def, ctx, body, &rec)) st->records[i] = rec;
-            }
-            if (--st->pending == 0)
-                if (Job *jb = job(serial)) deliver(jb, st->records, st->rawItems, st->hasNext);
-        });
+                const TorrentRecord rec = st->records.at(i);
+                auto *watcher = new QFutureWatcher<std::pair<bool, TorrentRecord>>(this);
+                connect(watcher, &QFutureWatcher<std::pair<bool, TorrentRecord>>::finished, this, [watcher, st, i, ended] {
+                    const auto res = watcher->result();
+                    watcher->deleteLater();
+                    if (res.first) st->records[i] = res.second;
+                    ended();
+                });
+                watcher->setFuture(QtConcurrent::run([def, ctx, body, rec] {
+                    TorrentRecord out = rec;
+                    const bool ok = applyDetails(def, ctx, body, &out);
+                    return std::make_pair(ok, out);
+                }));
+            });
+            if (!sending) { ended(); return false; }   // refused at once: its finished never comes
+            jb->detailReplies << sending;
+            return true;
+        }, gap);
     }
+    if (skipped > 0)
+        qCInfo(lcWeb) << userText(m_def.id) << "details not asked for" << skipped << "rows: past the interval of the definition";
     if (st->pending == 0) deliver(j, st->records, st->rawItems, st->hasNext);
 }
 
@@ -523,7 +820,7 @@ void HttpIndexProvider::deliver(Job *j, const QList<TorrentRecord> &records, int
     if (tryNext && j->pagesDone < j->def.maxPages && !limitReached && j->stoppedByLimit < 0) {
         j->page++;
         j->nextWanted = true;
-        enqueue(serial, [this, serial] { if (Job *jb = job(serial)) startPage(jb); });
+        enqueue(serial, [this, serial] { return startPageOf(serial); });
         return;
     }
     if (more) {   // [iss-2] the index has more than we take

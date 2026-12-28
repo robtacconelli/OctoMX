@@ -119,14 +119,21 @@ void Worker::requestTrackers(const QString &id)
     }
     TorrentTrackers r;
     const lt::info_hash_t hashes = t->h.info_hashes();   // [small-611] only the torrent's own halves count
-    for (const lt::announce_entry &ae : t->h.trackers())
+    const int wtBlocked = webtorrentBlocked(m_cfg);   // [wt-617]
+    for (const lt::announce_entry &ae : t->h.trackers()) {
         r.list << trackerOf(ae, hashes);
+        if (wtBlocked && isWebTorrentTracker(r.list.last().url)) {   // kept, never contacted (libtorrent skips it)
+            r.list.last().state = Tracker::NotUsed;
+            r.list.last().notUsedWhy = wtBlocked;
+            r.list.last().message.clear();
+        }
+    }
     if (!t->trackersBefore)
         t->trackersBefore = trackersOf(*paramsOf(t->rec.uri.isEmpty() ? torrentsDir(m_dataDir) + QLatin1Char('/') + id + QStringLiteral(".torrent") : t->rec.uri));
     r.original = *t->trackersBefore;
     r.removed = t->rec.trackers.removed;
     r.isPrivate = t->ti && t->ti->priv();
-    post([sink = m_sink, id, r] { sink->wTrackers(id, r); });
+    postFor(*t, [sink = m_sink, id, r] { sink->wTrackers(id, r); });   // [readd-617]
 }
 
 void Worker::editTrackers(const QString &id, const TrackerEdit &edit)

@@ -96,6 +96,7 @@ private slots:
     void verifyAndRestartWithRealLibtorrent();   // [ver-1]
     void editedTrackers();                       // [trk-1]
     void repairOfASharedTorrent();               // [iss-47] round 2
+    void revReaddAtOnceWithRealLibtorrent();     // [rev-readd-617]
 
 private:
     void run(bool withPeer);
@@ -909,6 +910,80 @@ void TstEngineBt::editedTrackers()
     env.engine->pause(id);
     QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(second); }, 10000));   // its turn
     QCOMPARE(trackersOf(env, queued), (QStringList{t2, t3}));
+}
+
+// [rev-readd-617] a finished torrent download removed and added again at once (the same torrent, the same folder; the
+// engine reuses the download's id), with the real libtorrent: the plugin's worker holds the new add until libtorrent
+// has let the removed one go, and the engine then hears of the removal (torrentGone: the pending delete, torrentReAdd).
+// "Keep the file": the new download takes the file as it is (no peer). "Delete the file": whatever the delete rules
+// decide, the download added again ends complete with the right content and nothing of it goes afterwards
+void TstEngineBt::revReaddAtOnceWithRealLibtorrent()
+{
+    Env env(QStringLiteral("bt-readd"));
+    const QString osRoot = env.root + QStringLiteral("/os-root");
+    const QByteArray savedRoot = qgetenv("MX_OS_ROOT");
+    qputenv("MX_OS_ROOT", osRoot.toUtf8());
+    qunsetenv("MX_TRASH");
+    struct Restore { QByteArray v; ~Restore() { if (v.isNull()) qunsetenv("MX_OS_ROOT"); else qputenv("MX_OS_ROOT", v); } } restore{savedRoot};
+    QVERIFY(trash::redirected() && trash::seamDir().startsWith(env.root));
+    const QByteArray data = randomBytes(6 * 1024 * 1024 + 91, 91);
+    writeFile(env.root + QStringLiteral("/seed/Readd Sample.bin"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Readd Sample.bin"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    BtNode b(env.root + QStringLiteral("/nodeB"), /*limitLan*/ true);
+    QVERIFY(b.start());
+    env.engineUp(b.be, b.plugin.get());
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QSignalSpy removedEv(b.ev, &TorrentEvents::torrentRemoved);
+    QSignalSpy deleted(env.engine.get(), &TransferService::downloadFilesDeleted);
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b.be->snapshot(tid).id.isEmpty(); }, 10000));
+    b.ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    const QString path = env.engine->incomingDir() + QStringLiteral("/Readd Sample.bin");
+    QCOMPARE(readFile(path), data);
+
+    // ---- keep the file, the same torrent again at once: from the file alone
+    env.engine->removeDownload(id, FileRemoval::Keep);
+    const QString again = env.engine->download(r);
+    QVERIFY(!again.isEmpty());
+    QVERIFY2(env.waitDone(again, 120000), qPrintable(env.info(again).statusText));
+    QVERIFY(QTest::qWaitFor([&] { return removedEv.count() >= 1; }, 30000));
+    QCOMPARE(readFile(path), data);
+    QVERIFY(b.be->torrents().contains(tid));
+    QTest::qWait(1500);
+    QCOMPARE(removedEv.count(), 1);
+    QVERIFY(b.be->torrents().contains(tid));
+    QCOMPARE(env.info(again).state, TransferState::Completed);
+
+    // ---- delete the file, the same torrent again at once
+    env.engine->removeDownload(again, FileRemoval::Delete);
+    const QString third = env.engine->download(r);
+    QVERIFY(!third.isEmpty());
+    int n = 0;
+    QVERIFY2(QTest::qWaitFor([&] {
+        if (n++ % 40 == 0 && !b.be->snapshot(tid).id.isEmpty()) b.ctl->addPeer(tid, a.endpoint());
+        return env.info(third).state == TransferState::Completed;
+    }, 120000), qPrintable(env.info(third).statusText));
+    QVERIFY(QTest::qWaitFor([&] { return removedEv.count() >= 2; }, 30000));
+    QTest::qWait(env.tuning.removeFallbackMs + 3000);   // a delete that waited for the fallback has run by now
+    qInfo("deletes reported: %d; removals told: %d", int(deleted.count()), int(removedEv.count()));
+    for (const QList<QVariant> &d : std::as_const(deleted)) qInfo() << "deleted:" << d.at(3).toStringList();
+    QVERIFY2(QFile::exists(path), "the file of the download added again went");
+    QCOMPARE(readFile(path), data);
+    QCOMPARE(env.info(third).state, TransferState::Completed);
+    QVERIFY(b.be->torrents().contains(tid));
+    QCOMPARE(b.be->snapshot(tid).have.count(true), b.be->snapshot(tid).numPieces);
+    QCOMPARE(removedEv.count(), 2);
 }
 
 QTEST_GUILESS_MAIN(TstEngineBt)

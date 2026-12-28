@@ -397,6 +397,24 @@ bool LibraryDao::setExcluded(const QString &path, bool excluded)
     return ok;
 }
 
+bool LibraryDao::setExcluded(const QStringList &paths, bool excluded)
+{
+    if (paths.isEmpty()) return true;
+    if (paths.size() == 1) return setExcluded(paths.first(), excluded);
+    const qint64 now = nowMs();
+    return m_db->transaction([&](QSqlDatabase &db) {
+        QSqlQuery q(db);
+        q.prepare(excluded ? QStringLiteral("INSERT OR IGNORE INTO library_excluded (path, added) VALUES (?,?)")
+                           : QStringLiteral("DELETE FROM library_excluded WHERE path=?"));
+        for (const QString &p : paths) {
+            q.addBindValue(p);
+            if (excluded) q.addBindValue(now);
+            if (!q.exec()) return false;
+        }
+        return true;
+    });
+}
+
 void LibraryDao::removeExcluded(const QStringList &paths)
 {
     if (paths.isEmpty()) return;

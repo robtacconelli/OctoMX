@@ -7,10 +7,12 @@
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QObject>
+#include <QtCore/QPointer>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 #include <QtCore/QTimer>
 
+#include "mx/maps/i2p_map.h"  // [maps-1] the router's last line
 #include "mx/typed_text.h"
 #include "mx/ui_text.h"
 
@@ -21,6 +23,8 @@ class QTcpSocket;
 namespace mx {
 
 class Settings;
+struct NetworkMap;                     // [maps-618] L19: mx/network_map.h, where the map is read
+struct MapCounter;
 
 // How one torrent / the OctoMX network uses I2P.
 enum class I2pMode : int { Off = 0, Also = 1, Only = 2 };
@@ -75,6 +79,22 @@ public:
     // [iss-10] the tunnels our destinations ask for (Settings, I2P), 1.5 s after the last change; then changed() is
     // emitted and the sessions open again
     I2pTunnels tunnels() const { return m_tunnels; }
+    // [maps-1] the I2P tab of the Networks page (src/api/i2p_map.cpp): the same rules as NetworkPlugin::networkMap().
+    // [maps-618] The router's figures and the trackers of the settings; NetworkManager::i2pMap() adds the contacts
+    bool hasMap() const;
+    NetworkMap networkMap() const;
+    QList<MapCounter> mapCounters() const;
+    // [limit-617] all bytes of OctoMX's routers since this I2p was made (every run of the router, as it reports them
+    // once a second): what it received, sent, and of that passed on for others (transit)
+    struct RouterTraffic {
+        qint64 received = 0, sent = 0, passed = 0;
+        // [limit-617] r2 a router said received= and sent= (an older one says passed= only); r3 EVERY run that counted
+        // said so (an older router after a newer one: the sums would lack its bytes)
+        bool inOut = false;
+        bool ran = false;       // [limit-617] r3 a router counted (one state line or more) since this I2p was made
+        bool running = false;   // [limit-617] r3 a router runs now (routerTraffic())
+    };
+    RouterTraffic routerTraffic() const;
     void setTunnelDelay(int ms) { m_tunnelsSoon.setInterval(ms); }   // tests
 
 signals:
@@ -108,6 +128,9 @@ private:
     I2pTunnels m_tunnels;              // what the sessions were last told
     QElapsedTimer m_noTunnels;
     int m_failures = 0;
+    i2pmap::Router m_router;           // [maps-1] the router's last line; all -1 while it does not run
+    RouterTraffic m_trafficDone, m_trafficRun;   // [limit-617] of the routers that ended, of the one that runs
+    void endTraffic();
 };
 
 } // namespace mx

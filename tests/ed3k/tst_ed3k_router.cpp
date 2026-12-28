@@ -2236,7 +2236,8 @@ private slots:
     }
 
     // 4.6 (spec 334c62b): an opener holding two connections to one peer (a dial race) closes the later one with
-    // CLOSED at once; the first stays
+    // CLOSED at once; the first stays. [ed3kidle-617] r4: our endpoint keeps one dialled connection per address, so the
+    // second one to the same address is made as another program's node may make it
     void dialRaceClosesTheLater()
     {
         Router r;
@@ -2244,7 +2245,10 @@ private slots:
         QPointer<QuicConn> c = connectTo(leaf.get(), r.contact);
         QVERIFY(c);
         int code = -2;
+        QuicEndpoint::s_newConnEachDialForTests << leaf->quic();
         QPointer<QuicConn> second = leaf->dialForTests(r.contact.id, r.contact.ep);
+        QuicEndpoint::s_newConnEachDialForTests.removeOne(leaf->quic());
+        QVERIFY(second.data() != c.data());
         connect(second, &QuicConn::closed, this, [&code](int x, bool) { code = x; });
         QTRY_COMPARE_WITH_TIMEOUT(code, int(CloseNormal), 3000);
         QVERIFY(c && c->isReady());
@@ -2550,7 +2554,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(n.kad()->contacts(), 1, 10000);
         QTRY_COMPARE_WITH_TIMEOUT(n.kad()->indexNodes().size(), 1, 10000);
         QVERIFY(n.kad()->canStore());
-        const int atRouter = r.n->kad()->requestsAnswered(), atIndex = ix.n->kad()->requestsAnswered();
+        const quint64 atRouter = r.n->kad()->requestsAnswered(), atIndex = ix.n->kad()->requestsAnswered();
         KadRequestMsg op;
         op.kind = int(Kind::Source);
         op.target = randomBytes(16);
@@ -2559,7 +2563,7 @@ private slots:
         bool done = false;
         n.kad()->lookup(op, {}, [&](const Kad::Result &) { done = true; });
         QTRY_VERIFY_WITH_TIMEOUT(done, 20000);
-        QCOMPARE(ix.n->kad()->requestsAnswered(), atIndex + 1);
+        QCOMPARE(ix.n->kad()->requestsAnswered(), atIndex + 1u);
         QCOMPARE(r.n->kad()->requestsAnswered(), atRouter);   // the table of 1 is not walked for a store
         KadRequestMsg find = op;                       // a search is not held
         find.store.reset();

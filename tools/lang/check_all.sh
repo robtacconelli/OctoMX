@@ -14,7 +14,9 @@
 # 5. check_core_sinks.py: no status / error / diagnosis text of a lower layer reaches the screen without coreText()
 # 6. check_contexts.py: [lang-4] every context of the .ts files is one the program looks texts up in (a QT_TR_NOOP
 #    in a table read with QObject::tr() is filed under the namespace: translated, never shown)
-# The fix for 1 and 3 is tools/lang-update.sh. mx_langdump: ninja -C <a build tree> mx_langdump.
+# 7. check_comments.py: [maps-618] every translator comment in translations/octomx_en.ts describes its own text (no
+#    place or example the text does not have: lupdate gives a //: comment to the next tr() of the line)
+# The fix for 1 and 3 is tools/lang-update.sh (also after a comment is moved: 7 reads the catalog). mx_langdump: ninja -C <a build tree> mx_langdump.
 set -uo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 DUMP=
@@ -26,7 +28,7 @@ while [ $# -gt 0 ]; do
         --lupdate) LUPDATE=$2; shift 2 ;;
         --no-current) NOCURRENT=1; shift ;;
         --root) ROOT=$(cd "$2" && pwd); shift 2 ;;
-        -h|--help) sed -n 3,16p "$0"; exit 0 ;;
+        -h|--help) sed -n 3,19p "$0"; exit 0 ;;
         *) echo "check_all.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -60,5 +62,6 @@ fi
 run literals python3 "$ROOT/tools/lang/check_literals.py" --root "$ROOT" --self-test
 run sinks python3 "$ROOT/tools/lang/check_core_sinks.py" --root "$ROOT" --self-test
 run contexts python3 "$ROOT/tools/lang/check_contexts.py" --root "$ROOT" --self-test
+run comments python3 "$ROOT/tools/lang/check_comments.py" --root "$ROOT" --self-test
 [ $fail = 0 ] && echo "check_all.sh: every translation check passed" || echo "check_all.sh: a translation check failed (see above)"
 exit $fail

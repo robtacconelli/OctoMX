@@ -178,6 +178,7 @@ public:
     int refusedZones(Kind kind, const QByteArray &target) const;                                   // tests
     qint64 heldBytesForTests() const;                   // counted afresh: targets, records, remembered sites
     int quotaHeldForTests() const;                      // items kept for the quota only
+    void heldByKind(qint64 *count, qint64 *bytes) const;   // [ed3kcount-617] live items by Traffic::recordSlot
     // per target (initial values of the documents)
     int notesPerTarget = 64, peersPerTarget = 10000, partsPerTarget = 1024, friendsPerTarget = 32, anonPerTarget = 64,
         groupsPerTarget = 64, mailPerTarget = 4096, adsPerTarget = 64, refusedPerTarget = 64;

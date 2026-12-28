@@ -11,9 +11,11 @@
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
+#include <QtCore/QThread>
 #include <QtNetwork/QHostAddress>
 
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace mx;
@@ -647,8 +649,26 @@ private slots:
         QVERIFY2(lines.at(0).contains(QLatin1String("in 8000 bytes, file data 4000 (BitTorrent 4000)")), qPrintable(lines.at(0)));
         QVERIFY2(lines.at(0).contains(QLatin1String("out 700 bytes, file data 600 (eD2k 600)")), qPrintable(lines.at(0)));
         QVERIFY2(lines.at(0).contains(QLatin1String("all in: BitTorrent 5000, Soulseek 3000")), qPrintable(lines.at(0)));
+        // [limit-617] r2 no router: nothing said about its in and out; r3 nor "passed on for others 0": it did not run
+        QVERIFY2(lines.at(0).endsWith(QLatin1String("; I2P router: did not run")), qPrintable(lines.at(0)));
+        using B = CoreBandwidth::I2pRouterBytes;
+        auto line = [&](const B &v) {   // [limit-617] r3 each state of the router: one line 10 minutes later
+            bw.setI2pTraffic([v] { return v; });
+            for (int i = 0; i < 600; ++i) bw.tickNow();
+            return lines.last();
+        };
+        QVERIFY2(line(B{-1, -1, 0, false, true}).endsWith(QLatin1String("; I2P router: running, nothing counted yet")), qPrintable(lines.last()));
+        // [limit-617] r2 an older router (passed= only): no in and out
+        QVERIFY2(line(B{-1, -1, 700, true, true}).endsWith(QLatin1String("; I2P router: running, passed on for others 700")), qPrintable(lines.last()));
+        QVERIFY2(line(B{90000, 70000, 20000, true, true}).endsWith(QLatin1String("; I2P router: running, in 90000 bytes, out 70000 bytes, passed on for others 20000")),
+                 qPrintable(lines.last()));
+        QVERIFY2(line(B{-1, -1, 700, true, false}).endsWith(QLatin1String("; I2P router: stopped, passed on for others 700")), qPrintable(lines.last()));
+        QCOMPARE(lines.size(), 5);
+        // [limit-617] the I2P router's own bytes, as it reports them
+        bw.setI2pTraffic([] { return B{90000, 70000, 20000, true, false}; });
         bw.shutdown();   // and at the quit
-        QCOMPARE(lines.size(), 2);
+        QCOMPARE(lines.size(), 6);
+        QVERIFY2(lines.at(5).endsWith(QLatin1String("; I2P router: stopped, in 90000 bytes, out 70000 bytes, passed on for others 20000")), qPrintable(lines.at(5)));
     }
 
     void bandwidthService()
@@ -686,6 +706,369 @@ private slots:
             QCOMPARE(bw.allTimeDownloaded(), 1000500);
             bw.shutdown();
         }
+    }
+
+    // [rev-limit-617] what 6.17 changed for DOWNLOADS (slice() and acquire are shared): at a download limit of 10 KiB/s
+    // with 9 eD2k downloads that want more, BitTorrent's download budget is about its part (1 KiB/s), no longer at
+    // least 4 KiB/s (6.16: the floor max(5 %, 4 KiB/s) of the limit, now max(5 %, min(4 KiB/s, 10 %))). Shown and
+    // pinned here: the download direction is not "unchanged" below 40 KiB/s
+    // [limit-617] r2 flipped: the small-limit floor is for uploads only, the download floor is what it was (4 KiB/s)
+    void revDownFloorSmallLimit()
+    {
+        CoreRateLimiter l(nullptr);
+        const int limit = 10 * 1024;
+        l.setLimits(limit, 0);
+        QElapsedTimer t;
+        t.start();
+        qint64 lastBt = 0, lastPoll = 0;
+        int btBudget = l.budgetBps(RateLimiter::Down, Net::BitTorrent);
+        int keys[9] = {};
+        while (t.elapsed() < 4000) {
+            const qint64 now = t.elapsed();
+            if (now - lastBt >= 100) {
+                const qint64 bytes = qint64(btBudget) * (now - lastBt) / 1000;
+                l.accountTraffic(RateLimiter::Down, Net::BitTorrent, bytes, bytes);
+                l.reportWaiting(RateLimiter::Down, Net::BitTorrent, 65536);
+                lastBt = now;
+            }
+            if (now - lastPoll >= 200) {
+                btBudget = l.budgetBps(RateLimiter::Down, Net::BitTorrent);
+                lastPoll = now;
+            }
+            for (int &k : keys) l.acquireFlow(RateLimiter::Down, Net::ED2K, &k, 4096);
+            QThread::msleep(2);
+        }
+        qInfo("REV617 downFloor: BitTorrent's download budget beside 9 eD2k downloads at 10 KiB/s: %d B/s", btBudget);
+        QVERIFY2(btBudget >= 4096, qPrintable(QString::number(btBudget)));   // [limit-617] r2 as in 6.16
+    }
+
+    // [limit-617] r2 BitTorrent at 480 KiB/s with 8 peers that take what it is handed (libtorrent as the plugin drives
+    // it: reports every 100 ms, its budget polled every 200 ms) beside one eD2k upload. From 4 to 5 s its peers take a
+    // quarter of it and ask for no more (nothing waits in libtorrent): the eD2k upload uses the rest of the limit. At
+    // 5 s one report brings what libtorrent saved for them meanwhile (half a second of the limit, most of it beyond its
+    // reservation of what it moved): over the limit, since the eD2k upload used that second. That lump is BitTorrent's debt, not the
+    // bucket's: the eD2k upload keeps at least half its part in every second after it (round 1 charged BitTorrent
+    // beside others at most 0.3 s of the limit or what it had left lately; the rest was the bucket's debt and the eD2k
+    // upload had nothing for seconds), and BitTorrent pays it back itself, handed less (the total of 3 to 13 s at most
+    // the limit plus a quarter of the lump), and gets its part again afterwards
+    void btLumpIsItsOwnDebt()
+    {
+        CoreRateLimiter l(nullptr);
+        const double limit = 480 * 1024.0;
+        l.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        int budget = l.budgetBps(RateLimiter::Up, Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0;
+        bool lumped = false;
+        qint64 saved = 0;
+        int key = 0;
+        QList<qint64> ed2k(150, 0), bt(150, 0);
+        QList<int> handed(150, 0);
+        double owedAfterLump = 0;
+        while (t.elapsed() < 14500) {
+            const qint64 now = t.elapsed();
+            if (now - lastBt >= 100) {
+                qint64 n = qint64(double(budget) * double(now - lastBt) / 1000.0);
+                if (now >= 4000 && now < 5000) {   // its peers take a quarter, libtorrent saves the rest for them
+                    saved += n - n / 4;
+                    n /= 4;
+                    l.accountTraffic(RateLimiter::Up, Net::BitTorrent, n, n);
+                } else if (now >= 5000 && !std::exchange(lumped, true)) {
+                    n += saved;
+                    const double before = l.btOwed();
+                    l.accountTraffic(RateLimiter::Up, Net::BitTorrent, n, n);
+                    owedAfterLump = l.btOwed() - before;
+                } else {
+                    l.accountTraffic(RateLimiter::Up, Net::BitTorrent, n, n);
+                }
+                l.reportFlows(RateLimiter::Up, Net::BitTorrent, 8);
+                if (now < 4000 || now >= 5000) l.reportWaiting(RateLimiter::Up, Net::BitTorrent, 262144);
+                bt[int(now / 100)] += n;
+                lastBt = now;
+            }
+            if (now - lastPoll >= 200) {
+                budget = l.budgetBps(RateLimiter::Up, Net::BitTorrent);
+                lastPoll = now;
+            }
+            handed[int(now / 100)] = budget;
+            ed2k[int(now / 100)] += l.acquireFlow(RateLimiter::Up, Net::ED2K, &key, 10240);
+            QThread::msleep(2);
+        }
+        auto kbs = [](const QList<qint64> &v, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += v[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        QStringList e, b, h;
+        double lo = 1e18;
+        for (int s = 0; s < 14; ++s) {
+            e << QString::number(kbs(ed2k, s * 1000, s * 1000 + 1000), 'f', 0);
+            b << QString::number(kbs(bt, s * 1000, s * 1000 + 1000), 'f', 0);
+            h << QString::number(handed[s * 10 + 5] / 1024);
+            if (s >= 5) lo = qMin(lo, kbs(ed2k, s * 1000, s * 1000 + 1000));
+        }
+        const double part = limit / 1024 / 9;
+        // KiB beyond the limit from 3 to 13 s, of what it moved and what the eD2k upload got (the steady state is a few
+        // percent under it: libtorrent here moves what it is handed, trimmed to 90 to 100 % of its budget)
+        const double over = (kbs(ed2k, 3000, 13000) + kbs(bt, 3000, 13000)) * 10 - 10 * limit / 1024;
+        qInfo("LUMP eD2k KiB/s by second %s", qPrintable(e.join(QLatin1Char(' '))));
+        qInfo("LUMP BitTorrent KiB/s by second %s (a lump of %lld KiB at 5 s, %.0f KiB of it its debt)", qPrintable(b.join(QLatin1Char(' '))),
+              saved / 1024, owedAfterLump / 1024);
+        qInfo("LUMP BitTorrent handed KiB/s by second %s; 3 to 13 s: %.0f KiB beyond the limit", qPrintable(h.join(QLatin1Char(' '))), over);
+        QVERIFY2(saved >= 0.4 * limit, "no lump");
+        QVERIFY2(owedAfterLump >= 0.8 * double(saved), "the lump was not charged to BitTorrent's own debt");
+        QVERIFY2(lo >= part / 2, "the eD2k upload paid for BitTorrent's lump (a second under half its part)");
+        QVERIFY2(over <= 0.25 * double(saved) / 1024, "BitTorrent did not pay its lump back within 8 s");
+        QVERIFY2(kbs(bt, 11000, 14000) >= 0.85 * 8 * part, "BitTorrent's debt stays: it gets less than its part for good");
+    }
+
+    // [limit-617] r2 BitTorrent's worker hangs for 20 s (no report, no end) beside one eD2k upload at 480 KiB/s, 8 peers.
+    // "moving": libtorrent goes on moving what it was last handed (the worker thread hangs, libtorrent's own threads do
+    // not), and one report brings all of it when the worker is back. "stopped": nothing moves and no report comes again.
+    // [limit-617] r3 the watchdog after 10 s (kBtLostMs): until then the eD2k upload keeps about its part (never under
+    // half of it, never over twice it); after it, the whole limit ("stopped": at last; "moving": libtorrent's bytes are
+    // not known then, the total goes over the limit until its report comes). "moving": the lump that then comes is
+    // BitTorrent's own debt (btLost), as far as it is charged (2 s of what it was handed), and the eD2k upload is not
+    // starved by it. 2 x 36 s: MX_REV_LIMIT
+    // [limit-617] r4 btLost (a lump after a watchdog's end is BitTorrent's own debt) is cleared by endBt() only: a
+    // watchdog's end, its reports again, then the plugin's own end (stopped): a lump after that is forgiven, as after
+    // any end of its reports, not owed. Fast (the watchdog at 300 ms)
+    void btLostEndsWithTheEnd()
+    {
+        CoreRateLimiter l(nullptr);
+        l.setLimits(0, 480 * 1024);
+        l.setBtLostMs(300);
+        int key = 0;
+        QElapsedTimer t;
+        t.start();
+        auto run = [&](int ms, bool reports) {
+            const qint64 until = t.elapsed() + ms;
+            qint64 last = t.elapsed();
+            while (t.elapsed() < until) {
+                l.acquireFlow(RateLimiter::Up, Net::ED2K, &key, 10240);
+                if (reports && t.elapsed() - last >= 100) {
+                    l.accountTraffic(RateLimiter::Up, Net::BitTorrent, 20480, 20480);
+                    l.reportFlows(RateLimiter::Up, Net::BitTorrent, 8);
+                    last = t.elapsed();
+                }
+                QThread::msleep(2);
+            }
+        };
+        run(1000, true);
+        run(600, false);   // the watchdog ends its reports (logged)
+        run(300, true);    // they run again
+        l.reportEnd(RateLimiter::Up, Net::BitTorrent);   // the plugin stopped
+        run(200, false);
+        l.accountTraffic(RateLimiter::Up, Net::BitTorrent, 400 * 1024, 400 * 1024);   // what it moved before, reported now
+        QVERIFY2(l.btOwed() < 1, qPrintable(QStringLiteral("owed %1 bytes after the plugin's end").arg(qint64(l.btOwed()))));
+    }
+
+    void btWorkerHangs_data()
+    {
+        QTest::addColumn<bool>("moving");
+        QTest::addRow("libtorrent moving") << true;
+        QTest::addRow("everything stopped") << false;
+    }
+    void btWorkerHangs()
+    {
+        QFETCH(bool, moving);
+        if (!qEnvironmentVariableIsSet("MX_REV_LIMIT")) QSKIP("MX_REV_LIMIT");
+        CoreRateLimiter l(nullptr);
+        const double limit = 480 * 1024.0;
+        l.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        int budget = l.budgetBps(RateLimiter::Up, Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, unreported = 0;
+        int key = 0;
+        double owedAfterLump = -1, lump = 0;
+        constexpr int kEndMs = 36000, kHangFrom = 4000, kHangTo = 24000, kLostAt = kHangFrom + 10000;   // kBtLostMs: 10 s, pinned here
+        QList<qint64> ed2k(kEndMs / 100 + 1, 0), bt(kEndMs / 100 + 1, 0);
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (now - lastBt >= 100) {
+                const qint64 n = qint64(double(budget) * double(now - lastBt) / 1000.0);
+                const bool hung = now >= kHangFrom && (now < kHangTo || !moving);
+                if (moving || now < kHangFrom) bt[int(now / 100)] += n;   // what libtorrent really moves
+                if (hung) {
+                    if (moving) unreported += n;
+                } else {
+                    const bool back = unreported > 0;
+                    if (back) lump = double(unreported + n);
+                    // as the plugin: its bytes first, then the report of its flows
+                    l.accountTraffic(RateLimiter::Up, Net::BitTorrent, n + unreported, n + unreported);
+                    if (back) owedAfterLump = l.btOwed();
+                    unreported = 0;
+                    l.reportFlows(RateLimiter::Up, Net::BitTorrent, 8);
+                    l.reportWaiting(RateLimiter::Up, Net::BitTorrent, 262144);
+                }
+                lastBt = now;
+            }
+            // the plugin polls its budget; while the worker hangs libtorrent keeps the last one it was given
+            if (now - lastPoll >= 200 && (now < kHangFrom || (moving && now >= kHangTo))) {
+                budget = l.budgetBps(RateLimiter::Up, Net::BitTorrent);
+                lastPoll = now;
+            }
+            ed2k[int(now / 100)] += l.acquireFlow(RateLimiter::Up, Net::ED2K, &key, 10240);
+            QThread::msleep(2);
+        }
+        auto kbs = [](const QList<qint64> &v, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += v[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        QStringList e, b;
+        double lo = 1e18, hi = 0, loAfter = 1e18;
+        for (int s = 0; s < kEndMs / 1000; ++s) {
+            const double x = kbs(ed2k, s * 1000, s * 1000 + 1000);
+            e << QString::number(x, 'f', 0);
+            b << QString::number(kbs(bt, s * 1000, s * 1000 + 1000), 'f', 0);
+            if (s >= 2 && s * 1000 + 1000 <= kLostAt - 500) {
+                lo = qMin(lo, x);
+                hi = qMax(hi, x);
+            }
+            if (moving && s * 1000 >= kHangTo + 1000) loAfter = qMin(loAfter, x);
+        }
+        const double part = limit / 1024 / 9;
+        qInfo("HANG (%s) eD2k KiB/s by second %s", moving ? "moving" : "stopped", qPrintable(e.join(QLatin1Char(' '))));
+        qInfo("HANG (%s) BitTorrent moved KiB/s by second %s (no report from 4 s %s)", moving ? "moving" : "stopped", qPrintable(b.join(QLatin1Char(' '))),
+              moving ? "to 24 s" : "on");
+        qInfo("HANG (%s) eD2k 2 s to the watchdog (%d s) %.0f to %.0f KiB/s, its part %.1f; after it %.0f KiB/s; lump %.0f KiB, its debt after it %.0f KiB, "
+              "eD2k from 25 s at least %.0f KiB/s",
+              moving ? "moving" : "stopped", kLostAt / 1000, lo, hi, part, kbs(ed2k, kLostAt + 500, kLostAt + 4500), lump / 1024, owedAfterLump / 1024,
+              moving ? loAfter : 0.0);
+        QVERIFY2(lo >= part / 2 && hi <= 2 * part, "the eD2k upload did not keep about its part before the watchdog");
+        QVERIFY2(kbs(ed2k, kLostAt + 500, kLostAt + 4500) >= 0.9 * limit / 1024, "BitTorrent's reports did not count as lost after kBtLostMs");
+        if (moving) {
+            QVERIFY2(owedAfterLump >= 0.25 * 2.0 * 8 * part * 1024, "the lump after a false watchdog was not BitTorrent's own debt");
+            QVERIFY2(loAfter >= part / 2, "the eD2k upload was starved after the lump");
+        }
+    }
+
+    // [rev-limit-617 r3] what a FALSE watchdog costs: BitTorrent's worker hangs for 12 s and for 60 s (no report, no end)
+    // while libtorrent goes on moving what it was last handed (8 peers, its threads do not hang), beside one eD2k
+    // upload at 480 KiB/s; the watchdog (kBtLostMs) frees BitTorrent's part after 10 s, the lump comes when the worker
+    // is back. What the user's line carries (eD2k plus libtorrent's real bytes) against the limit: the worst second and
+    // the worst 10 s; the eD2k upload after the lump. MX_REV_LIMIT (28 s and 76 s)
+    // [limit-617] r4 and libtorrent as the plugin holds it: 10 s (BtPlugin::kWorkerLostMs) after the worker's last report
+    // and one poll of 200 ms later, its upload limit is a twentieth of the limit until the worker answers. Bounded: beyond
+    // the limit at most that twentieth for the rest of the hang and one second of the limit (6.17 r3, without the hold:
+    // 19,613 KiB for 60 s)
+    void revR3HangCost_data()
+    {
+        QTest::addColumn<int>("hangMs");
+        QTest::addRow("12 s") << 12000;
+        QTest::addRow("60 s") << 60000;
+    }
+    void revR3HangCost()
+    {
+        QFETCH(int, hangMs);
+        if (!qEnvironmentVariableIsSet("MX_REV_LIMIT")) QSKIP("MX_REV_LIMIT");
+        CoreRateLimiter l(nullptr);
+        const double limit = 480 * 1024.0;
+        l.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        int budget = l.budgetBps(RateLimiter::Up, Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, unreported = 0;
+        int key = 0;
+        const int hangFrom = 4000, hangTo = hangFrom + hangMs, endMs = hangTo + 12000;
+        QList<qint64> ed2k(endMs / 100 + 1, 0), bt(endMs / 100 + 1, 0), ch(endMs / 100 + 1, 0);
+        qint64 lastCh = l.chargedTotal(RateLimiter::Up);
+        int budgetAtHang = 0;
+        while (t.elapsed() < endMs) {
+            const qint64 now = t.elapsed();
+            if (now - lastBt >= 100) {
+                const qint64 n = qint64(double(budget) * double(now - lastBt) / 1000.0);
+                bt[int(now / 100)] += n;   // what libtorrent really moves
+                if (now >= hangFrom && now < hangTo) {
+                    unreported += n;
+                } else {
+                    l.accountTraffic(RateLimiter::Up, Net::BitTorrent, n + unreported, n + unreported);   // its bytes first, then its report
+                    unreported = 0;
+                    l.reportFlows(RateLimiter::Up, Net::BitTorrent, 8);
+                    l.reportWaiting(RateLimiter::Up, Net::BitTorrent, 262144);
+                }
+                lastBt = now;
+            }
+            if (now - lastPoll >= 200 && (now < hangFrom || now >= hangTo)) {   // libtorrent keeps its last budget while the worker hangs
+                budget = l.budgetBps(RateLimiter::Up, Net::BitTorrent);
+                if (now < hangFrom) budgetAtHang = budget;
+                lastPoll = now;
+            } else if (now >= hangFrom + 10000 + 200 && now < hangTo) {   // [limit-617] r4 held by the plugin
+                budget = qMax(1024, int(limit) / 20);
+            }
+            ed2k[int(now / 100)] += l.acquireFlow(RateLimiter::Up, Net::ED2K, &key, 10240);
+            const qint64 c = l.chargedTotal(RateLimiter::Up);
+            ch[int(now / 100)] += c - lastCh;
+            lastCh = c;
+            QThread::msleep(2);
+        }
+        auto sum = [](const QList<qint64> &v, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100 && i < v.size(); ++i) n += v[i];
+            return n;
+        };
+        auto worst = [&](int winMs, int fromMs, int toMs, bool charged) {
+            double w = 0;
+            for (int s = fromMs; s + winMs <= toMs; s += 100)
+                w = qMax(w, double(charged ? sum(ch, s, s + winMs) : sum(ed2k, s, s + winMs) + sum(bt, s, s + winMs)) / (limit * winMs / 1000.0));
+            return w;
+        };
+        QStringList secs;
+        for (int s = 0; s < endMs / 1000; ++s)
+            secs << QStringLiteral("%1+%2").arg(sum(ed2k, s * 1000, s * 1000 + 1000) / 1024).arg(sum(bt, s * 1000, s * 1000 + 1000) / 1024);
+        double edAfter = 1e18;
+        for (int s = hangTo + 1000; s + 1000 <= endMs; s += 1000) edAfter = qMin(edAfter, double(sum(ed2k, s, s + 1000)) / 1024);
+        const qint64 over = sum(ed2k, 2000, endMs) + sum(bt, 2000, endMs) - qint64(limit * (endMs - 2000) / 1000.0);
+        qInfo("REVR3 hang %s: eD2k+BitTorrent KiB by second %s", QTest::currentDataTag(), qPrintable(secs.join(QLatin1Char(' '))));
+        qInfo("REVR3 hang %s: libtorrent kept %d KiB/s; carried against the limit: worst 1 s %.2f, worst 10 s %.2f; charged worst 1 s %.2f, worst 10 s %.2f; "
+              "beyond the limit from 2 s to the end %lld KiB; eD2k after the lump at least %.0f KiB/s (its part %.0f)",
+              QTest::currentDataTag(), budgetAtHang / 1024, worst(1000, 2000, endMs, false), worst(10000, 2000, endMs, false), worst(1000, 2000, endMs, true),
+              worst(10000, 2000, endMs, true), over / 1024, edAfter, limit / 1024 / 9);
+        QVERIFY2(edAfter >= limit / 1024 / 9 / 2, "the eD2k upload was starved after the lump");
+        const double bound = limit / 20 * double(qMax(0, hangMs - 10000)) / 1000.0 + limit;   // [limit-617] r4
+        QVERIFY2(double(over) <= bound, qPrintable(QStringLiteral("beyond the limit %1 KiB, at most %2").arg(over / 1024).arg(qint64(bound / 1024))));
+    }
+
+    // [limit-617] r2 the hold of BitTorrent's late reports is for uploads only: downloads have no reports of flows (a
+    // plugin that reported them anyway is not held for). Its download reports stop beside 4 eD2k downloads that want
+    // more at 128 KiB/s: within a second they get the whole limit
+    void btDownloadsNotHeld()
+    {
+        CoreRateLimiter l(nullptr);
+        const double limit = 128 * 1024.0;
+        l.setLimits(int(limit), 0);
+        QElapsedTimer t;
+        t.start();
+        int budget = l.budgetBps(RateLimiter::Down, Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0;
+        int keys[4] = {};
+        QList<qint64> others(80, 0);
+        while (t.elapsed() < 7500) {
+            const qint64 now = t.elapsed();
+            if (now < 4000 && now - lastBt >= 100) {
+                const qint64 n = qint64(double(budget) * double(now - lastBt) / 1000.0);
+                l.accountTraffic(RateLimiter::Down, Net::BitTorrent, n, n);
+                l.reportFlows(RateLimiter::Down, Net::BitTorrent, 4);
+                l.reportWaiting(RateLimiter::Down, Net::BitTorrent, 65536);
+                lastBt = now;
+            }
+            if (now - lastPoll >= 200) {
+                budget = l.budgetBps(RateLimiter::Down, Net::BitTorrent);
+                lastPoll = now;
+            }
+            for (int &k : keys) others[int(now / 100)] += l.acquireFlow(RateLimiter::Down, Net::ED2K, &k, 4096);
+            QThread::msleep(2);
+        }
+        auto kbs = [&](int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += others[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        qInfo("DOWNHOLD the 4 eD2k downloads: 2 to 4 s %.1f, 5 to 7 s %.1f of %.0f KiB/s", kbs(2000, 4000), kbs(5000, 7000), limit / 1024);
+        QVERIFY2(kbs(5000, 7000) >= 0.9 * limit / 1024, "BitTorrent's silent downloads were held for");
     }
 };
 

@@ -18,6 +18,8 @@
 //   "server"         (str)  server label for server-based networks ("[eD2k] DonkeyServer No1")
 #pragma once
 
+#include <functional>
+
 #include "mx/services.h"
 
 namespace mx {
@@ -42,6 +44,16 @@ struct MockTorrentFiles {
     QHash<QByteArray, QList<BundleFile>> *known = nullptr;
 };
 MockTorrentFiles *mockTorrentFiles(Core *core);
+// [maps-618] tests: a demo map's history gets one value more (counter: a MapCounter key, the other series repeat their last
+// value; -1: every series gets it), the map itself unchanged, and networkMapHistoryChanged is emitted when the map is
+// watched; false when the map has no history. mockForgetMapHistoryValues: the demo's histories again, without a signal
+bool mockAddMapHistoryValue(Core *core, MapId map, int counter, qint64 value);
+void mockForgetMapHistoryValues(Core *core);
+// [6.17] tests: every demo map passes through `change` before networkMap() returns it (hostile node names), and each
+// watched map says it changed; an empty function: the demo's maps as they are again
+void mockSetMapChange(Core *core, std::function<void(NetworkMap &)> change);
+// [6.17] tests: a row of a network's list as it is given (a node met on the network: isStatic false), after the others
+void mockInsertServer(Core *core, const ServerEntry &e);
 // [after-files] tests: the torrent a file on the disk came from (TransferService::torrentOfPath)
 void mockAddTorrentOrigin(Core *core, const TorrentOrigin &o);
 

@@ -5,6 +5,7 @@
 // at or after the place the stream has reached. When nothing is left to ask for, it ends.
 #pragma once
 
+#include "slsk_link.h"   // [maps-3] PeerLink::LinkNote
 #include "slsk_proto.h"
 
 #include "mx/plugin.h"
@@ -35,6 +36,7 @@ public:
     qint64 preferredRequestSize() const override;
     int maxPendingRequests() const override { return 2; }   // the next one waits while the first runs
     bool forwardOnly() const override { return true; }
+    bool givingBack() const override { return m_givingBack; }   // [aich-617] r5
     qint64 streamPosition() const override { return m_file && m_offsetSent ? m_pos : -1; }
     void open() override;
     void request(qint64 offset, qint64 length) override;
@@ -45,7 +47,7 @@ public:
     QString user() const { return m_user; }
     QString path() const { return m_path; }
     bool offered(quint32 token, quint64 size, QString *no);   // our turn: the user wants to send now
-    bool takeFile(const QString &user, const QByteArray &got, QTcpSocket *s);   // its file connection
+    bool takeFile(const QString &user, const QByteArray &got, QTcpSocket *s, const PeerLink::LinkNote &note);   // its file connection
     void placeInQueue(quint32 place);
     void uploadFailed();
     void denied(const QString &why);
@@ -54,6 +56,7 @@ public:
     void cameOnline() {}
     void pluginGone();
     void tick();
+    bool mapNode(mx::MapNode *n) const;   // [maps-1] slsk_map.cpp: its file connection, if there is one
 
 private:
     struct Req { qint64 off, len, got; };
@@ -73,8 +76,10 @@ private:
     State m_state = Idle;
     mx::TypedText m_text;
     QPointer<QTcpSocket> m_file;
+    PeerLink::LinkNote m_fileNote;   // [maps-3] of the link m_file came from: for the map
     QByteArray m_early;              // bytes of the file connection read before the source had it
     bool m_offsetSent = false;
+    bool m_givingBack = false;       // [aich-617] r5 requests go back for later ("not available" while it is set)
     qint64 m_pos = 0;                // where the stream is
     QList<Req> m_reqs;
     quint32 m_token = 0;

@@ -308,6 +308,36 @@ void bindProxyAddress(PageKit &k, QLineEdit *le)
     });
 }
 
+// [wt-617] the WebTorrent STUN server: host[:port], refused otherwise (as the proxy address above); kept as typed
+void bindStunServer(PageKit &k, QLineEdit *le)
+{
+    const QString key(bt::WebtorrentStun);
+    le->setObjectName(PageKit::nameFor(key));
+    le->setToolTip(settingTip(key));
+    k.b->bindCustom({le}, {key}, [le, s = k.s, key] {
+        QSignalBlocker bl(le);
+        const QString v = s->s(key);
+        if (le->text() != v) {
+            le->setText(v);
+            le->setCursorPosition(0);
+        }
+    });
+    QObject::connect(le, &QLineEdit::editingFinished, k.b, [le, b = k.b, s = k.s, key] {
+        const QString t = le->text().trimmed();
+        if (!t.isEmpty() && !parseStunServer(t, nullptr)) {
+            //: Settings, BitTorrent, WebTorrent: the STUN server box holds something else than a name or address with a port
+            SettingsBinder::message(le->window(), QObject::tr("OctoMX"),
+                                    QObject::tr("Please enter the STUN server as name:port or address:port, for example stun.example.org:3478."));
+            b->reloadAll();
+            return;
+        }
+        if (t != s->s(key))
+            b->commit(key, t, le);
+        else if (le->text() != t)
+            le->setText(t);
+    });
+}
+
 } // namespace
 
 void buildConnectionPages(SettingsDialog *d)
@@ -564,6 +594,21 @@ void buildOtherNetworkPages(SettingsDialog *d)
         f.spin(bt::MaxConnectionsPerTorrent, QObject::tr("Max per torrent"), QString(), 120);
         f.spin(bt::MaxUploads, QObject::tr("Upload slots"), QString(), 120);
         f.spin(bt::MaxUploadsPerTorrent, QObject::tr("Upload slots per torrent"), QString(), 120);
+        f.endGroup();
+        // [wt-617] issue #72: WebTorrent, off by default; the STUN server box only while it is on
+        //: Settings, BitTorrent: the title of the WebTorrent group (a name, usually kept as it is)
+        f.group(QObject::tr("WebTorrent"));
+        //: Settings, BitTorrent: the WebTorrent switch. WebRTC is the way web browsers connect to each other
+        QCheckBox *wt = f.check(bt::Webtorrent, QObject::tr("WebTorrent: also connect to browsers (WebRTC)"));
+        //: Settings, BitTorrent, WebTorrent: the box for the STUN server (host:port), empty by default
+        k.label(QObject::tr("STUN server"), f.left(), f.y + 4, 86);
+        auto *stun = k.place(new QLineEdit, f.left() + 90, f.y, f.width() - 90, 20);
+        f.y += 23;
+        bindStunServer(k, stun);
+        //: Settings, BitTorrent, WebTorrent: shown in the empty STUN server box
+        stun->setPlaceholderText(QObject::tr("(none)"));
+        stun->setEnabled(wt->isChecked());
+        QObject::connect(wt, &QCheckBox::toggled, stun, &QWidget::setEnabled);
         f.endGroup();
     }
     {

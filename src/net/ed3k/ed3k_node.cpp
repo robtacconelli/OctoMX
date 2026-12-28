@@ -60,7 +60,12 @@ PeerRec PeerAddr::rec() const
 // ---------------------------------------------------------------- an exchange
 Exchange::Exchange(QuicStream *s, QObject *parent) : QObject(parent), m_s(s) {}
 
-void Exchange::send(Msg type, const QByteArray &body, bool finish) { sendFrame(frame(type, body), finish); }
+void Exchange::send(Msg type, const QByteArray &body, bool finish)
+{
+    // [ed3kcount-617] the first frame of an exchange names its kind (ours here; the peer's in Node::onStream)
+    if (m_s && m_s->trafficClass() < 0) m_s->setTrafficClass(Traffic::classOf(int(type), body));
+    sendFrame(frame(type, body), finish);
+}
 
 void Exchange::sendFrame(const QByteArray &f, bool finish)
 {
@@ -105,6 +110,7 @@ void Exchange::error(Err code, quint32 retryAfter)
     ErrorMsg e;
     e.code = code;
     e.retryAfter = retryAfter;
+    if (code == Err::Busy && m_s && m_s->counters()) ++m_s->counters()->busySent[qMax(0, m_s->trafficClass())];   // [ed3kcount-617]
     send(Msg::Error, e.encode(), true);
     if (code == Err::Malformed && m_s && m_s->conn()) m_s->conn()->malformedAnswered();
 }
@@ -113,14 +119,21 @@ void Exchange::error(Err code, quint32 retryAfter)
 Node::Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent)
     : QObject(parent), m_opt(o), m_quic(new QuicEndpoint(std::move(id), o.network, this)), m_kad(new Kad(this))
 {
+    m_quic->privateExempt = o.privateExempt;                   // [ed3kidle-617] r3: the start budgets too
     connect(m_quic, &QuicEndpoint::incoming, this, [this](QuicConn *c) {
         const QByteArray host = groupKey(c->remote(), Group::Host);
-        const bool exempt = named() && isPrivate(c->remote());
+        const bool exempt = m_opt.privateExempt && named() && isPrivate(c->remote());   // [ed3kidle-617] r4: tests
+        // [ed3kcount-617] every handshake from outside, by whether its node ID was seen before (in or out)
+        Counters *k = m_quic->counters();
+        ++k->connIn;
+        ++(k->nodes.add(c->peerId()) ? k->inFromKnown : k->inFromNew);
         if (m_down || banned(c->peerId())) {
+            ++k->connInRefused;
             c->close(CloseDenied);
             return;
         }
         if (m_rate.add("n" + c->peerId(), now()) > 10) {
+            ++k->connInRefused;
             ban(c->peerId(), 24 * 3600);
             return c->close(CloseDenied);
         }
@@ -129,6 +142,7 @@ Node::Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent)
         for (const Session &s : std::as_const(m_sessions))
             if (s.conn) open << s.conn->remote();
         if (!exempt && (fromHost > 30 || openLimitReached(open, c->remote(), named()) || m_sessions.size() > 2000)) {
+            ++k->connInRefused;
             c->close(CloseBusy);
             return;
         }
@@ -138,6 +152,8 @@ Node::Node(std::shared_ptr<Identity> id, const Options &o, QObject *parent)
             reclassify();
         }
         addConn(c);
+        if (const auto by = m_introduced.take(c->peerId()); by.second && now() - by.second < kMin)   // [maps-1]
+            if (const auto s = m_sessions.find(c); s != m_sessions.end()) s->helper = by.first;
     });
     connect(m_quic, &QuicEndpoint::probe, this, [this](quint64 nonce, const Endpoint &from) {
         if (m_dropProbes) return;
@@ -220,6 +236,24 @@ QuicConn *Node::connectionTo(const QByteArray &peer, bool dialledOnly) const
     return best ? best->conn.data() : nullptr;
 }
 
+bool Node::usedByOthers(QuicConn *c) const
+{
+    const Session *s = session(c);
+    if (c->streamCount() > 0 || (s && s->handedOut > 1)) return true;
+    for (const QPointer<QObject> &o : m_dials) {
+        const auto *d = qobject_cast<const PeerDial *>(o.data());
+        if (d && d->holds(c)) return true;
+    }
+    return false;
+}
+
+int Node::failedDialsForTests(const Endpoint &e) const
+{
+    int n = 0;
+    for (qint64 t : m_failedDials.value(groupKey(e, Group::Host))) n += now() - t < kHour;
+    return n;
+}
+
 void Node::touch(QuicConn *c)
 {
     const auto it = m_sessions.find(c);
@@ -228,11 +262,21 @@ void Node::touch(QuicConn *c)
 
 void Node::addConn(QuicConn *c)
 {
+    if (m_sessions.contains(c)) return;                        // [ed3kidle-617] r4: a dial that got a running one
     Session s;
     s.conn = c;
     s.since = s.lastUse = now();
     m_sessions.insert(c, s);
-    connect(c, &QuicConn::closed, this, [this, c] {
+    if (c->weDialled()) ++m_quic->counters()->connOut;        // [ed3kcount-617]
+    connect(c, &QuicConn::closed, this, [this, c](int code, bool byPeer) {
+        // [ed3kcount-617] a dial without a handshake; a connection that carried no exchange but the Hello
+        Counters *k = m_quic->counters();
+        if (c->peerId().isEmpty()) k->connOutFailed += c->weDialled();
+        // [ed3kidle-617] r5: a failed dial counts here, once per connection: every dial sharing a handshake (one per
+        // address) heard its end and counted it, so 4 shared failures used up the 8 an hour. One we ended ourselves
+        // (a dial done another way, a silent one started again) is no failure
+        if (c->peerId().isEmpty() && c->weDialled() && (byPeer || code != CloseNormal)) dialFailed(c->remote(), {});
+        else if (c->exchanges() == 0) ++(c->weDialled() ? k->connOutIdle : k->connInIdle);
         const bool relay = m_sessions.value(c).relayForUs;
         m_sessions.remove(c);
         m_early.remove(c);
@@ -262,6 +306,7 @@ void Node::addConn(QuicConn *c)
     if (c->weDialled()) {
         m_sentTo.insert(groupKey(c->remote(), Group::Host), now());
         connect(c, &QuicConn::ready, this, [this, c, hello] {
+            m_quic->counters()->nodes.add(c->peerId());          // [ed3kcount-617] seen, for a later connection in
             if (banned(c->peerId())) return c->close(CloseDenied);
             hello();
         });
@@ -361,6 +406,9 @@ void Node::onStream(QuicConn *c, QuicStream *q)
         }
         delete late;
         QObject::disconnect(q, nullptr, x, nullptr);
+        // [ed3kcount-617] the peer's first frame names the exchange; a Store's records as received
+        q->setTrafficClass(helloStream ? int(Traffic::Hello) : Traffic::classOf(type, body));
+        if (type == int(Msg::KadRequest) && q->counters()) q->counters()->storeRecordsIn += Traffic::storeRecords(body);
         if (helloStream) {
             HelloMsg h;
             if (type != int(Msg::Hello) || !h.parse(body)) {
@@ -420,7 +468,7 @@ void Node::dispatch(Exchange *x, QuicConn *c, int type, const QByteArray &body)
                 block += groupKey(o.conn->remote(), Group::Block) == groupKey(c->remote(), Group::Block);
             }
             const bool exempt = named() && isPrivate(c->remote()) && m_opt.privateExempt;
-            const int perBlock = qMax(6, (m_opt.indexNode ? 200 : m_opt.relaySlots) / 2);
+            const int perBlock = qMax(6, relayCapacity() / 2);
             if ((!again && !relayRoom()) || (!exempt && (host >= 2 || site >= 4 || block >= perBlock))) return x->error(Err::Busy, 60);
         }
         s.leafOfOurs = m.reserve;
@@ -440,6 +488,10 @@ void Node::dispatch(Exchange *x, QuicConn *c, int type, const QByteArray &body)
 void Node::request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs, const Answer &cb)
 {
     if (m_down) return;                                        // [hot-603] shut down: none starts, none answers
+    // [ed3kidle-617] a request on a connection quiet for a while (lapsing, see QuicConn::setLapse) that meets the peer's
+    // CLOSED before any answer went out when both sides closed it at once: it goes again, once, on a new connection,
+    // and the caller sees only that answer. The peer had not taken it (it closes only with no exchange open)
+    const bool quiet = c && c->isReady() && c->quiet();
     QuicStream *q = c && c->isReady() ? c->openStream() : nullptr;
     if (!q) {
         QTimer::singleShot(0, this, [cb, live = m_live] { if (*live) cb(-1, {}); });
@@ -455,8 +507,28 @@ void Node::request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs,
         q->deleteLater();
         if (*live) cb(t, b);
     };
-    connect(q, &QuicStream::failed, x, [end] { end(-1, {}); });
-    connect(q, &QuicStream::readyRead, x, [end, q, x, c] {
+    QElapsedTimer since;
+    since.start();
+    connect(q, &QuicStream::failed, x, [this, end, over, quiet, q, type, body, timeoutMs, cb, since, live = m_live,
+                                        c = QPointer<QuicConn>(c), peer = PeerAddr{c->peerId(), c->remote(), {}}] {
+        const int left = timeoutMs - int(since.elapsed());
+        if (!*live || !quiet || *over || !c || !c->peerClosedNormally() || left <= 0 || m_down) return end(-1, {});
+        *over = true;
+        q->deleteLater();
+        ++m_requestsRetried;
+        // after this pump of the old connection, which ends it (its streams fail first): reach() then dials anew
+        QTimer::singleShot(0, this, [this, peer, type, body, left, cb, live] {
+            if (!*live) return;
+            reach(peer, [this, type, body, left, cb, live](QuicConn *n) {
+                if (!*live) return;
+                if (!n) return cb(-1, {});
+                request(n, type, body, left, cb);          // a new connection: not quiet, so not again
+            }, left);
+        });
+    });
+    // [maps-1] a Punch and a ReachTest are answered only after a third node was asked: they say nothing of this one
+    const qint64 asked = type == Msg::KadRequest || type == Msg::Relay ? now() : 0;
+    connect(q, &QuicStream::readyRead, x, [this, asked, end, q, x, c] {
         x->reader.feed(q->readAll());
         int t = 0;
         QByteArray b;
@@ -466,7 +538,10 @@ void Node::request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs,
             end(-1, {});
             if (x->reader.ended() == FrameReader::BadHeader) c->close(CloseProtocol);
             return;
-        case FrameReader::Frame: return end(t, b);
+        case FrameReader::Frame:
+            countAnswer(q, t, b);                              // [ed3kcount-617]
+            if (const auto s = m_sessions.find(c); asked && s != m_sessions.end()) s->answerMs = int(now() - asked);
+            return end(t, b);
         case FrameReader::Malformed:
         case FrameReader::Unsupported: return end(-1, {});
         case FrameReader::BadHeader:
@@ -476,7 +551,33 @@ void Node::request(QuicConn *c, Msg type, const QByteArray &body, int timeoutMs,
         }
     });
     QTimer::singleShot(timeoutMs, x, [end] { end(-1, {}); });
+    // [ed3kcount-617] a KadRequest to a node whose Hello says INDEX is the index link (11), whatever it asks
+    int cls = Traffic::classOf(int(type), body);
+    if (type == Msg::KadRequest) {
+        const Session *s = session(c);
+        if (s && (s->hello.caps & CapIndex)) cls = Traffic::Index;
+        m_quic->counters()->storeRecordsOut += Traffic::storeRecords(body);
+    }
+    q->setTrafficClass(cls);
     x->send(type, body, true);
+}
+
+// [ed3kcount-617] an answer to a request of ours: a BUSY, and the results BUSY and DECLINED of a Store
+void Node::countAnswer(QuicStream *q, int type, QByteArrayView body)
+{
+    Counters *k = q->counters();
+    if (!k) return;
+    const int cls = qMax(0, q->trafficClass());
+    if (type == int(Msg::Error)) {
+        ErrorMsg e;
+        if (e.parse(body) && e.code == Err::Busy) ++k->busyReceived[cls];
+    } else if (type == int(Msg::KadAnswer) && (cls == Traffic::Index || (cls >= Traffic::StoreFirst && cls < Traffic::FetchFirst))) {
+        int busy = 0, declined = 0;
+        bool responsible = false;
+        Traffic::answerResults(body, &busy, &declined, &responsible);
+        k->recordsBusyReceived += busy;
+        k->recordsDeclinedReceived += declined;
+    }
 }
 
 // ---------------------------------------------------------------- our address and reachability
@@ -818,7 +919,7 @@ int Node::relayedLeaves() const
     return int(leaves.size());
 }
 
-bool Node::relayRoom() const { return relayedLeaves() < (m_opt.indexNode ? 200 : m_opt.relaySlots); }
+bool Node::relayRoom() const { return relayedLeaves() < relayCapacity(); }
 
 bool Node::relaysHeld() const
 {
@@ -906,6 +1007,7 @@ void Node::onPunch(Exchange *x, QuicConn *c, const PunchMsg &p)
         a.ep4 = own.isValid() ? own.wire() : s->hello.observed.size() == 6 ? s->hello.observed : QByteArray();
     }
     x->send(Msg::Punch, a.encode(), true);
+    if (go) m_introduced.insert(p.peerId, {c->peerId(), now()});   // [maps-1]
     if (go) probeBurst(p.peerId, to, p.nonce, p.seen == 1 ? 25 : 3);
 }
 
@@ -971,10 +1073,15 @@ void Node::sweep()
     old(&m_unreachable, t);
     old(&m_relayBusy, t);
     old(&m_bans, t);
+    m_introduced.removeIf([t](const auto &it) { return t - it.value().second >= kMin; });
     const auto conns = m_sessions.keys();
     for (QuicConn *c : conns) {
         const auto s = m_sessions.constFind(c);
-        if (s == m_sessions.constEnd() || !s->helloDone || c->streamCount() > 0 || s->relayForUs || s->leafOfOurs) continue;
+        if (s == m_sessions.constEnd()) continue;
+        // [ed3kidle-617] 4.1: a PING only for a file stream (open: an exchange; QuicConn sees those), a relay and an
+        // index link (11); an index node keeps its clients' links 300 s
+        c->setLapse(s->helloDone && !s->relayForUs && !s->leafOfOurs && !m_opt.indexNode && !(s->hello.caps & CapIndex));
+        if (!s->helloDone || c->streamCount() > 0 || s->relayForUs || s->leafOfOurs) continue;
         // QUIC here keeps a connection alive by itself, so an unused one is closed, not left to time out
         const bool second = connectionTo(c->peerId()) != c;
         // [ed3k-614d] an index node keeps an unused connection 300 s (spec 11 "Keepalive"), as its clients' kept links
@@ -997,8 +1104,15 @@ void Node::sweep()
 void Node::reach(const PeerAddr &p, const Connected &cb, int timeoutMs, bool outbound)
 {
     QuicConn *c = connectionTo(p.id, outbound);
+    // [ed3kidle-617] one about to close as lapsed is not handed out: a request on it could meet the peer's CLOSED (both
+    // sides close 27 s after the last packet); it closes now and a new one is dialled
+    if (c && c->lapseNearEnd()) {
+        c->close(CloseNormal);
+        c = connectionTo(p.id, outbound);
+    }
     if (c || m_down || !p.usable() || p.id == id() || banned(p.id)) {
         touch(c);
+        if (const auto it = m_sessions.find(c); c && it != m_sessions.end()) ++it->handedOut;   // [ed3kidle-617] r5
         QTimer::singleShot(0, this, [cb, c = QPointer<QuicConn>(c)] { cb(c); });
         return;
     }
@@ -1053,7 +1167,7 @@ PeerDial::PeerDial(Node *n, const PeerAddr &p, bool outbound)
             return;
         m_probeFamilies.insert(from.v4());
         ++m_node->m_probeDials;
-        dial(from, 8000);
+        dial(from, 8000, m_asked);
     });
     connect(&m_punchTimer, &QTimer::timeout, this, &PeerDial::punch);
     m_punchTimer.setSingleShot(true);
@@ -1065,15 +1179,17 @@ PeerDial::PeerDial(Node *n, const PeerAddr &p, bool outbound)
     else if (!m_open) QTimer::singleShot(0, this, &PeerDial::checkOver);
 }
 
-void PeerDial::dial(const Endpoint &to, int timeoutMs)
+void PeerDial::dial(const Endpoint &to, int timeoutMs, const QByteArray &helper)
 {
     if (m_done || m_dialled.contains(to.wire()) || !m_node->mayDial(to, {})) return;
     ++m_open;
     QuicConn *c = m_node->m_quic->dial(m_peer.id, to, timeoutMs);
     m_dialled.insert(to.wire(), c);
+    // [ed3kidle-617] r4: c may be the endpoint's running handshake to that address, another dial's of this node
+    // (one per address); never one with its Hello done: reach() hands that out without a dial
     m_node->addConn(c);
-    connect(c, &QuicConn::closed, this, [this, c, to] {
-        if (c->peerId().isEmpty()) m_node->dialFailed(to, {});
+    if (const auto s = m_node->m_sessions.find(c); s != m_node->m_sessions.end()) s->helper = helper;   // [maps-1]
+    connect(c, &QuicConn::closed, this, [this, to] {            // r5: a failure counts in Node::addConn
         m_dialled.remove(to.wire());
         --m_open;
         checkOver();
@@ -1088,7 +1204,8 @@ void PeerDial::dialAnswer(const Endpoint &to, int timeoutMs)
     const auto it = m_dialled.constFind(to.wire());
     if (it != m_dialled.constEnd()) {
         const QPointer<QuicConn> c = it.value();
-        if (m_done || (c && (c->bytesIn() > 0 || c->isReady())) || !m_node->mayDial(to, {})) return;
+        // [ed3kidle-617] r4: nor one another dial of that node shares (the endpoint keeps one per address)
+        if (m_done || (c && (c->bytesIn() > 0 || c->isReady() || heldByOther(c))) || !m_node->mayDial(to, {})) return;
         m_dialled.remove(to.wire());
         if (c) {
             QObject::disconnect(c, &QuicConn::closed, this, nullptr);
@@ -1097,7 +1214,7 @@ void PeerDial::dialAnswer(const Endpoint &to, int timeoutMs)
         }
         ++m_node->m_redials;
     }
-    dial(to, timeoutMs);
+    dial(to, timeoutMs, m_asked);
 }
 
 void PeerDial::punch()
@@ -1113,6 +1230,7 @@ void PeerDial::punch()
     ++m_inTry;
     if (m_node->m_relayBusy.value(r.id + m_peer.id, 0) > Node::now()) return nextRelay(false);   // BUSY for (R, T)
     m_asking = true;
+    m_asked = r.id;
     m_nonce = QRandomGenerator::global()->generate64() | 1;    // a new nonce for each relay asked: a new punch
     m_nonceList << m_nonce;
     m_answerAt = 0;
@@ -1182,6 +1300,25 @@ void PeerDial::checkOver()
     if (!m_done && m_open == 0 && !m_asking && !m_punchTimer.isActive()) finish(nullptr);
 }
 
+// [ed3kidle-617] r4: a dial of the same node, the other kind (outbound or not), to the same address got the same
+// connection from the endpoint; it is not this dial's to close (a dial-back check while our own dial runs)
+bool PeerDial::heldByOther(const QuicConn *c) const
+{
+    for (const QPointer<QObject> &o : std::as_const(m_node->m_dials)) {
+        const auto *d = qobject_cast<const PeerDial *>(o.data());
+        if (d && d != this && d->holds(c)) return true;
+    }
+    return false;
+}
+
+bool PeerDial::holds(const QuicConn *c) const
+{
+    if (m_done) return false;
+    for (const QPointer<QuicConn> &x : m_dialled)
+        if (x == c) return true;
+    return false;
+}
+
 void PeerDial::finish(QuicConn *c)
 {
     if (m_done) return;
@@ -1192,11 +1329,12 @@ void PeerDial::finish(QuicConn *c)
     // they do not finish, send Hello and count in T's budget
     if (c)
         for (const QPointer<QuicConn> &d : std::as_const(m_dialled))
-            if (d && d != c && !d->isReady()) {
+            if (d && d != c && !d->isReady() && !heldByOther(d)) {   // [ed3kidle-617] r4: not another dial's
                 QObject::disconnect(d, &QuicConn::closed, this, nullptr);
                 d->close(CloseNormal);
             }
     const QPointer<QuicConn> conn(c);
+    if (c && m_node->m_sessions.contains(c)) m_node->m_sessions[c].handedOut += int(m_waiting.size());   // r5
     for (const auto &cb : std::exchange(m_waiting, {})) cb(conn);
 }
 

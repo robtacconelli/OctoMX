@@ -6,6 +6,7 @@
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QMutex>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryFile>
 #include <QtNetwork/QNetworkReply>
 #include <QtTest/QSignalSpy>
@@ -16,6 +17,7 @@
 #include "http_source.h"
 #include "http_util.h"
 #include "mini_scheduler.h"
+#include "mx/net_policy.h"
 #include "mx/simple_settings.h"
 #include "test_server.h"
 
@@ -625,6 +627,157 @@ private slots:
         QVERIFY(!c.finished[1].ok);
         QCOMPARE(s->state(), RangeSource::Failed);
         QCOMPARE(srv->log().last().ifRange, QByteArray("Mon, 01 Jan 2024 00:00:00 GMT"));
+    }
+    // [maps-618] a redirect from the internet into this computer or its network is never followed, hop by hop: the
+    // source fails at once with the reason (a permanent failure, as the module's other refused redirects: no retry). A
+    // second server of the test stands for the internet (mx::netpolicy::setOutsideForTest()). From this computer or
+    // its network to the internet, and inside one side, redirects are followed as before
+    void redirectsFromTheInternetStayThere()
+    {
+        TestServer net;
+        mx::netpolicy::setOutsideForTest({QStringLiteral("127.0.0.1:%1").arg(net.port())});
+        const auto unmark = qScopeGuard([] { mx::netpolicy::setOutsideForTest({}); });
+        const QString reason = QStringLiteral("Redirected from the internet to this computer or its network: refused");
+        auto enc = [](const QByteArray &u) { return QUrl::toPercentEncoding(QString::fromLatin1(u)); };
+        auto settle = [this](const QString &u, qint64 size) {
+            std::unique_ptr<RangeSource> s(open(u, size));
+            if (!QTest::qWaitFor([&s] { return settled(s.get()); }, 10000)) qWarning("not settled: %s", qPrintable(u));
+            return s;
+        };
+        // the internet sends the download home: refused, home never asked
+        {
+            std::unique_ptr<RangeSource> s = settle(QString::fromLatin1(net.base() + "/abs?to=" + enc(srv->base() + "/f/home1.bin?size=1000")), 1000);
+            QCOMPARE(s->state(), RangeSource::Failed);
+            QCOMPARE(s->stateText(), reason);
+            QCOMPARE(srv->count("GET", "/f/") + srv->count("HEAD", "/f/"), 0);
+        }
+        // out, out, then home: refused at the last hop
+        {
+            const QByteArray inner = net.base() + "/abs?to=" + enc(srv->base() + "/f/home2.bin?size=1000");
+            std::unique_ptr<RangeSource> s = settle(QString::fromLatin1(net.base() + "/abs?to=" + enc(inner)), 1000);
+            QCOMPARE(s->state(), RangeSource::Failed);
+            QCOMPARE(s->stateText(), reason);
+            QVERIFY(net.count("HEAD", "/abs") + net.count("GET", "/abs") >= 2);
+            QCOMPARE(srv->count("GET", "/f/") + srv->count("HEAD", "/f/"), 0);
+        }
+        // a range request sent home after the probe found the file on the internet
+        {
+            std::unique_ptr<RangeSource> s = settle(QString::fromLatin1(net.base() + "/f/net3.bin?size=100000&rangeto=" + enc(srv->base() + "/f/net3.bin?size=100000")), 100000);
+            QCOMPARE(s->state(), RangeSource::Ready);
+            Collector c(s.get());
+            s->request(5000, 1000);
+            QTRY_COMPARE_WITH_TIMEOUT(s->state(), RangeSource::Failed, 10000);
+            QCOMPARE(s->stateText(), reason);
+            QCOMPARE(srv->count("GET", "/f/"), 0);
+        }
+        // home to the internet, inside the internet, inside home: followed
+        {
+            std::unique_ptr<RangeSource> s = settle(QString::fromLatin1(srv->base() + "/abs?to=" + enc(net.base() + "/f/out4.bin?size=1000")), 1000);
+            QCOMPARE(s->state(), RangeSource::Ready);
+            QCOMPARE(qobject_cast<HttpSourceInfo *>(s.get())->finalUrl().port(), int(net.port()));
+            std::unique_ptr<RangeSource> o = settle(QString::fromLatin1(net.base() + "/redir/3/f/out5.bin?size=1000"), 1000);
+            QCOMPARE(o->state(), RangeSource::Ready);
+            std::unique_ptr<RangeSource> h = settle(QString::fromLatin1(srv->base() + "/abs?to=" + enc(srv->base() + "/redir/2/f/home6.bin?size=1000")), 1000);
+            QCOMPARE(h->state(), RangeSource::Ready);
+            Collector c(h.get());
+            h->request(10, 500);
+            QTRY_COMPARE_WITH_TIMEOUT(c.finished.size(), 1, 5000);
+            QVERIFY(c.finished[0].ok);
+            QVERIFY(c.data == expected("/f/home6.bin", 10, 500));
+        }
+        // the rule, hop by hop
+        HttpConfig cfg;
+        RedirectTracker t;
+        TypedText why;
+        for (const char *to : {"http://127.0.0.1/x", "http://2130706433/x", "http://[::ffff:192.168.1.1]/x", "http://nas/x", "http://nas.local./x", "http://10.0.0.5:8080/x"}) {
+            t.reset();
+            QVERIFY2(!t.next(QUrl(QStringLiteral("https://files.example/a")), QByteArray(to), cfg, &why).isValid(), to);
+            QCOMPARE(why.english(), reason);
+        }
+        t.reset();
+        QVERIFY(t.next(QUrl(QStringLiteral("http://192.168.1.10/a")), QByteArray("https://files.example/b"), cfg, &why).isValid());
+        t.reset();
+        QVERIFY(t.next(QUrl(QStringLiteral("https://files.example/a")), QByteArray("https://cdn.example/b"), cfg, &why).isValid());
+        // what was refused before stays refused: another scheme, https to http
+        t.reset();
+        QVERIFY(!t.next(QUrl(QStringLiteral("http://192.168.1.10/a")), QByteArray("file:///etc/passwd"), cfg, &why).isValid());
+        t.reset();
+        QVERIFY(!t.next(QUrl(QStringLiteral("https://files.example/a")), QByteArray("ftp://files.example/b"), cfg, &why).isValid());
+    }
+
+    // [maps-618] a download from the user's own network by a link works as before: a NAS by its address, a name of one
+    // label, localhost, with redirects inside the network
+    void aDownloadAtHomeWorksAsBefore()
+    {
+        HttpConfig cfg;
+        RedirectTracker t;
+        TypedText why;
+        const QList<QPair<const char *, const char *>> hops{{"http://192.168.1.10/a", "http://192.168.1.10:8080/b"},
+                                                             {"http://192.168.1.10/a", "http://nas/b"},
+                                                             {"http://nas/a", "http://nas.local/b"},
+                                                             {"http://localhost:8080/a", "http://127.0.0.1:9000/b"},
+                                                             {"http://nas.lan/a", "http://[fd00::10]/b"}};
+        for (const auto &hop : hops) {
+            t.reset();
+            QVERIFY2(t.next(QUrl(QLatin1String(hop.first)), QByteArray(hop.second), cfg, &why).isValid(), hop.second);
+        }
+        // end to end by localhost, through two redirects at home
+        const QString local = QString::fromLatin1(srv->base()).replace(QLatin1String("127.0.0.1"), QLatin1String("localhost"));
+        std::unique_ptr<RangeSource> s(open(local + QStringLiteral("/redir/2/f/nas.bin?size=20000"), 20000));
+        QTRY_VERIFY_WITH_TIMEOUT(settled(s.get()), 10000);
+        QCOMPARE(s->state(), RangeSource::Ready);
+        Collector c(s.get());
+        s->request(0, 20000);
+        QTRY_COMPARE_WITH_TIMEOUT(c.finished.size(), 1, 5000);
+        QVERIFY(c.finished[0].ok);
+        QVERIFY(c.data == expected("/f/nas.bin", 0, 20000));
+    }
+
+    // [maps-618] a name of the internet that resolves to this computer or its network, as the target of a redirect
+    // from the internet: looked up before the hop (the cache Qt's connection uses a moment later) and refused. Here
+    // "localhost" stands for such a name (the test hook calls it of the internet); its addresses on the port of `srv` are
+    // this computer, on the port of `net` they are marked as the internet. A link itself by such a name is followed: a
+    // name of the user's own server on the internet may resolve to it at home (split DNS, a router's own answer)
+    void aNameThatLeadsHomeIsLookedUpBeforeTheHop()
+    {
+        TestServer net;
+        const QString netPort = QString::number(net.port());
+        mx::netpolicy::setOutsideForTest({QStringLiteral("localhost"), QStringLiteral("127.0.0.1:") + netPort, QStringLiteral("[::1]:") + netPort});
+        const auto unmark = qScopeGuard([] { mx::netpolicy::setOutsideForTest({}); });
+        auto enc = [](const QString &u) { return QString::fromLatin1(QUrl::toPercentEncoding(u)); };
+        const QString homeByName = QString::fromLatin1(srv->base()).replace(QLatin1String("127.0.0.1"), QLatin1String("localhost"));
+        // the internet sends the download to a name that resolves home
+        std::unique_ptr<RangeSource> s(open(QString::fromLatin1(net.base()) + QStringLiteral("/abs?to=") + enc(homeByName + QStringLiteral("/f/rb1.bin?size=1000")), 1000));
+        QTRY_VERIFY_WITH_TIMEOUT(settled(s.get()), 10000);
+        QCOMPARE(s->state(), RangeSource::Failed);
+        QCOMPARE(s->stateText(), QStringLiteral("Redirected from the internet to this computer or its network: refused"));
+        QCOMPARE(srv->count("GET", "/f/") + srv->count("HEAD", "/f/"), 0);
+        // a range request sent to such a name after the probe found the file on the internet
+        {
+            std::unique_ptr<RangeSource> r(open(QString::fromLatin1(net.base()) + QStringLiteral("/f/rb4.bin?size=100000&rangeto=")
+                                                    + enc(homeByName + QStringLiteral("/f/rb4.bin?size=100000")), 100000));
+            QTRY_VERIFY_WITH_TIMEOUT(settled(r.get()), 10000);
+            QCOMPARE(r->state(), RangeSource::Ready);
+            Collector c(r.get());
+            r->request(5000, 1000);
+            QTRY_COMPARE_WITH_TIMEOUT(r->state(), RangeSource::Failed, 10000);
+            QCOMPARE(r->stateText(), QStringLiteral("Redirected from the internet to this computer or its network: refused"));
+            QCOMPARE(srv->count("GET", "/f/"), 0);
+        }
+        // to a name that resolves to the internet's server: followed
+        std::unique_ptr<RangeSource> o(open(QString::fromLatin1(net.base()) + QStringLiteral("/abs?to=")
+                                                + enc(QStringLiteral("http://localhost:") + netPort + QStringLiteral("/f/rb2.bin?size=1000")), 1000));
+        QTRY_VERIFY_WITH_TIMEOUT(settled(o.get()), 10000);
+        QCOMPARE(o->state(), RangeSource::Ready);
+        // the link itself by such a name: followed
+        std::unique_ptr<RangeSource> l(open(homeByName + QStringLiteral("/f/rb3.bin?size=1000"), 1000));
+        QTRY_VERIFY_WITH_TIMEOUT(settled(l.get()), 10000);
+        QCOMPARE(l->state(), RangeSource::Ready);
+        // the helpers
+        QVERIFY(mx::netpolicy::hopNeedsLookup(QUrl(QString::fromLatin1(net.base())), QUrl(homeByName), false));
+        QVERIFY(!mx::netpolicy::hopNeedsLookup(QUrl(QString::fromLatin1(net.base())), QUrl(homeByName), true));   // a proxy looks it up
+        QVERIFY(!mx::netpolicy::hopNeedsLookup(QUrl(QString::fromLatin1(srv->base())), QUrl(homeByName), false)); // from home
+        QVERIFY(!mx::netpolicy::hopNeedsLookup(QUrl(QString::fromLatin1(net.base())), QUrl(QStringLiteral("http://203.0.113.9/")), false));   // an address
     }
     void redirects()
     {

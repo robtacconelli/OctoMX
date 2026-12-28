@@ -179,11 +179,12 @@ bool SlskSource::offered(quint32 token, quint64 size, QString *no)
     return true;
 }
 
-bool SlskSource::takeFile(const QString &user, const QByteArray &got, QTcpSocket *s)
+bool SlskSource::takeFile(const QString &user, const QByteArray &got, QTcpSocket *s, const PeerLink::LinkNote &note)
 {
     if (!m_agreed || m_file || user != m_user || got.size() < 4 || qFromLittleEndian<quint32>(got.constData()) != m_token) return false;
     m_agreed = false;
     m_file = s;
+    m_fileNote = note;
     s->setParent(this);
     s->setReadBufferSize(512 * 1024);
     m_early = got.mid(4);
@@ -220,7 +221,15 @@ void SlskSource::request(qint64 offset, qint64 length)
     };
     if (!m_file || length <= 0 || offset < 0) return refuse(MX_TR("Not connected"));
     const qint64 at = m_reqs.isEmpty() ? m_pos : m_reqs.last().off + m_reqs.last().len;
-    if (m_offsetSent && offset < at) return refuse(rangeNotAvailableError());
+    if (m_offsetSent && offset < at) {   // [aich-617] r5 it cannot go back: not a refusal of the data
+        QTimer::singleShot(0, this, [this, offset, length] {
+            m_givingBack = true;
+            const QPointer<SlskSource> self(this);
+            emit requestFinished(offset, length, false, rangeNotAvailableError());
+            if (self) m_givingBack = false;
+        });
+        return;
+    }
     if (!m_offsetSent) sendOffset(offset);
     m_reqs << Req{offset, length, 0};
     m_idleSince = 0;
@@ -332,7 +341,10 @@ void SlskSource::dropFile(const mx::TypedText &why, bool again)
     for (const Req &r : reqs) {
         if (!self || m_state == Closed) return;
         // one fault for one lost connection
+        m_givingBack = !first;   // [aich-617] r5 the others go back for later (queued again)
         emit requestFinished(r.off, r.len, false, first ? why.english() : rangeNotAvailableError());
+        if (!self) return;
+        m_givingBack = false;
         first = false;
     }
 }

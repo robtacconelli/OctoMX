@@ -93,4 +93,9 @@ private:
 
 qint64 nowSecs();
 
+// [maps-618] a web cache named by the network (a pong, or the list of another cache, `namedBy`): kept only when it is on
+// the internet, or when the cache that named it is on this computer or its network itself (one the user set up there).
+// The caches of the settings are the user's and kept as they are (gnut_net.cpp)
+bool gwcFromOutsideIsKept(const QString &url, const QString &namedBy = QString());
+
 } // namespace mx::gnut

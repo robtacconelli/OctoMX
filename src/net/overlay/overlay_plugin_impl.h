@@ -6,6 +6,7 @@
 //   overlay_users.cpp     private messages, browse, whois, hotlist presence
 //   overlay_search.cpp    overlay keyword search, find-sources, hash links (registry + LRU)
 //   overlay_transfer.cpp  RangeSource (download side) + upload slots/queue (serve side)
+//   overlay_map.cpp       the network's map on the Networks page, messages by kind
 #pragma once
 
 #include "overlay_plugin.h"
@@ -15,7 +16,9 @@
 
 #include "mx/i2p.h"
 #include "mx/library_seeds.h"
+#include "mx/maps/octomx_map.h"
 #include "mx/upload_slots.h"
+#include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
@@ -69,6 +72,9 @@ struct OverlayTimings {
     int dialWaitMs = 15000;        // connect-on-demand wait (dial, connect-back, relay circuit) before failing
     int requestTimeoutMs = 60000;  // range request without progress
     int uploadIdleMs = 60000;      // active upload slot without requests
+    // [ed2kslots-617] r2 an upload whose downloader takes too little (mx/upload_stall.h): the window, the first hold
+    qint64 uploadStallMs = mx::kStallWindowMs;
+    qint64 uploadStallHoldMs = mx::kStallHoldMs;
     int identityGapMinMs = 15 * 60000;   // [i2p-1] between one identity leaving and the other coming: a random
     int identityGapMaxMs = 60 * 60000;   // time between these
     int aloneAfterMs = 15000;      // "Connecting..." → "Connected (no other OctoMX users found yet)"
@@ -116,6 +122,11 @@ public:
     // [diag-1] Connection Test (overlay_probe.cpp)
     PluginDiagnostics diagnostics() const override;
     bool probePorts(quint32 token, const QList<PortProbe> &ports) override;
+    // [maps-1] the network's map (overlay_map.cpp)
+    bool hasMap() const override { return true; }
+    NetworkMap networkMap() const override;
+    QList<MapCounter> mapCounters() const override;
+    QList<MapNode> mapI2pContacts() const override;   // [maps-618] the links inside I2P (i2p_node.cpp)
 
     // ---- ChatBackend
     void refreshRoomList() override;
@@ -152,6 +163,9 @@ public:
         qint64 clockSkewMs = 0;           // [i2p-1] this computer's clock is off by this much (localNow())
     };
     void setTestOptions(const TestOptions &o) { m_testOpts = o; }
+    // [ed2kslots-617] r3 (tests) of each upload with a slot: the time between the rule's samples since its slot, and how
+    // much of it went to the link (mx::StallWatch)
+    QList<std::pair<qint64, qint64>> linkBooking() const;
     void setTimings(const OverlayTimings &t) { m_t = m_baseT = t; }
     RatsNode *node() const { return m_node; }
     QString nodeId() const { return m_node ? m_node->nodeId() : QString(); }
@@ -171,6 +185,7 @@ public:
         QList<QByteArray> early;      // control messages received before hello (bounded)
         int dropped = 0;
         qint64 lastRxMs = 0;          // [ovl-2] last byte from this peer (liveness)
+        qint64 lastHeardMs = 0;       // [maps-3] its last message that was no keepalive (the map's "last heard")
         qint64 lastPingMs = 0;
         int presenceSyncLeft = 0;     // [i2p-3] presences of others this link may still bring (pres_sync)
     };
@@ -181,7 +196,8 @@ public:
         QString nodeId;
         QStringList addrs;
         QByteArray xpub;
-        int files = 0;
+        int files = 0;                // 0 also when the user did not say (the user lists show it as before)
+        bool filesTold = false;       // [maps-2] the last hello or presence said "files": else the map shows nothing
         QString conn;
         QString client;
         qint64 lastSeenMs = 0;
@@ -264,6 +280,8 @@ private:
     QByteArray makeEnvelope(const QString &topic, const QJsonObject &body) const;
     void publishSigned(const QString &topic, const QJsonObject &body);
     void subscribeTopic(const QString &topic, int maxBytes);
+    void countMessage(const QString &topic, bool sent);   // [maps-1]
+    qint64 m_mapMessages[2][octomxmap::kMessages][2] = {};   // [open / hidden][octomxmap::Message][received / sent]
     void announcePresence();
     // [i2p-3] false: older than what is known of the user (nothing of it was taken); replayed: from pres_sync
     bool onPresence(const QString &userId, const QJsonObject &body, bool bye, bool replayed = false);
@@ -430,6 +448,12 @@ private:
     void refreshPartial(UploadSession *s, bool force);                // [up-1] tell the downloader what grew
     QList<QByteArray> servableEd2kSet(const FileHashes &h, qint64 size) const;   // [up-1] verified sets only
     void uploadsTick();
+    // [ed2kslots-617] r2 the downloader of `s` takes too little and a queued download could have the slot: closed
+    bool closeIfStalled(UploadSession *s, qint64 now);
+    int queuedWanting(const UploadSession *s, int *fresh);   // [ed2kslots-617] r2 slotWanted(), the slow rule
+    bool slotWanted(const UploadSession *s);
+    bool stallHeld(const QString &nodeId, qint64 now) const;
+    qint64 linkTaken(const QString &nodeId, qint64 *backlog) const;
     void dropPeerUploads(const QString &nodeId);
     void reportUpload(UploadSession *s, bool force);
     void reportFinal(UploadSession *s, TransferState endState, const TypedText &endText);   // [up-1]; [lang-1] typed
@@ -466,6 +490,9 @@ public:
     int sharedCount() const { return int(m_shared.size()); }   // [small-1] the list searches are answered from
     void controlForTest(const QString &nodeId, const QJsonObject &o) { handleControl(nodeId, o); }
     void topicForTest(const QString &topic, const QByteArray &env) { onTopic(topic, QString(), env); }
+    // [maps-3] tests: the last byte of a link; the links the map is made of instead of the node's (empty: the node's)
+    qint64 lastByteForTest(const QString &nodeId) const { auto it = m_peers.constFind(nodeId); return it == m_peers.constEnd() ? 0 : it->lastRxMs; }
+    void setMapLinksForTest(const QList<RatsPeer> &links) { m_mapLinksForTest = links; }
     static constexpr qint64 kCoarseStepMs = 30000, kCoarseShiftMinMs = 30000, kCoarseShiftMaxMs = 270000;
 private:
     bool m_sawInbound = false;
@@ -476,6 +503,7 @@ private:
     QString m_announcedConn;   // [set-1] the connection type last told (presence, room lists)
 
     QHash<QString, PeerState> m_peers;        // librats node id → state
+    QList<RatsPeer> m_mapLinksForTest;        // [maps-3] setMapLinksForTest()
     QHash<QString, UserInfo> m_users;         // user id → info
     QHash<QString, QString> m_nodeUser;       // node id → user id (verified by hello)
     QSet<QString> m_hotlist;
@@ -541,6 +569,18 @@ private:
     void throttleUpload(UploadSession *s);
     void retryUploads();
     QList<UploadSession *> m_uploadQueue;                // waiting for a slot
+    // [ed2kslots-617] r2 by node: the upload bytes handed to its link (what it took = these less the link's backlog),
+    // the slots it lost for taking too little and its hold (a queued request of it gets no slot before holdUntilMs)
+    struct UpLink {
+        qint64 handed = 0;
+        mx::StallStrikes strikes;
+        qint64 holdUntilMs = 0;
+        qint64 slowAtMs = mx::kSlowNever;   // [ed2kslots-617] r2 its slot last went by the slow rule (no strike)
+    };
+    QHash<QString, UpLink> m_upLinks;
+    qint64 m_stallWakeMs = 0;                            // a held request may take a slot from then on
+    mx::StallFreed m_stallFreed;
+    mx::SlowGap m_slowGap;   // [ed2kslots-617] r2
     QThreadPool *m_readPool = nullptr;                   // disk reads for uploads
     quint64 m_uploadSerial = 0;
     qint64 m_corruptStart = 0, m_corruptEnd = 0;          // [engine-3] test hook overlay/testCorruptUploads

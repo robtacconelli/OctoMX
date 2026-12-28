@@ -229,6 +229,26 @@ l'explication se traduit. Les pages de Windows et de macOS s'écrivent comme le 
 français ("Sécurité Windows", "Pare-feu et protection du réseau", "Réglages Système", "Confidentialité et
 sécurité").
 
+## Cartes de la page Réseaux (contexte NetworkMaps)
+
+| Anglais | Français | Notes |
+|---|---|---|
+| network maps | cartes des réseaux | jamais "cartes réseau", qui désigne la carte réseau (network adapter) |
+| lookup (Kad, DHT) | recherche | comme "Recherche DHT" ; "Recherches de cet ordinateur (%n en cours)" ; jamais "requête" |
+| target (d'une recherche) | cible | "bits communs avec la cible" ; la légende "lookup" (ce que cherche une recherche) = "cible" |
+| kinds of lookups (Search, Find sources, Publish file, Look around...) | infinitifs | "Rechercher", "Trouver des sources", "Publier un fichier", "Tester le pare-feu", "Explorer" |
+| routing table, bucket, zone (Kad) | table de routage, bucket, zone | "Zone au bit %1" |
+| bits shared (with your ID) | bits communs (avec votre ID) | |
+| contact (Kad) | contact | |
+| link, linked (OctoMX, Rats) | liaison, relié | "Liaisons ouvertes par les autres : %1 sur %n" |
+| you called / they called | par vous / par eux | colonne "Opened" = "Ouverture" |
+| search table (Gnutella, QRP) / its slots | table de recherche / cases | "Cases utilisées : %1 sur %2" ; "slot" reste le slot d'envoi ("slot libre") |
+| queries / query hits (Gnutella) | recherches / réponses | |
+| parent, search tree, level (Soulseek) | parent, arbre de recherche, niveau | |
+| passed on (I2P, OctoMX) | transmis | "transmis pour d'autres" |
+| check, check due, check failed (ed3k) | vérifié, à vérifier, test échoué | info-bulle "dernière vérification %1" |
+| over 2 h, over 1 h, under 1 h | plus de 2 h, plus d'1 h, moins d'1 h | |
+
 ## Noms qui ne se traduisent pas
 
 OctoMX, WinMX, BitTorrent, eD2k, eMule, Kad, Gnutella, OpenNap, Soulseek, I2P, DHT, UPnP, NAT-PMP, HTTP,

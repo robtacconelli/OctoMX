@@ -4,7 +4,7 @@
 find_package(Qt6 REQUIRED COMPONENTS Core Network Test)
 find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
 
-foreach(t transfer inject restart pacing library trackers autotrackers rename parent dht seed drop frag_origin record partfile written)   # [iss-12] rename; [parent-files] parent, [iss-47] dht, [seed-611] seed, [frag-611] drop, frag_origin, [small-611] record, [part-612] partfile, [own2-612] written
+foreach(t transfer inject restart pacing library trackers autotrackers rename parent dht seed drop frag_origin record partfile written map readd webtorrent)   # [maps-1] map; [readd-617] readd; [wt-617] webtorrent; [iss-12] rename
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tst_bt_${t}.cpp)
         add_executable(tst_bt_${t} tst_bt_${t}.cpp bt_test_util.h)
         target_link_libraries(tst_bt_${t} PRIVATE mxnet_bt mxapi Qt6::Core Qt6::Network Qt6::Test
@@ -30,6 +30,18 @@ endif()
 if(TEST bt_drop)   # [frag-611] 26 functions, many with a kill and a restart: about 5 minutes here, beyond the 300 s of the others
     set_tests_properties(bt_drop PROPERTIES TIMEOUT 1200)
 endif()
+if(TARGET tst_bt_readd AND MX_TEST_HOOKS)   # [readd-617] its first row uses BtPlugin::setLateRemovalsForTests (dev builds)
+    target_compile_definitions(tst_bt_readd PRIVATE MX_TEST_HOOKS=1)
+endif()
+if(TEST bt_readd)   # [readd-617] r5: 62 functions, many with a kill and a restart: 141 s here, beyond the 300 s of the others when loaded
+    set_tests_properties(bt_readd PROPERTIES TIMEOUT 900)
+endif()
+if(TEST bt_webtorrent)   # [wt-617] 22 functions, 11 with WebRTC peers: about 310 s here
+    set_tests_properties(bt_webtorrent PROPERTIES TIMEOUT 900)
+    set_property(TEST bt_webtorrent APPEND PROPERTY ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=600000")
+    target_sources(tst_bt_webtorrent PRIVATE ws_tracker.h)
+    target_include_directories(tst_bt_webtorrent PRIVATE ${CMAKE_SOURCE_DIR}/tests/i2p)   # [wt-617 r2] its fake SAM bridge
+endif()
 if(TEST bt_restart)
     set_tests_properties(bt_restart PROPERTIES TIMEOUT 900)   # [i2p-2] at least 3 times what it needs on a slow machine (measured here under a full ctest: 55 s)
 endif()
@@ -43,6 +55,9 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tst_bt_limits.cpp AND TARGET mxcore)
     if(TARGET mxnet_http)   # [bw-2] BitTorrent + HTTP through one budget
         target_link_libraries(tst_bt_limits PRIVATE mxnet_http)
         target_compile_definitions(tst_bt_limits PRIVATE MX_HAVE_HTTP=1)
+    endif()
+    if(MX_TEST_HOOKS)   # [limit-617] r4 the stop's hold, the hung worker, libtorrent's counters (bt_plugin_impl.h)
+        target_compile_definitions(tst_bt_limits PRIVATE MX_TEST_HOOKS=1)
     endif()
     add_test(NAME bt_limits COMMAND tst_bt_limits)
     set_tests_properties(bt_limits PROPERTIES TIMEOUT 1200 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")   # [i2p-2] at least 3 times what it needs on a slow machine (measured here under a full ctest: 75 s)
@@ -61,4 +76,7 @@ endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bt_probe.cpp)
     add_executable(bt_probe bt_probe.cpp)
     target_link_libraries(bt_probe PRIVATE mxnet_bt mxapi Qt6::Core Qt6::Network)
+endif()
+if(TARGET tst_bt_parent AND TARGET mxnet_web)   # [rev2] a row reads a magnet link as mx::web::resultLink() keeps it
+    target_link_libraries(tst_bt_parent PRIVATE mxnet_web)
 endif()

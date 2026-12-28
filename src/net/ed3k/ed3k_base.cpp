@@ -334,9 +334,9 @@ QByteArray randomBytes(int n)
 
 qint64 RateCounter::add(const QByteArray &key, qint64 t, qint64 n)
 {
-    if (t - m_pruned > 60000 && m_w.size() > 1000) prune(t);  // windows that ended say nothing any more
+    if (t - m_pruned > m_window && m_w.size() > 1000) prune(t);  // windows that ended say nothing any more
     W &w = m_w[key];
-    if (t - w.start >= 60000) w = W{t, 0};
+    if (t - w.start >= m_window) w = W{t, 0};
     w.n += n;
     return w.n;
 }
@@ -344,13 +344,13 @@ qint64 RateCounter::add(const QByteArray &key, qint64 t, qint64 n)
 qint64 RateCounter::count(const QByteArray &key, qint64 t) const
 {
     const auto it = m_w.constFind(key);
-    return it == m_w.constEnd() || t - it->start >= 60000 ? 0 : it->n;
+    return it == m_w.constEnd() || t - it->start >= m_window ? 0 : it->n;
 }
 
 void RateCounter::prune(qint64 t)
 {
     m_pruned = t;
-    m_w.removeIf([t](const auto &it) { return t - it.value().start >= 60000; });
+    m_w.removeIf([w = m_window, t](const auto &it) { return t - it.value().start >= w; });
 }
 
 } // namespace mx::ed3k

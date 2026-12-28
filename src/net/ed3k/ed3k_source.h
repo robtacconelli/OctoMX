@@ -117,6 +117,7 @@ public:
     void cancelRequests() override;
     void close() override;
     void setCloseReason(const QString &code, const QString &text) override { m_closeCode = code; m_closeText = text; }
+    bool givingBack() const override { return m_givingBack; }   // [aich-617] r5 giveBack()
     QByteArray peerId() const { return m_peer.id; }
     // SourceHub: the turn at this uploader came; an uploader offers a slot (false: not taken here)
     void turnCame();
@@ -203,6 +204,7 @@ private:
     quint32 m_rank = 0, m_recheck = 0;
     bool m_known = false, m_slot = false, m_named = false, m_waitTurn = false, m_noHashes = false;
     bool m_yielded = false;                          // gave the uploader away with nothing to ask
+    bool m_givingBack = false;                       // [aich-617] r5 in giveBack(): its requests go back for later
     bool m_waitsForProof = false;                    // asks nothing until the size is proven (12.3), the watch asks again
     bool m_finalFailed = false;                      // was the fetcher of block n-1 and did not bring it in 30 s
     bool hasFinal() const;                           // its `have` holds block n-1

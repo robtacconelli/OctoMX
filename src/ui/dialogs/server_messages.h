@@ -5,6 +5,7 @@
 // live by serverMessageReceived. Position and size persist (ui/dialogs/serverMessages).
 #pragma once
 
+#include <QtCore/QList>
 #include <QtWidgets/QWidget>
 
 #include "mx/types.h"
@@ -16,6 +17,7 @@ class Core;
 namespace mx::ui {
 
 class ChatOutput;
+class ServerSource;
 class StatusBar;
 
 class ServerMessagesWindow : public QWidget {
@@ -34,7 +36,13 @@ private:
     bool wants(const mx::ServerMessage &m) const;
     void append(const mx::ServerMessage &m);
     void updateStatus();
+    void showAll();          // [rev2] the title and every message again (Hide Addresses switched)
+    void updateTitle();
+    QString shown(const QString &outside) const;
+    QString serverName(const QString &serverId, const QString &name) const;
+    QList<mx::ServerMessage> m_messages;   // as they came, at most as many as the window keeps
     mx::Core *m_core;
+    ServerSource *m_servers;   // the one reader of the network's servers
     mx::Net m_net;
     QString m_serverId;
     ChatOutput *m_out;

@@ -40,6 +40,7 @@ struct HttpConfig {
     int     maxRedirects = 10;
     int     maxRetries = 5;
     int     retryBaseMs = 1000;
+    bool    namesByProxy = false;      // [maps-618] the proxy of the settings looks names up (mx::netpolicy::hopNeedsLookup())
     static HttpConfig load(const Settings *s);
 };
 
@@ -97,6 +98,9 @@ struct RedirectTracker {
     void reset() { hops = 0; seen.clear(); }
 };
 bool isRedirectStatus(int status);
+// [maps-618] why a redirect from the internet to this computer or its network is not followed (RedirectTracker::next()
+// by the hosts, and after looking a name up: mx::netpolicy::lookUpHop())
+TypedText redirectedHomeRefused();
 
 // Human readable text for a network error.
 QString describeError(const QNetworkReply *reply);

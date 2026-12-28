@@ -73,6 +73,9 @@ else ok "bin/octomx has no fault-injection hook (MX_TEST_HOOKS=OFF; 'TEST HOOK u
 # [aich-616] r2 the eD2k corrupt-once hooks of the aMule interop runs (src/net/ed2k/ed2k_util.h)
 if grep -qaE 'MX_TEST_ED2K_CORRUPT|TEST HOOK: %s flipped' "$P/bin/octomx"; then bad "bin/octomx contains the eD2k corrupt-once hook"
 else ok "bin/octomx has no eD2k corrupt-once hook"; fi
+# [readd-617] the late removal report and the lost alerts of the BitTorrent worker (src/net/bt, MX_TEST_HOOKS)
+if grep -qaE 'test hook: the report that torrent|MX_TEST_READD_SWALLOW|MX_TEST_READD_WATCH_MS|MX_TEST_READD_HOLD|MX_TEST_READD_STALL_RENAME_AFTER|MX_TEST_READD_END_UNSETTLED|test hook: an alert of libtorrent is held back|test hook: the rename stops after|MX_TEST_READD_KEEP|MX_TEST_READD_RENAME_FAIL_AT|MX_TEST_READD_END_WAIT_MS|MX_TEST_READD_CRASH_AT|test hook: the rename fails at file|test hook: the process ends at re-add step' "$P/bin/octomx"; then bad "bin/octomx contains the BitTorrent re-add test hooks"
+else ok "bin/octomx has no BitTorrent re-add test hook"; fi
 readelf -d "$P/bin/octomx" | grep -q 'R.*PATH.*\[\$ORIGIN/../lib\]' && ok "bin/octomx RUNPATH is \$ORIGIN/../lib" || bad "bin/octomx RUNPATH: $(readelf -d "$P/bin/octomx" | grep PATH)"
 readelf -S "$P/bin/octomx" | grep -q '\.debug_info' && bad "bin/octomx still has debug info" || ok "bin/octomx is stripped (debuglink $(readelf -p .gnu_debuglink "$P/bin/octomx" 2>/dev/null | sed -n 's/.*\] *\(octomx.debug\).*/\1/p'))"
 

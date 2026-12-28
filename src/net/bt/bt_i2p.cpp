@@ -60,6 +60,9 @@ void applyI2pSettings(lt::settings_pack &p, const Config &c)
     p.set_bool(sp::proxy_peer_connections, false);
     p.set_bool(sp::proxy_tracker_connections, true);
     p.set_bool(sp::proxy_hostnames, true);
+    // [wt-617] never WebRTC here (the proxy above keeps it off too): no ws:// tracker, no offer, no STUN server
+    p.set_int(sp::max_webtorrent_offers, 0);
+    p.set_str(sp::webtorrent_stun_server, std::string());
 }
 
 void prepareI2p(lt::add_torrent_params &atp, const Config &c, const Record &rec)
@@ -192,7 +195,7 @@ bool BtPlugin::setTorrentI2pMode(const QString &id, I2pMode mode)
         noteAlso(id, mode == I2pMode::Also);
         Worker *w = m_worker;
         const bool also = mode == I2pMode::Also;
-        toWorker([w, id, also] { w->setI2pAlso(id, also); });
+        toAdd(id, [w, id, also] { w->setI2pAlso(id, also); });
         return true;
     }
     // to the other session: what libtorrent needs to know is written down, the data stays where it is
@@ -263,7 +266,7 @@ bool BtPlugin::setTorrentI2pMode(const QString &id, I2pMode mode)
     }
     qCInfo(lcBt) << "torrent" << id.left(8) << (hidden ? "leaves" : "is now only used over") << "I2P";
     noteAlso(id, false);
-    from->m_moving.insert(id);
+    from->m_moving.insert(id, from->m_gen.value(id, 0));   // [readd-617]
     const bool userPaused = from->m_pausedHere.contains(id);   // [i2p-2]
     from->removeTorrent(id, false);
     to->m_addAlso = mode == I2pMode::Also;

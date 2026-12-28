@@ -17,6 +17,8 @@
 
 #include "mx/types.h"
 
+class QHostAddress;
+
 namespace mx {
 
 // Colour of a row in the Connection Test window: green = fine, yellow = works with limits,
@@ -101,6 +103,7 @@ private:
 enum class AddressKind : int { Invalid = 0, Loopback, Private, LinkLocal, CarrierNat, Public };
 // Classify an IPv4 / IPv6 address text (ports and brackets allowed: "1.2.3.4:5", "[::1]:6").
 AddressKind classifyAddress(const QString &address);
+AddressKind classifyAddress(const QHostAddress &address);   // the same for an address (IPv4-mapped IPv6 as its IPv4)
 bool isPublicAddress(const QString &address);
 
 // [res-1] "Hide my IP addresses": the one rule for the Connection Test window, Copy Report and Save Report, applied

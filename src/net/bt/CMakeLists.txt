@@ -24,8 +24,16 @@ add_library(mxnet_bt STATIC
     bt_norow.cpp   # [seed-611]
     bt_drop.cpp   # [frag-611]
     bt_probe.cpp   # [parent-files]
+    bt_map.h
+    bt_map.cpp   # [maps-1]
 )
 target_include_directories(mxnet_bt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(MX_TEST_HOOKS)   # [readd-617] BtPlugin::setLateRemovalsForTests does something only in dev builds
+    target_compile_definitions(mxnet_bt PRIVATE MX_TEST_HOOKS=1)
+endif()
 target_link_libraries(mxnet_bt
     PUBLIC mxapi Qt6::Core Qt6::Network
     PRIVATE LibtorrentRasterbar::torrent-rasterbar)
+if(MX_TEST_HOOKS)   # [limit-617] r4 the counters of tests/uplimit and tests/bt/tst_bt_limits (Worker::peerBytesForTests() ...), dev builds only
+    target_compile_definitions(mxnet_bt PRIVATE MX_TEST_HOOKS=1)
+endif()

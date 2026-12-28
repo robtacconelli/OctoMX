@@ -10,6 +10,8 @@
 // "--any-client": the SAM bridge lets in every program of this computer, not only the one that started it
 //         (for tests by hand; see client_check.h).
 // stdout: "sam <port>" once, "state <name=value ...>" every second, "error <text>".
+//         [limit-617] state's received= and sent= are all bytes of the router since it started (its own, the
+//         tunnels of OctoMX's destinations, and what it passes on for others: passed=)
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -25,6 +27,7 @@
 
 #include "certificates.h"
 #include "client_check.h"
+#include "state_line.h"
 
 #include "ClientContext.h"
 #include "Config.h"
@@ -92,23 +95,25 @@ std::unique_ptr<i2p::client::SAMBridge> openBridge(int *port)
 
 void report()
 {
-    const char *net = "unknown";
+    octomx_i2p::State s;   // [maps-618] the words of the line: state_line.h
     switch (i2p::context.GetStatus()) {
-    case i2p::eRouterStatusOK: net = "ok"; break;
-    case i2p::eRouterStatusFirewalled: net = "firewalled"; break;
-    case i2p::eRouterStatusProxy: net = "proxy"; break;
+    case i2p::eRouterStatusOK: s.net = "ok"; break;
+    case i2p::eRouterStatusFirewalled: s.net = "firewalled"; break;
+    case i2p::eRouterStatusProxy: s.net = "proxy"; break;
     default: break;
     }
-    say("state routers=" + std::to_string(i2p::data::netdb.GetNumRouters())
-        + " in=" + std::to_string(i2p::tunnel::tunnels.CountInboundTunnels())
-        + " out=" + std::to_string(i2p::tunnel::tunnels.CountOutboundTunnels())
-        + " transit=" + std::to_string(i2p::tunnel::tunnels.CountTransitTunnels())
-        + " online=" + (i2p::transport::transports.IsOnline() ? "1" : "0")
-        + " clock=" + (i2p::context.GetError() == i2p::eRouterErrorClockSkew ? "wrong" : "ok")
-        + " net=" + net
-        + " down=" + std::to_string(i2p::transport::transports.GetInBandwidth())
-        + " up=" + std::to_string(i2p::transport::transports.GetOutBandwidth())
-        + " passed=" + std::to_string(i2p::transport::transports.GetTotalTransitTransmittedBytes()));
+    s.routers = std::uint64_t(i2p::data::netdb.GetNumRouters());
+    s.in = std::uint64_t(i2p::tunnel::tunnels.CountInboundTunnels());
+    s.out = std::uint64_t(i2p::tunnel::tunnels.CountOutboundTunnels());
+    s.transit = std::uint64_t(i2p::tunnel::tunnels.CountTransitTunnels());
+    s.online = i2p::transport::transports.IsOnline();
+    s.clockWrong = i2p::context.GetError() == i2p::eRouterErrorClockSkew;
+    s.down = std::uint64_t(i2p::transport::transports.GetInBandwidth());
+    s.up = std::uint64_t(i2p::transport::transports.GetOutBandwidth());
+    s.passed = std::uint64_t(i2p::transport::transports.GetTotalTransitTransmittedBytes());
+    s.received = std::uint64_t(i2p::transport::transports.GetTotalReceivedBytes());   // [limit-617]
+    s.sent = std::uint64_t(i2p::transport::transports.GetTotalSentBytes());
+    say(octomx_i2p::stateLine(s));
 }
 
 void readCommands()

@@ -13,12 +13,16 @@
 namespace mx {
 
 struct Tracker {
-    enum State { Unknown = 0, Waiting, Working, Failed };
+    // [wt-617] NotUsed: a WebTorrent tracker (ws://, wss://) while WebTorrent cannot be used (off, a proxy): it stays in
+    // the list and is not contacted; `message` says why
+    enum State { Unknown = 0, Waiting, Working, Failed, NotUsed };
     QString url;
     int     tier = 0;              // 0 = the first tier
     State   state = Unknown;       // Unknown: not asked yet
     int     seeds = -1, peers = -1;   // as the tracker counts them (-1 = not told)
     QString message;               // what it said last (an error or a warning)
+    enum NotUsedWhy { WebTorrentOff = 1, ProxySet = 2 };
+    int     notUsedWhy = 0;        // [wt-617] with NotUsed
     Tracker() = default;
     explicit Tracker(const QString &address, int t = 0) : url(address), tier(t) {}
 };
@@ -44,8 +48,16 @@ struct TrackerEdit {
 // The same tracker written differently has the same key (upper case host, default port, last slash).
 QString trackerKey(const QString &url);
 QSet<QString> trackerKeys(const QList<Tracker> &list);
-// Why this is no tracker address OctoMX can use (plain words); empty = it is fine. http, https, udp only.
+// Why this is no tracker address OctoMX can use (plain words); empty = it is fine. http, https, udp, and [wt-617] ws and
+// wss (WebTorrent trackers: kept in every list, asked only while WebTorrent is on, Tracker::NotUsed otherwise).
 QString trackerError(const QString &url);
+bool isTrackerScheme(const QString &scheme);     // http, https, udp, ws, wss (any case)
+bool isWebSocketScheme(const QString &scheme);   // [wt-617] ws, wss
+bool isWebTorrentTracker(const QString &url);    // [wt-617] a ws:// or wss:// address
+// [wt-617] the WebTorrent STUN server box: host[:port] (a name, an IPv4 address or an [IPv6] address; port 3478 when
+// not given). True and *normalized = "host:port" ("[address]:port") for such a text; false for anything else (a URL,
+// TURN credentials). The same rule as libtorrent's (patch -webtorrent-bind, parse_stun_server)
+bool parseStunServer(const QString &text, QString *normalized);
 
 // One address per line, a blank line starts the next tier (the form every client reads and writes).
 QString trackersToText(const QList<Tracker> &list);

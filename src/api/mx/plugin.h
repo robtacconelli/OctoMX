@@ -204,6 +204,11 @@ public:
     virtual bool exempt(const QHostAddress &peer) const { Q_UNUSED(peer) return false; }
     virtual void accountExempt(Dir d, Net net, qint64 wireBytes, qint64 payloadBytes)
     { accountTraffic(d, net, wireBytes, payloadBytes); }
+    // [ed2kslots-617] r2 bytes accounted before (accountTraffic() or accountExempt()) that never left: written for a
+    // connection that was closed with them still in its buffers (an upload ended because its peer took nothing). Off the
+    // totals (the graph, the status bar, the traffic line); not given back to the budget, which they were charged to
+    virtual void unaccount(Dir d, Net net, qint64 wireBytes, qint64 payloadBytes)
+    { Q_UNUSED(d) Q_UNUSED(net) Q_UNUSED(wireBytes) Q_UNUSED(payloadBytes) }
     // [bw-2] acquire() for one network: the core shares the limit fairly between the networks that
     // want more than they get (each gets its share while another one waits; what one does not use,
     // the others may take). A plugin that moves file data calls this one; acquire() is the same for
@@ -219,13 +224,22 @@ public:
     // the rest goes to the others), not among the networks
     virtual qint64 acquireFlow(Dir d, Net net, const void *flow, qint64 bytes) { Q_UNUSED(flow) return acquireFor(d, net, bytes); }
     // [limit-616] a network that limits itself (libtorrent) tells how many of its peers take data now: each counts as
-    // one flow of acquireFlow() while it wants more. A report holds 2 s
+    // one flow of acquireFlow() while it wants more. A report holds 2 s; [limit-617] r2 BitTorrent's last one until the next
+    // one, however late, or until reportEnd()
     virtual void reportFlows(Dir d, Net net, int flows) { Q_UNUSED(d) Q_UNUSED(net) Q_UNUSED(flows) }
+    // [limit-617] r2 its reports END (it stopped, its rates are set by hand from now on, it goes away): what it moved
+    // and how many peers took data is no longer held for it. Until it says so, a report that comes late is waited for
+    // (its last one holds), however late: no report is never read as "ended". The next reportFlows() starts them again
+    virtual void reportEnd(Dir d, Net net) { Q_UNUSED(d) Q_UNUSED(net) }
     // [limit-616] r2 the flows of every network but `except` that want more than they get now (last share computation;
     // 0: no limit). eD2k counts them before it opens a slot (a minimum rate per upload, whatever its network)
     virtual int wantingFlows(Dir d, Net except) const { Q_UNUSED(d) Q_UNUSED(except) return 0; }
     // [limit-616] r2 a flow's part of the limit now (bytes/s; 0: none, or no limit), for the log lines
     virtual int flowShareBps(Dir d, Net net, const void *flow) const { Q_UNUSED(d) Q_UNUSED(net) Q_UNUSED(flow) return 0; }
+    // [ed2kslots-617] r2 the limit shared evenly among the uploads it is shared among now (every flow of acquireFlow(),
+    // libtorrent's peers as it reports them; bytes/s; 0: no limit). What one of them would get if it wanted more is never
+    // less: the slow rule of mx/upload_stall.h judges by it
+    virtual int evenPartBps(Dir d) const { Q_UNUSED(d) return 0; }
     // [limit-616] how many networks moved upload data through the upload limit in the last 10 s (0: no limit, or not
     // known): a plugin writes its upload log line only while two or more share the limit
     virtual int uploadNetworks() const { return 0; }
@@ -260,6 +274,10 @@ public:
     // [up-1] A request that fails with this error asked for a range the remote does not hold (any
     // more): not a fault of the source; the engine asks again where available() says it can.
     static QString rangeNotAvailableError() { return MX_TR("Range not available"); }
+    // [aich-617] r5 true while the source gives requests back with that error without saying it lacks their data (its
+    // turn went to another download of the same user, it went into the remote queue, it cannot go back): the engine
+    // asks again later and holds nothing against it
+    virtual bool givingBack() const { return false; }
     virtual qint64 preferredRequestSize() const { return 256 * 1024; }   // eD2k: multiples of 180 kB
     virtual int maxPendingRequests() const { return 1; }
     // [slsk-1] A remote that sends the file from one offset to its end, in one go, and knows no ranges
@@ -454,12 +472,28 @@ public:
     // [iss-11] the big tables of this network (peers, sources, contacts, results, buffers): counts and
     // an estimate of their memory, cheap to call on the main thread every few minutes
     virtual QList<MemoryUse> memoryUse() const { return {}; }
+    // [ed3kcount-617] called right after the core's traffic line (every 10 minutes): a network that counts its traffic
+    // by kind of message writes its own lines to the log then (only counts, no names or addresses)
+    virtual void logTrafficKinds() {}
+    // [ed3kcount-617] the same counts as a map, for tests and inspection (empty: none)
+    virtual QVariantMap debugInfo() const { return {}; }
+
+    // --- [maps-1] the network's map (mx/network_map.h). Every default says: this network has none.
+    virtual bool hasMap() const { return false; }
+    virtual void setMapWatched(bool on) { Q_UNUSED(on) }       // somebody looks: record what is recorded only then
+    virtual NetworkMap networkMap() const { return {}; }       // from memory, a few ms at most; sends nothing
+    virtual QList<MapCounter> mapCounters() const { return {}; }   // at most 12, asked every 10 seconds
+    virtual void forgetMapRuns() {}                            // the user cleared the search history
+    // [maps-2] this network's links inside I2P, for the map of I2P (NetworkManager puts them in): addresses that end in
+    // ".i2p", each with its i2pmap::Node. Asked while the map of I2P is watched and the plugin runs; from memory
+    virtual QList<MapNode> mapI2pContacts() const { return {}; }
 
 signals:
     void statusChanged(const mx::NetworkStatus &st);
     void serversChanged();
     void searchHits(quint32 queryId, const QList<mx::SearchHit> &hits);
     void searchDone(quint32 queryId);
+    void mapReady();   // [maps-1] only from a plugin that gets its map later (BitTorrent's worker): networkMap() has it now
     // [iss-2] this search had more matches here than were delivered (see mx::SearchCut); may come
     // several times per search (later ones carry newer figures), also while the search is cancelled
     void searchCut(quint32 queryId, const mx::SearchCut &cut);
@@ -580,6 +614,10 @@ struct TorrentSnapshot {
     qint64 dropSerial = 0;
     QMap<int, QString> origPaths;
     bool      renaming = false;
+    // [readd-617] r6: the backend took names for the files at an add (where an earlier add of it left them) that the
+    // engine has not confirmed yet: the engine follows the names (as for a rename the backend finished on its own) and
+    // then calls torrentNamesTaken with the names it has
+    bool      namesUntold = false;
     // [seed-611] noRow: it stays in the session without its row in Transfers (TorrentBackend::keepWithoutRow), seeded
     // for as long as its files are shared. isPrivate: the torrent's private flag. unsharedFile: a file of it that was
     // shared and left the list, which keeps the whole torrent from seeding (empty: none)
@@ -682,6 +720,14 @@ public:
     // torrent as before). false = unsupported or not known
     virtual bool keepWithoutRow(const QString &id) { Q_UNUSED(id) return false; }
     virtual bool takeRowBack(const QString &id) { Q_UNUSED(id) return false; }
+    // [readd-617] r5: at the start, once the rows are known: the torrents rows have (or take up once they run). What a
+    // backend keeps for a torrent no row has, to give it back to the row's next add (the names a removed torrent left its
+    // files under), goes
+    virtual void torrentsWithRows(const QStringList &ids) { Q_UNUSED(ids) }
+    // [readd-617] r6: the engine's row of torrent `id` has these names for its files now (index -> path in the torrent, as
+    // TorrentSnapshot::files gives it, for the indexes of origPaths), after a snapshot with namesUntold: the backend
+    // stops telling them once they are the ones it has. Also when the row ended up with other names (nothing changes then)
+    virtual void torrentNamesTaken(const QString &id, const QMap<int, QString> &names) { Q_UNUSED(id) Q_UNUSED(names) }
 #define MX_BT_ROWLESS 1   // [seed-611] the two calls above exist (tests built against 6.10 too)
     // [seed-611] of the files `indexes` of torrent `id`: the ones on the disk under its save path that this torrent did not
     // make (frag-611's origin: none noted, or the file there now is another one). A row that takes up a torrent that went

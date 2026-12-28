@@ -188,6 +188,31 @@ qint64 receivedSince(BtNode &who, const QString &tid, qint64 from, int ms)
     return reported(who) ? doneOf(who, tid) - from : -1;
 }
 
+// [mac-617] the torrent out of the node with its files, and the node's worker has told so (torrentRemoved). The node
+// forgets it at once, the worker tells the removal when libtorrent's alert comes: if that is after the torrent was added
+// anew, the removal takes the new torrent's snapshot with it, and the leecher downloads unseen ("0 bytes" and no status)
+// the 5 % the seed's limit allows. Failed so on a loaded Mac; the same with the worker held 4 s before it tells
+bool removedWithFiles(BtNode &n, const QString &tid, const QString &dir)
+{
+    QSignalSpy told(qobject_cast<TorrentEvents *>(n.be->torrentEvents()), &TorrentEvents::torrentRemoved);
+    n.be->removeTorrent(tid, true);
+    if (!QTest::qWaitFor([&] { return n.be->snapshot(tid).id.isEmpty(); }, 10000)) return false;
+    const auto removed = [&] {
+        for (const QList<QVariant> &r : std::as_const(told))
+            if (r.at(0).toString() == tid) return true;
+        return false;
+    };
+    if (!QTest::qWaitFor(removed, 60000)) {
+        qWarning("the worker did not tell the removal of %s", qPrintable(tid));
+        return false;
+    }
+    const auto filesLeft = [&] {   // libtorrent deletes them after the torrent left
+        QDirIterator it(dir, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        return it.hasNext();
+    };
+    return QTest::qWaitFor([&] { return !filesLeft(); }, 60000);
+}
+
 // [flaky-1] BtNode::start() gives the session 10 s to listen. A node that starts again restores its torrents first, and
 // what it writes then is synced: on a busy machine the worker waited 9 s for the disk between "restored 4 torrents"
 // and "session online" (strace), and the start failed. The 10 s hold for the rest of it (sync_waits.h)
@@ -339,13 +364,7 @@ void TstEngineSeedPause::pauseFinishedTorrent()
     // is deleted. On a busy machine the steps between took long enough for the leecher to get the whole file
     // (160 KiB/s), and then nothing could grow after Resume All
     auto freshLeecher = [&] {
-        c.be->removeTorrent(tid, true);
-        if (!QTest::qWaitFor([&] { return c.be->snapshot(tid).id.isEmpty(); }, 10000)) return false;
-        const auto filesLeft = [&] {   // libtorrent deletes them after the torrent left
-            QDirIterator it(env.root + QStringLiteral("/leech"), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
-            return it.hasNext();
-        };
-        if (!QTest::qWaitFor([&] { return !filesLeft(); }, 60000)) return false;
+        if (!removedWithFiles(c, tid, env.root + QStringLiteral("/leech"))) return false;   // [mac-617]
         QString e;
         if (c.be->addTorrent(QString(), readFile(s.torrentFiles.first()), env.root + QStringLiteral("/leech"), false, {}, &e) != tid) return false;
         // [flaky-1] in the leecher's session, as its worker reports it, before both are told about each other (on a busy
@@ -474,15 +493,8 @@ void TstEngineSeedPause::seedLimitResumes()
     c.ctl->setRateLimits(200 * 1024, 0);
     // a leecher from nothing that is told where the seed is (a peer that closed on it is tried again only after a minute)
     auto freshLeecher = [&] {
-        if (!c.be->snapshot(tid).id.isEmpty()) {
-            c.be->removeTorrent(tid, true);
-            if (!QTest::qWaitFor([&] { return c.be->snapshot(tid).id.isEmpty(); }, 10000)) return false;
-            const auto filesLeft = [&] {   // libtorrent deletes them after the torrent left
-                QDirIterator it(env.root + QStringLiteral("/leech"), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
-                return it.hasNext();
-            };
-            if (!QTest::qWaitFor([&] { return !filesLeft(); }, 60000)) return false;
-        }
+        if (!c.be->snapshot(tid).id.isEmpty() && !removedWithFiles(c, tid, env.root + QStringLiteral("/leech")))   // [mac-617]
+            return false;
         QString e;
         if (c.be->addTorrent(QString(), readFile(s.torrentFiles.first()), env.root + QStringLiteral("/leech"), false, {}, &e) != tid) return false;
         return QTest::qWaitFor([&] { return !c.be->snapshot(tid).id.isEmpty(); }, 10000) && reported(c);

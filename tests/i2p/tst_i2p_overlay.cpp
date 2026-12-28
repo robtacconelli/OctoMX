@@ -7,6 +7,7 @@
 
 #include "i2p_node.h"
 #include "mx/i2p.h"
+#include "mx/maps/i2p_map.h"
 
 #include <QtNetwork/QTcpSocket>
 
@@ -119,6 +120,23 @@ private slots:
         a->chat->sendPrivateMessage(b->me(), QStringLiteral("hello you"));
         QVERIFY(waitFor([&] { return got(rx, QStringLiteral("hello room")) && got(rx, QStringLiteral("hello you")); }, 15000));
 
+        // [maps-1] the I2P tab lists the other one as a contact, by an address inside I2P. [maps-618] The plugin hands its
+        // links over (mapI2pContacts; NetworkManager::i2pMap() puts them in), I2p itself has none: by an id of the
+        // network, never by a name
+        const QList<mx::MapNode> contacts = a.p()->mapI2pContacts();
+        QCOMPARE(contacts.size(), 1);
+        QCOMPARE(contacts.first().address, b.p()->node()->i2pAddress());
+        QVERIFY(contacts.first().id != contacts.first().address && !contacts.first().id.isEmpty());
+        QVERIFY(contacts.first().name.isEmpty());
+        const mx::i2pmap::Node *d = contacts.first().detail.get<mx::i2pmap::Node>();
+        QVERIFY(d);
+        QCOMPARE(d->kind, mx::i2pmap::Kind::Contact);
+        QVERIFY(d->linkedSince > 0);
+        for (const mx::MapNode &n : a.i2p->networkMap().nodes) {   // I2p itself has the trackers of the settings only
+            const mx::i2pmap::Node *t = n.detail.get<mx::i2pmap::Node>();
+            QVERIFY(t && t->kind == mx::i2pmap::Kind::Tracker);
+        }
+
         // chat only: no files, and nobody is asked for any
         QCOMPARE(a.p()->capabilities(), int(mx::NetworkPlugin::CanChat));
         QSignalSpy no(a.p(), &mx::NetworkPlugin::browseFailed);
@@ -190,6 +208,13 @@ private slots:
         hidden->chat->sendRoomMessage(QStringLiteral("lobby"), QStringLiteral("from inside"), mx::ChatKind::Message);
         open->chat->sendPrivateMessage(hidden->me(), QStringLiteral("to inside"));
         QVERIFY(waitFor([&] { return got(rx, QStringLiteral("from inside")) && got(back, QStringLiteral("to inside")); }, 20000));
+        // [maps-618] the map of I2P: "both" names its link inside I2P and not the open one beside it; the open user
+        // names none
+        const QList<mx::MapNode> contacts = both.p()->mapI2pContacts();
+        QCOMPARE(contacts.size(), 1);
+        QVERIFY2(I2pNode::isI2pAddress(contacts.first().address), qPrintable(contacts.first().address));
+        QVERIFY(open.p()->mapI2pContacts().isEmpty());
+        QCOMPARE(hidden.p()->mapI2pContacts().size(), 1);
     }
 
     // by hand, over the real I2P (MX_I2P_LIVE = a SAM bridge): two users, linked by address

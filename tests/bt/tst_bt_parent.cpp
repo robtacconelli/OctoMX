@@ -14,8 +14,12 @@
 #include <QtNetwork/QTcpSocket>
 #include <QtTest/QtTest>
 
+#include <algorithm>
+
 #include "bt_plugin_impl.h"
 #include "bt_test_util.h"
+#include "mx/net_policy.h"
+#include "provider_def.h"   // [rev2] mx::web::resultLink
 
 using namespace bttest;
 
@@ -23,6 +27,7 @@ namespace {
 class TinyHttp : public QTcpServer {
 public:
     QByteArray body;
+    QByteArray location;   // [rev2] set: the answer is a redirect there
     int served = 0;
     TinyHttp()
     {
@@ -31,6 +36,9 @@ public:
                 connect(s, &QTcpSocket::readyRead, s, [this, s] {
                     if (!s->readAll().contains("\r\n\r\n")) return;
                     ++served;
+                    if (!location.isEmpty())
+                        s->write("HTTP/1.1 302 Found\r\nLocation: " + location + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    else
                     s->write("HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nConnection: close\r\nContent-Length: "
                              + QByteArray::number(body.size()) + "\r\n\r\n" + body);
                     s->disconnectFromHost();
@@ -571,6 +579,154 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return answered(62); }, 15000));
         QCOMPARE(answerOf(62).failure, QStringLiteral("The .torrent file could not be fetched: it is another torrent"));
         QVERIFY(answerOf(62).files.isEmpty());
+    }
+
+    // [rev2] W2 "one side only": the .torrent of a web index of the internet (a result link) is fetched for "Files Of This
+    // Torrent..." (bt_probe.cpp fetchTorrentUrl). A redirect of that site into this computer or its network must not be
+    // followed, as BtPlugin::fetchUrl (the download of the same link) refuses it. The "internet" server is 127.0.0.1 on
+    // its port, marked OUTSIDE by the test hook; the local one is 127.0.0.1 on another port (LOCAL)
+    void torrentFileRedirectStaysOutside()
+    {
+        const QString root = freshDir(QStringLiteral("parent-rev2"));
+        makeFile(root + QStringLiteral("/share/Lan Sample/a.bin"), 100 * 1024, 51);
+        TinyHttp lan;
+        lan.body = makeTorrent(root + QStringLiteral("/share/Lan Sample"), 64 * 1024);
+        QVERIFY(lan.listen(QHostAddress::LocalHost));
+        const QString id = infoHashOf(lan.body);
+        TinyHttp site;
+        site.location = QStringLiteral("http://127.0.0.1:%1/x.torrent").arg(lan.serverPort()).toLatin1();
+        QVERIFY(site.listen(QHostAddress::LocalHost));
+        mx::netpolicy::setOutsideForTest({QStringLiteral("127.0.0.1:%1").arg(site.serverPort())});
+        const auto restore = qScopeGuard([] { mx::netpolicy::setOutsideForTest({}); });
+        const QString link = QStringLiteral("http://127.0.0.1:%1/x.torrent").arg(site.serverPort());
+        QCOMPARE(mx::netpolicy::hostClassOf(QUrl(link)), mx::netpolicy::HostClass::Outside);
+        QCOMPARE(mx::netpolicy::hostClassOf(QUrl(QString::fromLatin1(site.location))), mx::netpolicy::HostClass::Local);
+        Node b(root + QStringLiteral("/b"));
+        b.create();
+        QVERIFY(b.start());
+        listen(b);
+        // the download of the link: fetchUrl refuses the hop (the fix of maps-618)
+        QString failed;
+        connect(b.ev, &mx::BitTorrentEvents::urlTorrentFailed, this, [&failed](const QString &, const QString &e) { failed = e; });
+        QString err;
+        b.be->addTorrent(link, QByteArray(), root + QStringLiteral("/dl"), true, {}, &err);
+        QVERIFY(QTest::qWaitFor([&] { return !failed.isEmpty(); }, 15000));
+        QCOMPARE(site.served, 1);
+        QCOMPARE(lan.served, 0);
+        // "Files Of This Torrent..." of the same link: the hop must be refused as well
+        mx::TorrentFilesAsk ask;
+        ask.token = 71;
+        ask.hashes.btih = QByteArray::fromHex(id.toLatin1());
+        ask.torrentUrls << link;
+        b.plugin->requestTorrentFiles(ask);
+        QVERIFY(QTest::qWaitFor([&] { return answered(71); }, 15000));
+        QCOMPARE(site.served, 2);
+        QVERIFY2(lan.served == 0, qPrintable(QStringLiteral("the redirect of a site of the internet into this computer was followed (%1 request(s) to the local server, the file list: %2 file(s))")
+                                                 .arg(lan.served).arg(answerOf(71).files.size())));
+        QVERIFY(answerOf(71).files.isEmpty());
+    }
+
+    // [rev2] W2: a magnet link of a result of an index of the internet whose tracker is "http://[127.0.0.1]:<port>/announce"
+    // (an IPv4 address in brackets). resultLink() keeps it (QUrl reads no host there); libtorrent strips the brackets and
+    // announces to 127.0.0.1. Here the announce path is /announce, which libtorrent's ssrf_mitigation lets through to
+    // loopback; to an address of the local network ("[192.168.1.1]") any path goes
+    void bracketedTrackerOfAResultIsAnnouncedTo()
+    {
+        const QString root = freshDir(QStringLiteral("parent-rev2b"));
+        TinyHttp lan;
+        lan.body = "d8:intervali1800e5:peers0:e";
+        QVERIFY(lan.listen(QHostAddress::LocalHost));
+        const QString raw = QStringLiteral("magnet:?xt=urn:btih:%1&dn=x&tr=http://[127.0.0.1]:%2/announce")
+                                .arg(QString::fromLatin1(randomId().toHex()), QString::number(lan.serverPort()));
+        const QString kept = mx::web::resultLink(raw, mx::netpolicy::HostClass::Outside);
+        QVERIFY2(!kept.isEmpty(), "the magnet link stays");
+        Node b(root + QStringLiteral("/b"));
+        b.create();
+        QVERIFY(b.start());
+        QString err;
+        const QString id = b.be->addTorrent(kept, QByteArray(), root + QStringLiteral("/dl"), false, {}, &err);
+        QVERIFY2(!id.isEmpty(), qPrintable(err));
+        // waiting for an announce that must not come: the wait ending without it is the pass, so its result is not
+        // asserted (the QVERIFY2 below says what happened)
+        const bool announced = QTest::qWaitFor([&] { return lan.served > 0; }, 15000);
+        QVERIFY2(!announced && lan.served == 0, qPrintable(QStringLiteral("resultLink() kept %1 and libtorrent announced to 127.0.0.1:%2 (%3 request(s))")
+                                                 .arg(kept).arg(lan.serverPort()).arg(lan.served)));
+    }
+
+    // [maps-618] round 4, A2-2: what libtorrent connects to and what resultLink() classed are the same place. Each form of
+    // a tracker below leads to a tracker of the test on 127.0.0.1 (path /announce, which libtorrent's ssrf_mitigation lets
+    // through to loopback). Every magnet link is first added as it is, to see which forms libtorrent really announces to;
+    // each of those must be dropped by resultLink() for an index of the internet
+    void trackerFormsLibtorrentAnnouncesToAreDropped()
+    {
+        const QString root = freshDir(QStringLiteral("parent-r4"));
+        QTcpServer tracker;
+        QHash<QByteArray, int> announced;   // info hash -> announces
+        connect(&tracker, &QTcpServer::newConnection, this, [&] {
+            while (QTcpSocket *s = tracker.nextPendingConnection()) {
+                connect(s, &QTcpSocket::readyRead, s, [&announced, s] {
+                    const QByteArray req = s->readAll();
+                    if (!req.contains("\r\n\r\n")) return;
+                    const QByteArray line = req.left(req.indexOf("\r\n"));
+                    const qsizetype at = line.indexOf("info_hash=");
+                    if (at >= 0) {
+                        const qsizetype end = line.indexOf('&', at);
+                        const QByteArray raw = line.mid(at + 10, (end < 0 ? line.indexOf(' ', at) : end) - at - 10);
+                        ++announced[QByteArray::fromPercentEncoding(raw).toHex()];
+                    }
+                    s->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 27\r\n\r\nd8:intervali1800e5:peers0:e");
+                    s->disconnectFromHost();
+                });
+                connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            }
+        });
+        QVERIFY(tracker.listen(QHostAddress::LocalHost));
+        const QString p = QString::number(tracker.serverPort());
+        const QString wrapped = QString::number(tracker.serverPort() + 65536);   // libtorrent keeps the low 16 bits
+        const QStringList forms{
+            QStringLiteral("http://[127.0.0.1]:%1/announce").arg(p),        // brackets around an IPv4 address
+            QStringLiteral("http://[localhost]:%1/announce").arg(p),        // around a name
+            QStringLiteral("http://127.0.0.1:%1/announce").arg(wrapped),    // a port above 65535
+            QStringLiteral("http://2130706433:%1/announce").arg(p),         // one number
+            QStringLiteral("http://0x7f.0.0.1:%1/announce").arg(p),         // hex
+            QStringLiteral("http://0177.0.0.1:%1/announce").arg(p),         // octal
+            QStringLiteral("http://127.1:%1/announce").arg(p),              // short
+            QStringLiteral("HTTP://127.0.0.1:%1/announce").arg(p),          // the scheme in capitals
+            QStringLiteral("http://u:p@127.0.0.1:%1/announce").arg(p),      // user and password
+            QStringLiteral("http://127.0.0.1.:%1/announce").arg(p),         // a trailing dot
+            QStringLiteral("http://localhost:%1/announce").arg(p),
+            QStringLiteral("http://evil.example@127.0.0.1:%1/announce").arg(p),   // "@" without a ":" before it
+            QStringLiteral("http://[::ffff:127.0.0.1]:%1/announce").arg(p),
+            QStringLiteral("http://127.0.0.1:%1/announce").arg(p),          // the plain form (control)
+        };
+        Node b(root + QStringLiteral("/b"));
+        b.create();
+        QVERIFY(b.start());
+        QHash<QByteArray, QString> formOf;
+        for (const QString &form : forms) {
+            const QByteArray id = randomId().toHex();
+            const QString magnet = QStringLiteral("magnet:?xt=urn:btih:%1&dn=x&tr=%2").arg(QString::fromLatin1(id), QString::fromLatin1(QUrl::toPercentEncoding(form)));
+            formOf.insert(id, form);
+            QString err;
+            QVERIFY2(!b.be->addTorrent(magnet, QByteArray(), root + QStringLiteral("/dl"), false, {}, &err).isEmpty(), qPrintable(err));
+        }
+        // the forms known to reach the tracker whatever the system's resolver does: libtorrent strips the brackets and
+        // casts the port to 16 bits
+        const QStringList sure{forms.at(0), forms.at(2), forms.last()};
+        auto reached = [&](const QString &form) { return announced.value(formOf.key(form)) > 0; };
+        const bool allSure = QTest::qWaitFor([&] { return std::all_of(sure.cbegin(), sure.cend(), reached); }, 20000);
+        QVERIFY2(allSure, "libtorrent did not announce to the forms it is known to read");
+        for (const QString &form : forms)   // every form leads to this computer: none is a tracker of the internet
+            QVERIFY2(!mx::web::trackerOnSide(form, mx::netpolicy::HostClass::Outside), qPrintable(form));
+        QStringList kept;
+        for (const QString &form : forms) {
+            if (!reached(form)) continue;
+            qInfo("libtorrent announced to %s", qPrintable(form));
+            const QString magnet = QStringLiteral("magnet:?xt=urn:btih:%1&tr=%2").arg(QString::fromLatin1(formOf.key(form)), QString::fromLatin1(QUrl::toPercentEncoding(form)));
+            const QString link = mx::web::resultLink(magnet, mx::netpolicy::HostClass::Outside);
+            if (link.contains(QLatin1String("&tr="))) kept << form;
+        }
+        QVERIFY2(kept.isEmpty(), qPrintable(QStringLiteral("kept for an index of the internet, and announced to by libtorrent: ") + kept.join(QStringLiteral(", "))));
     }
 };
 

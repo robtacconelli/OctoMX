@@ -168,7 +168,7 @@ QNetworkReply *Ed2kCore::getList(QNetworkRequest req)
         log(QStringLiteral("list %1 not fetched: not this computer (MX_LOOPBACK_ONLY)").arg(userText(req.url().toString())));
         return nullptr;
     }
-    if (!mx::netpolicy::loopbackOnly()) return nam()->get(req);
+    if (!mx::netpolicy::loopbackOnly()) return mx::netpolicy::sendLink(nam(), req, m_cfg.s);   // [maps-618] its redirects too
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::UserVerifiedRedirectPolicy);
     QNetworkReply *r = nam()->get(req);
     connect(r, &QNetworkReply::redirected, r, [this, r](const QUrl &to) {

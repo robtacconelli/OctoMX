@@ -705,10 +705,6 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>A tracker address starts with http://, https:// or udp://.</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>A udp:// address needs a port, for example udp://tracker.example.org:1337.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -984,6 +980,39 @@
     <message>
         <source>&quot;%1&quot; could not go back to &quot;Only Over I2P&quot;, so it is no longer limited to I2P. You can choose Only Over I2P for it again.</source>
         <extracomment>[i2p-616] Transfers status line, at the start: a torrent that was &quot;Only Over I2P&quot; could not be moved back there (its files were being moved or renamed, it is a shared file seeded as a torrent, or its record could not be written). %1 the torrent&apos;s name</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 is a built-in index: a file from outside cannot change it</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 is defined twice in this file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: an index cannot mix addresses of this computer or its network with addresses on the internet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: details.url must be http(s)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: homepage must be http(s)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: the host of %2 cannot be a template</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: the path is longer than Windows allows (%2 characters)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>A tracker address starts with http://, https://, udp://, ws:// or wss://.</source>
+        <extracomment>A tracker address the user typed has another beginning. ws:// and wss:// are WebTorrent trackers</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -1456,6 +1485,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>File changed on the server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>File not found</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1614,6 +1647,10 @@
     </message>
     <message>
         <source>Hashing %1 of %2: %3</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Host not found</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2182,11 +2219,21 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Not used while a proxy is set</source>
+        <extracomment>Transfers, a torrent&apos;s tracker row: a WebTorrent tracker (ws://, wss://) is not asked while a proxy is set</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Not used yet: unverified (needs a part hash set)</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
         <source>Not used yet: unverified (waiting for the torrent&apos;s file list to check it)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not used: WebTorrent is off</source>
+        <extracomment>Transfers, a torrent&apos;s tracker row: a WebTorrent tracker (ws://, wss://) is not asked, WebTorrent is switched off in Settings</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2559,10 +2606,6 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Ready (%1, %2)</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>Ready (%1, %2) High ID</source>
         <translation type="unfinished"></translation>
     </message>
@@ -2576,6 +2619,10 @@
     </message>
     <message>
         <source>Received</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Redirect not followed</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2616,6 +2663,10 @@
     </message>
     <message>
         <source>Removed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Request failed</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -3798,14 +3849,6 @@
         </translation>
     </message>
     <message numerus="yes">
-        <source>%n incoming</source>
-        <extracomment>Networks, the OctoMX network&apos;s status: incoming links (the demo)</extracomment>
-        <translation>
-            <numerusform>%n incoming</numerusform>
-            <numerusform>%n incoming</numerusform>
-        </translation>
-    </message>
-    <message numerus="yes">
         <source>%n incoming TLS</source>
         <extracomment>Connection Test, Gnutella, Encryption (TLS): incoming connections with TLS</extracomment>
         <translation>
@@ -4335,6 +4378,14 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>%1: a provider id has no control or invisible characters, no unassigned ones, no &quot;/&quot; and no &quot;\&quot;</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: name longer than %2 characters</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>WMV/ASF &quot;release&quot; (classic DRM/codec fake)</source>
         <translation type="unfinished"></translation>
     </message>
@@ -4483,10 +4534,6 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Works, one index does not answer</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>Works, reachability unknown</source>
         <translation type="unfinished"></translation>
     </message>
@@ -4496,6 +4543,10 @@
     </message>
     <message>
         <source>Works, some checks need attention: %1 (yellow rows).</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Works, two indexes do not answer</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -4948,6 +4999,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>larger than 1 MB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>last 15 min</source>
         <translation type="unfinished"></translation>
     </message>
@@ -5001,6 +5056,10 @@
     </message>
     <message>
         <source>more data than requested</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>more than %1 definitions in one file</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -5062,6 +5121,10 @@
     </message>
     <message>
         <source>no files</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>no free file name in the folder of your definitions</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -5189,6 +5252,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>not sent: too many requests to this site are waiting</source>
+        <extracomment>Networks page and Connection Test, a web torrent index: OctoMX did not send this request because too many requests of the user&apos;s indexes already wait for the same site (more than 256)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>not tested: %1</source>
         <translation type="unfinished"></translation>
     </message>
@@ -5286,6 +5354,10 @@
     </message>
     <message>
         <source>port mapping is switched off (Settings, Internet Connection)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>provider id longer than %1 characters</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -5438,6 +5510,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>the answer took too long to read</source>
+        <extracomment>Networks page and Connection Test, a web torrent index: its answer was not read because reading it took longer than OctoMX allows (a pattern of the index&apos;s definition that is too slow for what the site sent)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>the archive contains a symbolic link: %1</source>
         <translation type="unfinished"></translation>
     </message>
@@ -5507,6 +5584,10 @@
     </message>
     <message>
         <source>the folder is taken</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the folder of your definitions is a link</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -6688,6 +6769,10 @@
     </message>
     <message>
         <source>Redirect without a Location header</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Redirected from the internet to this computer or its network: refused</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -8199,13 +8284,6 @@
         </translation>
     </message>
     <message numerus="yes">
-        <source>%n index source(s)</source>
-        <translation>
-            <numerusform>%n index source</numerusform>
-            <numerusform>%n index sources</numerusform>
-        </translation>
-    </message>
-    <message numerus="yes">
         <source>%n incoming peer connection(s)</source>
         <translation>
             <numerusform>%n incoming peer connection</numerusform>
@@ -8726,6 +8804,2659 @@
     </message>
 </context>
 <context>
+    <name>NetworkMaps</name>
+    <message>
+        <source>just now</source>
+        <extracomment>Networks page, a map: something happened less than 5 seconds ago</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 d ago</source>
+        <extracomment>Networks page, a map: how many days ago something happened. %1: a number</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Name</source>
+        <extracomment>Networks page, a column of a network&apos;s list: the name of the row</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Address</source>
+        <extracomment>Networks page, a column of a network&apos;s list: the address of the row</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>State</source>
+        <extracomment>Networks page, a column of a network&apos;s list: what the row does now
+----------
+Networks page, Kad: the state of a lookup</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You</source>
+        <extracomment>Networks page, a map: the dot of this computer</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 ms</source>
+        <extracomment>Networks page, a map: a time in milliseconds</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 s</source>
+        <extracomment>Networks page, a map: a time in seconds. %1: a number, &quot;2&quot; or &quot;1.5&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search for something: the map shows who answers.</source>
+        <extracomment>Networks page, a map of searches before the first search</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The first numbers come a few seconds after the start.</source>
+        <extracomment>Networks page, in place of a chart of counters that has no numbers yet</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>60 min ago</source>
+        <extracomment>Networks page, a chart of the last hour: its left end</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>now</source>
+        <comment>the right end of a chart</comment>
+        <extracomment>Networks page, a chart: its right end, the present moment</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No node is known yet.</source>
+        <extracomment>Networks page, in place of a picture of nodes: the network runs and knows no node yet</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>waiting</source>
+        <extracomment>Networks page, the legend of a map: a node that was asked and has not answered yet
+----------
+Networks page, Kad, the state of a lookup (beside &quot;running&quot; and &quot;ended&quot;): a search of the user that has not started yet, because a lookup of the same word runs or 64 lookups run</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>no answer</source>
+        <extracomment>Networks page, the legend of a map: a node that was asked and did not answer</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you called</source>
+        <extracomment>Networks page, a map: who opened the link to this peer: we</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>they called</source>
+        <extracomment>Networks page, a map: who opened the link to this peer: the peer</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>relayed</source>
+        <extracomment>Networks page, a map: a link that goes through another user</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>through another user</source>
+        <extracomment>Networks page, a map: the address of a peer reached through another user</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Copy ID</source>
+        <extracomment>Networks page, the menu of a network&apos;s list: copies the IDs of the rows</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n shown</source>
+        <extracomment>Networks page, a map: some of the nodes are drawn. %1: how many are drawn; %n: how many there are</extracomment>
+        <translation>
+            <numerusform>%1 of %n shown</numerusform>
+            <numerusform>%1 of %n shown</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>%1, %2</source>
+        <extracomment>Networks page, a map: two parts of one line, as &quot;Connected for 2 h, takes no searches now&quot;. Keep the order if you can</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: %2</source>
+        <extracomment>Networks page, a map: a thing and what is said of it, as &quot;eMule: 40 results&quot;. %1: the thing; %2: what is said</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 (%2)</source>
+        <extracomment>Networks page, a map: a text and a remark on it, as &quot;Connections (40 of 2 000 shown)&quot;. %1: the text; %2: the remark</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>seen for 15 min</source>
+        <extracomment>Networks page, BitTorrent, the legend of the ring: a node the map has seen for at least 15 minutes</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>newer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>in use</source>
+        <extracomment>Networks page, BitTorrent, the legend of the buckets: places of the routing table that have a node</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>spare</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>find peers</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>find node</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>announce</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>ping</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Find peers</source>
+        <extracomment>Networks page, BitTorrent, the list of DHT lookups: looks for the computers that have a torrent</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Refresh</source>
+        <extracomment>Networks page, BitTorrent, the list of DHT lookups: looks for nodes near the own ID</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Other</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>your torrent</source>
+        <extracomment>Networks page, BitTorrent, a lookup&apos;s subject under Hide Addresses: in place of the name of one of the user&apos;s torrents</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>nodes near your ID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Bits shared with your ID: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Bits shared with your ID: %1 or more</source>
+        <extracomment>Networks page, BitTorrent, the tool tip of the last bucket: it holds every node that shares more bits</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n place(s) in use</source>
+        <extracomment>Networks page, BitTorrent, the tool tip of a bucket. %1: nodes in it; %n: how many it can hold</extracomment>
+        <translation>
+            <numerusform>%1 of %n place in use</numerusform>
+            <numerusform>%1 of %n places in use</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Spare nodes: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Name or ID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Kind</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT node</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tracker</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT node (added)</source>
+        <extracomment>Networks page, BitTorrent: a DHT node the user added by hand in the settings</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Bootstrap router</source>
+        <extracomment>Networks page, BitTorrent: a computer that gives a new DHT node its first addresses</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Shared Bits</source>
+        <extracomment>Networks page, a column: how many bits at the start of a node&apos;s ID are the same as in our own</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Seen For</source>
+        <extracomment>Networks page, a column: for how long the map has seen this node (&quot;4 min 12 s&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>keeps the peers of %n torrent(s) of others</source>
+        <extracomment>Networks page, after the state of BitTorrent: for how many torrents of other people the DHT keeps the list of who has them on this computer</extracomment>
+        <translation>
+            <numerusform>keeps the peers of %n torrent of others</numerusform>
+            <numerusform>keeps the peers of %n torrents of others</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>In use</source>
+        <extracomment>Networks page, BitTorrent: the state of a node that is in the table of DHT nodes</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT nodes by ID (middle = closest to yours)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>lookup</source>
+        <extracomment>legend of a picture: the place of what a search in the network looks for</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT nodes per bucket (bits shared)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT messages, last hour</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No.</source>
+        <extracomment>Networks page, the list of lookups: the number a lookup has in the picture</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>For</source>
+        <extracomment>Networks page, the list of lookups: what it looks for (a torrent)
+----------
+Networks page, Kad, a column: what a lookup looks for (a word, a file)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Waiting</source>
+        <extracomment>Networks page, the list of lookups: nodes that were asked and have not answered yet</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Answers</source>
+        <extracomment>Networks page, Kad, a column: how many nodes answered a lookup</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Timeouts</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Left</source>
+        <extracomment>Networks page, the list of lookups: nodes that can still be asked</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The DHT is off.</source>
+        <extracomment>Networks page, BitTorrent, on the pictures of the DHT when BitTorrent runs without it (a proxy, I2P only, or switched off in Settings)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Show the DHT nodes known through this computer&apos;s address %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT lookups running now (%1 of %2)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT lookups running now (%1)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Address: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>ID: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Seen by this map for: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You, with the ID %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Lookup %1: %2, %3</source>
+        <extracomment>Networks page, BitTorrent, the tool tip of a lookup. %1: its number; %2: its kind; %3: what it looks for</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>received per minute</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>What other nodes asked this computer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>sent per minute</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>What this computer asked other nodes. It asks for nodes with &quot;find peers&quot; messages too</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>logged in (TCP)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>asked over UDP</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>obfuscation</source>
+        <extracomment>what an eD2k server can do: connections that are scrambled against filtering</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>over 4 GB</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>compression</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Logged in, LowID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Logged in, HighID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Logged in for %1, LowID</source>
+        <extracomment>the eD2k server we are logged in to. %1: a time, &quot;3 h 12 min&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Logged in for %1, HighID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connecting...</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Answers</source>
+        <comment>state of a server</comment>
+        <extracomment>Networks page, eD2k: the state of a server that is not ours and answers our questions (&quot;it answers&quot;); not a count</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not asked yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ping</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Users</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Files</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Features</source>
+        <extracomment>a column: what the server can do (&quot;obfuscation, over 4 GB&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Servers by answer time and users (size = files)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Your files on this server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>offered</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not possible</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Found for the last search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>logged in</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>answers</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not asked yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Found for &quot;%1&quot;</source>
+        <extracomment>eD2k map, above the bars. %1: the words of the user&apos;s last search</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The list of servers is empty.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not logged in to a server: your files are offered after the login.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You share no files that eD2k could offer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No server was asked.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Waiting for a server...</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>others cannot reach you directly</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n server(s) answer</source>
+        <extracomment>after the state of eD2k. %1: servers that answer, %n: all servers of the list</extracomment>
+        <translation>
+            <numerusform>%1 of %n server answer</numerusform>
+            <numerusform>%1 of %n servers answer</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Answer time: %1 ms, measured %2</source>
+        <extracomment>a server&apos;s tool tip; the time is that of its answer to our question over UDP. %2: &quot;9 min 12 s ago&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Answer time: not measured</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>It says it has %1 user(s)</source>
+        <extracomment>numbers a server claims about itself. %1: a number, or &quot;?&quot; when it does not say</extracomment>
+        <translation>
+            <numerusform>It says it has %1 user</numerusform>
+            <numerusform>It says it has %1 users</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 file(s)</source>
+        <translation>
+            <numerusform>%1 file</numerusform>
+            <numerusform>%1 files</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Users with a LowID: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Most files of one user: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Failed logins in a row: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Version: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>It looks like one of the known fake servers.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not measured</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>users</source>
+        <extracomment>the upward axis of the servers&apos; picture</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 offered</source>
+        <extracomment>the user&apos;s shared files on the eD2k server</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 waiting (all offered in about %n minute(s))</source>
+        <extracomment>%1: files, %n: the minutes until the last of them is offered</extracomment>
+        <translation>
+            <numerusform>%1 waiting (all offered in about %n minute)</numerusform>
+            <numerusform>%1 waiting (all offered in about %n minutes)</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>One packet a minute with at most %1 file(s)</source>
+        <extracomment>%1: files</extracomment>
+        <translation>
+            <numerusform>One packet a minute with at most %1 file</numerusform>
+            <numerusform>One packet a minute with at most %1 files</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>the next at %1</source>
+        <extracomment>%1: a time of day</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 over the server&apos;s limit of %2 file(s)</source>
+        <translation>
+            <numerusform>%1 over the server&apos;s limit of %2 file</numerusform>
+            <numerusform>%1 over the server&apos;s limit of %2 files</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>%1 too large for this server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Asked by the server to connect to somebody: %1 time(s) in this session</source>
+        <extracomment>with a LowID the server passes on that somebody wants a file</extracomment>
+        <translation>
+            <numerusform>Asked by the server to connect to somebody: %1 time in this session</numerusform>
+            <numerusform>Asked by the server to connect to somebody: %1 times in this session</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>One square = %1 file(s)</source>
+        <extracomment>%1: a number. Under the squares that stand for the user&apos;s files</extracomment>
+        <translation>
+            <numerusform>One square = %1 file</numerusform>
+            <numerusform>One square = %1 files</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>not asked</source>
+        <extracomment>a server and the user&apos;s last search
+----------
+Networks page, Rats: a peer that got no search yet</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>its turn comes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>nothing or no answer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>asked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>nothing found</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>nothing new</source>
+        <extracomment>Networks page, the last search: a Rats peer or an eD2k server brought only results that others had brought already</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not asked: the search was full or ended before its turn</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not asked yet: one server a second</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Asked, no answer yet</source>
+        <extracomment>a server that has nothing for a search over UDP does not say so</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Nothing found or no answer: over UDP a server that has nothing may stay silent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>It answered that it has nothing</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>It sent %1 result(s)</source>
+        <extracomment>%1: a number of results of one server</extracomment>
+        <translation>
+            <numerusform>It sent %1 result</numerusform>
+            <numerusform>It sent %1 results</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of them no server had sent before</source>
+        <extracomment>%1: how many of the results of one server no server had sent before</extracomment>
+        <translation>
+            <numerusform>%1 of them no server had sent before</numerusform>
+            <numerusform>%1 of them no server had sent before</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>It has more than was asked for</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>and %n more server(s)</source>
+        <translation>
+            <numerusform>and %n more server</numerusform>
+            <numerusform>and %n more servers</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Relay</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Index node</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>User</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Relayed user</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Node</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Visitor</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>checked</source>
+        <extracomment>Networks page, ed3k, a contact of the routing table: it answered its last check</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>check due</source>
+        <extracomment>Networks page, ed3k, a contact of the routing table: it is time to check it again</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>check failed</source>
+        <extracomment>Networks page, ed3k, a contact of the routing table: its last check failed</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>added by you, not connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>ID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Program</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Role</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Added node</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open connections by what they are for</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Routing table, by bits shared</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Your files on the network</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>done</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>failed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>no room</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You share no files on ed3k.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>others can reach you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>reached through %n relay(s)</source>
+        <translation>
+            <numerusform>reached through %n relay</numerusform>
+            <numerusform>reached through %n relays</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>no relay yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>others cannot reach you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>introduced by relay %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>introduced by a relay of its own</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>a file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>holds a place for you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>for searches and your records</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you download %1</source>
+        <extracomment>ed3k, the list of connections. %1: file names</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you wait for %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>downloads %1 from you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>waits for %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you hold a place for it</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>for lookups</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>asked for nodes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>What For</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open For</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Answers in %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Routing table: %n bit(s) shared</source>
+        <translation>
+            <numerusform>Routing table: %n bit shared</numerusform>
+            <numerusform>Routing table: %n bits shared</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>last check %1</source>
+        <extracomment>Networks page, ed3k, the tool tip of a contact of the routing table. %1: &quot;12 min ago&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Others can reach you.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Your router lets nobody in. Others reach you through the relays.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Nobody has come in from outside yet. Until then others reach you through the relays.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Whether others can reach you is not known yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>node</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>relay for you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>index node</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>file transfer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>introduced by a relay</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you are its relay</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>visitor</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You (leaf)</source>
+        <extracomment>Gnutella, the middle of the picture</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>your router lets nobody in</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>nobody has come in from outside yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>relay %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>nodes</source>
+        <extracomment>Networks page, ed3k, the routing table: the title of the axis up (how many nodes of one distance)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n more at this distance, not shown</source>
+        <extracomment>Networks page, ed3k, the routing table: contacts of one distance the picture has no room for</extracomment>
+        <translation>
+            <numerusform>%n more at this distance, not shown</numerusform>
+            <numerusform>%n more at this distance, not shown</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 done</source>
+        <extracomment>Networks page, ed3k, the bars of the user&apos;s files: how many places or words. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 done</numerusform>
+            <numerusform>%1 done</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 waiting</source>
+        <translation>
+            <numerusform>%1 waiting</numerusform>
+            <numerusform>%1 waiting</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 failed</source>
+        <translation>
+            <numerusform>%1 failed</numerusform>
+            <numerusform>%1 failed</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 no room</source>
+        <translation>
+            <numerusform>%1 no room</numerusform>
+            <numerusform>%1 no room</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>too few nodes are known yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Files hashed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sources published</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Name words published</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Records kept for others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Users relayed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 of %2</source>
+        <extracomment>Networks page, HTTP: connections open to a web server, of the most the settings allow: &quot;3 of 4&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Requests answered in the last minute</source>
+        <extracomment>Networks page, ed3k: requests of other nodes this one answered, routing ones too</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 user(s)</source>
+        <translation>
+            <numerusform>%1 user</numerusform>
+            <numerusform>%1 users</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>firewalled</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>busy</source>
+        <extracomment>Gnutella: a user without a free upload slot</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>direct</source>
+        <extracomment>Gnutella: a user others can connect to</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>no longer connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>ultrapeer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>sent</source>
+        <extracomment>Gnutella, the search table at an ultrapeer: it has the table as it is now</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>old, sent again soon</source>
+        <extracomment>Gnutella, the search table at an ultrapeer: the shared files changed since it was sent</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not sent</source>
+        <extracomment>Gnutella, the search table at an ultrapeer</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 or more</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connected, waiting for its answer</source>
+        <extracomment>Networks, a Gnutella ultrapeer: the connection is open, the two programs introduce themselves</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connected</source>
+        <extracomment>Networks page, the state of a Gnutella ultrapeer: the connection is open (since when is not known)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connected for %1</source>
+        <extracomment>Networks page, the state of a Gnutella ultrapeer: the connection is open. %1: &quot;2 h 14 min&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>takes no searches now</source>
+        <extracomment>added to the state of a Gnutella ultrapeer, after &quot;Connected for 2 h 14 min, &quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Received</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Link</source>
+        <extracomment>Networks, column of the Gnutella ultrapeers: how the connection is made (&quot;TLS, deflate&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search Table</source>
+        <extracomment>Networks, column of the Gnutella ultrapeers: whether it has our search table (QRP)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Users Found</source>
+        <extracomment>Networks, column of the Gnutella ultrapeers: users who answered the last search through it</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 known</source>
+        <extracomment>Networks, the header of the Gnutella tab, after &quot;Connected to 3 ultrapeers, &quot;: how many others it remembers</extracomment>
+        <translation>
+            <numerusform>%1 known</numerusform>
+            <numerusform>%1 known</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Who answered your last search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Messages in the last minute</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>received</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>sent</source>
+        <comment>messages</comment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search table for the ultrapeers</source>
+        <extracomment>Gnutella: the part of the search table that is used</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>used</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Who answered &quot;%1&quot;: %2</source>
+        <extracomment>Networks, the Gnutella tab. %1: the words of the user&apos;s search, %2: &quot;74 users&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No ultrapeer is connected yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The search table is empty: no file is shared here, so the ultrapeers pass no searches on to you.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The search table is not made yet: your shared files come into it once they are read.</source>
+        <extracomment>Networks page, Gnutella: files are shared, the table that tells the ultrapeers about them is not made yet</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ultrapeer, no longer connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ping: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Received %1, sent %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Messages received: %1, sent: %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search table: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Passes requests on to you (push proxy)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Users found through it: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>It answered the search itself: %1</source>
+        <extracomment>Gnutella: the ultrapeer has matching files too. %1: &quot;3 files&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Says it is at %1</source>
+        <extracomment>the address a Gnutella user&apos;s answer names; %1: &quot;192.0.2.18:6346&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Matching files: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Hops: %1, through %2</source>
+        <extracomment>Gnutella: how far the user is behind the ultrapeer %2. %1: a number, or &quot;7 or more&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Answered after %1 s</source>
+        <extracomment>Networks page, Soulseek: a user who answered a search. %1: seconds, &quot;2.3&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You: a leaf of the ultrapeers around you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Nobody answered this search.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No ultrapeer has this search yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Sent to %n ultrapeer(s), waiting for answers</source>
+        <extracomment>Networks page, Gnutella, under the picture of a search no user has answered yet. %n: the ultrapeers it went to</extracomment>
+        <translation>
+            <numerusform>Sent to %n ultrapeer, waiting for answers</numerusform>
+            <numerusform>Sent to %n ultrapeers, waiting for answers</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>hops: %1</source>
+        <extracomment>Gnutella, a ring of the picture: users that many hops behind the ultrapeers</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Queries</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Queries: searches. Those received are from others, those sent are yours.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Query hits</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Query hits: answers to searches. Those sent name files you share.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Push</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Push: a user who cannot reach the other side asks it to connect instead.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ping, pong</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ping and pong: is the other side there, and which ultrapeers does it know.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search table</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search table: tells the ultrapeers which searches your files may match.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Other: messages about the connection itself.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>In the last minute: %1 received, %2 sent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>In the last hour: %1 received, %2 sent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %2 slot(s) used (%3)</source>
+        <extracomment>Gnutella, the search table: %1 of %2 slots; %3: &quot;187 files&quot;</extracomment>
+        <translation>
+            <numerusform>%1 of %2 slot used (%3)</numerusform>
+            <numerusform>%1 of %2 slots used (%3)</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Ultrapeers that have it: %1 of %2</source>
+        <extracomment>Gnutella: how many of the connected ultrapeers have the search table as it is now</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>One square is %1 slot(s); the brighter, the more of them are used.</source>
+        <translation>
+            <numerusform>One square is %1 slot; the brighter, the more of them are used.</numerusform>
+            <numerusform>One square is %1 slots; the brighter, the more of them are used.</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Every word of a shared file&apos;s name fills a slot. An ultrapeer passes a search on to you only when all its words are in the table.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Server</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connections</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Errors</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>trying again</source>
+        <extracomment>Networks page, HTTP, State: after the reason a request to this server failed (&quot;Connection timed out, trying again&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Passed on to another server</source>
+        <extracomment>Networks page, HTTP, State: this server sent the download on to another one (a redirect)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not used now</source>
+        <extracomment>Networks page, HTTP, State: no download uses this server now, and its last request did not fail</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n requests wait for a free connection (your limit per server)</source>
+        <extracomment>Networks page, HTTP, State: requests to this server held back by the user&apos;s own limit of connections per server</extracomment>
+        <translation>
+            <numerusform>%n request waits for a free connection (your limit per server)</numerusform>
+            <numerusform>%n requests wait for a free connection (your limit per server)</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>the server allows no more connections</source>
+        <extracomment>Networks page, HTTP, State: the server refused another connection (it allows no more from you)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Now: %1 tunnel(s) to you</source>
+        <extracomment>I2P tab, the tool tip of the chart of tunnels: how many there are now, the first of three parts. %1: a number, or &quot;?&quot; when the router does not tell it</extracomment>
+        <translation>
+            <numerusform>Now: %1 tunnel to you</numerusform>
+            <numerusform>Now: %1 tunnels to you</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 from you</source>
+        <extracomment>I2P tab, the tool tip of the chart of tunnels, the second part: the tunnels from you. %1: a number, or &quot;?&quot;</extracomment>
+        <translation>
+            <numerusform>%1 from you</numerusform>
+            <numerusform>%1 from you</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 passed on for others</source>
+        <extracomment>I2P tab, the tool tip of the chart of tunnels, the third part: the tunnels of others through your router. %1: a number, or &quot;?&quot;</extracomment>
+        <translation>
+            <numerusform>%1 passed on for others</numerusform>
+            <numerusform>%1 passed on for others</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>A tunnel is a way through several other routers. Those the router keeps for itself are counted too.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Passed on is the traffic of others through your router. That is normal in I2P: it is encrypted, and nobody can read it here.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Passed on since the router started: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Now: %n router(s)</source>
+        <extracomment>I2P tab, the tool tip of the chart of known routers. %n: how many the router knows now</extracomment>
+        <translation>
+            <numerusform>Now: %n router</numerusform>
+            <numerusform>Now: %n routers</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Now: %1 routers</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The other computers of the I2P network your router has heard of. It needs some to build tunnels; above some hundreds more of them make nothing better.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OctoMX user</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Direction</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Incoming</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Outgoing</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Named in Settings, for torrents over I2P</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked since %1</source>
+        <extracomment>I2P tab: a user of the OctoMX network linked over I2P. %1: date and time</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tunnels, last hour</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>to you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>from you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>passed on for others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Known routers, last hour</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You use your own I2P router: it does not tell OctoMX these numbers, its own pages show them.</source>
+        <extracomment>I2P tab, in place of the charts when the user&apos;s own router is used: it does not tell OctoMX these numbers</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The charts fill while the I2P router runs.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>routers known: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>through a proxy</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 in, %2 out</source>
+        <extracomment>I2P tab, the traffic of the router: &quot;9.2 KB/s in, 8.1 KB/s out&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>over 2 h</source>
+        <extracomment>Networks page, Kad, a contact of the routing table: how long it is known and answers</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>over 1 h</source>
+        <extracomment>Networks page, Kad, a contact of the routing table: how long it is known and answers</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>under 1 h</source>
+        <extracomment>Networks page, Kad, a contact of the routing table: how long it is known and answers</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not checked</source>
+        <extracomment>Networks page, Kad: a contact others named; it was not asked yet whether it is there</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search</source>
+        <extracomment>Networks page, Kad, the kind of a lookup: it searches files by a word. Said like its neighbours &quot;Find sources&quot; and &quot;Publish file&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Find sources</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Publish file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Publish word</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Find buddy</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Firewall test</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Look around</source>
+        <extracomment>Networks page, Kad: a lookup that only finds new contacts</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>your own ID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>a random ID</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n bit(s) shared with your ID</source>
+        <translation>
+            <numerusform>%n bit shared with your ID</numerusform>
+            <numerusform>%n bits shared with your ID</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%n bit(s) shared with the target</source>
+        <translation>
+            <numerusform>%n bit shared with the target</numerusform>
+            <numerusform>%n bits shared with the target</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>ID %1, %2</source>
+        <extracomment>Networks page, Kad, the tool tip of a contact. %1: its ID (8 hex digits); %2: &quot;12 bits shared with your ID&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Known and answering for %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not checked yet whether it is there</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Asked whether it is there, no answer yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last answer: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Its address is not proven, so lookups do not start with it</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Zones at bit %1 and deeper: %n contact(s)</source>
+        <extracomment>Networks page, Kad, the tool tip of the deepest zones of the routing table, shown as one. %1: the bit they begin at; %n: their contacts</extracomment>
+        <translation>
+            <numerusform>Zones at bit %1 and deeper: %n contact</numerusform>
+            <numerusform>Zones at bit %1 and deeper: %n contacts</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>Zone at bit %1: %2 of %n contact(s)</source>
+        <extracomment>Networks page, Kad, the tool tip of a zone of the routing table. %1: its bit; %2: its contacts; %n: room for so many</extracomment>
+        <translation>
+            <numerusform>Zone at bit %1: %2 of %n contact</numerusform>
+            <numerusform>Zone at bit %1: %2 of %n contacts</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%n of them known for over 2 hours</source>
+        <translation>
+            <numerusform>%n of them known for over 2 hours</numerusform>
+            <numerusform>%n of them known for over 2 hours</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Next lookup of a random ID in it: not before %1</source>
+        <extracomment>Networks page, Kad, the tool tip of a zone of the routing table. %1: a time of day (&quot;14:05&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>From your own routing table</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Named by %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Answered in %1 ms</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Asked, no answer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not asked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Stored it</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Got it to store, did not confirm</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Offered itself as a buddy</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Asked to be a buddy, no offer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n result(s)</source>
+        <translation>
+            <numerusform>%n result</numerusform>
+            <numerusform>%n results</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Asked for results, gave none</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Contact</source>
+        <extracomment>Networks page, Kad: the kind of a row, a node of the routing table</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Bits</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Version</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Since</source>
+        <extracomment>Networks page, Kad, a column: when a contact came into the routing table</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Asked</source>
+        <extracomment>Networks page, Kad, a column: how many nodes a lookup asked</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Results</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>ended</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Known For</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>running</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Routing table: %n zone(s), one column each</source>
+        <translation>
+            <numerusform>Routing table: %n zone, one column each</numerusform>
+            <numerusform>Routing table: %n zones, one column each</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>Lookups of this computer (%n running)</source>
+        <extracomment>Networks page, Kad, over the list of lookups. %n: how many run now</extracomment>
+        <translation>
+            <numerusform>Lookups of this computer (%n running)</numerusform>
+            <numerusform>Lookups of this computer (%n running)</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>No contacts yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The path of a lookup</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: bits shared with the target, over time</source>
+        <extracomment>Networks page, Kad, over a picture. %1: the kind (&quot;Search&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 %2: bits shared with the target, over time</source>
+        <extracomment>Networks page, Kad, over a picture. %1: the kind (&quot;Search&quot;); %2: what it looks for</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>answered</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>stored it</source>
+        <extracomment>Networks page, Kad, the legend of a lookup: nodes that gave results / that stored our entry</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>made an offer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>gave results</source>
+        <extracomment>Networks page, Rats: what a peer did for the last search</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>only named</source>
+        <extracomment>Networks page, Kad, the legend of a lookup: a node another one named, which was not asked</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This search waits for its turn: a lookup of the same word runs, or 64 lookups run at once. Its path begins when its lookup starts.</source>
+        <extracomment>Networks page, Kad, in place of the path of a search that has not started yet</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The path of this lookup was not recorded: it began before this page was opened.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>about %1 users</source>
+        <extracomment>Networks page, Kad: an estimate. %1: a number</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>stores %1 entries</source>
+        <extracomment>Networks page, Kad: what this computer keeps for the others of the network. %1: a number</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n contact(s) listed</source>
+        <extracomment>Networks page, Kad: some contacts are not in the list. %1: how many are; %n: how many there are</extracomment>
+        <translation>
+            <numerusform>%1 of %n contact listed</numerusform>
+            <numerusform>%1 of %n contacts listed</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>&lt; nearest to your ID</source>
+        <extracomment>Networks page, Kad, under the routing table: its left end (the arrow points to the left)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the far half of the network &gt;</source>
+        <extracomment>Networks page, Kad, under the routing table: its right end (the arrow points to the right)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n more node(s) not shown</source>
+        <translation>
+            <numerusform>%n more node not shown</numerusform>
+            <numerusform>%n more nodes not shown</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>above: close enough to store it</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>above: close enough to be asked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>above: close enough to be asked for results</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connecting: not known yet who it is</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Through others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Hotlist</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>linked</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>through others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>On your Hotlist</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You ignore this user</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked to you through another user (relayed)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked to you: they called your computer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked to you: your computer called</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Link up for: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Online, known through other users. How far away is not known</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Address: %1 (%2)</source>
+        <extracomment>Networks page, OctoMX, the tool tip of a user. %1: an address; %2: &quot;TCP&quot;, &quot;UDP&quot; or &quot;I2P&quot;, how the link goes</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Shared files, as the user says: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Program: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connection: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Online for, as the user says: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last heard: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Hidden: this network runs only over I2P</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Files you share here: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of %n link(s) opened by others</source>
+        <extracomment>header of the OctoMX tab: how many links other computers opened to this one. %1: those opened by others, %n: all links</extracomment>
+        <translation>
+            <numerusform>%1 of %n link opened by others</numerusform>
+            <numerusform>%1 of %n links opened by others</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>List</source>
+        <extracomment>column of the list of users: &quot;Hotlist&quot; or &quot;Ignored&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ignored</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Opened</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Online For</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last Heard</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Users online (size = shared files)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Messages per minute</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Chat rooms by users</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you are in</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No chat room is known yet.</source>
+        <extracomment>Networks page, OctoMX, in place of the picture of the chat rooms: no room list has come yet</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>linked to you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>outside the line: online, known through other users</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>outside the line: online, known through other users (%1)</source>
+        <extracomment>Networks page, OctoMX, under the picture of the users. %1: &quot;40 of 2,412 shown&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>no other user yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Presence</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Room list</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Rooms</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Searches</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Relayed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Hash links</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Every user says about once a minute that they are online</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The members of a chat room tell the others that it is there</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Chat, and who is in a room; also of rooms you are not in and only pass on</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Searches for files, by words or for more sources</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Private messages and calls for users without a direct link, passed on by others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Which hashes of different networks belong to the same file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last 5 minutes: %1 received, %2 sent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last hour: %1 received, %2 sent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Users: %1. The number can be a few minutes old</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You are in this room. Double click: show it</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Double click: enter this room</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>nothing yet</source>
+        <extracomment>Networks page, Rats: a peer was asked, no result came until now</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>gave nothing</source>
+        <extracomment>Networks page, Rats: the search is over and this peer sent no result</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 repeated</source>
+        <extracomment>Networks page, Rats: torrents a peer brought that another peer had brought already. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 repeated</numerusform>
+            <numerusform>%1 repeated</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 new</source>
+        <extracomment>Networks page, Rats: torrents a peer brought that nobody had brought before. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 new</numerusform>
+            <numerusform>%1 new</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 above the maximum</source>
+        <extracomment>Networks page, Rats: results left out because the search had its maximum. %1: a number</extracomment>
+        <translation>
+            <numerusform>%1 above the maximum</numerusform>
+            <numerusform>%1 above the maximum</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Says it has: torrents %1, files %2</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Says it has: torrents %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Has not said how many torrents it has</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last search: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Time to the first result: %1 (average of the last searches it answered; its own search is part of it)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>A peer without results sends nothing, so slow and empty look the same.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked peers: %1 (others are let in up to %2)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked peers: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>DHT nodes: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Others can reach you: a peer opened its link to you.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Nobody has opened a link to you so far.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OctoMX searches the indexes of other peers and offers none of its own, so other peers find nothing on this computer.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you offer no index</source>
+        <extracomment>Networks page, Rats, in the line of the network&apos;s state: OctoMX searches others and has no index they could search</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Peer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Torrents</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>First Result</source>
+        <extracomment>Networks page, Rats: a column: the time from a search to the first result of this peer</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last Search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Linked For</source>
+        <extracomment>Networks page, Rats, a column: how long the link to this peer has been open (&quot;4 min 12 s&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Peers by time to the first result (size = torrents)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Results per peer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Results for &quot;%1&quot;</source>
+        <extracomment>Networks page, Rats: %1: the words the user searched for</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>new: %1</source>
+        <extracomment>Networks page, Rats: the legend of a chart: %1 torrents nobody had brought before</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>repeated: %1</source>
+        <extracomment>Networks page, Rats: the legend of a chart: %1 torrents another peer had brought already</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No peer is linked yet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No peer was linked during the last search.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>First result after %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>short queue</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 or more waiting</source>
+        <extracomment>Networks page, Soulseek, the legend of who answered: a long queue. %1: a number of users</extracomment>
+        <translation>
+            <numerusform>%1 or more waiting</numerusform>
+            <numerusform>%1 or more waiting</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>free slot</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not known yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>server</source>
+        <extracomment>Networks page, Soulseek: the server in the picture of the search tree</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>level %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search tree</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>File</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Messages</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>through the server</source>
+        <extracomment>Networks page, Soulseek: how a connection was opened: the server passed the wish on (&quot;they called, through the server&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>your login and your searches</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>the top of your branch, not connected to you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>being opened</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>brings you the searches of others, level %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>may bring you the searches of others, level %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>may bring you the searches of others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>a file is about to start</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>sends you %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>gets %1 from you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>answered your search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>gets your answer to a search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>messages about files you exchange</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>messages</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1, name not checked</source>
+        <extracomment>Networks page, Soulseek. %1: what a connection is for (&quot;answered your search&quot;). The user&apos;s name is only claimed</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Obfuscated</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>yes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 in %n folder(s) told to the server</source>
+        <extracomment>Networks page, Soulseek. %1: &quot;187 files&quot;; %n: folders. What the server was told</extracomment>
+        <translation>
+            <numerusform>%1 in %n folder told to the server</numerusform>
+            <numerusform>%1 in %n folders told to the server</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Your place in the search tree</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>connected</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>known by name</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Searches of others per second</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>passed to you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>you had files</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Who answered &quot;%1&quot; (size: files that fit)</source>
+        <extracomment>Networks page, the caption of a picture. %1: the user&apos;s search words. A larger dot: more files</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>users with no file that fits: %1</source>
+        <extracomment>... %1: users whose answer had no file that fits</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Between the top and your parent: not known to OctoMX</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>levels %1 to %2: not known to OctoMX</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not known to OctoMX</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open for %1</source>
+        <extracomment>Networks page, a map: how long a connection has been open. %1: &quot;4 min 12 s&quot;
+----------
+a connection. %1: &quot;22 min&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You (%1)</source>
+        <extracomment>Networks page, the user&apos;s own place in a picture. %1: the user&apos;s name on the network</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Level %1 of the search tree. You pass nothing on: nobody is below you</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Files that fit: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Says its speed is %1</source>
+        <extracomment>... %1: &quot;1.25 MB/s&quot;: what the other program reports, not a measurement</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Does not say its speed</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Says it has a free slot</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Says no slot is free, waiting: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not told</source>
+        <extracomment>Networks page, Soulseek: beside the line of the users whose program reports no speed</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Users who answered: %1, files that fit: %2</source>
+        <extracomment>Networks page, Soulseek: users who answered a search, and how many files of theirs fit</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You see who came first. Later answers that are not in the picture: %1</source>
+        <extracomment>... the list of results was full, so later answers were not read</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You share no files, so the searches of others are not asked for.</source>
+        <extracomment>Networks page, Soulseek, under the picture of the search tree</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You have no parent now: the server sends you the searches of others itself.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You have no parent now, and no searches of others reach you: nobody finds your files by a search.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n possible parent(s) being tried.</source>
+        <extracomment>Networks page, Soulseek, a second line under the picture of the search tree. %n: a number of users</extracomment>
+        <translation>
+            <numerusform>%n possible parent being tried.</numerusform>
+            <numerusform>%n possible parents being tried.</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>Searches of others in the last hour: %1</source>
+        <extracomment>Networks page, Soulseek: numbers of the chart &quot;Searches of others per second&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>You had files for: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ready</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Fails</source>
+        <extracomment>Networks page, the Web tab: a web search index that does not work, and the reason is not known</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Fails: %1</source>
+        <extracomment>Networks page, the Web tab: a web search index that does not work. %1: why (&quot;HTTP 403, refused by the site&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Switched off</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not used</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No answer yet</source>
+        <extracomment>a web search index that is on and was not asked since OctoMX started</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>now</source>
+        <extracomment>Networks page, the Web tab: an index that failed is asked again now (its time has come)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>in %1 min</source>
+        <extracomment>Networks page, the Web tab: when an index that failed is asked again. %1: a number of minutes</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>in %1</source>
+        <extracomment>Networks page, the Web tab: when an index that failed is asked again. %1: a time such as &quot;3 h 12 min&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Answer Time</source>
+        <extracomment>a column: how long the last answer of a web search index took</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Last Answer</source>
+        <extracomment>a column: when a web search index answered last. On the view&apos;s clock: it stands still while the tab is paused</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Next Try</source>
+        <extracomment>a column: when a web search index that failed is asked again</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Try Now</source>
+        <extracomment>menu of a web search index that fails: ask it again without waiting</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Ask the index again now, instead of waiting for the next try</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>last search: %1, %2 from one index only</source>
+        <extracomment>Networks page, the web search indexes, in the header after the state (short: it fits at 800 px). %1: &quot;257 results&quot;, %2: how many of them came from one index only</extracomment>
+        <translation>
+            <numerusform>last search: %1, %2 from one index only</numerusform>
+            <numerusform>last search: %1, %2 from one index only</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>The last search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>only here</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>also elsewhere</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The last day</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search for something: the map shows when each index answers.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No search yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No results yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>No index found anything</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Search &quot;%1&quot;: when each index answered</source>
+        <extracomment>Networks page. %1: the user&apos;s search words</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>results</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>stopped</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The last day, counted since %1</source>
+        <extracomment>how a web search index did in the last day. %1: a time of the day (&quot;18:02&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not reachable</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>bot protection</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>refused</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>too many requests</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 of them without a hash: compared by their link alone</source>
+        <extracomment>Networks page, Web, the tool tip of an index&apos;s results, after &quot;48 only here, 6 also from other indexes&quot;: some of all these results have no torrent hash, and OctoMX compares them by their web address alone. %1: their number</extracomment>
+        <translation>
+            <numerusform>%1 of them without a hash: compared by their link alone</numerusform>
+            <numerusform>%1 of them without a hash: compared by their link alone</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>%1, it has more</source>
+        <extracomment>an eD2k server and the user&apos;s last search. %1: &quot;200 results&quot;; the server has more than it sent
+----------
+a web search index. %1: &quot;100 results&quot;; the index had more than OctoMX took</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1, then stopped</source>
+        <extracomment>a web search index. %1: &quot;40 results&quot;; then the search was stopped</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1, then out of time</source>
+        <extracomment>a web search index. %1: &quot;40 results&quot;; then the time of the search was over</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>no answer in time</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not asked: switched off</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not asked: it failed before</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not asked: not for this kind of file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 so far</source>
+        <extracomment>a web search index that is not done yet. %1: &quot;40 results&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Next try: %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Asked after %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>First results after %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Done after %1</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The time is that of whole answers, page after page. It is not a ping.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>and %n more</source>
+        <extracomment>a picture with too little room for every row. %n: how many are left out</extracomment>
+        <translation>
+            <numerusform>and %n more</numerusform>
+            <numerusform>and %n more</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 only here</source>
+        <extracomment>Networks page, Web, the tool tip of an index&apos;s results. %1: a number of results</extracomment>
+        <translation>
+            <numerusform>%1 only here</numerusform>
+            <numerusform>%1 only here</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%1 also from other indexes</source>
+        <translation>
+            <numerusform>%1 also from other indexes</numerusform>
+            <numerusform>%1 also from other indexes</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>The index has more than OctoMX took</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Answered %n time(s)</source>
+        <translation>
+            <numerusform>Answered %n time</numerusform>
+            <numerusform>Answered %n times</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>failed %n time(s) in the last day</source>
+        <translation>
+            <numerusform>failed %n time in the last day</numerusform>
+            <numerusform>failed %n times in the last day</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>OctoMX also asks each index now and then by itself, to see whether it answers</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>24 h ago</source>
+        <extracomment>a chart of the last day: its left end</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>OsIntegration</name>
     <message>
         <source>Only you can change this in the system settings.</source>
@@ -8977,6 +11708,7 @@ Nothing was downloaded. Choose another folder.</source>
     </message>
     <message>
         <source>OctoMX</source>
+        <extracomment>Settings, BitTorrent, WebTorrent: the STUN server box holds something else than a name or address with a port</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -9741,6 +12473,10 @@ Now: %2</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Please enter the STUN server as name:port or address:port, for example stun.example.org:3478.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Internet Connection</source>
         <translation type="unfinished"></translation>
     </message>
@@ -10034,6 +12770,26 @@ Now: %2</source>
     </message>
     <message>
         <source>Upload slots per torrent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>WebTorrent</source>
+        <extracomment>Settings, BitTorrent: the title of the WebTorrent group (a name, usually kept as it is)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>WebTorrent: also connect to browsers (WebRTC)</source>
+        <extracomment>Settings, BitTorrent: the WebTorrent switch. WebRTC is the way web browsers connect to each other</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>STUN server</source>
+        <extracomment>Settings, BitTorrent, WebTorrent: the box for the STUN server (host:port), empty by default</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>(none)</source>
+        <extracomment>Settings, BitTorrent, WebTorrent: shown in the empty STUN server box</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -12023,10 +14779,6 @@ OctoMX never replaces its own files here.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>One tracker per line, starting with udp://, http:// or https://. A list copied from a site can be pasted: blank lines are skipped, trackers separated by ; or blanks are read, what is no tracker address is ignored and counted below. Each tracker is added once, also when it is written otherwise (upper case, :80, a last /). It is written when you leave the box or close the window.</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>The DHT routers (host:port) used to join the DHT the first time. Separate several with ;. After a restart.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -12035,7 +14787,11 @@ OctoMX never replaces its own files here.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Check the certificate of https trackers. Untick it only for a tracker you trust that has a broken certificate.</source>
+        <source>One tracker per line, starting with udp://, http:// or https:// (ws:// and wss:// for WebTorrent). A list copied from a site can be pasted: blank lines are skipped, trackers separated by ; or blanks are read, what is no tracker address is ignored and counted below. Each tracker is added once, also when it is written otherwise (upper case, :80, a last /). It is written when you leave the box or close the window.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Check the certificate of https trackers and of wss:// WebTorrent trackers. Untick it only for a tracker you trust that has a broken certificate.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -12044,6 +14800,14 @@ OctoMX never replaces its own files here.</source>
     </message>
     <message>
         <source>Reserve the whole size of a torrent on disk as soon as its first data is written. Avoids fragmented files, takes the space at once.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Also exchange data with WebTorrent users: web browsers and other programs that connect over WebRTC, found through ws:// and wss:// trackers. The tracker gets your network addresses and passes them to every WebTorrent user of the same torrent. With a network adapter chosen (Internet Connection) that is only its address. Otherwise it is every address of this computer, your home network and VPN included, and the IPv6 ones only while IPv6 is on. Off while a proxy is set, never for torrents only over I2P. Applies at once.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>A STUN server tells OctoMX your internet address, so that WebTorrent users can reach you through your router. Without one a connection works when you or the other user has a public address, or on the same network; two users behind ordinary routers cannot connect. The STUN server learns your address. Its name is looked up with the system&apos;s DNS like any other name. Example: stun.example.org:3478.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -13210,7 +15974,22 @@ OctoMX never replaces its own files here.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Not used</source>
+        <extracomment>Edit Trackers, the State column: a WebTorrent tracker (ws://, wss://) that is kept in the list but not asked</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Not asked yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>WebTorrent cannot go through a proxy.</source>
+        <extracomment>Edit Trackers, the Message column of a WebTorrent tracker (ws://, wss://) that is not asked: a proxy is set in Settings</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>WebTorrent is off (Settings, BitTorrent).</source>
+        <extracomment>Edit Trackers, the Message column of a WebTorrent tracker (ws://, wss://) that is not asked: the switch in Settings, BitTorrent is off</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -13598,6 +16377,11 @@ Open it all the same?
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>hidden</source>
+        <extracomment>Networks page: in place of an address or ID while &quot;Hide Addresses&quot; is on</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Ready</source>
         <translation type="unfinished"></translation>
     </message>
@@ -13673,6 +16457,13 @@ Open it all the same?
         <source>%1 holds the data of the download &quot;%2&quot;, which is still on the Transfers page. Remove that download there first: it can delete its file too.</source>
         <translation type="unfinished"></translation>
     </message>
+    <message numerus="yes">
+        <source>%n other file(s) in it that are not shared or that the list does not show (hidden, not read yet or left out by the filter) stay on the disk, and so does the folder.</source>
+        <translation>
+            <numerusform>%n other file in it that is not shared or that the list does not show (hidden, not read yet or left out by the filter) stays on the disk, and so does the folder.</numerusform>
+            <numerusform>%n other files in it that are not shared or that the list does not show (hidden, not read yet or left out by the filter) stay on the disk, and so does the folder.</numerusform>
+        </translation>
+    </message>
     <message>
         <source>Delete File</source>
         <translation type="unfinished"></translation>
@@ -13686,11 +16477,19 @@ Open it all the same?
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Delete the shared folder below and the shared files of it that the list shows from your disk?</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>To stop sharing it without deleting anything, use Unshare Folder instead.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
         <source>Delete Folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Delete this folder and the shared files in it that the list shows from your disk?</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -13704,6 +16503,13 @@ Open it all the same?
     <message>
         <source>Delete Files</source>
         <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n other file(s) in the chosen folders that are not shared or that the list does not show stay on the disk.</source>
+        <translation>
+            <numerusform>%n other file in the chosen folders that is not shared or that the list does not show stays on the disk.</numerusform>
+            <numerusform>%n other files in the chosen folders that are not shared or that the list does not show stay on the disk.</numerusform>
+        </translation>
     </message>
     <message numerus="yes">
         <source>Delete %n Items</source>
@@ -14229,31 +17035,9 @@ Close it and start it again to see the new language.</source>
         <source>They leave OctoMX&apos;s shared files and the disk: they are deleted permanently and cannot be brought back.</source>
         <translation type="unfinished"></translation>
     </message>
-    <message numerus="yes">
-        <source>%n other file(s) in it that the list does not show (hidden, not read yet or left out by the filter) stay on the disk, and so does the folder.</source>
-        <translation>
-            <numerusform>%n other file in it that the list does not show (hidden, not read yet or left out by the filter) stays on the disk, and so does the folder.</numerusform>
-            <numerusform>%n other files in it that the list does not show (hidden, not read yet or left out by the filter) stay on the disk, and so does the folder.</numerusform>
-        </translation>
-    </message>
-    <message>
-        <source>Delete the shared folder below and the files of it that the list shows from your disk?</source>
-        <translation type="unfinished"></translation>
-    </message>
     <message>
         <source>In %1. This is one of your shared folders. Deleting it removes the share AND deletes its files (%2) from the disk.</source>
         <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Delete this folder and the files in it that the list shows from your disk?</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message numerus="yes">
-        <source>%n other file(s) in the chosen folders that the list does not show stay on the disk.</source>
-        <translation>
-            <numerusform>%n other file in the chosen folders that the list does not show stays on the disk.</numerusform>
-            <numerusform>%n other files in the chosen folders that the list does not show stay on the disk.</numerusform>
-        </translation>
     </message>
     <message>
         <source>It keeps seeding while its files are shared.</source>
@@ -14729,6 +17513,14 @@ Close it and start it again to see the new language.</source>
     </message>
     <message>
         <source>Validate HTTPS tracker certificates</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>WebTorrent: also connect to browsers (WebRTC)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>STUN server for WebTorrent (host:port, empty = none)</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -16204,6 +18996,18 @@ Close it and start it again to see the new language.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Tab of the Networks page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network chosen on the tab Network Maps</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Hide addresses and IDs on the Networks page</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Hot List pane visible</source>
         <translation type="unfinished"></translation>
     </message>
@@ -16225,6 +19029,10 @@ Close it and start it again to see the new language.</source>
     </message>
     <message>
         <source>Last folder chosen in Share Folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Files shown on the Shared Files page</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -16645,6 +19453,50 @@ Close it and start it again to see the new language.</source>
     </message>
     <message>
         <source>Graph: other</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: a node that answers, is linked, gave results</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: second best: known, older, nothing new, passed on</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: asked or connecting, no answer yet</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: failed, no answer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: not asked, unknown, gone; quiet words of a picture</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: this computer and what it sent</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: a link the other side opened; a node you go through</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: what a lookup looks for</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: a link through another user</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: a node that gave results or stored them</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network maps: busy, full; a user of the Hot List</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -19408,25 +22260,258 @@ Resume continues this download from its data (its link is known).</source>
     </message>
 </context>
 <context>
+    <name>mx::ui::NetworkListModel</name>
+    <message>
+        <source>Network</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>State</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Closed to others</source>
+        <extracomment>Networks page, Overview: a column that says &quot;firewalled&quot; for a network whose port others cannot reach</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>mx::ui::NetworkTab</name>
+    <message>
+        <source>Use %1. Switched off, it connects to nobody, also after a restart</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Enabled&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connect to %1; it is switched on if it was off</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Connect&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Close the connections to %1, or stop trying to connect. It connects again when you press Connect or start OctoMX</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Disconnect&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Settings...</source>
+        <extracomment>Networks page, a network&apos;s tab: the button that opens the settings of this network</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open the settings of %1</source>
+        <extracomment>Networks page, a network&apos;s tab: the tool tip of &quot;Settings...&quot;. %1: &quot;Kad&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Pause</source>
+        <extracomment>Networks page, a network&apos;s tab: keeps the map and the list as they are</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Keep the picture and the list as they are now; press again to go on</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Switch On</source>
+        <extracomment>Networks page, the Web tab: a button that lets the selected indexes be asked again</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Use the selected indexes when you search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connect Selected</source>
+        <extracomment>Networks page, a network&apos;s tab: a button for the selected rows of its list</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Connect to the selected rows of the list now</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Switch Off</source>
+        <extracomment>Networks page, the Web tab: a button that keeps the selected indexes from being asked</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Do not ask the selected indexes when you search</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Disconnect Selected</source>
+        <extracomment>Networks page, a network&apos;s tab: a button for the selected rows of its list</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Close the connections to the selected rows of the list</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add a node by its ed3k:node link</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add a DHT node by address and port, or a tracker for all public torrents by its address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add a node of this network by address and port</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Import Nodes</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add the nodes of an .ed3knod file on this computer</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Go On</source>
+        <extracomment>Networks page, a network&apos;s tab: the Pause button while it is pressed</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 is switched off.</source>
+        <extracomment>Networks page, in place of a network&apos;s map. %1: &quot;Kad&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not while Hide Addresses is on: it would show the address.</source>
+        <extracomment>Networks page: the tool tip of a greyed Edit or Copy Address while the switch &quot;Hide Addresses&quot; (the menu of a network&apos;s list) is on</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>A built-in index can only be switched off.</source>
+        <extracomment>Networks page, the Web tab: why Remove is greyed for the selected search indexes. A built-in index comes with OctoMX; &quot;switched off&quot; as the Switch Off button of the tab</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Remove here deletes only a file that holds one index alone. Edit or delete this file yourself: it is with your index definitions in OctoMX&apos;s profile folder.</source>
+        <extracomment>Networks page, the Web tab: after the reason why Remove cannot take a search index the user&apos;s own file defines: what the user can do. &quot;OctoMX&apos;s profile folder&quot;: as the program calls it elsewhere</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This built-in index is changed by your file %1. It can only be switched off; without that file it is the built-in index again.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take a built-in index that a file of the user changes. %1: the file&apos;s name</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Its file %1 holds other indexes too.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index. %1: the name of its file</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Its file %1 holds more than this index, or this index twice.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index: its file has more in it than the index (a note, another entry, or the same index written twice). %1: the file&apos;s name</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>It is defined in more than one of your files (the first is %1).</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index. %1: the name of the first of the files</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>It is defined in %1, the file of several indexes.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index. %1: the file&apos;s name (&quot;providers.json&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Its file %1 or the folder of your index definitions is a link, so OctoMX does not delete it.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index: a link may point anywhere, so OctoMX deletes nothing through it. %1: the file&apos;s name</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Its file is no longer there.</source>
+        <extracomment>Networks page, the Web tab: why Remove cannot take this search index: its file was deleted or moved meanwhile</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Its file %1 could not be deleted: %2</source>
+        <extracomment>Networks page, the Web tab: Remove was pressed and the file could not be deleted. %1: the file&apos;s name, %2: the reason in the words of the system (&quot;Permission denied&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Copy Address</source>
+        <extracomment>Networks page, the menu of a network&apos;s list: copies the addresses of the rows</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Hide Addresses</source>
+        <extracomment>Networks page, the menu of a network&apos;s list: a switch for the whole page</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Show no address and no ID on the Networks page, for a picture you want to show others</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add to %1</source>
+        <extracomment>Networks page: the title of the window that adds a node to a network. %1: &quot;Kad&quot;</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>This is not an ed3k node link OctoMX can use.</source>
+        <extracomment>Networks page, the ed3k tab: the link the user typed is none (said while Hide Addresses is on, without the link: it names an address)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not an ed3k node link OctoMX can use: %1</source>
+        <extracomment>Networks page, the ed3k tab: the link the user typed is none. %1: the link (100 characters at most)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The node was not added. The reason is in the log file (logs/octomx.log in your profile).</source>
+        <extracomment>Networks page, the ed3k tab: a window after Add Link when the network refused the node</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Remove the index %1? Its file %2 is deleted.</source>
+        <extracomment>Networks page, the Web tab: the question before Remove of one search index. %1: its name, %2: its file&apos;s name. &quot;Deleted&quot;: from the disk for good, not to the recycle bin</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Remove the index %1? Its definition file is deleted.</source>
+        <extracomment>Networks page, the Web tab: the question before Remove of one search index. %1: its name. &quot;Deleted&quot;: from the disk for good, not to the recycle bin</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>Remove these %n indexes? Their files are deleted:</source>
+        <extracomment>Networks page, the Web tab: the question before Remove of several search indexes; their names follow, one a line. &quot;Deleted&quot;: from the disk for good, not to the recycle bin</extracomment>
+        <translation>
+            <numerusform>Remove these %n indexes? Their files are deleted:</numerusform>
+            <numerusform>Remove these %n indexes? Their files are deleted:</numerusform>
+        </translation>
+    </message>
+    <message numerus="yes">
+        <source>%n of the selected indexes cannot be removed here and stay in the list.</source>
+        <extracomment>Networks page, the Web tab: after the question before Remove: selected indexes Remove cannot take</extracomment>
+        <translation>
+            <numerusform>%n of the selected indexes cannot be removed here and stays in the list.</numerusform>
+            <numerusform>%n of the selected indexes cannot be removed here and stay in the list.</numerusform>
+        </translation>
+    </message>
+    <message>
+        <source>The index %1 was not removed.</source>
+        <extracomment>Networks page, the Web tab: a window after Remove: this search index is still in the list. %1: its name</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>ed3k (preview)</source>
+        <extracomment>the name of ed3k on its tab of the Networks page: short, a tab has about 70 pixels at 100 % (12 tabs in a row)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>mx::ui::NetworksPage</name>
     <message>
         <source>Networks</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>OctoMX Peer Network</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Other Protocol Networks</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>The OctoMX peer network: connection status, screen name and connection type</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>BitTorrent, eD2k, Kad, Gnutella, Soulseek and web indexes: their state and the eD2k servers</source>
+        <source>One network at a time: its state, its servers or users and its map</source>
+        <extracomment>Networks page: the tool tip of the tab &quot;Network Maps&quot;</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -19514,10 +22599,6 @@ Resume continues this download from its data (its link is known).</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Stop Attempts</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>Add</source>
         <translation type="unfinished"></translation>
     </message>
@@ -19539,18 +22620,6 @@ Resume continues this download from its data (its link is known).</source>
     </message>
     <message>
         <source>Export .MET</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Connect the selected network or server (nothing selected: every network)</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Disconnect the selected network or server (nothing selected: every network)</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Stop trying to connect the selected network (it retries by itself otherwise)</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -19586,6 +22655,34 @@ Resume continues this download from its data (its link is known).</source>
         <source>Others can hardly get your shared files: %1.
 Searching and downloading work. Forward the ports in your router, or let OctoMX map them (Settings, Internet Connection, Incoming TCP Connections); the Connection Test names the ports.</source>
         <extracomment>the tool tip of that line. %1: what others can still get on each network whose port is closed (&quot;eD2k only through the server, not to LowID users, Kad not at all (no buddy yet)&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Overview</source>
+        <extracomment>Networks page: the first tab, the state of all networks</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The state of all networks, your screen name and the connection type</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Protocol Networks</source>
+        <extracomment>Networks page, tab: one list of all networks and their servers</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>BitTorrent, eD2k, Kad, Gnutella, Soulseek and web indexes: their state and the eD2k servers</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Network Maps</source>
+        <extracomment>Networks page, tab: one view for each network, with its map</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1: %2</source>
+        <extracomment>Networks page, the tool tip of a network&apos;s tab. %1: &quot;Kad&quot;, %2: its state (&quot;Connected: 40 contacts&quot;)</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -19675,6 +22772,10 @@ Searching and downloading work. Forward the ports in your router, or let OctoMX 
         </translation>
     </message>
     <message>
+        <source>ed3k node lists (*.ed3knod);;All files (*)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Server and node lists (*.met *.met.gz *.txt *.dat *.ed3knod);;All files (*)</source>
         <translation type="unfinished"></translation>
     </message>
@@ -19695,6 +22796,22 @@ Searching and downloading work. Forward the ports in your router, or let OctoMX 
             <numerusform>%n server imported.</numerusform>
             <numerusform>%n servers imported.</numerusform>
         </translation>
+    </message>
+    <message>
+        <source>Connect the selected network or server (nothing selected: every network)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Disconnect the selected network or server (nothing selected: every network)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Stop Attempts</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Stop trying to connect the selected network (it retries by itself otherwise)</source>
+        <translation type="unfinished"></translation>
     </message>
 </context>
 <context>
@@ -19718,6 +22835,27 @@ auto-responder</source>
     </message>
     <message>
         <source>Cancel</source>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>mx::ui::OverviewTab</name>
+    <message>
+        <source>Open Tab</source>
+        <extracomment>Networks page, Overview: the menu entry that shows the tab of the network</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Show everything about this network: its state, its servers or users and its map</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Settings...</source>
+        <extracomment>Networks page, Overview: the menu entry that opens the settings of the network</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Open the settings of this network</source>
         <translation type="unfinished"></translation>
     </message>
 </context>
@@ -21601,6 +24739,10 @@ The file is larger than the download, cannot be read, or is already used by anot
         <source>Port:</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Link:</source>
+        <translation type="unfinished"></translation>
+    </message>
 </context>
 <context>
     <name>mx::ui::ServerMessagesWindow</name>
@@ -22114,6 +25256,16 @@ Incoming files:  %6</source>
         </translation>
     </message>
     <message>
+        <source>Not shared: other users do not see this folder or anything in it</source>
+        <extracomment>[unshared-617] Shared Files, tool tip of a greyed folder row: a sub folder the user stopped sharing (Un-share Folder)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not shared: other users do not see this file</source>
+        <extracomment>[unshared-617] Shared Files, tool tip of a greyed file row (below the file&apos;s path): a file the user stopped sharing</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>%1 (not available)</source>
         <translation type="unfinished"></translation>
     </message>
@@ -22345,6 +25497,41 @@ The networks you switched off for them and the files you un-shared in them are f
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Only shared files are shown</source>
+        <extracomment>[unshared-617] Shared Files, status bar while Show &gt; Only Shared Files is chosen in the list&apos;s context menu</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only files that are not shared are shown</source>
+        <extracomment>[unshared-617] Shared Files, status bar while Show &gt; Only Files Not Shared is chosen in the list&apos;s context menu</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only files that are not shared are shown, and there are none</source>
+        <extracomment>[unshared-617] the same, when the user has stopped sharing nothing (the list is empty)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Show</source>
+        <extracomment>[unshared-617] Shared Files, context menu: the sub menu that chooses which rows the list shows</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>All Files</source>
+        <extracomment>[unshared-617] Shared Files &gt; Show: every row (the default)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only Shared Files</source>
+        <extracomment>[unshared-617] Shared Files &gt; Show: the files that are shared, as the list was before</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only Files Not Shared</source>
+        <extracomment>[unshared-617] Shared Files &gt; Show: only the greyed rows, the files and folders the user stopped sharing</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>  (no sub folders)</source>
         <translation type="unfinished"></translation>
     </message>
@@ -22367,12 +25554,24 @@ The networks you switched off for them and the files you un-shared in them are f
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Share Again</source>
+        <extracomment>[unshared-617] Shared Files, context menu of a greyed row (a file or folder the user stopped sharing): share it again</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Collapse</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
         <source>Expand</source>
         <translation type="unfinished"></translation>
+    </message>
+    <message numerus="yes">
+        <source>%n other file(s) that are not shared or that the list did not show stay on the disk.</source>
+        <translation>
+            <numerusform>%n other file that is not shared or that the list did not show stays on the disk.</numerusform>
+            <numerusform>%n other files that are not shared or that the list did not show stay on the disk.</numerusform>
+        </translation>
     </message>
     <message>
         <source>Open Folder</source>
@@ -22399,6 +25598,10 @@ The networks you switched off for them and the files you un-shared in them are f
     </message>
     <message>
         <source>Open Containing Folder</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Delete the shared files of this folder that the list shows from the disk, permanently, and the folder when it is empty then; it also leaves the share. You are asked first.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -22498,10 +25701,6 @@ The networks you switched off for them and the files you un-shared in them are f
         <translation type="unfinished"></translation>
     </message>
     <message>
-        <source>Delete the files of this folder that the list shows from the disk, permanently, and the folder when it is empty then; it also leaves the share. You are asked first.</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>Delete the file from the disk, permanently; it also leaves the share. You are asked first.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -22521,13 +25720,6 @@ The networks you switched off for them and the files you un-shared in them are f
         <translation>
             <numerusform>%n file changed after the question and was not deleted.</numerusform>
             <numerusform>%n files changed after the question and were not deleted.</numerusform>
-        </translation>
-    </message>
-    <message numerus="yes">
-        <source>%n other file(s) that the list did not show stay on the disk.</source>
-        <translation>
-            <numerusform>%n other file that the list did not show stays on the disk.</numerusform>
-            <numerusform>%n other files that the list did not show stay on the disk.</numerusform>
         </translation>
     </message>
 </context>
@@ -22686,7 +25878,8 @@ The networks you switched off for them and the files you un-shared in them are f
 <context>
     <name>mx::ui::TrackerInput</name>
     <message>
-        <source>The address of the tracker. It starts with http://, https:// or udp://.</source>
+        <source>The address of the tracker. It starts with http://, https:// or udp://, or ws:// or wss:// for WebTorrent (asked only while WebTorrent is on).</source>
+        <extracomment>Edit Trackers, Add or Change: the box for one tracker address. ws:// and wss:// are WebTorrent trackers</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>

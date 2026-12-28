@@ -759,7 +759,7 @@ private slots:
     void editAndImportServers()
     {
         NetworksPage *p = networks();
-        p->selectSubTab(QStringLiteral("other"));
+        p->selectSubTab(QStringLiteral("ed2k"));
         NetworkService *net = m_app.core->network();
         QVERIFY(net->editServer(Net::ED2K, QStringLiteral("203.0.113.5:4232"), QStringLiteral("203.0.113.6:4242"), QStringLiteral("Renamed")));
         bool found = false;
@@ -805,13 +805,13 @@ private slots:
         QString next;
         NetworksPage::s_importHook = [&next](QWidget *) { return next; };
         next = txt;
-        p->importList();
+        p->importList(Net::ED2K);
         QCOMPARE(p->lastImportMessage(), QStringLiteral("2 servers imported."));
         next = met;
-        p->importList();
+        p->importList(Net::ED2K);
         QCOMPARE(p->lastImportMessage(), QStringLiteral("2 servers imported."));
         next = junk;
-        p->importList();
+        p->importList(Net::ED2K);
         QVERIFY(p->lastImportMessage().contains(QStringLiteral("not a server list")));
         NetworksPage::s_importHook = nullptr;
         QStringList names;
@@ -961,8 +961,12 @@ private slots:
     // ------------------------------------------------------------------ persistence of the sub-tab
     void networksSubTabPersists()
     {
-        networks()->selectSubTab(QStringLiteral("other"));
-        QCOMPARE(st()->value(QStringLiteral("ui/networksSubTab")).toInt(), 1);
+        QVERIFY(networks()->selectSubTab(QStringLiteral("kad")));
+        QCOMPARE(st()->value(QStringLiteral("ui/networksTab")).toString(), QStringLiteral("maps"));   // [27 Dec] Network Maps, Kad chosen
+        QCOMPARE(st()->value(QStringLiteral("ui/networksMap")).toString(), QStringLiteral("kad"));
+        QVERIFY(networks()->selectSubTab(QStringLiteral("protocol")));
+        QCOMPARE(st()->value(QStringLiteral("ui/networksTab")).toString(), QStringLiteral("protocol"));
+        QVERIFY(!st()->value(QStringLiteral("ui/networksSubTab")).isValid());   // [maps-1] the number of 6.16 is not written
     }
 };
 

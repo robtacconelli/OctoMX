@@ -10,6 +10,8 @@
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 
+#include <functional>
+
 namespace mx::gnut {
 
 Q_DECLARE_LOGGING_CATEGORY(lcGnut)
@@ -68,6 +70,12 @@ quint32 ipFromString(const QString &s, bool *ok = nullptr);
 bool isPrivateIp(quint32 ip);                   // 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10
 bool isBogonIp(quint32 ip);                     // 0/8, 224+/4 multicast & reserved, 255.255.255.255
 bool isRoutableIp(quint32 ip);                  // !private && !bogon
+// [maps-618] The push proxies of a source as a peer names them (a query hit's GGEP "PUSH", an X-Falt alt-loc, a
+// source link's "pp="): OctoMX sends each a GET, so only those on the internet are kept, unless we ourselves are on a
+// private network (`onPrivateNetwork`: a LAN or a test on this computer), never ourselves (`isSelf`), no address twice,
+// at most kMaxPushProxies (what clients send; OctoMX names 4 of its own)
+inline constexpr int kMaxPushProxies = 4;
+QList<HostPort> pushProxiesKept(const QList<HostPort> &proxies, bool onPrivateNetwork, const std::function<bool(const HostPort &)> &isSelf);
 // "ip:port" packed 6 bytes (IP big-endian, port little-endian) as in GGEP IPP / PUSH / ALT
 QList<HostPort> unpackHosts6(const QByteArray &data, int max = 200);
 QByteArray packHost6(const HostPort &h);

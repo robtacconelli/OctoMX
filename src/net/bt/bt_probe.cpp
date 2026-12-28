@@ -248,9 +248,9 @@ void BtPlugin::fetchTorrentUrl(const TorrentFilesAsk &ask, int which)
     netpolicy::applyTo(m_nam, m_ctx.settings);   // [net-2] through the proxy / the adapter
     QNetworkRequest req{u};
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("%1/%2").arg(m_cfg.clientName, m_cfg.clientVersion));
-    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(30000);
-    QNetworkReply *reply = m_nam->get(req);
+    // [maps-618] its redirects as those of the download of the same link (BtPlugin::fetchUrl): mx/net_policy.h
+    QNetworkReply *reply = netpolicy::sendLink(m_nam, req, m_ctx.settings);
     const quint32 token = ask.token;
     m_urlReplies.insert(token, reply);
     connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 got, qint64 total) {
@@ -262,7 +262,9 @@ void BtPlugin::fetchTorrentUrl(const TorrentFilesAsk &ask, int which)
         m_urlReplies.remove(token);
         const QByteArray askId = ask.id();
         QString err;
-        if (reply->error() != QNetworkReply::NoError) {
+        if (netpolicy::redirectedHome(reply)) {
+            err = netpolicy::redirectedHomeText();
+        } else if (reply->error() != QNetworkReply::NoError) {
             err = reply->errorString();
         } else {
             const QByteArray data = reply->readAll();
@@ -423,7 +425,7 @@ void Worker::startProbe(const QString &id, std::shared_ptr<lt::add_torrent_param
         if (old->second.stopping) m_probeRestart[id] = atpIn;
         return;
     }
-    if (find(id)) {   // the torrent came meanwhile: it fetches its own metadata
+    if (find(id) || stillLeaving(id)) {   // the torrent came meanwhile: it fetches its own metadata ([readd-617] or it leaves)
         post([sink = m_sink, id] { sink->wProbeDone(id, nullptr, QStringLiteral("the torrent is in the list")); });
         return;
     }
@@ -458,7 +460,10 @@ bool Worker::probeAlert(lt::alert *a)
         m_probes.erase(id);
         --m_probesInSession;
         post([sink = m_sink, id] { sink->wProbeGone(id); });
-        if (Torrent *t = find(id); t && t->behindProbe) {   // [probe-604] the torrent that waited for it to leave
+        Torrent *t = leavingFront(id);   // [readd-617] an earlier add of the id that waits for it comes first
+        if (!t || !t->behindProbe)
+            t = find(id);
+        if (t && t->behindProbe) {   // [probe-604] the torrent that waited for it to leave
             t->behindProbe = false;
             if (auto atp = std::exchange(t->later, nullptr))
                 sessionAdd(*t, std::move(*atp), !t->removing);   // removing: added paused to delete its files

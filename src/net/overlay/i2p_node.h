@@ -20,6 +20,8 @@
 #include "ovl_util.h"
 #include "rats_node.h"
 
+#include "mx/network_map.h"
+
 #include <QtCore/QPointer>
 #include <QtCore/QTimer>
 
@@ -70,11 +72,14 @@ public:
     void publish(const QString &topic, const QByteArray &data) override;
     QStringList topicPeers(const QString &topic) const override;
     static bool isI2pAddress(const QString &s);
+    // [maps-618] its links, for the map of I2P (OverlayPlugin::mapI2pContacts): id, address, i2pmap::Node; no name
+    QList<mx::MapNode> mapContacts() const;
 
 private:
     struct Link {
         QString id, address;
         bool inbound = false;
+        qint64 sinceMs = 0;                                      // [maps-1] when it became a link
         QPointer<QTcpSocket> sock;
         QByteArray in;
         bool hello = false, full = false;
@@ -150,6 +155,7 @@ public:
     void publish(const QString &topic, const QByteArray &data) override;
     void setMeter(mx::RateLimiter *l, mx::Net n, const QString &c) override { m_open->setMeter(l, n, c); m_hidden->setMeter(l, n, c); }
     QStringList topicPeers(const QString &topic) const override { return m_open->topicPeers(topic) + m_hidden->topicPeers(topic); }
+    QList<mx::MapNode> mapContacts() const { return m_hidden->mapContacts(); }   // [maps-618] the I2P side only
 
 private:
     RatsNode *side(const QString &peerId) const { return m_hidden->isConnected(peerId) ? static_cast<RatsNode *>(m_hidden) : m_open; }
@@ -157,5 +163,9 @@ private:
     I2pNode *m_hidden;
     SeenSet m_fromOpen{8192};
 };
+
+// [maps-618] the links inside I2P of a node of the OctoMX network: those of an I2pNode, or of the I2P side of a
+// BothNode; none for a node of the open network alone
+QList<mx::MapNode> i2pMapContacts(const RatsNode *node);
 
 } // namespace mx::ovl

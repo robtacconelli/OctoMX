@@ -292,7 +292,7 @@
           "maxFiles": 200
         }
       },
-      "details": { "url": "https://archive.org/metadata/{identifier|urlencode}/files", "maxItems": 10, "timeoutMs": 8000 },
+      "details": { "url": "https://archive.org/metadata/{identifier|urlencode}/files", "maxItems": 10, "timeoutMs": 8000, "minIntervalMs": 250 },
       "categoryTypes": [
         { "match": "^movies$", "type": "video" },
         { "match": "^(audio|etree)$", "type": "audio" },

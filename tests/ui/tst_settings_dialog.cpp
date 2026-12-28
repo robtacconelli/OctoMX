@@ -476,6 +476,26 @@ private slots:
         QCOMPARE(m_messages.size(), 1);
         m_messages.clear();
         s->resetToDefaults();
+        // [wt-617 r2] the WebTorrent STUN server: host[:port] only (no URL, no TURN relay with a password)
+        d = open(QStringLiteral("bt"));
+        auto *stun = d->findChild<QLineEdit *>(QStringLiteral("set_bt_webtorrentStun"));
+        QVERIFY(stun);
+        stun->setText(QStringLiteral("turn:user:pass@relay.example.org:3478"));
+        emit stun->editingFinished();
+        QCOMPARE(m_messages.size(), 1);
+        QVERIFY(m_messages.last().contains(QStringLiteral("STUN server")));
+        QCOMPARE(s->s(keys::bt::WebtorrentStun), QString());
+        QCOMPARE(stun->text(), QString());   // the stored value is shown again
+        stun->setText(QStringLiteral(" stunhost "));
+        emit stun->editingFinished();
+        QCOMPARE(s->s(keys::bt::WebtorrentStun), QStringLiteral("stunhost"));
+        stun->setText(QStringLiteral("[2001:db8::1]:3478"));
+        emit stun->editingFinished();
+        QCOMPARE(s->s(keys::bt::WebtorrentStun), QStringLiteral("[2001:db8::1]:3478"));
+        QCOMPARE(m_messages.size(), 1);
+        closeDialog(d);
+        m_messages.clear();
+        s->resetToDefaults();
     }
 
     void openSettingsPages()

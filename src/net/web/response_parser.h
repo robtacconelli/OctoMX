@@ -27,7 +27,12 @@ struct ParseResult {
     QList<ItemContext> contexts;   // parallel to records (for a details request)
 };
 
-ParseResult parseResponse(const ProviderDef &def, const QByteArray &body);
+// [maps-618] The time a parse may take (a regex of the definition over a hostile answer, a walk of a long file list):
+// the work stops at the next item past it and the answer is dropped ("the answer took too long to read"). One match
+// is bounded by PCRE2's own match limit (10,000,000 steps, about 20 ms here, then "no match"), so a parse ends shortly
+// after the budget, however the definition's regex backtracks
+inline constexpr int kParseBudgetMs = 5000;
+ParseResult parseResponse(const ProviderDef &def, const QByteArray &body, int budgetMs = kParseBudgetMs);
 
 // Field extraction on one item (exposed for details re-extraction and tests).
 bool extractRecord(const ProviderDef &def, const ItemContext &ctx, TorrentRecord *out);
@@ -44,6 +49,7 @@ QVariant parseJsonVariant(const QByteArray &body, QString *error);
 QVariant parseJsonVariant(const QByteArray &body, TypedText *error);   // [lang-1] review 3: the reason typed
 
 // Add the details document to the innermost item of ctx under `key` and re-extract the record.
-bool applyDetails(const ProviderDef &def, ItemContext ctx, const QByteArray &body, TorrentRecord *rec);
+// false as well past budgetMs (kParseBudgetMs)
+bool applyDetails(const ProviderDef &def, ItemContext ctx, const QByteArray &body, TorrentRecord *rec, int budgetMs = kParseBudgetMs);
 
 } // namespace mx::web

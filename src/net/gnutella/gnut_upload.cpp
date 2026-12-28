@@ -18,6 +18,11 @@ namespace mx::gnut {
 static int s_uploadCounter = 0;
 static constexpr int kChunk = 64 * 1024;
 static constexpr qint64 kWriteHigh = 128 * 1024;
+// [ed2kslots-617] r3 a slot whose downloader took not one byte for this long is closed, queue or not: with nobody queued
+// the stall rule leaves a slot with data waiting alone, and a dead peer whose connection stays open (its system answers,
+// nobody reads) kept it until TCP gave up, which a peer that answers the window probes never does. 10 minutes: past
+// every pause of a working program (the old idle close was 90 s without a write of ours)
+static constexpr qint64 kNoTakeCloseMs = 10 * 60 * 1000;
 
 UploadSession::UploadSession(ServeHost *host, QTcpSocket *sock, const QByteArray &initial, bool pushed, QObject *parent)
     : QObject(parent), m_host(host), m_sock(sock), m_pushed(pushed), m_hdr(8192, 64, 4096)
@@ -27,9 +32,20 @@ UploadSession::UploadSession(ServeHost *host, QTcpSocket *sock, const QByteArray
     m_peer.port = m_sock->peerPort();
     m_idle.setSingleShot(true);
     m_idle.setInterval(90000);
-    connect(&m_idle, &QTimer::timeout, this, [this] { closeNow(); });
+    connect(&m_idle, &QTimer::timeout, this, [this] {
+        // [ed2kslots-617] r2 a body that is being sent, or sent and not taken: whether the downloader takes too little is
+        // checkStall()'s to tell, and its slot goes only when a queued download could have it (before, it went after
+        // 90 s without a write, also with nobody waiting, and a trickle that took a few bytes now and then kept it)
+        // [ed2kslots-617] r3 but not for ever: kNoTakeCloseMs without a byte taken closes it
+        if (m_haveSlot && (m_remaining > 0 || unsent() > mx::kStallInFlight) && m_noTakeMs < kNoTakeCloseMs) return m_idle.start();
+        closeNow();
+    });
     m_reportTimer.setInterval(1000);
-    connect(&m_reportTimer, &QTimer::timeout, this, [this] { report(true); });
+    connect(&m_reportTimer, &QTimer::timeout, this, [this] {
+        report(true);
+        checkStall();
+    });
+    m_clock.start();
     connect(m_sock, &QTcpSocket::readyRead, this, &UploadSession::onReadyRead);
     // [wine-1] while the limit holds it back, the retry goes on, not every write's bytesWritten: that asked again at
     // once, got the few bytes refilled meanwhile and wrote them (thousands of tiny writes a second; on Windows the
@@ -348,6 +364,9 @@ void UploadSession::serveFile(const HeaderBlock &req, const mx::SharedFile &f, b
         m_queued = r == 0;
         if (r == 1) {
             m_haveSlot = true;
+            m_slow.reset(m_sentTotal - unsent());   // [ed2kslots-617] r2
+            m_noTakeMs = 0;   // [ed2kslots-617] r3
+            m_noTakeLastMs = -1;
         } else {
             QList<QPair<QString, QString>> ex;
             const QString xqv = req.first(QStringLiteral("X-Queue"));
@@ -454,6 +473,46 @@ void UploadSession::pump()
         // next pipelined/keep-alive request may already be buffered
         if (m_hdr.complete() || m_sock->bytesAvailable() > 0) QTimer::singleShot(0, this, &UploadSession::onReadyRead);
     }
+}
+
+qint64 UploadSession::unsent() const
+{
+    return m_sock ? m_sock->bytesToWrite() + mx::systemUnsent(m_sock) : 0;
+}
+
+// [ed2kslots-617] r2 mx/upload_stall.h: the downloader took too little of what waited for it, and a queued download
+// could have the slot. The row ends ("Timed Out", as a Soulseek upload that moved nothing), the connection is closed:
+// the downloader asks again, as after any lost connection, and is queued behind those that waited (503 with its place
+// in the queue), with no slot before its hold. [ed2kslots-617] r2 The same for the slow rule, with its fixed hold
+void UploadSession::checkStall()
+{
+    if (m_done || !m_haveSlot || !m_sock) return;
+    const qint64 now = m_clock.elapsed(), left = unsent();
+    const qint64 taken = m_sentTotal - left;
+    // [ed2kslots-617] r3 the time without a byte taken (kNoTakeCloseMs), gaps of the clock left out
+    if (taken != m_noTakeTaken) m_noTakeMs = 0;
+    else if (m_noTakeLastMs >= 0 && !mx::sampleGap(m_noTakeLastMs, now)) m_noTakeMs += now - m_noTakeLastMs;
+    m_noTakeTaken = taken;
+    m_noTakeLastMs = now;
+    mx::RateLimiter *lim = m_host->limiter();
+    const bool limited = lim && !lim->exempt(m_sock->peerAddress());
+    // [ed2kslots-617] r3 in flight: mx::inFlightAllowance, the one rule of every network (before: a fixed 32 KiB)
+    const qint64 share = limited ? lim->flowShareBps(mx::RateLimiter::Up, mx::Net::Gnutella, this) : 0;
+    const bool onLink = left > mx::inFlightAllowance(share, m_rate.sample(now, taken));
+    const bool stalled = m_stall.sample(now, taken, m_remaining > 0 || onLink, onLink, m_host->stallWindowMs()) && m_host->slotWanted(this);
+    // [ed2kslots-617] r2 the slow rule: under a tenth of its part of the limit (none for a peer the limit does not hold)
+    const qint64 part = limited ? lim->evenPartBps(mx::RateLimiter::Up) : 0;
+    const bool slow = m_slow.sample(now, taken, part, onLink, mx::slowTimes().windowMs) && !stalled && m_host->slowWanted(this);
+    if (!stalled && !slow) return;
+    // what waits in the buffers goes with the connection: it never left. Off the row's count and off the traffic counted
+    // for Gnutella (not given back to the limit: it was charged when written)
+    const qint64 dropped = qMin(left, m_sentTotal);
+    m_sentTotal -= dropped;
+    if (dropped > 0 && lim) lim->unaccount(mx::RateLimiter::Up, mx::Net::Gnutella, dropped, dropped);
+    if (stalled) m_host->uploadStalled(this, m_stall.takenInWindow(taken), m_stall.windowMs(now));
+    else m_host->uploadSlow(this, m_slow.takenBps(), m_slow.partBps(), m_slow.spanMs());
+    endUpload(mx::TransferState::TimedOut, MX_TT("Timed Out"));
+    closeNow();
 }
 
 void UploadSession::throttle()

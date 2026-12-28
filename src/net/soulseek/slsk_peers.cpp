@@ -628,9 +628,10 @@ void SoulseekPlugin::onFileLink(PeerLink *l)
                 if (!yes) return pl->close();
                 const QString user = pl->user();
                 QByteArray got;
-                QTcpSocket *s = pl->takeSocket(&got);
+                PeerLink::LinkNote note;
+                QTcpSocket *s = pl->takeSocket(&got, &note);
                 if (!s) return;
-                for (SlskSource *src : std::as_const(m_sources)) if (src->takeFile(user, got, s)) return;
+                for (SlskSource *src : std::as_const(m_sources)) if (src->takeFile(user, got, s, note)) return;
                 s->abort();
                 s->deleteLater();
             });

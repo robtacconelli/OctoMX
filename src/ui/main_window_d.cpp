@@ -64,7 +64,7 @@ QWidget *topLevelNamed(MainWindow *mw, const QString &name)
 // sort <list> <col> asc|desc | expect-sort <list> <col> asc|desc
 // move-column <list> <logical> <visual> | expect-column-pos <list> <logical> <visual>
 // set-splitter <splitter> <size0> | expect-splitter <splitter> <size0>
-// expect-subtab <page> <index> | expect-choice <menubutton> <data> | expect-text <widget> <text>
+// expect-subtab <page> <index or name> | expect-choice <menubutton> <data> | expect-text <widget> <text>
 bool uidVerbs(MainWindow *mw, const QString &verb, const QString &rest, const QStringList &args, QString *error)
 {
     Q_UNUSED(rest)
@@ -190,9 +190,14 @@ bool uidVerbs(MainWindow *mw, const QString &verb, const QString &rest, const QS
     if (verb == QLatin1String("expect-subtab")) {
         if (args.value(0) == QLatin1String("networks")) {
             auto *np = qobject_cast<NetworksPage *>(mw->page(QStringLiteral("networks")));
-            auto *tabs = np ? np->findChild<TabStrip *>(QStringLiteral("networksTabs")) : nullptr;
-            if (!tabs || tabs->currentIndex() != args.value(1).toInt())
-                *error = QStringLiteral("networks sub-tab is %1").arg(tabs ? tabs->currentIndex() : -1);
+            // a name or a place, read as the verb subtab reads it (NetworksPage::tabName); "maps": any network on Network Maps
+            const QString want = np ? np->tabName(args.value(1)) : QString();
+            const QString now = np ? np->currentTab() : QString();
+            const bool shown = want == QLatin1String("maps") ? np->currentTop() == NetworksPage::MapsTop : now == want;
+            if (want.isEmpty())
+                *error = QStringLiteral("expect-subtab: networks has no tab %1").arg(args.value(1));
+            else if (!shown)
+                *error = QStringLiteral("networks sub-tab is %1").arg(now);
         } else {
             *error = QStringLiteral("expect-subtab: unknown page %1").arg(args.value(0));
         }

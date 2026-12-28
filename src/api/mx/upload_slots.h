@@ -31,12 +31,14 @@ public:
     int used() const { return int(m_holders.size()); }
     int usedBy(Net net) const;
     // uploads `net` may start now: the free slots less those held for networks that wait with fewer
-    void setWaiting(Net net, int waiting, int graceMs);
+    // [ed2kslots-617] r2 `fresh`: of those, the ones the slow rule did not give back lately (mx/upload_stall.h; -1: all)
+    void setWaiting(Net net, int waiting, int graceMs, int fresh = -1);
     int available(Net net);
     bool acquire(Net net, const QString &id, bool forced = false);   // false: no slot for it now
     void release(const QString &id);
     bool holds(const QString &id) const { return m_holders.contains(id); }
     int waiting(Net net) const { return m_nets.value(int(net)).waiting; }
+    int freshWaiting(Net net) const { return m_nets.value(int(net)).fresh; }   // [ed2kslots-617] r2
 
 signals:
     // a slot became free, the total grew or a held slot's grace ran out: queues may promote
@@ -45,6 +47,7 @@ signals:
 private:
     struct NetState {
         int waiting = 0;
+        int fresh = 0;   // [ed2kslots-617] r2
         int graceMs = 5000;
         qint64 preferredSinceMs = -1;   // a free slot has been held for it since
     };

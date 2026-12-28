@@ -495,6 +495,13 @@ white/sunken [obs: ref1, web/networks_wpn_tab_354b3.png].
 
 Content is a fixed **476-px-wide column centred horizontally** (ref1: x 275-750 in a 1024 window),
 top-aligned:
+[maps-1] In OctoMX (8.2) this column is the left part of the Networks page's `Overview`, 8 px from its left edge, with the
+same heights and boxes; the list of networks takes the room beside it. The two explanation texts of Connection Type take
+the lines they need, so the column fits the smallest window (647 x 542). [uig-617] The list is shown only where it can
+show every network's name whole (and the least of its other columns, a scroll bar: about 160 px at 100 %) beside the
+column narrowed to 379 px (more where the screen name or a radio's text needs it); for it the column narrows from 477 px,
+its buttons and boxes anchored at the right, nothing cut. On a narrower page (a small window, the Hotlist open, wide
+fonts) the list is hidden and the column is the classic one at its place: the column is never cut or moved for the list.
 
 ```
             [        Connect         ]   [       Disconnect       ]        y 103-124 (push, 230 px each, 15 gap)
@@ -1393,32 +1400,63 @@ rather than removing it. Proposed relabellings (old → new):
   `Networks`, `Shared Files`, `Search`, `Transfers`, `Bandwidth`, `Chat`, `Hotlist`.]
 
 ### 8.2 Networks
-* Sub-tab 1 `WinMX Peer Network` → **`OctoMX Peer Network`** (the classic label with our
-  name): same page = overall status. Lamp: green when at least one network can search and
-  download (`Ready` / `It is now OK to search and download.`), yellow while bootstrapping
-  (`Finding network connections`), red when nothing connects.
-* Connection Type: keep both radios and texts nearly verbatim; meaning: *primary* = accept incoming
-  connections, run as overlay router / DHT full node / Gnutella ultrapeer-capable / eD2k High-ID;
-  *secondary* = leaf/client-only (NAT, Low-ID). Replace "File listings and search queries will be
-  routed through another user with a primary connection", still true for our overlay; keep.
+* [maps-1] Three tabs: `Overview`, `Protocol Networks` and `Network Maps` (decided by the owner on 27 December 2026:
+  the global snapshot of 6.16 stays, and the networks get one tab between them, not one tab each). They replace the
+  two sub-tabs of WinMX (`WinMX Peer Network`, `OpenNap Protocol Networks`). The tab is kept by name (`ui/networksTab`:
+  `overview`, `protocol` or `maps`); the number of 6.16 (`ui/networksSubTab`: 0 is `overview`, 1 is `protocol`) becomes the
+  name at the start, and the columns of the tree (`ui/columns/servers`) are kept. Script names: `overview` (also `wpn`, its
+  legacy name, `0`), `protocol` (also `other` and `opennap` of 6.16, `1`), `maps` (`2`: the network chosen last), or a
+  network's key (`ed2k` ...): `Network Maps` with that network. Every way to a network's view (the menu of `Overview`, the
+  script verb `subtab`, other pages) goes through one function of the page (`NetworksPage::openNetwork`). Design:
+  `docs/designs/network-maps/tabs.md`.
+* `Protocol Networks`: the tab `Other Protocol Networks` of 6.16, as it was. The buttons `Connect`, `Disconnect`, `Stop
+  Attempts`, `Add`, `Edit`, `Remove`, then `Find .MET`, `Import .MET`, `Export .MET`, and `Connection Test...` at the right
+  end; below them a black tree with a row per network (`[eD2k]  Ready (512 341 users, ...)`, the words of a closed port
+  after it and in its tool tip) and its servers, nodes, peers or indexes folded under it (`[eMule Security No1]
+  45.82.80.155:5687  Ready (...)`), coloured by state. A double click or Enter connects the network or the row; `Delete`
+  removes the selected rows; the menu has `Connect`, `Disconnect`, `Add`, `Edit`, `Remove`, `Enabled` (on network rows),
+  `View Server Messages` and `Select All`. Nothing selected, `Connect` and `Disconnect` act on every network. `Add` is
+  always there, as in 6.16: its window opens on the network of the selected row when that network can add, else on eD2k,
+  with the `Network:` choice. The rows and the actions are those of `Network Maps` (one reader of the servers, one
+  implementation of the actions): what a network cannot do (the table of `tabs.md`) is greyed here, and the Web reasons,
+  the questions before `Remove` and the rule of `Hide Addresses` are the same. `Remove` of rows of several networks asks
+  network by network, in the order of the tree, each network's own question (Web's names the file that is deleted); `Cancel`
+  stops the questions that follow, and what was confirmed before is gone. `Export .MET` writes the names as the core has
+  them, as in 6.16. The rows are read only while the tab is on the screen.
+* `Hide Addresses` on this page: no address, host, port or ID is shown in the tree, in the lists, labels and tool tips of
+  the network views, in the window `Server Messages`, in the questions and on the clipboard (`Edit` and `Copy Address` are
+  greyed and say why). One function per network says how a row's name reads (`src/ui/models/row_names.cpp`); the tree,
+  the network's view and `Server Messages` all use it. Each field is hidden by its kind: a name its owner chose
+  (`withoutAddressesInName`: every IPv4 address with or without its port, IPv6, host names, URLs, `Relay 203.0.113.7:6346`
+  and `Welcome 203.0.113.7` read `Relay hidden`, `Welcome hidden`), a program (`withoutAddressesInProgram`: the same, but
+  a version of four numbers stays, `Shareaza 2.7.10.2`), a name that is an ID or an address (a Kad contact, an ed3k node,
+  a Soulseek user, an HTTP host: `hidden` whole), and a free text such as a server's message (`withoutAddressesInText`:
+  as a name, host names without a port included).
+* `Network Maps`: a row of the eleven networks, `OctoMX` `BitTorrent` `eD2k` `Kad` `Gnutella` `Soulseek` `ed3k (preview)`
+  `Rats` `Web` `HTTP` `I2P`, in two rows when the names do not fit one, and below it the view of the network chosen. A
+  square on each network's button has the colour of its state, the tool tip has it in words (never the words of a map:
+  those are in the header of the view on the screen). The network chosen is kept (`ui/networksMap`). A network's view is
+  built when it is first chosen and reads its network's map only while `Network Maps` is on the screen with that network
+  chosen.
+* `Overview`: the classic column of the `WinMX Peer Network` tab at the left (3.1.1: `Connect` / `Disconnect` for all
+  networks; the group boxes `Connection Status` with lamp, headline, detail, I2P line and `Connection Test...`, `Network
+  Identity` with Screen Name and `Change`, `Connection Type` with the secondary radio first, each with its explanation text
+  as in 6.13 and its short tool tip). Beside it a black list with a row per network: a box that switches it on or off (as
+  the check box in Settings: a click on the box or Space, no question), its name, its state, and `Closed to others`
+  (`firewalled`; empty does not mean open). A double click or Enter connects the network, as in 6.13; its menu has `Open
+  Tab`, `Connect`, `Disconnect`, `Enabled`, `View Server Messages` (the whole network), `Settings...`, `Select All`.
 * Status bar: `Online  5 Primary Connections  12 Incoming Secondary Connections  4284 / 4284 SPPM`
   → same fields with our counts. [fw-ui] The third field is `12 Transfer Peers`: it counts the download sources
   in contact (connected or waiting in their queue) and the uploads (NetworkSummary::secondary), most of them
   connections OctoMX opened, never only incoming ones; its tool tip says so.
-* Sub-tab 2 `OpenNap Protocol Networks` → **`Other Protocol Networks`**. Same black server list, one
-  row per network/server, OpenNap row grammar:
-  ```
-  [BitTorrent DHT]  router.bittorrent.com:6881   Ready (412 nodes)
-  [eD2k]            eMule Security No1 45.82.80.155:5687   Ready (512341 users, 98123456 files) High ID
-  [Kad]             (kad)                          Ready (firewalled: no, 1203 contacts)
-  [Gnutella]        12 ultrapeers                  Ready (12 ultrapeers, leaf mode)
-  [HTTP/Web seeds]  -                              Ready
-  [eD2k]            DonkeyServer No2 ...           Waiting... (-2:30)                     (yellow)
-  ```
-  Buttons `Connect` `Disconnect` `Stop Attempts` `Add` `Edit` `Remove`; `Find .WSX`/`Import .WSX`/
-  `Export .WSX` → `Find .MET` / `Import .MET` / `Export .MET` (server.met / nodes.dat import; the
-  wording keeps the classic WinMX shape). Context menu identical incl. `View Server Messages` (eD2k server
-  messages, tracker/DHT log).
+* A network's view (on `Network Maps`): state, `Enabled`, `Connect`, `Disconnect` (also stops the attempts), `Settings...`, `Pause` (when it has a
+  map: keeps the picture and the list as they are until `Go On`); then only the buttons this network can use, on the
+  selected rows (`Connect Selected`, `Disconnect Selected`, `Add`, `Edit`, `Remove`; eD2k also `Find .MET`, `Import .MET`,
+  `Export .MET`; ed3k `Import Nodes`, which reads .ed3knod lists; Web `Switch On`, `Switch Off`) and `Connection Test...` at
+  the right end, as on the Other Protocol Networks tab of 6.13; then its map, if it has one, and the black list of its
+  servers, nodes or indexes, coloured by state and sortable, unsorted in the network's own order (eD2k: most users first).
+  `Add` and `Edit` have the `Network:` choice of 6.13: Edit to another network moves the server there. The menu of the rows
+  has the same, with `View Server Messages` (every network but I2P), `Copy Address` and `Hide Addresses`.
   [iss-11] (#42) eD2k servers: OctoMX tries the servers with the most users first (two at once) and moves to a
   bigger one that accepts the login later (`leaving ed2k-rust for eMule Sunrise: more users search there`): the
   shared files are offered where most people search. `Connect` on a chosen server leaves the current one and
@@ -1700,8 +1738,8 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   (diag/hideAddresses, default on; [ui-h] masks the list and the explanation too, not only the report) and the buttons, right-aligned: `Test Now` (becomes `Cancel Test`
   while running), `Check Ports Online` (tooltip names the public checker; only asked on this press),
   `Copy Report`, `Save Report...`, `Open Log Folder`, `Close`. Entry points: `Connection Test...` in the
-  Connection Status box of the OctoMX Peer Network tab (below the detail text, right) and at the end of
-  the Other Protocol Networks button row (right-aligned when there is room); Settings ▸ Internet
+  Connection Status box of the Networks page's Overview (below the detail text, right) and at the right end of the button
+  row of each network's tab; Settings ▸ Internet
   Connection under the four jump buttons (the restart note moved down one button pitch); Transfers
   download menu `Why Is This Slow?...` (opens the window on that download); the status cell tooltip of a
   download row ends with its one-sentence diagnosis. The wizard's Test Port first checks the port is
@@ -2064,13 +2102,50 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   the link or the .torrent came with). A step up or down leaves a shared tier for one of its own, the next one joins
   the neighbour. Several torrents: `Add`, `Remove` (select what to remove, with the number of torrents that have it),
   `Replace one address`, `Replace the whole list`; a line and a list say what changes for which torrent before `OK`.
-  Addresses start with http://, https:// or udp:// and are checked as they are typed; a list has one address per
+  Addresses start with http://, https:// or udp:// ([wt-617] or ws:// and wss://, WebTorrent trackers) and are checked as they are typed; a list has one address per
   line, a blank line starts the next tier. A removed tracker is not added again by OctoMX (extra trackers, searches,
   trackers added to all torrents); after `Replace the whole list` it adds none at all. Kept over a restart, an update
   and Restart Download. A private torrent: a line in the window, and a question (default `Cancel`) before trackers of
   other servers are added. A torrent only over I2P [i2p-1] keeps only trackers inside I2P (`.i2p` addresses): others
   the user adds are not used by it (also not after a restart or a move there); its planned list shows those inside I2P
   and those of `Trackers inside I2P`.
+* **WebTorrent** [wt-617] (issue #72): Settings, BitTorrent, a group `WebTorrent` under `Connections and Upload Slots`:
+  `WebTorrent: also connect to browsers (WebRTC)` (`bt/webtorrent`, off) and `STUN server` (`bt/webtorrentStun`, empty,
+  shown `(none)`; greyed while the switch is off). On, a torrent's ws:// and wss:// trackers are asked and pass WebRTC
+  offers between OctoMX and web browsers or other WebTorrent programs; the peers are listed with the connection
+  `WebRTC` and the address of the ICE candidate in use, and count against the same speed limits and upload slots as the
+  others. Off (and while a proxy is set, and always for a torrent only over I2P) those trackers stay in the torrent's
+  list, are never contacted or looked up, and say so: Edit Trackers `Not used` with `WebTorrent is off (Settings,
+  BitTorrent).` or `WebTorrent cannot go through a proxy.`; Transfers `Not used: WebTorrent is off` or `Not used while a
+  proxy is set`; the Connection Test leaves them out. Switching it off ends the WebRTC peers and the tracker connections
+  at once. With a chosen network adapter WebRTC and the tracker connections use that adapter's address only (IPv4 before
+  IPv6), and the SDP names only it; an adapter without an address: no WebRTC. Without an adapter the SDP carries every
+  local address (home network, VPN; IPv6 ones only while IPv6 is on), which the tool tip says. The STUN server is asked
+  only when one is named: empty, only peers with a public address or on the same network can connect over WebRTC.
+  [wt-617 r2] The STUN box takes `host`, `host:port`, `address:port` or `[IPv6]:port` (port 3478 when not given) and
+  nothing else: anything else gets `Please enter the STUN server as name:port or address:port, for example
+  stun.example.org:3478.` and the stored value is shown again (as the proxy box). No TURN server in 6.17. A peer's SDP
+  is used only with its candidates that are IP addresses (of a family in use, at most 16): names, also NAME.local of
+  web browsers on the home network, are never looked up, so such a browser cannot connect over the home network. A
+  proxy or another adapter chosen while WebRTC peers are connected ends them; WebRTC peers count against the connection
+  limits like other peers. A torrent removed or moved to "Only over I2P" leaves its WebSocket trackers ("stopped" when
+  removed, nothing when moved), and a tracker connection no torrent uses closes.
+  [wt-617 r3] A peer's candidate is taken only as an IPv4 or IPv6 address (no scope id) with a UDP port from 1 to
+  65535, written out again from its fields; a line with a control character, a byte outside ASCII or more than 256
+  bytes is dropped, so are unspecified, multicast, broadcast, IPv4-mapped, loopback and link-local addresses (loopback
+  and link-local ones are taken only while WebRTC is bound to such an address itself, as the tests are). Nothing of a
+  candidate is ever looked up (libdatachannel no longer does either). At most 32 WebRTC connections are set up at a
+  time over all torrents, 24 of them each way (offers of peers answered, offers of ours). A WebSocket tracker that does
+  not answer the close holds OctoMX's end for at most 1 s (5 s before), one still being connected not at all.
+  [wt-617 r3b] Of two WebRTC connections from one address (one peer per address) or with one BitTorrent peer id, one
+  replaces the other only when both connect the same two ends (the same address and the same tracker peer id, two
+  OctoMX that answered each other's offer); any other newcomer is closed and the peer already there stays.
+  [wt-617 r4] WebTorrent switched off or a proxy set while a tracker's name is looked up or its connection is being
+  opened: that tracker gets no connection. Quitting is not held by a WebSocket tracker connection that closed (it was,
+  up to 10 s).
+  [wt-617 r5] A torrent removed or moved to "Only over I2P" while its offers are made sends no announce from the open
+  session afterwards; WebRTC switched off and on again while offers are made: the next announce sends its own offers
+  (it sent those of the earlier one, one announce late).
 * **Rename** [iss-12] (issue #43): `Rename...` (shortcut `F2`, shown in the menu) after `Change Destination...` in the
   download file-row menu; F2 on the downloads list renames the one selected download. One row only (greyed with
   "Works on one item at a time" for several, greyed with the reason for a download that cannot be renamed now: being
@@ -2123,8 +2198,8 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
 * **Trackers Added To Every Torrent** [iss-4] (Settings, BitTorrent, `Trackers and Peers`, a group under the check boxes):
   `Add these trackers to every torrent` (`bt/autoTrackers`, off) and a box with one tracker per line
   (`bt/autoTrackerList`, empty; a list pasted from a site works: blank lines are skipped, trackers separated by `;` or
-  blanks are read, pieces that are no tracker address OctoMX can announce to (udp://, http://, https://; no ws://) are
-  ignored), a line under it counts them (`3 trackers, 2 ignored (no tracker address), 1 written twice`); the box is
+  blanks are read, pieces that are no tracker address OctoMX can announce to (udp://, http://, https://, [wt-617] ws://,
+  wss://) are ignored), a line under it counts them (`3 trackers, 2 ignored (no tracker address), 1 written twice`); the box is
   written when it loses the focus or the window closes. While it is on, every torrent gets the trackers of the list it
   does not have yet (compared as tracker addresses, `trackerKey`: case of scheme and host, a default port, a last slash),
   in a tier of their own after its own trackers: new ones however they come (magnet link, .torrent file, web search,

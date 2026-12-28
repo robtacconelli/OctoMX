@@ -133,8 +133,9 @@ chatTopic chatMotd chatSystem chatPrivate chatError chatTimestamp chatLink chatI
 chatInputText chatUserListBackground chatUserListText chatUserAdmin chatUserVoiced graphBackground
 graphGrid graphDown graphUp graphText graphOverlay graphPackets graphIncomingPeers graphOutgoingPeers
 graphServerIn graphServerOut graphOther statusLedOn statusLedOff statusLedConnecting statusLedError
-newsBackground newsText newsLink`. The theme `Classic Light` (src/ui/res/themes/classic-light)
-lists every one.
+newsBackground newsText newsLink`, and the colours of the network maps (not on the Appearance page; a theme
+sets them like the others): `mapGood mapKnown mapWaiting mapBad mapIdle mapYou mapThey mapTarget mapRelayed mapFound
+mapBusy`. The theme `Classic Light` (src/ui/res/themes/classic-light) lists every one.
 
 #### [shape]
 

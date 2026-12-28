@@ -210,8 +210,15 @@ void Download::restoreState(const QByteArray &blob)
 {
     m_partFresh = false;   // [slsk-1] who knows what its name held: an older record can be back
     if (blob.isEmpty()) return;
-    const QVariantMap m = QCborValue::fromCbor(blob).toVariant().toMap();
-    if (m.value(QStringLiteral("v")).toInt() != 1) return;
+    // [unshared-617] round 2: a blob that does not parse is not read further (Qt 6.12 crashed in toVariant() on a text whose
+    // length runs past the end)
+    QCborParserError perr;
+    const QCborValue cbor = QCborValue::fromCbor(blob, &perr);
+    const QVariantMap m = perr.error == QCborError::NoError ? cbor.toVariant().toMap() : QVariantMap();
+    if (m.value(QStringLiteral("v")).toInt() != 1) {
+        m_stateUnread = true;   // [unshared-617] round 2 (its I2P mode too: DownloadEngine::start says so)
+        return;
+    }
     const qint64 clamp = m_rec.size > 0 ? m_rec.size : -1;
     m_restoreHeld = RangeSet::fromVariant(m.value(QStringLiteral("held")).toList(), clamp);
     m_restoreVerified = RangeSet::fromVariant(m.value(QStringLiteral("verified")).toList(), clamp);
@@ -242,12 +249,28 @@ void Download::restoreState(const QByteArray &blob)
     for (const QVariant &v : m.value(QStringLiteral("banned")).toList()) m_banned.insert(v.toString());
     for (const QVariant &v : m.value(QStringLiteral("badSets")).toList()) m_badSetFrom.insert(v.toString());   // [up-1]
     // [aich-616] parts that waited for AICH recovery data, and the sources whose data the root did not prove
-    for (const QVariant &v : m.value(QStringLiteral("aichWait")).toList()) {
-        const qint64 s = v.toLongLong();
-        if (s >= 0 && s % PartStore::Ed2kPart == 0 && (m_rec.size <= 0 || s < m_rec.size) && m_aichResume.size() < 4096) m_aichResume << s;
+    // [aich-617] r2 "aichWait2" (maps) first; "aichWait" holds the part numbers alone, as 6.16 wrote and reads them (an
+    // update from 6.16, or a state 6.16 wrote after going back)
+    const QVariantList aichWaitList = m.contains(QStringLiteral("aichWait2")) ? m.value(QStringLiteral("aichWait2")).toList()
+                                                                               : m.value(QStringLiteral("aichWait")).toList();
+    for (const QVariant &v : aichWaitList) {
+        // [aich-617] with the sources it had asked (6.16 stored the part alone)
+        const bool withAsked = v.typeId() == QMetaType::QVariantMap;
+        const qint64 s = withAsked ? v.toMap().value(QStringLiteral("u"), -1).toLongLong() : v.toLongLong();
+        if (s >= 0 && s % PartStore::Ed2kPart == 0 && (m_rec.size <= 0 || s < m_rec.size) && m_aichResume.size() < 4096) {
+            m_aichResume << s;
+            if (withAsked) {
+                for (const QVariant &k : v.toMap().value(QStringLiteral("a")).toList().mid(0, 64)) m_aichResumeAsked[s].insert(k.toString());
+                m_aichResumeAsks.insert(s, qBound(0, v.toMap().value(QStringLiteral("n")).toInt(), 1000));
+            }
+        }
     }
     for (const QVariant &v : m.value(QStringLiteral("aichBad")).toList()) m_aichBadFrom.insert(v.toString());
     m_aichOff = m.value(QStringLiteral("aichOff")).toBool();   // [aich-616] r2 both hold for the root stored with them
+    for (const QVariant &v : m.value(QStringLiteral("aichOffUnits")).toList().mid(0, 4096)) {   // [aich-617] the same
+        const qint64 s = v.toLongLong();
+        if (s >= 0 && s % PartStore::Ed2kPart == 0 && (m_rec.size <= 0 || s < m_rec.size)) m_aichOffUnits.insert(s);
+    }
     // units holding bytes kept on the root's word, with those bytes: [aich-616] r3 taken only once the store shows it holds
     // them (resumeAichRecoveries), a state saved before the kept bytes were synced does not
     for (const QVariant &v : m.value(QStringLiteral("aichKept")).toList()) {
@@ -255,9 +278,56 @@ void Download::restoreState(const QByteArray &blob)
         const qint64 s = k.value(QStringLiteral("u"), -1).toLongLong();
         const RangeSet kept = RangeSet::fromVariant(k.value(QStringLiteral("r")).toList());
         if (s >= 0 && s % PartStore::Ed2kPart == 0 && !kept.isEmpty() && kept.first() >= s && kept.last() <= s + PartStore::Ed2kPart
-            && m_aichKeptRestore.size() < 4096)
+            && m_aichKeptRestore.size() < 4096) {
             m_aichKeptRestore << qMakePair(s, kept);
+            // [aich-617] the block hashes the root had proved for the part: the kept bytes are kept again only if they match
+            QList<QByteArray> proven;
+            for (const QVariant &h : k.value(QStringLiteral("h")).toList().mid(0, 64)) proven << QByteArray::fromHex(h.toString().toLatin1());
+            if (!proven.isEmpty()) m_aichProvenRestore.insert(s, proven);
+        }
     }
+    // [aich-617] the black box of the parts that failed and have not verified since (who had sent which block), and how
+    // often each failed without a verdict: a restart neither loses the proof nor starts the bound again
+    qsizetype boxRanges = 0;
+    for (const QVariant &v : m.value(QStringLiteral("blackBox")).toList()) {
+        const QVariantMap u = v.toMap();
+        const qint64 s = u.value(QStringLiteral("u"), -1).toLongLong();
+        if (s < 0 || (m_rec.size > 0 && s >= m_rec.size) || m_blackBox.size() >= 4096) continue;
+        for (const QVariant &ev : u.value(QStringLiteral("e")).toList().mid(0, 256)) {
+            const QVariantMap em = ev.toMap();
+            BlackBoxEntry be;
+            be.key = em.value(QStringLiteral("k")).toString();
+            be.perBlock = em.value(QStringLiteral("b")).toBool();
+            const QVariantList r = em.value(QStringLiteral("r")).toList(), h = em.value(QStringLiteral("h")).toList();
+            if (be.key.isEmpty() || r.isEmpty() || r.size() != h.size() || r.size() > 4096 || boxRanges + r.size() > 65536) continue;
+            bool fits = true;   // [aich-617] r2 ranges in order from the unit on, 20-byte hashes (checkBlackBox checks the end)
+            for (int i = 0; fits && i < r.size(); ++i) {
+                const QVariantList x = r.at(i).toList();
+                const Range rg(x.value(0).toLongLong(), x.value(1).toLongLong());
+                const QByteArray hash = QByteArray::fromHex(h.at(i).toString().toLatin1());
+                fits = x.size() == 2 && rg.first >= s && rg.first < rg.second && (m_rec.size <= 0 || rg.second <= m_rec.size)
+                       && (be.ranges.isEmpty() || rg.first >= be.ranges.last().second) && hash.size() == 20;
+                be.ranges << rg;
+                be.sha1 << hash;
+            }
+            if (!fits) continue;
+            boxRanges += r.size();
+            m_blackBox[s] << be;
+        }
+    }
+    // [aich-617] r2 the strikes each source got at failures of a unit that has not verified since (forgiven as often)
+    for (const QVariant &v : m.value(QStringLiteral("struck")).toList().mid(0, 4096)) {
+        const QVariantMap u = v.toMap();
+        const qint64 s = u.value(QStringLiteral("u"), -1).toLongLong();
+        if (s < 0 || (m_rec.size > 0 && s >= m_rec.size)) continue;
+        const QVariantMap k = u.value(QStringLiteral("k")).toMap();
+        int n = 0;
+        for (auto it = k.constBegin(); it != k.constEnd() && ++n <= 256; ++it)
+            if (const int c = it.value().toInt(); !it.key().isEmpty() && c > 0) m_struck[s].insert(it.key(), qMin(c, int(kStruckMax)));
+    }
+    const QVariantMap fails = m.value(QStringLiteral("failsNoVerdict")).toMap();
+    for (auto it = fails.constBegin(); it != fails.constEnd() && m_failsNoVerdict.size() < 4096; ++it)
+        m_failsNoVerdict.insert(it.key().toLongLong(), qBound(0, it.value().toInt(), 1000));
     m_aichStateRoot = QByteArray::fromHex(m.value(QStringLiteral("aichRoot")).toString().toLatin1());
     m_cutWaiting = m.value(QStringLiteral("cutWaiting")).toBool();   // [net-611]
     m_cutWaitUserPaused = m.value(QStringLiteral("cutWaitUserPaused")).toBool();
@@ -438,19 +508,77 @@ QByteArray Download::saveState() const
     for (const QString &k : m_badSetFrom) badSets << k;
     if (!badSets.isEmpty()) m.insert(QStringLiteral("badSets"), badSets);
     QVariantList aichWait, aichBad;   // [aich-616]
+    auto askedList = [](const QSet<QString> &a) {
+        QVariantList l;
+        for (const QString &k : a) l << k;
+        return l;
+    };
+    // [aich-617] with the sources that answered or failed to (the one still asked at the stop may be asked again: its
+    // answer went with the connection) and the asks made: a restart does not start the bound again
+    // [aich-617] r2 under "aichWait2"; "aichWait" keeps 6.16's form (the part numbers), which 6.16 reads after going back
+    QVariantList aichWaitOld;
     for (auto it = m_aichRec.cbegin(); it != m_aichRec.cend(); ++it)
-        if (m_part && it->store == m_part.get()) aichWait << it.key();
-    if (!m_part) for (qint64 s : m_aichResume) aichWait << s;
+        if (m_part && it->store == m_part.get()) {
+            aichWait << QVariantMap{{QStringLiteral("u"), it.key()}, {QStringLiteral("a"), askedList(QSet<QString>(it->asked).subtract({it->askedKey}))},
+                                    {QStringLiteral("n"), it->asks}};
+            aichWaitOld << it.key();
+        }
+    if (!m_part)
+        for (qint64 s : m_aichResume) {
+            aichWait << QVariantMap{{QStringLiteral("u"), s}, {QStringLiteral("a"), askedList(m_aichResumeAsked.value(s))},
+                                    {QStringLiteral("n"), m_aichResumeAsks.value(s)}};
+            aichWaitOld << s;
+        }
     for (const QString &k : m_aichBadFrom) aichBad << k;
-    if (!aichWait.isEmpty()) m.insert(QStringLiteral("aichWait"), aichWait);
+    if (!aichWait.isEmpty()) {
+        m.insert(QStringLiteral("aichWait2"), aichWait);
+        m.insert(QStringLiteral("aichWait"), aichWaitOld);
+    }
     if (!aichBad.isEmpty()) m.insert(QStringLiteral("aichBad"), aichBad);
     if (m_aichOff) m.insert(QStringLiteral("aichOff"), true);   // [aich-616] r2
+    QVariantList aichOffUnits;   // [aich-617]
+    for (qint64 u : m_aichOffUnits) aichOffUnits << u;
+    if (!aichOffUnits.isEmpty()) m.insert(QStringLiteral("aichOffUnits"), aichOffUnits);
     QVariantList aichKept;
-    for (auto it = m_aichReclaimed.constBegin(); it != m_aichReclaimed.constEnd(); ++it)   // [aich-616] r3 with its bytes
-        aichKept << QVariantMap{{QStringLiteral("u"), it.key()}, {QStringLiteral("r"), it.value().toVariant()}};
+    bool keptProof = false;
+    for (auto it = m_aichReclaimed.constBegin(); it != m_aichReclaimed.constEnd(); ++it) {   // [aich-616] r3 with its bytes
+        QVariantMap k{{QStringLiteral("u"), it.key()}, {QStringLiteral("r"), it.value().toVariant()}};
+        if (m_aichProvenRoot == m_aichStateRoot && m_aichProven.contains(it.key())) {   // [aich-617] and their proof
+            QVariantList h;
+            for (const QByteArray &b : m_aichProven.value(it.key())) h << QString::fromLatin1(b.toHex());
+            k.insert(QStringLiteral("h"), h);
+            keptProof = true;
+        }
+        aichKept << k;
+    }
     if (!aichKept.isEmpty()) m.insert(QStringLiteral("aichKept"), aichKept);
-    if ((m_aichOff || !aichBad.isEmpty()) && !m_aichStateRoot.isEmpty())
+    if ((m_aichOff || !aichBad.isEmpty() || !aichOffUnits.isEmpty() || keptProof || !aichWait.isEmpty()) && !m_aichStateRoot.isEmpty())
         m.insert(QStringLiteral("aichRoot"), QString::fromLatin1(m_aichStateRoot.toHex()));
+    QVariantList box;   // [aich-617]
+    for (auto it = m_blackBox.constBegin(); it != m_blackBox.constEnd(); ++it) {
+        QVariantList entries;
+        for (const BlackBoxEntry &be : it.value()) {
+            if (be.sha1.size() != be.ranges.size()) continue;
+            QVariantList r, h;
+            for (int i = 0; i < be.ranges.size(); ++i) {
+                r << QVariant(QVariantList{be.ranges.at(i).first, be.ranges.at(i).second});
+                h << QString::fromLatin1(be.sha1.at(i).toHex());
+            }
+            entries << QVariantMap{{QStringLiteral("k"), be.key}, {QStringLiteral("b"), be.perBlock}, {QStringLiteral("r"), r}, {QStringLiteral("h"), h}};
+        }
+        if (!entries.isEmpty()) box << QVariantMap{{QStringLiteral("u"), it.key()}, {QStringLiteral("e"), entries}};
+    }
+    if (!box.isEmpty()) m.insert(QStringLiteral("blackBox"), box);
+    QVariantMap fails;
+    for (auto it = m_failsNoVerdict.constBegin(); it != m_failsNoVerdict.constEnd(); ++it) fails.insert(QString::number(it.key()), it.value());
+    if (!fails.isEmpty()) m.insert(QStringLiteral("failsNoVerdict"), fails);
+    QVariantList struck;   // [aich-617] r2
+    for (auto it = m_struck.constBegin(); it != m_struck.constEnd(); ++it) {
+        QVariantMap k;
+        for (auto c = it.value().constBegin(); c != it.value().constEnd(); ++c) k.insert(c.key(), c.value());
+        if (!k.isEmpty()) struck << QVariantMap{{QStringLiteral("u"), it.key()}, {QStringLiteral("k"), k}};
+    }
+    if (!struck.isEmpty()) m.insert(QStringLiteral("struck"), struck);
     if (m_cutWaiting) m.insert(QStringLiteral("cutWaiting"), true);   // [net-611] paused for it: resumed when it is settled
     if (m_cutWaiting && m_cutWaitUserPaused) m.insert(QStringLiteral("cutWaitUserPaused"), true);   // unless the user paused it
     if (m_cutWaiting && !m_cutWaitPausedFor.isEmpty()) m.insert(QStringLiteral("cutWaitPausedFor"), QString(m_cutWaitPausedFor));   // [net-612]
@@ -2057,6 +2185,8 @@ void Download::dropProvisionalSet(const QString &why)
     m_aichBadBlocks.clear();
     m_aichAvoid.clear();
     m_aichAgain.clear();
+    m_aichOffUnits.clear();   // [aich-617]
+    m_gaveUp.clear();         // [aich-617] r3
     m_isolated.clear();
     m_unitOwner.clear();
     m_failedBy.clear();
@@ -2126,8 +2256,13 @@ void Download::onSourceHashSet(SourceSlot *s, const QString &kind, qint64 unit, 
 // the unit later verifies, the same ranges are hashed again from the good data: a contributor
 // whose ranges differ provably sent bad bytes (banned at once), one whose ranges match is innocent
 // (its strike is forgiven).
+// [aich-617] An eD2k part is recorded block by block (184 320 bytes, as refineBlackBox cut it during a recovery in 6.16)
+// at every failure, with or without a recovery or a root: once the part verifies, each sender is judged by the blocks
+// it sent, by eMule's share rule (checkBlackBox), not by "any bad byte"
 void Download::recordBlackBox(qint64 s, qint64 e, const QList<SourceSlot *> &contributors)
 {
+    const bool perBlock = m_part->scheme() == PartStore::Ed2kParts && !m_ed2kProvisional;
+    const qint64 B = hash::AichHasher::BlockSize;
     QList<BlackBoxEntry> entries;
     QList<Range> all;
     for (SourceSlot *c : contributors) {
@@ -2135,7 +2270,16 @@ void Download::recordBlackBox(qint64 s, qint64 e, const QList<SourceSlot *> &con
         be.key = c->key;
         const RangeSet part = c->contributed.intersected(s, e);
         for (const Range &r : part.ranges()) be.ranges << r;
-        if (be.ranges.isEmpty() || be.ranges.size() > 4096) continue;
+        if (be.ranges.isEmpty() || be.ranges.size() > qBound(1, m_host->tuning().blackBoxMaxRanges, 4096)) continue;   // [aich-617] r2
+        if (perBlock) {
+            QList<Range> fine;
+            for (const Range &r : std::as_const(be.ranges))
+                for (qint64 b = s + ((r.first - s) / B) * B; b < r.second; b += B) fine << Range(qMax(r.first, b), qMin(r.second, b + B));
+            if (fine.size() <= 4096) {   // else coarse: one SHA-1 per range, any bad byte
+                be.ranges = fine;
+                be.perBlock = true;
+            }
+        }
         all << be.ranges;
         entries << be;
     }
@@ -2150,9 +2294,30 @@ void Download::recordBlackBox(qint64 s, qint64 e, const QList<SourceSlot *> &con
     });
 }
 
-void Download::checkBlackBox(qint64 s, const QSet<QString> &struck)
+void Download::checkBlackBox(qint64 s, const QHash<QString, int> &struck)
 {
-    const QList<BlackBoxEntry> entries = m_blackBox.take(s);
+    // [aich-617] r2 only entries that fit the unit (a stored state is checked here, where the unit's end is known): ranges
+    // inside it, a 20-byte hash each, a "block by block" entry cut at its blocks; at most 8 units' bytes read in all
+    const qint64 e = m_part ? m_part->unitAt(s).second : s;
+    const qint64 B = hash::AichHasher::BlockSize;
+    QList<BlackBoxEntry> entries;
+    qint64 toRead = 0;
+    for (const BlackBoxEntry &be : m_blackBox.take(s)) {
+        bool fits = !be.ranges.isEmpty() && be.ranges.size() == be.sha1.size();
+        qint64 bytes = 0;
+        for (int k = 0; fits && k < be.ranges.size(); ++k) {
+            const Range &r = be.ranges.at(k);
+            fits = r.first >= s && r.second <= e && r.first < r.second && be.sha1.at(k).size() == 20
+                   && (!be.perBlock || (r.first - s) / B == (r.second - 1 - s) / B);
+            bytes += r.second - r.first;
+        }
+        if (!fits || toRead + bytes > 8 * qMax<qint64>(e - s, 1)) {
+            qCInfo(lcEngine) << m_rec.id << "black box: unit" << s << ": an entry of" << userText(be.key) << "does not fit the unit; not used";
+            continue;
+        }
+        toRead += bytes;
+        entries << be;
+    }
     QList<Range> all;
     for (const BlackBoxEntry &be : entries) all << be.ranges;
     if (all.isEmpty() || !m_part) return;
@@ -2184,10 +2349,15 @@ void Download::checkBlackBox(qint64 s, const QSet<QString> &struck)
                 done.insert(be.key);
                 qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ":" << userText(be.key) << "had sent" << badBytes
                                  << "bad bytes of" << badBytes + goodBytes << "(counted" << corrupt << "bad of" << corrupt + right << "in the file)";
-                if (corrupt * 100 > 32 * (corrupt + right))
+                // [aich-617] r2 a ban by share only from the second bad block on (counted this session): one bad block, a
+                // transfer error as likely as a lie, is a strike and never a ban by itself (eMule bans on the share alone)
+                if (corrupt >= 2 * hash::AichHasher::BlockSize && corrupt * 100 > 32 * (corrupt + right))
                     self->banKey(be.key, MX_TR("File Mismatch: proven to have sent corrupt data"));
-                else if (src && !struck.contains(be.key) && !proven.contains(be.key))
-                    self->strike(src, MX_TT("File Mismatch (002/004)"));   // [aich-616] r4 the strike on proof (none at the failure)
+                else if (src && !struck.contains(be.key) && !proven.contains(be.key)) {
+                    // [aich-616] r4 the strike on proof (none at the failure); [aich-617] r2 its own log line (L-3)
+                    qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ": a strike on proof of a wrong block for" << userText(be.key);
+                    self->strike(src, MX_TT("File Mismatch (002/004)"));
+                }
                 proven.insert(be.key);
                 continue;
             }
@@ -2196,8 +2366,9 @@ void Download::checkBlackBox(qint64 s, const QSet<QString> &struck)
             if (badBytes > 0) {
                 qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ":" << userText(be.key) << "had sent" << badBytes << "bad bytes";
                 self->banKey(be.key, MX_TR("File Mismatch: proven to have sent corrupt data"));
-            } else if (src && struck.contains(be.key) && src->strikes > 0 && !src->banned) {
-                --src->strikes;   // its bytes were right: forgive
+            } else if (src && struck.value(be.key) > 0 && src->strikes > 0 && !src->banned) {
+                // its bytes were right: forgive, [aich-617] r2 each strike its failures of the unit gave (6.17 r1: one)
+                src->strikes = qMax(0, src->strikes - struck.value(be.key));
                 self->m_strikes.insert(src->key, src->strikes);
                 qCInfo(lcEngine) << self->m_rec.id << "black box: unit" << s << ":" << userText(be.key) << "was innocent";
             }
@@ -2226,7 +2397,8 @@ void Download::checkBlackBox(qint64 s, const QSet<QString> &struck)
 // the sources have not said anything yet). [aich-616] r2: a part whose MD4 check fails again after a recovery kept
 // blocks was kept on the root's word wrongly, or got a bad block again: the root is not used for the download any more
 // (the next attempt is the whole part, no kept bytes), and the senders of that attempt are not blamed for it (the kept
-// bytes had no sender; the black box judges them once the part verifies).
+// bytes had no sender; the black box judges them once the part verifies). [aich-617] not used for that part any more
+// (switchAichOffUnit); for the download only when every block of a part matched the root and its part hash said bad.
 bool Download::aichRecoverable(qint64 s, qint64 e) const
 {
     if (!m_part || m_torrent || m_aichOff || m_ed2kProvisional || m_part->scheme() != PartStore::Ed2kParts
@@ -2235,7 +2407,7 @@ bool Download::aichRecoverable(qint64 s, qint64 e) const
     if (m_rec.hashes.aich.size() != 20 || m_rec.size <= hash::AichHasher::BlockSize || s % PartStore::Ed2kPart != 0
         || e - s <= hash::AichHasher::BlockSize || e > m_rec.size)
         return false;
-    return !m_aichRec.contains(s);
+    return !m_aichRec.contains(s) && !m_aichOffUnits.contains(s);   // [aich-617]
 }
 
 // [aich-616] r2 what the download learnt about AICH holds for one root: a new trusted root (or none) starts afresh: the
@@ -2244,9 +2416,10 @@ void Download::syncAichRoot()
 {
     if (m_aichStateRoot == m_rec.hashes.aich) return;
     m_aichStateRoot = m_rec.hashes.aich;
-    if (!m_aichBadFrom.isEmpty() || m_aichOff) m_dirtyBlob = true;
+    if (!m_aichBadFrom.isEmpty() || m_aichOff || !m_aichOffUnits.isEmpty()) m_dirtyBlob = true;
     m_aichBadFrom.clear();
     m_aichOff = false;
+    m_aichOffUnits.clear();   // [aich-617]
     m_aichProven.clear();
     m_aichSaidBy.clear();
 }
@@ -2266,8 +2439,76 @@ void Download::switchAichOff(const QString &why)
     for (qint64 u : running) endAichRecovery(u, QStringLiteral("AICH recovery is off for the download"));
 }
 
+// [aich-617] a part that failed again after kept blocks: the root is in question for that part (a wrong root keeps wrong
+// bytes that way), or a source sent its block wrong again where nobody can tell which (judgeAichRefetch). Its next
+// attempt is the whole part and no recovery any more; the other parts go on with recovery (6.16 switched it off for the
+// download, and one liar alone with a whole part could do it). Remembered across a restart (with the root)
+void Download::switchAichOffUnit(qint64 s, const QString &why)
+{
+    m_aichOffUnits.insert(s);
+    ++m_aichOffSwitched;   // [aich-617] r2 (debugInfo: the mark goes when the part verifies)
+    m_aichProven.remove(s);
+    m_aichWrote.remove(s);
+    m_aichBadBlocks.remove(s);
+    m_aichAvoid.remove(s);
+    m_aichAgain.remove(s);
+    m_dirtyBlob = true;
+    qCWarning(lcEngine).noquote() << m_rec.id << "AICH recovery is not used for part" << s / PartStore::Ed2kPart << "any more:" << why;
+    endAichRecovery(s, QStringLiteral("AICH recovery is off for the part"));
+}
+
+// [aich-617] after a restart: the bytes a recovery kept are kept on the root's word again only if each of their blocks
+// still matches the hash the root proved for it (stored with them). Else they are held as any bytes nobody vouches
+// for: the part hash judges them and nobody is blamed for them
+void Download::checkKeptProof(qint64 s, const RangeSet &kept, const QList<QByteArray> &proven)
+{
+    const qint64 B = hash::AichHasher::BlockSize, e = qMin(s + PartStore::Ed2kPart, m_rec.size);
+    QList<Range> blocks;
+    for (const Range &r : kept.ranges())
+        for (qint64 b = r.first; b < r.second; b += B) blocks << Range(b, qMin(r.second, b + B));
+    bool aligned = proven.size() == (e - s + B - 1) / B;
+    for (const Range &b : blocks)
+        if ((b.first - s) % B != 0 || (b.second - b.first != B && b.second != e)) aligned = false;
+    if (!aligned || blocks.isEmpty()) {
+        qCInfo(lcEngine) << m_rec.id << "unit" << s << ": the proof of the bytes AICH had kept does not fit them; they are not kept on the root's word";
+        return;
+    }
+    QPointer<Download> self(this);
+    PartStore *store = m_part.get();
+    const QByteArray root = m_rec.hashes.aich;
+    const quint32 gen = m_failGen.value(s);   // [aich-617] r2 the part's failures before the hashing
+    auto done = std::make_shared<std::function<void(const QList<QByteArray> &)>>();
+    const std::weak_ptr<std::function<void(const QList<QByteArray> &)>> again = done;   // no cycle: the timer holds it
+    *done = [self, s, e, kept, proven, blocks, store, root, gen, again](const QList<QByteArray> &onDisk) {
+        if (!self) return;
+        if (self->m_host->tuning().keptProofHold) {   // the test seam: the result waits
+            if (auto f = again.lock()) QTimer::singleShot(20, self.data(), [f, onDisk] { (*f)(onDisk); });
+            return;
+        }
+        ++self->m_keptProofChecks;
+        if (self->m_part.get() != store || self->m_rec.hashes.aich != root || self->m_part->verified().intersects(s, e)) return;
+        // [aich-617] r2 the part failed meanwhile (its bytes went, and may be held again by a fresh copy nobody proved: the
+        // proof was of the old bytes), or its bytes went
+        if (self->m_failGen.value(s) != gen || self->m_part->held().intersected(kept) != kept) {
+            qCInfo(lcEngine) << self->m_rec.id << "unit" << s << ": it failed while the bytes AICH had kept were checked; they are not kept";
+            return;
+        }
+        for (int k = 0; k < blocks.size(); ++k)
+            if (onDisk.value(k).isEmpty() || onDisk.value(k) != proven.value(int((blocks.at(k).first - s) / hash::AichHasher::BlockSize))) {
+                qCInfo(lcEngine) << self->m_rec.id << "unit" << s << ": a block AICH had kept does not match its proof after the restart;"
+                                 << "the kept bytes are not kept on the root's word";
+                return;
+            }
+        self->m_aichReclaimed.insert(s, kept);
+        self->m_aichProven.insert(s, proven);
+        self->m_aichProvenRoot = root;
+    };
+    m_part->sha1Ranges(blocks, [done](const QList<QByteArray> &onDisk) { (*done)(onDisk); });
+}
+
 void Download::forgetAichUnit(qint64 s)   // [aich-616] r3 the unit verified
 {
+    if (m_aichOffUnits.remove(s)) m_dirtyBlob = true;   // [aich-617] r2 a verified part needs no recovery: its off mark goes
     m_aichReclaimed.remove(s);
     m_aichWrote.remove(s);
     m_aichBadBlocks.remove(s);
@@ -2344,7 +2585,7 @@ void Download::askAichRecovery(qint64 s)
     for (;;) {
         auto it = m_aichRec.find(s);
         if (it == m_aichRec.end() || it->hashing || !it->askedKey.isEmpty()) return;
-        if (it->asked.size() >= m_host->tuning().aichMaxAsks) {
+        if (it->asks >= m_host->tuning().aichMaxAsks) {   // [aich-617] asks made (6.16: sources asked, this session)
             endAichRecovery(s, QStringLiteral("no source gave recovery data the root proves"));
             return;
         }
@@ -2372,6 +2613,7 @@ void Download::askAichRecovery(qint64 s)
         it->asked.insert(pick->key);
         if (!pick->rs->askAichRecovery(s / PartStore::Ed2kPart, it->root)) continue;
         it->askedKey = pick->key;
+        ++it->asks;
         it->askedAtMs = nowMs();
         it->waitSinceMs = 0;
         qCInfo(lcEngine) << m_rec.id << "AICH recovery of part" << s / PartStore::Ed2kPart << ": recovery data asked of" << userText(pick->key);
@@ -2541,6 +2783,7 @@ void Download::refineBlackBox(qint64 s, qint64 e)
 {
     const auto bit = m_blackBox.constFind(s);
     if (bit == m_blackBox.constEnd() || !m_part) return;
+    if (std::all_of(bit->cbegin(), bit->cend(), [](const BlackBoxEntry &be) { return be.perBlock; })) return;   // [aich-617] recorded so
     const qint64 B = hash::AichHasher::BlockSize;
     const QList<BlackBoxEntry> entries = *bit;
     QList<BlackBoxEntry> fine;
@@ -2579,13 +2822,24 @@ void Download::resumeAichRecoveries()
     m_aichResume.clear();
     const QList<QPair<qint64, RangeSet>> kept = m_aichKeptRestore;
     m_aichKeptRestore.clear();
+    const QHash<qint64, QList<QByteArray>> proofs = m_aichProvenRestore;
+    m_aichProvenRestore.clear();
+    const QHash<qint64, QSet<QString>> asked = m_aichResumeAsked;
+    m_aichResumeAsked.clear();
+    const QHash<qint64, int> asks = m_aichResumeAsks;
+    m_aichResumeAsks.clear();
     if (!m_part) return;
+    // [aich-617] what was learnt under the stored root holds only for the same trusted root
+    const bool sameRoot = m_rec.hashes.aich.size() == 20 && m_aichStateRoot == m_rec.hashes.aich;
     for (const auto &k : kept) {   // [aich-616] r3 a mark only where the store holds the kept bytes (and has not verified them)
         const qint64 e = qMin(k.first + PartStore::Ed2kPart, m_rec.size);
-        if (m_part->held().intersected(k.first, e).intersected(k.second) == k.second && !m_part->verified().intersects(k.first, e))
-            m_aichReclaimed.insert(k.first, k.second);
-        else
+        if (m_part->held().intersected(k.first, e).intersected(k.second) == k.second && !m_part->verified().intersects(k.first, e)) {
+            // [aich-617] and (6.16 took the mark as it was) only with the proof of its blocks, checked again on the disk
+            if (sameRoot && proofs.contains(k.first)) checkKeptProof(k.first, k.second, proofs.value(k.first));
+            else qCInfo(lcEngine) << m_rec.id << "unit" << k.first << ": the bytes AICH had kept have no proof stored; they are not kept on the root's word";
+        } else {
             qCInfo(lcEngine) << m_rec.id << "unit" << k.first << ": the bytes AICH had kept were not stored; it is fetched as any unit";
+        }
     }
     syncAichRoot();
     for (qint64 s : units) {
@@ -2597,6 +2851,10 @@ void Download::resumeAichRecoveries()
         r.store = m_part.get();
         r.root = m_rec.hashes.aich;
         r.resumed = true;
+        if (sameRoot) {   // [aich-617] the bound counts the asks before the stop, and a source that answered is not asked again
+            r.asks = asks.value(s);
+            r.asked = asked.value(s);
+        }
         m_aichRec.insert(s, r);
         qCInfo(lcEngine) << m_rec.id << "AICH recovery of part" << s / PartStore::Ed2kPart << "goes on after the restart";
     }
@@ -2988,10 +3246,19 @@ void Download::connectSource(SourceSlot *s)
 {
     RangeSource *rs = s->rs;
     s->naReset();   // [ed3k2-604] a new connection starts without a pause
+    s->naForget();  // [aich-617] r4 and without what it refused
+    s->timedOut = false;   // [aich-617] r5
     connect(rs, &RangeSource::stateChanged, this, [this, s, rs] { if (s->rs == rs) onSourceState(s); });
     connect(rs, &RangeSource::availabilityChanged, this, [this, s, rs] {
         if (s->rs != rs) return;
-        s->naReset();   // [ed3k2-604] its map changed: asked again at once
+        // [aich-617] r5 what it no longer offers needs no memory; what it still offers and refused less than naKeepMs ago
+        // stays refused and its pause stays: a source that announced its map again after each refusal was asked again at
+        // once (a storm), and offered the piece again, keeping out of it an honest source that had refused it once
+        s->naRefused = s->naRefused.intersected(slotAvailability(s));
+        if (s->naRefused.isEmpty() || nowMs() - s->naRefusedMs >= m_host->tuning().naKeepMs) {
+            s->naReset();   // [ed3k2-604] its map changed: asked again at once
+            s->naForget();  // [aich-617] r4 for all it refused
+        }
         emit needsSchedule();
     });
     connect(rs, &RangeSource::data, this, [this, s, rs](qint64 off, const QByteArray &b) { if (s->rs == rs) onSourceData(s, off, b); });
@@ -3017,7 +3284,11 @@ void Download::closeSlot(SourceSlot *s, bool failed, const TypedText &why, const
         rs->deleteLater();
     }
     s->reqs.clear();
-    for (auto it = m_unitOwner.begin(); it != m_unitOwner.end();) it = (it.value() == s) ? m_unitOwner.erase(it) : std::next(it);
+    s->naForget();   // [aich-617] r4
+    // [aich-617] r4 a source that drops the connection (or fails) gives its isolated units up as a timeout does: marked,
+    // kept out of them while another source can fetch them (a poisoner that dropped when asked for the rest of the part
+    // came back and owned each re-fetch again). A close of ours (not needed, leaving a remote queue, a ban) marks nothing
+    giveUpUnits(s, 0, std::numeric_limits<qint64>::max(), failed);
     if (failed) {
         ++s->failures;
         s->lastError = why.english().trimmed().isEmpty() ? MX_TT("File/User Unavailable") : why;
@@ -3040,6 +3311,10 @@ void Download::closeAllSources(const QString &code)
         rs->close();
         rs->deleteLater();
         s->reqs.clear();
+        s->naForget();   // [aich-617] r4
+        // [aich-617] r4 and the isolated units it owned, unmarked (a close of ours): kept, a part stayed with a source
+        // that did not come back after a resume
+        giveUpUnits(s.get(), 0, std::numeric_limits<qint64>::max(), false);
     }
 }
 
@@ -3163,15 +3438,20 @@ void Download::strike(SourceSlot *s, const TypedText &why)
 }
 
 // [aich-616] r4 the black box records every sender of the failed unit (recordBlackBox: a part store, trusted senders,
-// each with 1 to 4096 ranges) and judges them all once the unit verifies
-bool Download::blackBoxRecords(qint64 s, qint64 e, const QList<SourceSlot *> &contributors) const
+// each with 1 to 4096 ranges) and judges them all once the unit verifies. [aich-617] r2 a sender with more ranges than
+// that is not recorded and goes to *unrecorded (struck at the failure, as in 6.15); the others are still recorded and
+// judged on proof (6.17 r1 struck every sender when one could not be recorded). False when none can be recorded
+bool Download::blackBoxRecords(qint64 s, qint64 e, const QList<SourceSlot *> &contributors, QList<SourceSlot *> *unrecorded) const
 {
+    unrecorded->clear();
     if (!m_part || m_torrent || contributors.isEmpty()) return false;
-    for (const SourceSlot *c : contributors) {
+    const int cap = qBound(1, m_host->tuning().blackBoxMaxRanges, 4096);
+    for (SourceSlot *c : contributors) {
         const qsizetype n = c->contributed.intersected(s, e).ranges().size();
-        if (!c->trusted || n == 0 || n > 4096) return false;
+        if (!c->trusted) return false;
+        if (n == 0 || n > cap) *unrecorded << c;
     }
-    return true;
+    return unrecorded->size() < contributors.size();
 }
 
 void Download::ban(SourceSlot *s, const TypedText &why)
@@ -3210,10 +3490,19 @@ void Download::onSourceData(SourceSlot *s, qint64 fileOff, const QByteArray &byt
     if (overlong) b.truncate(int(r->len - r->got));
     r->got += b.size();
     r->lastDataMs = now;
+    // [aich-617] r5 a few bytes of a request and then "not available" are no data: an alternator that sent one byte
+    // of each request before refusing the rest was asked about 70 times a second
+    const bool realData = r->got >= kNaSmallData || r->got >= r->len;
     r = nullptr;   // strike() below may close the slot and clear s->reqs
     s->rate.add(now, b.size());
     m_lastDataMs = now;
-    if (s->naOff >= 0 || s->naUntilMs) s->naReset();   // [ed3k2-604] data came: no pause
+    if ((s->naOff >= 0 || s->naUntilMs) && realData) s->naReset();   // [ed3k2-604] data came: no pause
+    s->timedOut = false;   // [aich-617] r5
+    if (!s->naRefused.isEmpty()) s->naRefused.remove(s->base + fileOff, s->base + fileOff + b.size());   // [aich-617] r4 it has those
+    if (!s->givenBack.isEmpty()) {   // [aich-617] r6 it serves that unit again
+        const Range du = st->unitAt(s->base + fileOff);
+        s->givenBack.remove(du.first, qMax(du.second, s->base + fileOff + b.size()));
+    }
     if (s->trusted) m_lastTrustedDataMs = now;   // [engine-4]
     if (s->key == m_copyKey || (m_copyKey.isEmpty() && s->desc.net != Net::Soulseek)) m_copyDataMs = now;   // [slsk-1] (a web link's copy too)
     if (s->span >= 0 && fileOff + b.size() > s->span) b.truncate(int(qMax<qint64>(0, s->span - fileOff)));
@@ -3248,6 +3537,10 @@ void Download::onSourceFinished(SourceSlot *s, qint64 fileOff, qint64 len, bool 
     Q_UNUSED(len)
     if (ok) {
         if (r.got > 0) s->failures = 0;
+        if (r.probe && r.got >= r.len) {   // [aich-617] r5 a probe served: the next one twice as long, same end
+            s->naProbeLen = qMin<qint64>(2 * r.len, 32LL << 20);
+            s->naProbeServed = true;
+        }
         if (r.got < r.len) {
             if (m_part && m_part->extent() < 0 && r.sequential) {
                 // EOF of an unknown-length transfer: now we know the size
@@ -3269,11 +3562,46 @@ void Download::onSourceFinished(SourceSlot *s, qint64 fileOff, qint64 len, bool 
         // [ed3k2-604] a source whose map and answers disagree (the same range back again, or a second one, with no data
         // and no change of its map between) is not asked for a while, a pause that grows (then each one given back
         // makes the next, and it is asked one range at a time); one log line per pause
+        // [aich-617] r2 and gives up an isolated unit it owned: a source whose map says it has the unit and whose answers
+        // say it has not (a lying map, or a map not updated yet) held the unit for ever, since only a timeout gave it up.
+        // r3 as a timeout does: it is kept out of the unit while another source can fetch it (giveUpUnits)
+        // r4 only the units the refused range touches: one it serves well is kept
+        // r5 a source that gives its requests back for later (givingBack: a turn, a remote queue) refused nothing:
+        // the units go without a mark (an honest ed3k source sent to a queue was marked, and then struck with a giver)
+        const bool back = s->rs && s->rs->givingBack();
+        if (!back) noteGaveUpTouched(s, r.off + r.got, r.end());   // r5 each isolated unit it refused a piece of, owned or not
+        giveUpUnits(s, r.off, r.end(), false);
+        // [aich-617] r4 what it refused (r5: any range, less what it sent of it): not asked again while another source
+        // offers it, asked in probes when nobody else does (pickChunk). A map that says "all" while a piece of the asked
+        // range is missing was asked the same range again for ever: two such sources lacking opposite halves of a part
+        // stopped the download short of its end
+        if (!back && r.off + r.got < r.end()) {
+            s->naRefuse(r.off + r.got, r.end(), kNaRefusedMax);
+            s->naRefusedMs = nowMs();
+            s->naProbeLen = qMax(kNaMinPiece, (r.len - r.got) / 2);
+            // the other end next: while none was served, or when a single byte was refused (the piece starts with what
+            // it lacks there: from that end each probe was that byte again, for ever)
+            if (r.probe && r.probeHigh == s->naProbeHigh && (!s->naProbeServed || r.len - r.got <= kNaMinPiece)) s->naProbeHigh = !s->naProbeHigh;
+        }
+        // [aich-617] r5 a refused probe longer than kNaMinPiece is halved for the next one (at most about 25 for a
+        // piece): no pause for it; the pauses that grew at each one made two honest sources with opposite lying maps
+        // take 20 s and more to find where each one's data ends
+        const bool probing = !back && r.probe && r.len - r.got > kNaMinPiece;
+        if (back) {
+            // [aich-617] r5 given back for later: asked again after a short wait, and never "in a pause" (a source in a
+            // pause counts for nobody: honest, given back once, left an isolated unit for good to sources that stall)
+            // r6 remembered (givenBack) until it sends data there: no mark, no count, but no better source either
+            if (r.off + r.got < r.end()) s->givenBack.add(r.off + r.got, r.end());
+            s->naUntilMs = nowMs() + kGiveBackWaitMs;
+            QTimer::singleShot(int(kGiveBackWaitMs + kGiveBackWaitMs / 16) + 1, Qt::CoarseTimer, this, [this] { emit needsSchedule(); });
+            emit needsSchedule();
+            return;
+        }
         const bool same = s->naOff == r.off && s->naEnd == r.end();
         s->naOff = r.off;
         s->naEnd = r.end();
-        if (++s->naBacks == 1 && !same && s->naPauses == 0) qCDebug(lcEngine) << m_rec.id << "range not available on" << userText(s->key);
-        if (same || s->naBacks >= 2 || s->naPauses > 0) {
+        if (!probing && ++s->naBacks == 1 && !same && s->naPauses == 0) qCDebug(lcEngine) << m_rec.id << "range not available on" << userText(s->key);
+        if (!probing && (same || s->naBacks >= 2 || s->naPauses > 0)) {
             const qint64 pause = qMin<qint64>(qint64(250) << qMin(s->naPauses, 6), 10000);
             ++s->naPauses;
             s->naBacks = 0;
@@ -3391,32 +3719,81 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
     for (auto it = m_unitOwner.constBegin(); it != m_unitOwner.constEnd(); ++it)
         if (it.value() != s) foreignOwned.add(st->unitAt(it.key()).first, st->unitAt(it.key()).second);
     cand.remove(foreignOwned);
+    // [aich-617] r4 the pieces it refused, while another ready source offers them and did not refuse them too (with
+    // nobody else it is asked again after its pause, as before); r5 a trusted one, not in a pause, whose last request
+    // did not time out (a stalled source that stays connected kept a refuser whose data had come out for ever)
+    RangeSet refusedOut;
+    if (!s->naRefused.isEmpty() && !s->sequentialOnly() && !s->rs->forwardOnly())
+        for (const auto &o : m_slots) {
+            if (o.get() == s || o->banned || !o->trusted || o->naPauses > 0 || o->timedOut || !slotReady(o.get())) continue;
+            RangeSet x = slotAvailability(o.get()).intersected(s->naRefused);
+            x.remove(o->naRefused);
+            refusedOut.add(x);
+        }
+    cand.remove(refusedOut);
     // [engine-3] a failed unit is re-fetched from a DIFFERENT source when one is ready
     // [aich-616] r3 so is one whose recovery is tried again, from another than the sources of its bad blocks (m_aichAvoid)
+    // [aich-617] r5 what it is kept out of here it does not fetch twice in the endgame either (isoOut): a source kept
+    // out for giving the unit up more often doubled the last requests of the source that fetched it, became the unit's
+    // owner (issue) and shared every attempt again
+    RangeSet isoOut;
     for (qint64 u : std::as_const(m_isolated)) {
+        // [aich-617] what the unit still needs: all of it after a failure, its bad blocks after an AICH recovery kept the
+        // rest. A source that holds all of that is as good as one with the whole unit (r4 asked for the whole unit, and
+        // a stalled source with it kept out for ever a source with every block the recovery fetches again)
+        const Range ur = st->unitAt(u);
+        RangeSet need = freeSet;
+        need.add(inflight);
+        need = need.intersected(ur.first, ur.second);
+        if (need.isEmpty()) need.add(ur.first, ur.second);
+        auto holdsNeed = [&need](const RangeSet &a) { return a.intersected(need) == need; };
+        // [aich-617] r5 what a source refused is not what it holds: one that refused a piece of the need is a partial
+        // holder (a giver, kept out of the half it refused, no longer gave the unit up and shared every attempt)
+        auto heldBy = [this](const SourceSlot *x) {
+            RangeSet a = slotAvailability(x);
+            a.remove(x->naRefused);
+            return a;
+        };
+        // [aich-617] r6 a source whose last requests in the unit went back for later (givenBack) is neither a whole
+        // holder nor a better source for it until it sends data there: waiting for its turn, it kept out for ever the
+        // unit's only other holder (and is not counted, marked or paused for it)
+        auto away = [&ur](const SourceSlot *x) { return x->givenBack.intersects(ur.first, ur.second); };
         // [aich-616] r4 a source without the whole unit stays out of an isolated unit while one with the whole unit is
         // ready: the unit is to come from one source (r3 let only a source with the whole unit own it, but shared it)
-        if (!m_unitOwner.contains(u) && !avail.contains(st->unitAt(u).first, st->unitAt(u).second)) {
+        if (!m_unitOwner.contains(u) && !holdsNeed(heldBy(s))) {
             bool whole = false;
+            // [aich-617] r2 a source in a "range not available" pause does not count: its map and its answers disagree. It
+            // counts again once it sends data, its map changes or it connects again (naReset)
             for (const auto &o : m_slots)
-                if (o.get() != s && !o->banned && o->trusted && slotReady(o.get())
-                    && slotAvailability(o.get()).contains(st->unitAt(u).first, st->unitAt(u).second)) {
+                if (o.get() != s && !o->banned && o->trusted && o->naPauses == 0 && slotReady(o.get())
+                    && gaveUp(u, o->key) <= gaveUp(u, s->key)   // [aich-617] r3 nor one that gave the unit up (r5: more often than s)
+                    && !away(o.get()) && holdsNeed(heldBy(o.get()))) {
                     whole = true;
                     break;
                 }
             if (whole) {
-                cand.remove(st->unitAt(u).first, st->unitAt(u).second);
+                cand.remove(ur.first, ur.second);
+                isoOut.add(ur.first, ur.second);
                 continue;
             }
         }
-        const bool avoided = m_aichAvoid.value(u).contains(s->key);
+        // [aich-617] r3 a source that gave the unit up (giveUpUnits) is kept out as an avoided one is
+        const bool avoided = m_aichAvoid.value(u).contains(s->key) || gaveUp(u, s->key) > 0;
         if (m_unitOwner.contains(u) || (!m_failedBy.value(u).contains(s->key) && !avoided)) continue;
         // ... or, when every ready source contributed, from the one with the better track record
         bool other = false;
         for (const auto &o : m_slots) {
-            if (o.get() == s || o->banned || !o->trusted || !slotReady(o.get())
-                || !slotAvailability(o.get()).contains(st->unitAt(u).first, st->unitAt(u).second)) continue;
+            if (o.get() == s || o->banned || !o->trusted || o->naPauses > 0 || !slotReady(o.get()) || away(o.get())
+                || !holdsNeed(heldBy(o.get())))
+                continue;   // [aich-617] (r2: nor one in a "range not available" pause; r6 nor one away)
             if (m_aichAvoid.value(u).contains(o->key)) continue;   // an avoided source is no better one for anybody
+            // [aich-617] r3 nor one that gave the unit up; r5 unless s gave it up more often: a source that gave it up
+            // once (an honest one: a slow moment) and one that gives it up at each attempt shared every attempt, and from
+            // failure kFailsNoVerdict + 1 both were struck. The one that gave it up least fetches it; at the same count
+            // they share it (a liar among them gives it up again and is out). r6 the counts do not shield a source AICH
+            // proved sent a bad block of the unit: any able source keeps it out (r5 let an honest source marked once by a
+            // timeout leave the unit to the proven sender, which sent its bad block again and again)
+            if (!m_aichAvoid.value(u).contains(s->key) && gaveUp(u, o->key) > 0 && !(gaveUp(u, o->key) < gaveUp(u, s->key))) continue;
             if (avoided) { other = true; break; }
             const bool contributed = m_failedBy.value(u).contains(o->key);
             if (!contributed || o->strikes < s->strikes || (o->strikes == s->strikes && o->verifiedBytes > s->verifiedBytes + PartStore::Ed2kPart)) {
@@ -3424,7 +3801,10 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
                 break;
             }
         }
-        if (other) cand.remove(st->unitAt(u).first, st->unitAt(u).second);
+        if (other) {
+            cand.remove(ur.first, ur.second);
+            isoOut.add(ur.first, ur.second);
+        }
     }
     auto restrictTrust = [&](RangeSet &set) {
         if (s->trusted) return;
@@ -3447,6 +3827,27 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
     restrictTrust(cand);
     const qint64 pref = qBound<qint64>(16 * 1024, s->rs->preferredRequestSize(), 32LL << 20);
     const qint64 fileEnd = s->span >= 0 ? s->base + s->span : kHugeLen;
+    // [aich-617] r5 what it did not refuse first; when only what it refused is left (every other source offering it
+    // refused it too, or none offers it), a probe: naProbeLen of the first piece, or of the last one's end
+    if (!s->naRefused.isEmpty() && st->extent() >= 0 && !s->sequentialOnly() && !s->rs->forwardOnly()) {
+        RangeSet fresh = cand;
+        fresh.remove(s->naRefused);
+        if (!fresh.isEmpty()) {
+            cand = fresh;
+        } else if (!cand.isEmpty()) {
+            for (const Request &q : std::as_const(s->reqs))
+                if (q.probe) return false;   // one at a time: each answer decides the next
+            const QList<Range> runs = cand.ranges();
+            const Range run = s->naProbeHigh ? runs.last() : runs.first();
+            const qint64 len = qMin(qMin(s->naProbeLen > 0 ? s->naProbeLen : pref, pref), run.second - run.first);
+            out->off = s->naProbeHigh ? run.second - len : run.first;
+            out->len = len;
+            out->probe = true;
+            out->probeHigh = s->naProbeHigh;
+            ++m_naSplitRequests;
+            return true;
+        }
+    }
 
     // unknown size: one sequential request from the end of what we hold
     if (st->extent() < 0) {
@@ -3552,6 +3953,9 @@ bool Download::pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet 
         RangeSet dup = inflight;
         dup.remove(s->inflight());
         dup.remove(foreignOwned);
+        dup.remove(refusedOut);   // [aich-617] r4
+        dup.remove(s->naRefused);   // [aich-617] r5 nor what it refused itself (another source is at it)
+        dup.remove(isoOut);         // [aich-617] r5 nor an isolated unit it is kept out of
         if (streamRestricts()) dup = dup.intersected(m_streamUrgentWaiting);   // [str-1] what a player waits for, twice at most
         dup = dup.intersected(avail);
         // [slsk-1] only what is still missing: the rest of a request can hold what others brought meanwhile (one that
@@ -3818,13 +4222,64 @@ void Download::issue(SourceSlot *s, const Request &rIn)
         const qint64 u = st->unitAt(r.off).first;
         // [aich-616] r3 only a source that has the whole unit owns it: one that has a few of its blocks (an AICH re-fetch
         // of scattered blocks) held the rest away from every other source for ever
-        if (m_isolated.contains(u) && !m_unitOwner.contains(u) && slotAvailability(s).contains(u, st->unitAt(r.off).second))
+        // [aich-617] r2 a source in a "range not available" pause may own it for the one range it is asked: its next
+        // "range not available" gives it up (onSourceFinished)
+        // [aich-617] r5 nor one that refused a piece of it (it is not asked for that piece while another offers it: the
+        // unit waited for ever between the owner and the source that has the piece)
+        // r6 nor one waiting for its turn there (givenBack): it held the unit while it waited (ed3k: 40 s a request)
+        if (m_isolated.contains(u) && !m_unitOwner.contains(u) && slotAvailability(s).contains(u, st->unitAt(r.off).second)
+            && !s->naRefused.intersects(u, st->unitAt(r.off).second) && !s->givenBack.intersects(u, st->unitAt(r.off).second))
             m_unitOwner.insert(u, s);
     }
     s->reqs << r;
     if (s->slowSinceMs == 0) s->slowSinceMs = r.startMs;
     RangeSource *rs = s->rs;
     rs->request(r.off - s->base, r.len);
+}
+
+// [aich-617] r3 a source gives up the isolated units it owns (a request timed out, or it answered "range not available"
+// for a range its map offers; a timeout also marks the isolated units it was asked for, owned or not, checkTimeouts). It
+// is kept out of each while another ready source that did not give it up has what the unit needs (pickChunk, m_gaveUp):
+// what it sent is not mixed again and again with another sender's bytes, out of reach of the ban of a single sender of
+// an isolated unit (r2: a source that sent half the part wrong and gave the rest up shared every attempt with the
+// honest source, which was banned with it after kFailsNoVerdict failures). When no such source is ready it may fetch
+// the unit again; the mark goes when the unit verifies (not saved: after a restart one more attempt may be shared)
+// r4 only the units [from, to) touches ("not available" for one range: a unit it serves well stays its own); a close
+// gives up all, marked when the source failed or dropped, unmarked when we closed it. r5 a timeout: the units of the
+// request that timed out; each give-up is counted (noteGaveUp), and of two that gave a unit up the one that did so
+// more often is kept out (pickChunk)
+void Download::giveUpUnits(SourceSlot *s, qint64 from, qint64 to, bool mark)
+{
+    Store *st = store();
+    for (auto it = m_unitOwner.begin(); it != m_unitOwner.end();) {
+        if (it.value() != s || (st && (st->unitAt(it.key()).second <= from || it.key() >= to))) {
+            ++it;
+            continue;
+        }
+        if (mark && m_isolated.contains(it.key())) noteGaveUp(it.key(), s->key);
+        it = m_unitOwner.erase(it);
+    }
+}
+
+// [aich-617] r5 once per give-up: a request that timed out or was refused, a source that failed or dropped (bounded:
+// kGaveUpMax; per unit, the download's sources; forgotten when the unit verifies)
+void Download::noteGaveUp(qint64 unit, const QString &key)
+{
+    int &n = m_gaveUp[unit][key];
+    if (n < kGaveUpMax) ++n;
+}
+
+// [aich-617] r5 each isolated unit [from, to) touches, once (a timeout, a refusal)
+void Download::noteGaveUpTouched(SourceSlot *s, qint64 from, qint64 to)
+{
+    Store *st = store();
+    if (!st || m_isolated.isEmpty() || to <= from) return;
+    for (qint64 u = st->unitAt(from).first; u < to;) {
+        const Range ur = st->unitAt(u);
+        if (m_isolated.contains(ur.first)) noteGaveUp(ur.first, s->key);
+        if (ur.second <= u) break;   // the last unit: unitAt(size) is the last unit again
+        u = ur.second;
+    }
 }
 
 void Download::checkTimeouts(qint64 now)
@@ -3838,7 +4293,14 @@ void Download::checkTimeouts(qint64 now)
                 // [aich-616] r2 an isolated unit's owner that stopped sending gives the unit up: another ready source may
                 // fetch it (pickChunk prefers one that did not send the failed copy). Kept, a stalled owner that stays
                 // connected held the unit for ever (its failure count starts again at each state change)
-                for (auto it = m_unitOwner.begin(); it != m_unitOwner.end();) it = (it.value() == s) ? m_unitOwner.erase(it) : std::next(it);
+                // [aich-617] r3 and is kept out of it while another source can fetch it, as is a source that only had a
+                // range of it to send (an isolated unit shared by several sources): a stalled one with fewer strikes
+                // than the source that has the rest was "the better track record" and kept it out for ever
+                // r5 only the units this request touched (a unit it owns elsewhere stays its own, as with "not available"):
+                // a timeout in one part marked every part the source owned
+                noteGaveUpTouched(s, r.off, r.end());
+                giveUpUnits(s, r.off, r.end(), false);   // (counted above)
+                s->timedOut = true;
                 cancelSlotRequests(s, QStringLiteral("request timed out"));
                 if (s->failures >= 3) closeSlot(s, true, MX_TT("Timed Out"));
                 break;
@@ -3902,7 +4364,13 @@ void Download::onUnitVerified(qint64 s, qint64 e)
         m_suspect.remove(s, e);
         m_dirtyBlob = true;
     }
-    const QSet<QString> struck = m_struck.take(s);   // [aich-616] r4 only those struck are forgiven
+    const QHash<QString, int> struck = m_struck.take(s);   // [aich-616] r4 only those struck are forgiven ([aich-617] r2 as often)
+    m_failGen.remove(s);   // [aich-617] r2 no kept-bytes check can be running for a verified unit
+    m_gaveUp.remove(s);    // [aich-617] r3
+    for (auto &o : m_slots) {
+        if (!o->naRefused.isEmpty()) o->naRefused.remove(s, e);   // [aich-617] r4
+        if (!o->givenBack.isEmpty()) o->givenBack.remove(s, e);   // [aich-617] r6
+    }
     m_failedBy.remove(s);
     m_failsNoVerdict.remove(s);
     m_isolated.remove(s);
@@ -3935,8 +4403,8 @@ void Download::onUnitVerified(qint64 s, qint64 e)
         SourceSlot *src = sp.get();
         const qint64 n = src->contributed.coveredIn(s, e);
         if (n <= 0) continue;
-        if (!blackBox && struck.contains(src->key) && src->strikes > 0 && !src->banned) {
-            --src->strikes;   // it delivered good data for the same unit: forgive
+        if (!blackBox && struck.value(src->key) > 0 && src->strikes > 0 && !src->banned) {
+            src->strikes = qMax(0, src->strikes - struck.value(src->key));   // it delivered good data for the same unit: forgive
             m_strikes.insert(src->key, src->strikes);
         }
         src->contributed.remove(s, e);
@@ -3976,11 +4444,14 @@ void Download::onUnitFailed(qint64 s, qint64 e)
         m_aichWrote.insert(s, next);
     }
     ++m_unitFailures;
+    ++m_failGen[s];   // [aich-617] r2
     m_failedUnitBytes += e - s;
     // [aich-616] r4 decided before the senders' ranges are forgotten: a strike only on proof, for the units AICH works on
     // (an eD2k part with a trusted root) and an isolated unit that failed with several senders, both with a black box
-    const bool boxed = blackBoxRecords(s, e, contributors);
-    const bool proofOnly = boxed && !m_ed2kProvisional && m_part->scheme() == PartStore::Ed2kParts && m_rec.hashes.aich.size() == 20;
+    QList<SourceSlot *> unrecorded;   // [aich-617] r2 senders the black box cannot record: struck now, as in 6.15
+    const bool boxed = blackBoxRecords(s, e, contributors, &unrecorded);
+    // [aich-617] every eD2k part (the black box judges it block by block, with or without a root)
+    const bool proofOnly = boxed && !m_ed2kProvisional && m_part->scheme() == PartStore::Ed2kParts;
     const int failsNoVerdict = ++m_failsNoVerdict[s];
     if (m_part && !m_torrent && !contributors.isEmpty() && untrusted.isEmpty()) recordBlackBox(s, e, contributors);
     for (SourceSlot *c : std::as_const(contributors)) c->contributed.remove(s, e);
@@ -4046,12 +4517,12 @@ void Download::onUnitFailed(qint64 s, qint64 e)
         // from a source that had not sent it before, or who sent what is not known (after a restart): a wrong root (a
         // link's wrong h=) keeps wrong bytes that way. Who sent the rest is not blamed for this failure (no strike, no
         // isolation ban; the black box recorded them and judges them once the part verifies), the root is not used for
-        // the download any more, and the unit stays isolated: the next attempt is the whole part, no kept byte, from
-        // one source when one with the whole part is ready ([aich-616] r4 pickChunk keeps partial sources out then),
-        // which is blamed by the rules below if it fails
+        // the part any more ([aich-617]; 6.16: the download), and the unit stays isolated: the next attempt is the whole
+        // part, no kept byte, from one source when one with the whole part is ready ([aich-616] r4 pickChunk keeps
+        // partial sources out then), which is blamed by the rules below if it fails
         qCInfo(lcEngine) << m_rec.id << "unit" << s << "failed again after an AICH recovery kept blocks: its senders are not blamed";
         m_unitOwner.remove(s);
-        switchAichOff(QStringLiteral("part %1 failed its hash check again after AICH recovery kept blocks").arg(s / PartStore::Ed2kPart));
+        switchAichOffUnit(s, QStringLiteral("it failed its hash check again after AICH recovery kept blocks"));   // [aich-617]
         m_dirtyBlob = true;
         markDirty();
         emit needsSchedule();
@@ -4061,8 +4532,12 @@ void Download::onUnitFailed(qint64 s, qint64 e)
         for (SourceSlot *c : untrusted) candidateFailed(c, MX_TT("Did not match: a block failed the check"));
     } else if (contributors.size() == 1 && m_isolated.contains(s)) {
         ban(contributors.first(), MX_TT("File Mismatch (002/004): isolated re-fetch failed again"));
-    } else if (failsNoVerdict <= kFailsNoVerdict && (proofOnly || (boxed && m_isolated.contains(s)))) {
-        // [aich-616] r4 no strike at the failure: a strike only on proof. For an eD2k part with a trusted root the black
+    } else if ((failsNoVerdict <= kFailsNoVerdict || !m_isolated.contains(s)) && (proofOnly || (boxed && m_isolated.contains(s)))) {
+        // [aich-617] r5 (L-5) a unit that is not isolated yet in this run (its failures without a verdict were saved, its
+        // isolation and give-ups were not) is isolated first: the strike of every sender comes only after an attempt
+        // with the protection of isolation
+        // [aich-616] r4 no strike at the failure: a strike only on proof. For an eD2k part ([aich-617] with or without a
+        // root, block by block; r4: with a trusted root) the black
         // box recorded every sender's ranges and judges them once the part verifies (checkBlackBox strikes or bans
         // whoever sent a wrong byte, nobody else); before, every sender was struck at once, and an honest source that
         // shared parts with a liar was banned when three of them failed before the first verdict. An isolated unit that
@@ -4071,16 +4546,25 @@ void Download::onUnitFailed(qint64 s, qint64 e)
         // kFailsNoVerdict failures of the unit without a verdict its failures strike as before
         qCInfo(lcEngine) << m_rec.id << "unit" << s << "failed: no strike, the black box judges its senders once it verifies";
         for (SourceSlot *c : contributors) m_failedBy[s].insert(c->key);   // the re-fetch goes to another source first
+        for (SourceSlot *c : std::as_const(unrecorded)) {   // [aich-617] r2 no proof can come for these
+            qCInfo(lcEngine) << m_rec.id << "unit" << s << ":" << userText(c->key) << "sent it in too many pieces for the black box: struck now";
+            strike(c, MX_TT("File Mismatch (002/004)"));
+            if (int &n = m_struck[s][c->key]; n < kStruckMax) ++n;
+        }
         m_isolated.insert(s);
     } else {
         for (SourceSlot *c : contributors) {
             strike(c, MX_TT("File Mismatch (002/004)"));
             m_failedBy[s].insert(c->key);
-            m_struck[s].insert(c->key);
+            if (int &n = m_struck[s][c->key]; n < kStruckMax) ++n;   // [aich-617] r2 counted: forgiven as often
         }
         m_isolated.insert(s);
     }
     m_unitOwner.remove(s);
+    // [aich-617] r5 a source that refused a piece of the unit before it was isolated gave it up once (it is not asked
+    // for that piece again while another offers it, and would never give it up again)
+    for (const auto &o : m_slots)
+        if (m_isolated.contains(s) && o->naRefused.intersects(s, e) && gaveUp(s, o->key) == 0) noteGaveUp(s, o->key);
     startAichRecovery(s, e);   // [aich-616] the blame above stays as it was; only what is fetched again can shrink
     m_dirtyBlob = true;
     markDirty();
@@ -4689,22 +5173,50 @@ void Download::followSession()
 
 // The files of a torrent that is only there over I2P are taken out of the shared files, as with "Unshare"
 // on the Shared Files page: offered openly, they would show who has them.
-QStringList Download::unshareHidden()
+QStringList Download::hiddenTops() const
 {
-    Library *lib = m_view->real()->library();
     TorrentBackend *be = m_view->realBackend();
-    if (!lib || !be || m_torrentId.isEmpty()) return {};
+    if (!be || m_torrentId.isEmpty()) return {};
     const TorrentSnapshot sn = be->snapshot(m_torrentId);
     QSet<QString> tops;   // the torrent's folder, or its file: where it is and where it is moved to
     for (const QString &dir : {sn.savePath, m_movingTo})
         for (const TorrentFile &f : sn.files)
             if (!dir.isEmpty()) tops.insert(QDir::cleanPath(QDir(dir).filePath(QDir::fromNativeSeparators(f.path).section(QLatin1Char('/'), 0, 0))));
+    return QStringList(tops.cbegin(), tops.cend());
+}
+
+QStringList Download::keptOutTops() const
+{
+    QStringList tops = hiddenTops();
+    if (!m_rec.savePath.isEmpty() && (isTorrent() || !m_torrentId.isEmpty()))
+        if (const QString t = QDir::cleanPath(QDir::fromNativeSeparators(m_rec.savePath)); !tops.contains(t)) tops << t;
+    // [unshared-617] round 3: where a move takes it, also one a stop cut (m_cutMoveTo, known at the load before the
+    // session has a snapshot of it: hiddenTops() has nothing then)
+    if (const QString mp = movePlace(); !mp.isEmpty() && !tops.contains(mp)) tops << mp;
+    return tops;
+}
+
+// [unshared-617] round 3: a torrent only over I2P whose files are somewhere else now (a move a stop cut, found done: its
+// record points to the new place, and a finished seed never runs unshareHidden() again): marked there
+void Download::keepOutWhereItIs()
+{
+    if (!hidden()) return;
+    if (Library *lib = m_view->real()->library())
+        for (const QString &t : keptOutTops()) lib->keepOut(t);
+}
+
+QStringList Download::unshareHidden(QStringList *marked)
+{
+    Library *lib = m_view->real()->library();
+    if (!lib) return {};
     QStringList made;   // [i2p-616] the exclusions made now (one that was there before is not touched again)
-    for (const QString &t : std::as_const(tops))
-        if (!lib->excludedPaths().contains(QDir::cleanPath(t))) {
-            lib->unshareFile(t);
-            made << t;
-        }
+    // [unshared-617] kept out by OctoMX (Library::keepOut): Shared Files does not list them among the files the user
+    // stopped sharing, whose Share Again would offer them openly. One that was unshared before is marked so too
+    for (const QString &t : hiddenTops()) {
+        const int how = lib->keepOut(t);
+        if (how == 2) made << t;
+        else if (how == 1 && marked) *marked << t;
+    }
     return made;
 }
 
@@ -4720,10 +5232,11 @@ bool Download::setI2pMode(I2pMode mode)
     // then the session (its hidden record is on the disk before it returns), the engine last. Leaving "only": the engine
     // first, then the session
     QStringList unshared;   // [i2p-616] what this change took out of the shared files
+    QStringList marked;     // [unshared-617] ... and what it marked as kept out that was unshared before
     if (mode == I2pMode::Only) {   // first what leaves the open side
         closeAllSources();
         stopFindSources();
-        unshared = unshareHidden();
+        unshared = unshareHidden(&marked);
     } else if (before == I2pMode::Only) {
         initI2pMode(mode, true);
         persist(true);
@@ -4743,6 +5256,7 @@ bool Download::setI2pMode(I2pMode mode)
             qCInfo(lcEngine) << m_rec.id << "stays open: its files are shared again";
             for (const QString &p : std::as_const(unshared)) lib->reshareFile(p);
         }
+        if (!marked.isEmpty()) m_view->real()->releaseKeptOut(this, marked);   // [unshared-617]
         return false;
     }
     if (mode == I2pMode::Only) {
@@ -4757,6 +5271,10 @@ bool Download::setI2pMode(I2pMode mode)
             findSources(true);
             openMoreSources();
         }
+        // [unshared-617] no longer only over I2P: its files stay unshared ("changing it back does not share them again"),
+        // and Shared Files lists them now among the unshared files, which the user may share again
+        // [unshared-617] round 2: save what another torrent only over I2P has too
+        if (before == I2pMode::Only) m_view->real()->releaseKeptOut(this, keptOutTops());
     }
     m_host->sharingChanged();
     persist(true);
@@ -6384,6 +6902,7 @@ QVariantMap Download::debugInfo() const
         sm.insert(QStringLiteral("bytes"), s->bytes);
         sm.insert(QStringLiteral("verified"), s->verifiedBytes);
         sm.insert(QStringLiteral("strikes"), s->strikes);
+        sm.insert(QStringLiteral("naRefused"), int(s->naRefused.ranges().size()));   // [aich-617] r4
         sm.insert(QStringLiteral("banned"), s->banned);
         sm.insert(QStringLiteral("trusted"), s->trusted);
         sm.insert(QStringLiteral("open"), s->isOpen());
@@ -6408,6 +6927,20 @@ QVariantMap Download::debugInfo() const
     m.insert(QStringLiteral("aichRefetchBytes"), m_aichRefetchBytes);
     m.insert(QStringLiteral("aichRecovering"), int(m_aichRec.size()));
     m.insert(QStringLiteral("aichOff"), m_aichOff);
+    m.insert(QStringLiteral("aichOffUnits"), int(m_aichOffUnits.size()));   // [aich-617]
+    m.insert(QStringLiteral("aichKeptUnits"), int(m_aichReclaimed.size()));   // [aich-617] r2
+    m.insert(QStringLiteral("aichOffSwitched"), m_aichOffSwitched);
+    m.insert(QStringLiteral("gaveUpUnits"), int(m_gaveUp.size()));   // [aich-617] r3
+    {
+        QVariantMap counts;   // [aich-617] r5 "unit key" -> how often it gave the unit up
+        for (auto it = m_gaveUp.constBegin(); it != m_gaveUp.constEnd(); ++it)
+            for (auto k = it.value().constBegin(); k != it.value().constEnd(); ++k) counts.insert(QString::number(it.key()) + QLatin1Char(' ') + k.key(), k.value());
+        m.insert(QStringLiteral("gaveUpCounts"), counts);
+    }
+    m.insert(QStringLiteral("naSplitRequests"), m_naSplitRequests);   // [aich-617] r4
+    m.insert(QStringLiteral("ownedUnits"), int(m_unitOwner.size()));   // [aich-617] r4
+    m.insert(QStringLiteral("isolatedUnits"), int(m_isolated.size()));   // [aich-617] r4
+    m.insert(QStringLiteral("keptProofChecks"), m_keptProofChecks);
     m.insert(QStringLiteral("aichBadFrom"), int(m_aichBadFrom.size()));
     if (m_part) m.insert(QStringLiteral("frozenRanges"), m_part->frozen().toVariant());
     m.insert(QStringLiteral("hinted"), m_hinted.toVariant());
@@ -6596,6 +7129,7 @@ void Download::onTorrentStorageMoved(const QString &path, bool ok, const QString
     }
     if (m_movingTo.isEmpty() && ok && QDir::cleanPath(path) == QDir::cleanPath(m_rec.saveDir)) {
         if (cutEnded) {
+            keepOutWhereItIs();   // [unshared-617] round 3
             persist(true);
             m_host->sharingChanged();
             moveEnded();
@@ -6616,6 +7150,7 @@ void Download::onTorrentStorageMoved(const QString &path, bool ok, const QString
             m_rec.savePath = m_rec.saveDir + sp.mid(was.size());
         m_moveError.clear();
         qCInfo(lcEngine) << m_rec.id << "torrent storage moved to" << userText(m_rec.saveDir);
+        keepOutWhereItIs();   // [unshared-617] round 3: also a move a stop cut, found done at the start (takeCutMove)
     } else {
         m_moveError = error.isEmpty() ? MX_TR("move failed") : error;
         qCWarning(lcEngine) << m_rec.id << "moving the torrent to" << userText(wanted) << "failed:" << m_moveError;
@@ -6931,7 +7466,10 @@ bool Download::setTarget(const QString &dir, const QString &name)
 // [slsk-1] what a stored state claims, and of which file
 qint64 Download::heldInState(const QByteArray &blob, QString *partPath)
 {
-    const QVariantMap m = QCborValue::fromCbor(blob).toVariant().toMap();
+    // a blob that does not parse claims nothing (as restoreState: toVariant() of a damaged one can crash)
+    QCborParserError perr;
+    const QCborValue cbor = QCborValue::fromCbor(blob, &perr);
+    const QVariantMap m = perr.error == QCborError::NoError ? cbor.toVariant().toMap() : QVariantMap();
     if (partPath) *partPath = m.value(QStringLiteral("partPath")).toString();
     return RangeSet::fromVariant(m.value(QStringLiteral("held")).toList(), -1).total();
 }
@@ -9474,6 +10012,8 @@ void Download::enterRepair(const RangeSet &bad, const RangeSet &good, bool pause
     m_aichBadBlocks.clear();
     m_aichAvoid.clear();
     m_aichAgain.clear();
+    m_aichOffUnits.clear();   // [aich-617]
+    m_gaveUp.clear();         // [aich-617] r3
     m_deadEnd = m_deadEndBanned = false;
     m_wholeFileFailures = 0;
     m_awaitHashSetUntil = 0;

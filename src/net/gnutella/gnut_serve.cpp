@@ -773,13 +773,32 @@ int GnutellaPlugin::acquireSlot(UploadSession *s, const QString &key, const QStr
     int pos = -1;
     for (int i = 0; i < m_uploadQueue.size(); ++i)
         if (m_uploadQueue[i].key == key || (!parqId.isEmpty() && m_uploadQueue[i].id == parqId)) { pos = i; break; }
+    // [ed2kslots-617] r2 who could take a slot now: a key held after its downloader took too little waits in the queue
+    // and is passed over (its place counts for nobody before it)
+    int ahead = 0, startable = 0, fresh = 0;
+    const qint64 holdNow = m_stallClock.isValid() ? m_stallClock.elapsed() : 0;
+    auto slowLately = [&](const QString &k) {   // [ed2kslots-617] r2 the slow rule gave its slot back lately
+        const auto h = m_stallHolds.constFind(k);
+        return h != m_stallHolds.constEnd() && mx::slowRecently(h->slowAtMs, holdNow);
+    };
+    for (int i = 0; i < m_uploadQueue.size(); ++i) {
+        if (stallHeld(m_uploadQueue[i].key)) continue;
+        ++startable;
+        if (!slowLately(m_uploadQueue[i].key)) ++fresh;
+        if (pos < 0 || i < pos) ++ahead;
+    }
+    const bool forced = pos >= 0 && m_uploadQueue[pos].forced;   // [glue-3] "Start Transfer"
+    const bool held = !forced && stallHeld(key);
+    if (pos < 0 && !held) {
+        ++startable;
+        if (!slowLately(key)) ++fresh;
+    }
     const int nslots = uploadSlots();
     mx::UploadSlots *pool = slotPool();   // [net-3] one total with the OctoMX network and eD2k
     const int pollSec = qBound(1, setting(QStringLiteral("gnutella/uploadQueuePollSec"), 30).toInt(), 40);
-    if (pool) pool->setWaiting(mx::Net::Gnutella, int(m_uploadQueue.size()) + (pos < 0 ? 1 : 0), (pollSec + 10) * 1000);
+    if (pool) pool->setWaiting(mx::Net::Gnutella, startable, (pollSec + 10) * 1000, fresh);
     const int free = pool ? (nslots > 0 ? pool->available(mx::Net::Gnutella) : 0) : nslots - int(m_slotHolders.size());
-    const bool forced = pos >= 0 && m_uploadQueue[pos].forced;   // [glue-3] "Start Transfer"
-    if (forced || (free > 0 && (pos < 0 ? m_uploadQueue.size() < free : pos < free))) {
+    if (forced || (!held && free > 0 && ahead < free)) {
         if (pos >= 0) {
             q->rowId = m_uploadQueue[pos].uploadId;   // the session continues the queued row
             m_uploadQueue.removeAt(pos);
@@ -787,9 +806,16 @@ int GnutellaPlugin::acquireSlot(UploadSession *s, const QString &key, const QStr
             changed = true;
         }
         m_slotHolders.insert(s);
+        if (!forced) m_stallFreed.taken();   // [ed2kslots-617] r2
         if (pool) {
             pool->acquire(mx::Net::Gnutella, QStringLiteral("gnut-%1").arg(quintptr(s)), true);
-            pool->setWaiting(mx::Net::Gnutella, int(m_uploadQueue.size()), (pollSec + 10) * 1000);
+            int left = 0, leftFresh = 0;
+            for (const QueueEntry &e : std::as_const(m_uploadQueue)) {
+                if (stallHeld(e.key)) continue;
+                ++left;
+                if (!slowLately(e.key)) ++leftFresh;
+            }
+            pool->setWaiting(mx::Net::Gnutella, left, (pollSec + 10) * 1000, leftFresh);
         }
         if (changed) reportUploadQueue();
         return 1;
@@ -827,6 +853,97 @@ int GnutellaPlugin::acquireSlot(UploadSession *s, const QString &key, const QStr
     q->id = e.id;
     if (changed) reportUploadQueue();
     return 0;
+}
+
+// ---------------------------------------------------------------- [ed2kslots-617] r2 slots whose downloader takes too little
+bool GnutellaPlugin::stallHeld(const QString &key) const
+{
+    const auto it = m_stallHolds.constFind(key);
+    return it != m_stallHolds.constEnd() && m_stallClock.isValid() && it->untilMs > m_stallClock.elapsed();
+}
+
+// queued downloads that could have the slot of `s`: ours that polled lately and are not held, or with the shared slots
+// those of another network; in *fresh those of them the slow rule did not give back lately
+int GnutellaPlugin::queuedWanting(const UploadSession *s, int *fresh)
+{
+    if (!m_stallClock.isValid()) m_stallClock.start();
+    const qint64 now = nowSecs(), nowMs = m_stallClock.elapsed();
+    int waiting = 0;
+    *fresh = 0;
+    for (const QueueEntry &e : std::as_const(m_uploadQueue)) {
+        if (e.key == s->slotKey() || now - e.lastPoll > 180 || stallHeld(e.key)) continue;
+        ++waiting;
+        const auto h = m_stallHolds.constFind(e.key);
+        if (h == m_stallHolds.constEnd() || !mx::slowRecently(h->slowAtMs, nowMs)) ++*fresh;
+    }
+    if (mx::UploadSlots *pool = slotPool())
+        for (int n = 0; n <= int(mx::LastNet); ++n)
+            if (mx::Net(n) != mx::Net::Gnutella) {
+                waiting += pool->waiting(mx::Net(n));
+                *fresh += pool->freshWaiting(mx::Net(n));
+            }
+    return waiting;
+}
+
+// a queued download could have the slot, and not one a slot given back a moment ago waits for already (it has until its
+// next poll)
+bool GnutellaPlugin::slotWanted(const UploadSession *s)
+{
+    int fresh = 0;
+    const int waiting = queuedWanting(s, &fresh);
+    const int pollSec = qBound(1, setting(QStringLiteral("gnutella/uploadQueuePollSec"), 30).toInt(), 40);
+    return waiting > m_stallFreed.pending(m_stallClock.elapsed(), (pollSec + 10) * 1000);
+}
+
+// [ed2kslots-617] r2 the same, one slot a minute, and one of those waiting was not given back by the slow rule lately
+bool GnutellaPlugin::slowWanted(const UploadSession *s)
+{
+    if (!m_stallClock.isValid()) m_stallClock.start();
+    if (!m_slowGap.due(m_stallClock.elapsed())) return false;
+    int fresh = 0;
+    const int waiting = queuedWanting(s, &fresh);
+    const int pollSec = qBound(1, setting(QStringLiteral("gnutella/uploadQueuePollSec"), 30).toInt(), 40);
+    return fresh > 0 && waiting > m_stallFreed.pending(m_stallClock.elapsed(), (pollSec + 10) * 1000);
+}
+
+// forgotten: past their hold, their strikes' memory and the slow rule's
+void GnutellaPlugin::forgetStallHolds(qint64 now)
+{
+    for (auto it = m_stallHolds.begin(); it != m_stallHolds.end();)
+        it = it->untilMs <= now && now - it->strikes.lastMs > mx::kStallMemoryMs && !mx::slowRecently(it->slowAtMs, now)
+                 ? m_stallHolds.erase(it)
+                 : std::next(it);
+}
+
+void GnutellaPlugin::uploadStalled(UploadSession *s, qint64 taken, qint64 ms)
+{
+    if (!m_stallClock.isValid()) m_stallClock.start();
+    const qint64 now = m_stallClock.elapsed();
+    forgetStallHolds(now);
+    StallHold &h = m_stallHolds[s->slotKey()];
+    const qint64 hold = h.strikes.next(now, timing.stallHoldMs);
+    h.untilMs = now + hold;
+    m_stallFreed.freed(now);
+    log(QStringLiteral("an upload went back to the queue: its downloader took %1 bytes in %2 s while data waited for it; no slot "
+                       "for it for %3 s")
+            .arg(QString::number(taken), QString::number(ms / 1000), QString::number(hold / 1000)));
+}
+
+// [ed2kslots-617] r2 not a stall: no strike, the rule's fixed hold (a longer one of a stall stays)
+void GnutellaPlugin::uploadSlow(UploadSession *s, qint64 takenBps, qint64 partBps, qint64 ms)
+{
+    if (!m_stallClock.isValid()) m_stallClock.start();
+    const qint64 now = m_stallClock.elapsed();
+    forgetStallHolds(now);
+    StallHold &h = m_stallHolds[s->slotKey()];
+    h.untilMs = qMax(h.untilMs, now + mx::slowTimes().holdMs);
+    h.slowAtMs = now;
+    m_slowGap.released(now);
+    m_stallFreed.freed(now);
+    log(QStringLiteral("a slow upload went back to the queue: its downloader took %1 KiB/s of its part of %2 KiB/s over %3 s; no "
+                       "slot for it for %4 s")
+            .arg(QString::number(double(takenBps) / 1024, 'f', 1), QString::number(double(partBps) / 1024, 'f', 1),
+                 QString::number(ms / 1000), QString::number((h.untilMs - now) / 1000)));
 }
 
 // ---------------------------------------------------------------- [glue-3] queue rows + control
@@ -964,14 +1081,18 @@ void GnutellaPlugin::addAltLocs(const QByteArray &sha1, const QList<HostPort> &h
 namespace {
 class ThexJob : public QRunnable {
 public:
-    ThexJob(mx::LibraryAccess *lib, mx::SharedFile f, std::function<void(QByteArray, QByteArray)> done)
-        : m_lib(lib), m_f(std::move(f)), m_done(std::move(done)) {}
+    ThexJob(mx::LibraryAccess *lib, mx::SharedFile f, std::shared_ptr<std::atomic<bool>> alive,
+            std::function<void(QByteArray, QByteArray)> done)
+        : m_lib(lib), m_f(std::move(f)), m_alive(std::move(alive)), m_done(std::move(done)) {}
     void run() override
     {
         mx::hash::TigerTree tree(1 << 17);
         qint64 off = 0;
         const qint64 chunk = 1024 * 1024;
         while (off < m_f.size) {
+            // [upwin-617] the plugin is going: no further read (it waits for this job, the library may go next).
+            // Before, the job read on through a library already deleted (a test's row ended while it hashed)
+            if (!*m_alive) return;
             const QByteArray d = m_lib->read(m_f.hashes, off, qMin(chunk, m_f.size - off));
             if (d.isEmpty()) { m_done(QByteArray(), QByteArray()); return; }
             tree.update(d);
@@ -990,6 +1111,7 @@ public:
 private:
     mx::LibraryAccess *m_lib;
     mx::SharedFile m_f;
+    std::shared_ptr<std::atomic<bool>> m_alive;
     std::function<void(QByteArray, QByteArray)> m_done;
 };
 } // namespace
@@ -1013,8 +1135,8 @@ QByteArray GnutellaPlugin::thexFor(const mx::SharedFile &f, int *retryAfter)
         std::shared_ptr<bool> alive = m_alive;
         QPointer<GnutellaPlugin> self(this);
         const QByteArray sha1 = f.hashes.sha1;
-        auto *job = new ThexJob(m_ctx.library, f, [alive, self, sha1](QByteArray root, QByteArray dime) {
-            if (!*alive) return;
+        auto *job = new ThexJob(m_ctx.library, f, m_thexAlive, [thexAlive = m_thexAlive, alive, self, sha1](QByteArray root, QByteArray dime) {
+            if (!*thexAlive) return;   // [upwin-617] (on the job's thread: not the plugin's flag of the main thread)
             QMetaObject::invokeMethod(self.data(), [self, alive, sha1, root, dime] {
                 if (!self || !*alive) return;
                 ThexEntry &x = self->m_thex[sha1];
@@ -1024,7 +1146,7 @@ QByteArray GnutellaPlugin::thexFor(const mx::SharedFile &f, int *retryAfter)
                 qCInfo(lcGnut).noquote() << "THEX tree ready for" << sha1Urn(sha1) << dime.size() << "bytes";
             }, Qt::QueuedConnection);
         });
-        QThreadPool::globalInstance()->start(job);
+        m_thexPool.start(job);   // [upwin-617] the plugin's own pool: its destructor waits for the job
         // keep the cache small
         if (m_thex.size() > 64) {
             auto oldest = m_thex.begin();

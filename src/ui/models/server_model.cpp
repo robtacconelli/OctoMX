@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/kit/core_text.h"
+#include "mx/map_limits.h"
 #include "ui/models/server_model.h"
+#include "ui/models/row_names.h"
 
-#include "mx/services.h"
+#include <algorithm>
+#include <numeric>
+
 #include "ui/kit/colors.h"
 #include "ui/kit/format.h"
 #include "ui/kit/plain_text.h"
@@ -10,128 +14,258 @@
 
 namespace mx::ui {
 
-// internalId: 0 = network row, n+1 = child of network row n
-
-ServerModel::ServerModel(mx::NetworkService *net, QObject *parent) : QAbstractItemModel(parent), m_net(net)
+ServerModel::ServerModel(QObject *parent) : QAbstractTableModel(parent)
 {
-    connect(net, &NetworkService::networkChanged, this, &ServerModel::updateNetwork);
-    connect(net, &NetworkService::serversChanged, this, &ServerModel::reloadServers);
     connect(Colors::instance(), &Colors::changed, this, [this] {
-        if (rowCount())
-            emit layoutChanged();
+        if (!m_rows.isEmpty() && !m_columns.isEmpty())
+            emit dataChanged(index(0, 0), index(int(m_rows.size()) - 1, columnCount() - 1), {Qt::ForegroundRole});
     });
-    reloadAll();
 }
 
-void ServerModel::reloadAll()
+void ServerModel::setColumns(const QList<RowColumn> &columns)
 {
     beginResetModel();
-    m_nets = m_net->networks();
-    m_servers.clear();
-    for (const NetworkStatus &s : std::as_const(m_nets))
-        m_servers << m_net->servers(s.net);
+    m_columns = columns;
     endResetModel();
 }
 
-void ServerModel::reloadServers(Net n)
+void ServerModel::setServers(const QList<ServerEntry> &servers)
 {
-    const QModelIndex pi = indexOfNet(n);
-    if (!pi.isValid()) {
-        reloadAll();
-        return;
-    }
-    const int row = pi.row();
-    const QList<ServerEntry> fresh = m_net->servers(n);
-    QList<ServerEntry> &cur = m_servers[row];
-    // update in place when the set of ids is unchanged (keeps selection), else replace
-    bool sameIds = cur.size() == fresh.size();
-    for (int i = 0; sameIds && i < cur.size(); ++i)
-        sameIds = cur[i].id == fresh[i].id;
-    if (sameIds) {
-        cur = fresh;
-        if (!cur.isEmpty())
-            emit dataChanged(index(0, 0, pi), index(int(cur.size()) - 1, 0, pi));
-        return;
-    }
-    if (!cur.isEmpty()) {
-        beginRemoveRows(pi, 0, int(cur.size()) - 1);
-        cur.clear();
-        endRemoveRows();
-    }
-    if (!fresh.isEmpty()) {
-        beginInsertRows(pi, 0, int(fresh.size()) - 1);
-        cur = fresh;
-        endInsertRows();
-    }
+    m_servers.clear();
+    m_servers.reserve(servers.size());
+    for (const ServerEntry &e : servers) m_servers << shownServer(e);   // [rev2]
+    merge();
 }
 
-void ServerModel::updateNetwork(const NetworkStatus &st)
+ServerEntry ServerModel::shownServer(const ServerEntry &e)
 {
-    for (int i = 0; i < m_nets.size(); ++i)
-        if (m_nets[i].net == st.net) {
-            m_nets[i] = st;
-            const QModelIndex idx = index(i, 0);
-            emit dataChanged(idx, idx);
-            return;
+    ServerEntry out = e;
+    if (!e.ownName) out.name = mapText(e.name);
+    if (!e.ownDescription && !e.description.isEmpty()) out.description = TypedText::outside(mapText(e.description));
+    out.removeFile = mapText(e.removeFile);
+    out.removeError = mapText(e.removeError);
+    return out;
+}
+
+void ServerModel::setNodes(const QList<MapNode> &nodes)
+{
+    m_nodes = nodes;
+    merge();
+}
+
+QString ServerModel::textOf(const NetRow &r, int column) const
+{
+    const RowColumn &c = m_columns.at(column);
+    return c.text ? oneLine(c.text(r)) : QString();
+}
+
+QVariant ServerModel::sortOf(const NetRow &r, int column) const
+{
+    const RowColumn &c = m_columns.at(column);
+    return c.sort ? c.sort(r) : QVariant(textOf(r, column).toCaseFolded());
+}
+
+QColor ServerModel::colorOf(const NetRow &r, int column) const
+{
+    const RowColumn &c = m_columns.at(column);
+    if (c.color) {
+        const QColor own = c.color(r);
+        if (own.isValid())
+            return own;
+    }
+    return r.hasServer ? stateColor(r.server.state) : QColor();
+}
+
+ServerModel::Change ServerModel::changeOf(const NetRow &before, const NetRow &now) const
+{
+    Change c;
+    const bool sameKind = before.hasServer == now.hasServer && before.hasNode == now.hasNode;
+    // a node alone that is the same node: nothing a column could read is new (the servers are few: always compared)
+    if (sameKind && !now.hasServer && before.node == now.node)
+        return c;
+    bool text = false, sort = false, color = false;
+    for (int col = 0; col < m_columns.size(); ++col) {
+        const QString a = textOf(before, col), b = textOf(now, col);
+        const bool t = a != b;
+        // a sort value of its own can change under the same text ("5 min ago"); else it is the text
+        const bool s = m_columns.at(col).sort ? sortOf(before, col) != sortOf(now, col) : t;
+        const bool f = colorOf(before, col) != colorOf(now, col);
+        if (!t && !s && !f)
+            continue;
+        if (c.first < 0)
+            c.first = col;
+        c.last = col;
+        text |= t;
+        sort |= s;
+        color |= f;
+    }
+    if (!sameKind) {   // a server and a node joined or parted: the kind of the row
+        c.first = 0;
+        c.last = int(m_columns.size()) - 1;
+        c.roles << KindRole;
+    }
+    if (text) c.roles << Qt::DisplayRole;
+    if (sort) c.roles << SortRole;
+    if (color) c.roles << Qt::ForegroundRole;
+    if (c.roles.isEmpty() || c.last < 0)
+        c = Change();
+    return c;
+}
+
+// The rows of now: the servers in their order, then the nodes that are no server; one row per id
+void ServerModel::merge()
+{
+    QList<NetRow> fresh;
+    fresh.reserve(m_servers.size() + m_nodes.size());
+    QHash<QString, int> at;
+    for (const ServerEntry &e : std::as_const(m_servers)) {
+        if (at.contains(e.id))
+            continue;
+        NetRow r;
+        r.net = m_net;
+        r.id = e.id;
+        r.hasServer = true;
+        r.server = e;
+        at.insert(e.id, int(fresh.size()));
+        fresh << r;
+    }
+    for (const MapNode &n : std::as_const(m_nodes)) {
+        const auto it = at.constFind(n.id);
+        if (it != at.constEnd()) {
+            NetRow &r = fresh[it.value()];
+            if (!r.hasNode) {   // a server's node; a second node of the same id is no second row
+                r.hasNode = true;
+                r.node = n;
+            }
+            continue;
         }
-    reloadAll();
+        if (m_nodeFilter && !m_nodeFilter(n))
+            continue;
+        NetRow r;
+        r.net = m_net;
+        r.id = n.id;
+        r.hasNode = true;
+        r.node = n;
+        at.insert(n.id, int(fresh.size()));
+        fresh << r;
+    }
+
+    // 1. the rows that are gone, a run at a time from the end
+    for (int i = int(m_rows.size()) - 1; i >= 0; --i) {
+        if (at.contains(m_rows.at(i).id))
+            continue;
+        int first = i;
+        while (first > 0 && !at.contains(m_rows.at(first - 1).id))
+            --first;
+        beginRemoveRows(QModelIndex(), first, i);
+        m_rows.erase(m_rows.begin() + first, m_rows.begin() + i + 1);
+        endRemoveRows();
+        i = first;
+    }
+
+    // 2. the rows that stay, in the network's order: one move when the network changed it
+    QList<int> place;   // the place in `fresh` of each row that stays, in the order of the list
+    place.reserve(m_rows.size());
+    for (const NetRow &r : std::as_const(m_rows))
+        place << at.value(r.id);
+    if (!std::is_sorted(place.cbegin(), place.cend())) {
+        emit layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
+        QList<int> byPlace(place.size());
+        std::iota(byPlace.begin(), byPlace.end(), 0);
+        std::sort(byPlace.begin(), byPlace.end(), [&place](int a, int b) { return place.at(a) < place.at(b); });
+        QList<int> rowNow(place.size());
+        QList<NetRow> moved;
+        moved.reserve(m_rows.size());
+        for (int i = 0; i < byPlace.size(); ++i) {
+            rowNow[byPlace.at(i)] = i;
+            moved << m_rows.at(byPlace.at(i));
+        }
+        m_rows = moved;
+        const QModelIndexList from = persistentIndexList();
+        QModelIndexList to;
+        to.reserve(from.size());
+        for (const QModelIndex &p : from)
+            to << index(rowNow.value(p.row()), p.column());
+        changePersistentIndexList(from, to);
+        emit layoutChanged({}, QAbstractItemModel::VerticalSortHint);
+    }
+
+    // 3. what the rows that stay show now: one dataChanged per run of rows whose cells changed
+    int runFirst = -1, runLast = -1, colFirst = 0, colLast = 0;
+    QList<int> roles;
+    const auto flush = [&] {
+        if (runFirst < 0)
+            return;
+        emit dataChanged(index(runFirst, colFirst), index(runLast, colLast), roles);
+        runFirst = -1;
+        roles.clear();
+    };
+    for (int i = 0; i < m_rows.size(); ++i) {
+        const NetRow &now = fresh.at(at.value(m_rows.at(i).id));
+        const Change c = changeOf(m_rows.at(i), now);
+        m_rows[i] = now;
+        if (c.first < 0) {
+            flush();
+            continue;
+        }
+        if (runFirst < 0) {
+            runFirst = i;
+            colFirst = c.first;
+            colLast = c.last;
+        } else {
+            colFirst = qMin(colFirst, c.first);
+            colLast = qMax(colLast, c.last);
+        }
+        runLast = i;
+        for (int r : c.roles)
+            if (!roles.contains(r)) roles << r;
+    }
+    flush();
+
+    // 4. the new rows at their places, a run at a time (the rows before a place are those of `fresh` already)
+    QList<bool> stays(fresh.size(), false);
+    for (const NetRow &r : std::as_const(m_rows))
+        stays[at.value(r.id)] = true;
+    for (int i = 0; i < fresh.size();) {
+        if (stays.at(i)) {
+            ++i;
+            continue;
+        }
+        int end = i;
+        while (end < fresh.size() && !stays.at(end))
+            ++end;
+        beginInsertRows(QModelIndex(), i, end - 1);
+        for (int k = i; k < end; ++k)
+            m_rows.insert(k, fresh.at(k));
+        endInsertRows();
+        i = end;
+    }
+
+    m_rowOf.clear();
+    m_rowOf.reserve(m_rows.size());
+    for (int i = 0; i < m_rows.size(); ++i)
+        m_rowOf.insert(m_rows.at(i).id, i);
 }
 
-QModelIndex ServerModel::index(int row, int column, const QModelIndex &parent) const
+QModelIndex ServerModel::indexOf(const QString &id) const
 {
-    if (column != 0 || row < 0)
-        return {};
-    if (!parent.isValid())
-        return row < m_nets.size() ? createIndex(row, 0, quintptr(0)) : QModelIndex();
-    if (parent.internalId() != 0)
-        return {};
-    const int p = parent.row();
-    if (p >= m_servers.size() || row >= m_servers[p].size())
-        return {};
-    return createIndex(row, 0, quintptr(p + 1));
+    const auto it = m_rowOf.constFind(id);
+    return it == m_rowOf.constEnd() ? QModelIndex() : index(it.value(), 0);
 }
 
-QModelIndex ServerModel::parent(const QModelIndex &child) const
+namespace {
+// [rev2] a server's description as the State column says it: a text of ours translated (the values of others in it
+// hidden while Hide Addresses is on), the server's own words by the rule of mapText and, while Hide Addresses is on,
+// without the server's address or any other address in the free text
+QString descriptionOf(const ServerEntry &e)
 {
-    if (!child.isValid() || child.internalId() == 0)
-        return {};
-    return createIndex(int(child.internalId()) - 1, 0, quintptr(0));
+    if (e.ownDescription) {
+        const TypedText typed = e.description.typed();
+        return mapText(typed.isNull() ? coreText(e.description) : coreText(withoutOthersValues(typed)));
+    }
+    return withoutAddressesInText(withoutAddresses(mapText(e.description), {e.address}));
 }
-
-int ServerModel::rowCount(const QModelIndex &parent) const
-{
-    if (!parent.isValid())
-        return int(m_nets.size());
-    if (parent.internalId() != 0 || parent.row() >= m_servers.size())
-        return 0;
-    return int(m_servers[parent.row()].size());
-}
-
-Net ServerModel::netAt(const QModelIndex &i) const
-{
-    if (!i.isValid())
-        return Net::Unknown;
-    const int row = i.internalId() == 0 ? i.row() : int(i.internalId()) - 1;
-    return row < m_nets.size() ? m_nets[row].net : Net::Unknown;
-}
-
-ServerEntry ServerModel::serverAt(const QModelIndex &i) const
-{
-    if (!i.isValid() || i.internalId() == 0)
-        return ServerEntry();
-    const int p = int(i.internalId()) - 1;
-    if (p >= m_servers.size() || i.row() >= m_servers[p].size())
-        return ServerEntry();
-    return m_servers[p][i.row()];
-}
-
-QModelIndex ServerModel::indexOfNet(Net n) const
-{
-    for (int i = 0; i < m_nets.size(); ++i)
-        if (m_nets[i].net == n)
-            return index(i, 0);
-    return {};
-}
+} // namespace
 
 QString ServerModel::serverStatusText(const ServerEntry &e)
 {
@@ -154,39 +288,15 @@ QString ServerModel::serverStatusText(const ServerEntry &e)
     case ConnState::Connecting:
         return QObject::tr("Connecting...");
     case ConnState::Error:
-        return e.description.isEmpty() ? QObject::tr("Connection refused") : e.ownDescription ? coreText(e.description) : QString(e.description);
+        return e.description.isEmpty() ? QObject::tr("Connection refused") : descriptionOf(e);
     case ConnState::Disabled:
         return QObject::tr("Disabled");
     default:
-        return e.ownDescription ? coreText(e.description) : QString(e.description);   // [lang-1] typed per row
+        return descriptionOf(e);   // [lang-1] typed per row
     }
 }
 
-QString ServerModel::networkRowText(const NetworkStatus &s, bool enabled, const ShownText &reachWords)
-{
-    QString row = networkRowText(s, enabled);
-    // [fw-ui] connected, but others cannot reach it: said in the row's own terse words, after its state
-    if (enabled && s.state == ConnState::Connected && !reachWords.isEmpty())
-        row += QStringLiteral(", ") + coreText(reachWords);
-    return row;
-}
-
-void ServerModel::setReachNotes(const QList<ReachNote> &notes)
-{
-    QHash<Net, ReachNote> fresh;
-    for (const ReachNote &n : notes) fresh.insert(n.net, n);
-    for (int i = 0; i < m_nets.size(); ++i) {
-        const Net n = m_nets[i].net;
-        const ReachNote a = m_reach.value(n), b = fresh.value(n);
-        if (a.rowWords != b.rowWords || a.tip != b.tip) {
-            m_reach = fresh;   // before the signal: data() reads it
-            emit dataChanged(index(i, 0), index(i, 0));
-        }
-    }
-    m_reach = fresh;
-}
-
-QString ServerModel::networkRowText(const NetworkStatus &s, bool enabled)
+QString ServerModel::networkStateText(const NetworkStatus &s, bool enabled, const ShownText &reachWords)
 {
     // [ui-e] the original WinMX wording uses commas; [lang-1] each part in the language shown
     QString status;
@@ -204,12 +314,13 @@ QString ServerModel::networkRowText(const NetworkStatus &s, bool enabled)
         status = s.state == ConnState::Connected ? QObject::tr("Ready")
                : s.state == ConnState::Connecting ? QObject::tr("Connecting...")
                                                   : QObject::tr("Not connected");
-    // [ed3k-12] ed3k is a preview in 6.02: its row says so
-    const QString name = s.net == Net::Ed3k ? QObject::tr("ed3k (preview)") : netName(s.net);
-    return QStringLiteral("[%1]  %2").arg(name, status);
+    // [fw-ui] connected, but others cannot reach it: said in the row's own terse words, after its state
+    if (enabled && s.state == ConnState::Connected && !reachWords.isEmpty())
+        status += QStringLiteral(", ") + coreText(reachWords);
+    return status;
 }
 
-static QColor stateColor(ConnState s)
+QColor ServerModel::stateColor(ConnState s)
 {
     switch (s) {
     case ConnState::Connected: return color(keys::colors::ServerConnected);
@@ -219,35 +330,47 @@ static QColor stateColor(ConnState s)
     }
 }
 
+QString ServerModel::rowName(const NetRow &r)
+{
+    return oneLine(rownames::of(r));   // [iss-13] one line
+}
+
+QString ServerModel::nodeName(Net n, const MapNode &node)
+{
+    return oneLine(rownames::ofNode(n, node));
+}
+
+QString ServerModel::rowAddress(const NetRow &r)
+{
+    return oneLine(shownAddress(r.hasServer ? r.server.address : r.node.address));
+}
+
+QVariant ServerModel::headerData(int section, Qt::Orientation o, int role) const
+{
+    if (o != Qt::Horizontal || section < 0 || section >= m_columns.size())
+        return {};
+    if (role == Qt::DisplayRole)
+        return m_columns.at(section).title;
+    if (role == Qt::TextAlignmentRole)
+        return int((m_columns.at(section).right ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+    return {};
+}
+
 QVariant ServerModel::data(const QModelIndex &i, int role) const
 {
-    if (!i.isValid())
+    if (!i.isValid() || i.row() >= m_rows.size() || i.column() >= m_columns.size())
         return {};
-    if (i.internalId() == 0) {
-        if (i.row() >= m_nets.size())
-            return {};
-        const NetworkStatus &s = m_nets[i.row()];
-        const bool enabled = s.state != ConnState::Disabled;
-        switch (role) {
-        case Qt::DisplayRole: return oneLine(networkRowText(s, enabled, m_reach.value(s.net).rowWords));   // [iss-13] one line
-        case Qt::ToolTipRole:   // [fw-ui] what a closed port means for others getting your files, and what to do
-            if (enabled && s.state == ConnState::Connected && m_reach.contains(s.net)) return coreText(m_reach.value(s.net).tip);
-            return {};
-        case Qt::ForegroundRole: return stateColor(s.state);
-        case IdRole: return netName(s.net);
-        case KindRole: return 0;
-        default: return {};
-        }
-    }
-    const ServerEntry e = serverAt(i);
+    const NetRow &r = m_rows.at(i.row());
     switch (role) {
-    case Qt::DisplayRole: {
-        const QString name = e.name.isEmpty() ? netName(e.net) : e.ownName ? coreText(e.name) : e.name;
-        return oneLine(QStringLiteral("[%1]  %2  %3").arg(name, e.address, serverStatusText(e)));   // [iss-13] a server's words: one line
+    case Qt::DisplayRole: return textOf(r, i.column());
+    case SortRole: return sortOf(r, i.column());
+    case Qt::TextAlignmentRole: return int((m_columns.at(i.column()).right ? Qt::AlignRight : Qt::AlignLeft) | Qt::AlignVCenter);
+    case Qt::ForegroundRole: {
+        const QColor c = colorOf(r, i.column());
+        return c.isValid() ? QVariant(c) : QVariant();
     }
-    case Qt::ForegroundRole: return stateColor(e.state);
-    case IdRole: return e.id;
-    case KindRole: return 1;
+    case IdRole: return r.id;
+    case KindRole: return r.hasServer ? 1 : 2;
     default: return {};
     }
 }

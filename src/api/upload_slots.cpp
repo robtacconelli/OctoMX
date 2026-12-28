@@ -34,11 +34,12 @@ int UploadSlots::usedBy(Net net) const
     return n;
 }
 
-void UploadSlots::setWaiting(Net net, int waiting, int graceMs)
+void UploadSlots::setWaiting(Net net, int waiting, int graceMs, int fresh)
 {
     NetState &s = m_nets[int(net)];
     const bool more = waiting > s.waiting;
     s.waiting = qMax(0, waiting);
+    s.fresh = fresh < 0 ? s.waiting : qBound(0, fresh, s.waiting);
     s.graceMs = qMax(1000, graceMs);
     if (s.waiting == 0) s.preferredSinceMs = -1;
     if (more && used() < total()) notifySoon();   // a free slot and someone new to take it
