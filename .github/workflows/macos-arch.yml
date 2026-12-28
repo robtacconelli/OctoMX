@@ -350,6 +350,14 @@ jobs:
           for k in $tcp_keys; do echo "before: $k = $(sysctl -n "$k" 2>/dev/null || echo 'not there')"; done
           sudo sysctl -w net.inet.tcp.doautorcvbuf=0 || echo "net.inet.tcp.doautorcvbuf: not set"
           for k in $tcp_keys; do echo "after: $k = $(sysctl -n "$k" 2>/dev/null || echo 'not there')"; done
+          # [mac-617] internet-sized segments on the loopback in both directions: with lo0's 16384 the uploader sends
+          # segments of 16332 bytes, above the whole window of a slow reader (16 KiB), and macOS then holds the data back
+          # until its persist timer (5 s): the reader got 5.5 KiB/s for 15 (run 7). A reader's own TCP_MAXSEG changes only
+          # what it sends. With 1500 the segments are 1448 bytes, as on a real line. tests/uplimit prints both ends'
+          # segments ("UPLIMIT loopback segments") and skips its slow-reader rows, saying so, where this was not taken
+          echo "before: $(ifconfig lo0 | head -n 1)"
+          sudo ifconfig lo0 mtu 1500 || echo "lo0: mtu not set"
+          echo "after: $(ifconfig lo0 | head -n 1)"
           if [ "${{ steps.part.outputs.setup }}" = loopback ]; then
             sudo tools/mac/loopback.sh add extra
             echo "$(tools/mac/loopback.sh count) loopback addresses"

@@ -703,8 +703,28 @@ private slots:
             QStringLiteral("slowRelease"), QStringLiteral("slowReporter"), QStringLiteral("slowRotation"), QStringLiteral("slowThenFast"),
             QStringLiteral("slowTinyLimit"), QStringLiteral("stallDropNotCounted"), QStringLiteral("stallFreesSharedSlot"),
             QStringLiteral("stallNotForAHeldOne"), QStringLiteral("stallRelease"), QStringLiteral("stallRule")};
+        // [mac-617] the rows with a downloader that reads slowly: not run where the loopback's segments are above its window
+        // (loopbackTooCoarse: lo0's MTU not set to 1500), as its rate is then not what it reads; said with the figures
+        const auto slowReaderHere = [] {
+#ifdef Q_OS_MACOS
+            static const QSet<QString> slowReaderRows = {
+                QStringLiteral("clockFreeze"), QStringLiteral("ed2kHonestPaddedEnd"), QStringLiteral("ed2kHonestSmallParts"),
+                QStringLiteral("ed2kSlowAsksOften"), QStringLiteral("realClients"), QStringLiteral("reporterSlots"),
+                QStringLiteral("revR2SlowAllSlow"), QStringLiteral("revR2SlowOwnLine"), QStringLiteral("revR2SlowReporterReal"),
+                QStringLiteral("slowAsksLittle"), QStringLiteral("slowFreesSharedSlot"), QStringLiteral("slowHonestKept"),
+                QStringLiteral("slowKeepsBuddyLink"), QStringLiteral("slowLeavesRest"), QStringLiteral("slowLimitHeld"),
+                QStringLiteral("slowNeedsStartable"), QStringLiteral("slowNoLimit"), QStringLiteral("slowPartChanged"),
+                QStringLiteral("slowRelease"), QStringLiteral("slowReporter"), QStringLiteral("slowRotation"), QStringLiteral("slowThenFast"),
+                QStringLiteral("slowTinyLimit"), QStringLiteral("stallFreesSharedSlot"), QStringLiteral("stallRule")};
+            if (slowReaderRows.contains(QString::fromLatin1(QTest::currentTestFunction())) && !loopbackTooCoarse().isEmpty())
+                QSKIP(qPrintable(loopbackTooCoarse()));
+#endif
+        };
         const QString part = qEnvironmentVariable("MX_UPLIMIT_PART");
-        if (part.isEmpty()) return;
+        if (part.isEmpty()) {
+            slowReaderHere();
+            return;
+        }
         const QString row = QString::fromLatin1(QTest::currentTestFunction());
         // the slot rows are two entries of about 950 s each on Linux (1909 s in all): these seven are the first
         static const QSet<QString> slotRowsFirst = {QStringLiteral("slowRotation"), QStringLiteral("stallRule"), QStringLiteral("stallNotForAHeldOne"),
@@ -716,6 +736,7 @@ private slots:
         // [mac-617] the repeats of ed2kHonestPaddedEnd's first row, their own entry
         const bool again = row == QLatin1String("ed2kHonestPaddedEnd") && QString::fromLatin1(QTest::currentDataTag()).contains(QLatin1String(", again"));
         if ((again ? QLatin1String("again") : in) != part) QSKIP("in another part (MX_UPLIMIT_PART)");
+        slowReaderHere();
     }
 
     // [limit-616] uploads to real aMule daemons (tests/uplimit/amule-run.sh starts them in a private network and gives

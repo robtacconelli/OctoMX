@@ -93,6 +93,8 @@ qint64 systemNread(qintptr fd);
 // TCP_MAXSEG with WSAENOPROTOOPT), nor with MX_UPLIMIT_UNTOLD (the rows as under Wine). Without, the uploader's system
 // takes all an eD2k client asked for (3 blocks, 540 KiB) at once on the loopback, whatever the client reads
 bool internetSegmentsWork();
+// [mac-617] macOS: why a slow reader is not faithful here (the loopback's segments above its window), empty when it is
+QString loopbackTooCoarse();
 // [upwin-617] what the system takes from an uploader in front of a downloader that stopped reading (its receive buffer
 // as the fakes': 128 KiB for one that stops, 16 KiB for a slow one), beyond what reached the downloader: what the
 // uploader's system holds unsent. Where the system tells nothing of it (mx::systemTellsNothing) no network sees it:

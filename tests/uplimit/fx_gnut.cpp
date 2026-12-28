@@ -248,6 +248,35 @@ void receiveBufferForAccepted(qintptr listeningFd, int bytes)
 #endif
 }
 
+QString loopbackTooCoarse()
+{
+#ifdef Q_OS_MACOS
+    // [mac-617] the segments of both ends of a loopback connection nobody set: lo0's MTU less the headers (16332 with
+    // macOS's 16384, 1448 with 1500, the workflow's set-up). A set on the reader's end changes only what it sends (macOS
+    // takes TCP_MAXSEG only after the connection), so the uploader keeps the loopback's segment; one above the reader's
+    // window (16 KiB) is not sent until the window reaches a whole segment or the persist timer (5 s) runs out: the
+    // reader then gets a window every 5 s, not its rate (Mac run 7: 5.5 KiB/s for 15). Measured once
+    static const QString why = [] {
+        QTcpServer srv;
+        QTcpSocket rx;
+        if (!srv.listen(QHostAddress::LocalHost)) return QString();
+        rx.connectToHost(srv.serverAddress(), srv.serverPort());
+        if (!rx.waitForConnected(5000) || !srv.waitForNewConnection(5000)) return QString();
+        QTcpSocket *tx = srv.nextPendingConnection();
+        const int connecting = segmentSize(rx.socketDescriptor()), accepting = tx ? segmentSize(tx->socketDescriptor()) : -1;
+        qInfo("UPLIMIT loopback segments: the connecting end %d, the accepting end %d bytes (1448 with lo0's MTU at 1500)", connecting, accepting);
+        delete tx;
+        if (connecting <= 1500 && accepting <= 1500) return QString();
+        return QStringLiteral("the loopback's segments are %1 and %2 bytes, above the slow readers' window of 16 KiB: macOS sends "
+                              "such a reader a window every 5 s (persist timer), not its rate; lo0's MTU was not set to 1500 "
+                              "(the workflow's Test machine set-up)").arg(connecting).arg(accepting);
+    }();
+    return why;
+#else
+    return QString();
+#endif
+}
+
 bool internetSegmentsWork()
 {
 #ifdef Q_OS_WIN
@@ -258,7 +287,7 @@ bool internetSegmentsWork()
     static const bool asWine = qEnvironmentVariableIsSet("MX_UPLIMIT_UNTOLD");
 #ifdef Q_OS_MACOS
     // [mac-617] only when the set after the connection (internetSegmentsConnected) is taken: asked once, on a connection
-    // of its own, and read back
+    // of its own, and read back; and only when the uploader's end has internet segments too (loopbackTooCoarse)
     static const bool taken = [] {
         if (asWine) return false;
         QTcpServer srv;
@@ -273,7 +302,7 @@ bool internetSegmentsWork()
         qInfo("UPLIMIT internet segments after the connection: TCP_MAXSEG read back %d (%s)", mss, ok ? "taken" : "not taken");
         return ok;
     }();
-    return taken;
+    return taken && loopbackTooCoarse().isEmpty();
 #else
     return !asWine;
 #endif
