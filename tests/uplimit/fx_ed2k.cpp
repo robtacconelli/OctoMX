@@ -40,6 +40,8 @@ public:
     QList<std::pair<qint64, qint64>> pending;   // asked: block start, bytes still to come
     qint64 slowBps = 0, allowance = 0;
     QTimer slowTick;
+    QElapsedTimer slowClock;   // [mac-617] since the last tick of slowTick
+    qint64 m_wireRead = 0;     // [mac-617] the bytes it read from its socket (this connection)
     // [ed2kslots-617] stops reading / reads again / stops asking, that many ms after its first data (-1: never)
     qint64 stopReadAfterMs = -1, readAgainAfterMs = -1, stopAskAfterMs = -1;
     qint64 fastAfterMs = -1;   // [ed2kslots-617] r2 slow, then from that many ms after its first data it reads all
@@ -69,6 +71,8 @@ public:
         connect(&sock, &QTcpSocket::disconnected, this, [this] { closedByPeer = true; });
     }
     qint64 got() override { return received; }
+    QAbstractSocket *readerSocket() override { return &sock; }   // [mac-617]
+    qint64 wireRead() override { return m_wireRead; }
     // what came and was not read: its socket's buffers and the part packet it read in part (its file bytes are counted)
     qint64 unread() override { return sock.bytesAvailable() + kernelUnread(sock.socketDescriptor()); }
     void send(quint8 proto, quint8 opcode, const QByteArray &payload)
@@ -110,6 +114,9 @@ public:
             // [ed2kslots-617] r2 what such a downloader leaves with the uploader is what an internet line leaves
             if (!o.exempt && !sock.bind(QHostAddress::LocalHost, 0)) return false;
             internetSegments(sock);
+            // [mac-617] its receive buffer from the first segment on (macOS run 5: set only after the connection, the
+            // buffers of these readers held hundreds of KiB); set again after it below, as before
+            sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, slowBps > 0 ? 16384 : 131072);
         }
         if (slowBps > 0) {
             QObject::connect(&slowTick, &QTimer::timeout, this, [this] {
@@ -121,16 +128,24 @@ public:
                     take();
                     return;
                 }
-                allowance = qMin(allowance + slowBps / 20, slowBps / 10);
+                // [mac-617] by the time since the last tick (was slowBps / 20 a tick): ticks 75 ms apart on a loaded Mac
+                // runner made a reader of 15 KiB/s read 10. At most a tenth of a second's worth, as before
+                const qint64 ms = slowClock.restart();
+                allowance = qMin(allowance + slowBps * ms / 1000, slowBps / 10);
                 take();
             });
+            slowTick.setTimerType(Qt::PreciseTimer);
+            slowClock.start();
             slowTick.start(50);
         }
         sock.connectToHost(QHostAddress::LocalHost, port);
         if (!sock.waitForConnected(5000)) return false;
         // [ed2kslots-617] one that stops reading: 128 KiB, above the loopback's segment of 64 KiB (with 16 KiB the
         // system sent nothing more after it read again: a window under a segment is not worth announcing)
-        if (small) sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, slowBps > 0 ? 16384 : 131072);
+        if (small) {
+            segmentsErrno = internetSegmentsConnected(sock);   // [mac-617] macOS: before its hello, so before any file data
+            sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, slowBps > 0 ? 16384 : 131072);
+        }
         if (stopReadAfterMs >= 0 || stopAskAfterMs >= 0) {   // [ed2kslots-617]
             QObject::connect(&phaseTick, &QTimer::timeout, this, [this] {
                 if (!since.isValid()) return;
@@ -176,6 +191,7 @@ public:
         sock.setReadBufferSize(0);
         m_buf.clear();
         m_counted = 0;
+        m_wireRead = 0;
         pending.clear();
         accepted = false;
         closedByPeer = false;
@@ -227,9 +243,16 @@ public:
         if (paused) return;   // [ed2kslots-617] the socket stays open, nothing is read
         if (slowBps > 0) {
             const qint64 n = qMin<qint64>(allowance, sock.bytesAvailable());
-            if (n > 0) { m_buf += sock.read(n); allowance -= n; }
+            if (n > 0) {
+                const QByteArray chunk = sock.read(n);
+                m_buf += chunk;
+                m_wireRead += chunk.size();
+                allowance -= chunk.size();
+            }
         } else {
-            m_buf += sock.readAll();
+            const QByteArray chunk = sock.readAll();
+            m_buf += chunk;
+            m_wireRead += chunk.size();
         }
         bool more = false;
         while (m_buf.size() >= 6) {
@@ -385,6 +408,19 @@ public:
             if (x.get() == d) return x->askAgain();
         return -1;
     }
+    // [mac-617] the uploader's socket to it (the connection's child: the product keeps it private), what it handed to it
+    // and what it counts as taken
+    QAbstractSocket *uploaderSocket(Down *d) override
+    {
+        e::PeerConnection *pc = connectionOf(d);
+        return pc && pc->conn() ? pc->conn()->findChild<QTcpSocket *>(QString(), Qt::FindDirectChildrenOnly) : nullptr;
+    }
+    void uploaderCounts(Down *d, qint64 *handed, qint64 *taken) override
+    {
+        e::PeerConnection *pc = connectionOf(d);
+        *handed = pc && pc->conn() ? pc->conn()->bytesOut() : -1;
+        *taken = pc && pc->conn() ? pc->conn()->bytesTaken() : -1;
+    }
     // [ed2kslots-617] r2 the uploader's connection to that downloader
     e::PeerConnection *connectionOf(Down *d) const
     {
@@ -434,6 +470,18 @@ qint64 ed2kBookedMs(Side *side, Down *d)
     if (!pc || !pc->conn()) return -1;
     const e::Ed2kConnection::UpWaits w = pc->conn()->upWaits();
     return w.limitMs + w.socketMs + w.dataMs;
+}
+
+QString ed2kSocketFacts(Side *side, Down *d)
+{
+    auto *s = dynamic_cast<Ed2kSide *>(side);
+    auto *x = dynamic_cast<SlotPeer *>(d);
+    e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
+    // the connection's socket is its child (the product keeps it private)
+    const QTcpSocket *up = pc && pc->conn() ? pc->conn()->findChild<QTcpSocket *>(QString(), Qt::FindDirectChildrenOnly) : nullptr;
+    return QStringLiteral("the downloader's socket: %1; the uploader's: %2")
+        .arg(x ? socketFacts(x->sock.socketDescriptor()) : QStringLiteral("none"),
+             up ? socketFacts(up->socketDescriptor()) : QStringLiteral("none"));
 }
 
 qint64 ed2kUnsent(Side *side, Down *d)

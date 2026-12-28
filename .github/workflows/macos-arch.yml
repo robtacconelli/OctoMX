@@ -343,6 +343,13 @@ jobs:
         run: |
           sudo tools/mac/loopback.sh add base
           defaults write NSGlobalDomain NSAppSleepDisabled -bool YES
+          # [mac-617] every part (the upload tests are in parts 1 to 4): no growth of a receive buffer the program set
+          # (the slow readers of tests/uplimit set 16 KiB; macOS grew them to hundreds of KiB). Names a version does not
+          # have are printed as such, the step goes on
+          tcp_keys="net.inet.tcp.doautorcvbuf net.inet.tcp.autorcvbufmax net.inet.tcp.mssdflt net.inet.tcp.sendspace net.inet.tcp.recvspace"
+          for k in $tcp_keys; do echo "before: $k = $(sysctl -n "$k" 2>/dev/null || echo 'not there')"; done
+          sudo sysctl -w net.inet.tcp.doautorcvbuf=0 || echo "net.inet.tcp.doautorcvbuf: not set"
+          for k in $tcp_keys; do echo "after: $k = $(sysctl -n "$k" 2>/dev/null || echo 'not there')"; done
           if [ "${{ steps.part.outputs.setup }}" = loopback ]; then
             sudo tools/mac/loopback.sh add extra
             echo "$(tools/mac/loopback.sh count) loopback addresses"

@@ -1354,6 +1354,7 @@ void TstEngineWiden::untickedFragmentsNotShared()
         // [del-611] the file written to where it is (the same file, completed by some other way or not: that is not known
         // without reading it): still withheld. What ends the entry: another file at its place (another identity and another
         // size), a download that takes the torrent again (its check tells), or 30 days gone
+        const QByteArray fragWas = readFile(frag);   // [mac-617] the fragment, for the other file below
         {
             QFile f(frag);
             QVERIFY(f.open(QIODevice::WriteOnly));
@@ -1367,19 +1368,33 @@ void TstEngineWiden::untickedFragmentsNotShared()
         lib->rescan();
         QVERIFY(lib->waitIdle(30000));   // [frag-611] the scan and every hash it started
         QVERIFY2(!sharedPath(frag) && !listedPath(frag), "the fragment written to in place is offered");
-        // another file at its place (saved by another program: a new file of another size): the user's, shared
+        // another file at its place (saved by another program: a new file of another size): the user's, shared.
+        // [mac-617] the torrent's data where the fragment held data, other bytes in each 4 KiB block the download had not
+        // written (zeros): so it differs from the fragment and from the file written in place above wherever the samples
+        // were taken. They are taken at the engine's first look, which on a slow runner (macOS run 5) came only after the
+        // write in place, and that file and the torrent's data plus one byte were the same at every sample
+        QByteArray other = r.f.data.at(0);
+        int unwritten = 0;
+        for (qint64 at = 0; at < fragWas.size(); at += 4096) {
+            const qint64 n = qMin<qint64>(4096, fragWas.size() - at);
+            if (fragWas.mid(at, n).count('\0') != n) continue;
+            ++unwritten;
+            for (qint64 i = at; i < at + n && i < other.size(); ++i) other[i] = char(other.at(i) ^ 0x5a);
+        }
+        QVERIFY2(unwritten > 0, "the case needs places of file 0 the download did not write");
         {
             const QString tmp = frag + QStringLiteral(".new");
             QFile f(tmp);
             QVERIFY(f.open(QIODevice::WriteOnly));
-            f.write(r.f.data.at(0));
+            f.write(other);
             f.write("+");
             f.close();
             QFile::remove(frag);
             QVERIFY(QFile::rename(tmp, frag));
         }
         // [net-611] the third review (B3): this file holds data at every missing place of the fragment (the torrent's
-        // file and one byte), so its samples say "filled", and that is only taken when the file has not changed for
+        // file, changed where it held zeros, and one byte), so its samples say "filled" (where they were taken of the
+        // fragment; of the file written in place: another content), and that is only taken when the file has not changed for
         // tune.withheldFilledSettleMs (10 minutes) and a read of all its missing places finds no empty block. Here 3 s,
         // looked at every 200 ms (it was shared at once before)
         r.env.tuning.withheldCheckMs = 200;

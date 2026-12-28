@@ -4,8 +4,11 @@
 // other programs do. Each network in its own file (fx_*.cpp): their test helpers have names in common.
 #pragma once
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QList>
+#include <QtCore/QObject>
 #include <QtCore/QString>
+#include <QtCore/QTimer>
 #include <QtNetwork/QAbstractSocket>
 #include <QtNetwork/QHostAddress>
 
@@ -60,6 +63,11 @@ public:
     // [ed2kslots-617] r2 the bytes that reached the downloader's computer and wait there unread (its socket's buffers,
     // Qt's and the system's); -1: not known
     virtual qint64 unread() { return -1; }
+    // [mac-617] its socket to the uploader (nullptr: none, or not a socket of the test); the bytes it read from it, all of
+    // the stream (-1: not counted, got() stands for it); internetSegmentsConnected()'s answer for it
+    virtual QAbstractSocket *readerSocket() { return nullptr; }
+    virtual qint64 wireRead() { return -1; }
+    int segmentsErrno = -1;
 };
 
 // [ed2kslots-617] r2 the bytes in the system's receive queue of a socket (FIONREAD)
@@ -69,6 +77,18 @@ qint64 kernelUnread(qintptr fd);
 // (ten segments, twice): a slow downloader had all it asked for (eMule: 3 blocks of 180 KiB) charged to the limit in its
 // first seconds, which no internet line does (there: about 46 KiB to start, grown only while the line takes more)
 void internetSegments(QAbstractSocket &s);
+// [mac-617] macOS: the segments of an internet line set on a downloader's socket once it is connected, before any file
+// data (XNU takes TCP_MAXSEG only up to the segment size it has: before the connection its default of 512, so
+// internetSegments() does nothing there). 0: set, else the errno of the refusal; -1: not tried (not macOS, or
+// MX_UPLIMIT_UNTOLD)
+int internetSegmentsConnected(QAbstractSocket &s);
+// [mac-617] macOS: the receive buffer of the connections a listening socket of the test accepts (XNU copies it to each),
+// so that it is in place from the first segment; nothing elsewhere
+void receiveBufferForAccepted(qintptr listeningFd, int bytes);
+// [mac-617] what a connected socket really got: its segment size (TCP_MAXSEG; not on Windows), receive and send buffers
+QString socketFacts(qintptr fd);
+// [mac-617] macOS: the bytes in a socket's receive queue by SO_NREAD (-1 elsewhere)
+qint64 systemNread(qintptr fd);
 // [upwin-617] whether internetSegments() can: not on Windows (a segment size is read there, not set: Wine refuses
 // TCP_MAXSEG with WSAENOPROTOOPT), nor with MX_UPLIMIT_UNTOLD (the rows as under Wine). Without, the uploader's system
 // takes all an eD2k client asked for (3 blocks, 540 KiB) at once on the loopback, whatever the client reads
@@ -106,6 +126,41 @@ public:
     // [ed2kslots-617] r3 of each upload with a slot (Gnutella, Soulseek, the OctoMX network): the time between the rule's
     // samples since its slot and how much of it the rule booked to the link (mx::StallWatch); empty: not here
     virtual QList<std::pair<qint64, qint64>> linkBooking() { return {}; }
+    // [mac-617] the uploader's socket to that downloader: by default the socket under uploaderRoot() whose ports are the
+    // downloader's the other way round; what it handed to its socket and what it counts as taken (eD2k; -1 elsewhere)
+    virtual QObject *uploaderRoot() { return nullptr; }
+    virtual QAbstractSocket *uploaderSocket(Down *d);
+    virtual void uploaderCounts(Down *d, qint64 *handed, qint64 *taken) { Q_UNUSED(d) *handed = *taken = -1; }
+};
+
+// [mac-617] one look at a download's connection on both ends (-1: not known). The uploader's: what it handed to its
+// socket, Qt's buffer, the system's send queue as it tells it (mx::systemUnsent), what it counts as taken; on macOS its
+// TCP_CONNECTION_INFO (send window, segment size, send buffer bytes). The downloader's: what it read (all of the stream;
+// else its file bytes), Qt's buffer, the system's receive queue (FIONREAD; macOS also SO_NREAD), its receive buffer
+// (SO_RCVBUF) and segment size (TCP_MAXSEG) read back, on macOS its receive window
+struct WireSample {
+    qint64 at = 0;
+    qint64 handed = -1, backlog = -1, told = -1, taken = -1, sndWnd = -1, sndMss = -1, sndBytes = -1;
+    qint64 read = -1, avail = -1, kernel = -1, nread = -1, rcvbuf = -1, mss = -1, rcvWnd = -1;
+};
+WireSample sampleWire(Side *side, Down *d, qint64 at);
+// [mac-617] the samples of a download every `ms` while it lives (the times of `clock`, or of its own from now)
+class WireWatch : public QObject {
+public:
+    WireWatch(Side *side, Down *d, int ms, const QElapsedTimer *clock = nullptr);
+    QList<WireSample> samples;
+    // one line, pass or fail: the largest receive buffer and receive queue seen, the segment size read back and the
+    // answer of its set (Down::segmentsErrno), and how far what the uploader counts as taken was from what reached the
+    // downloader (eD2k): within a segment the measure is right; else which way it is wrong
+    QString summary() const;
+    void print(const char *tag) const;   // every sample, compactly (for a failure)
+
+private:
+    Side *m_side;
+    Down *m_down;
+    QElapsedTimer m_own;
+    const QElapsedTimer *m_clock;
+    QTimer m_tick;
 };
 
 // [ed2kslots-617] eD2k's upload times (UploadManager: no request for, the hold after it, no data taken for, the hold
@@ -124,6 +179,8 @@ qint64 ed2kUnsent(Side *side, Down *d);
 // [ed2kslots-617] r3 eD2k: the time the uploader's connection to it booked to what its data waited for (the limit, the
 // socket, a request), in all; -1: no connection
 qint64 ed2kBookedMs(Side *side, Down *d);
+// [mac-617] socketFacts() of that downloader's socket and of the uploader's connection to it
+QString ed2kSocketFacts(Side *side, Down *d);
 bool ed2kKeepOpen(Side *side, Down *d);
 int ed2kOutOfParts(Down *d);
 bool ed2kConnected(Down *d);

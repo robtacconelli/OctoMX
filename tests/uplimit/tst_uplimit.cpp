@@ -713,7 +713,9 @@ private slots:
         const QLatin1String in = judgeRows.contains(row) ? QLatin1String("judge")
                                  : !slotRows.contains(row) ? QLatin1String("rules")
                                  : slotRowsFirst.contains(row) ? QLatin1String("slots") : QLatin1String("slots2");
-        if (part != in) QSKIP("in another part (MX_UPLIMIT_PART)");
+        // [mac-617] the repeats of ed2kHonestPaddedEnd's first row, their own entry
+        const bool again = row == QLatin1String("ed2kHonestPaddedEnd") && QString::fromLatin1(QTest::currentDataTag()).contains(QLatin1String(", again"));
+        if ((again ? QLatin1String("again") : in) != part) QSKIP("in another part (MX_UPLIMIT_PART)");
     }
 
     // [limit-616] uploads to real aMule daemons (tests/uplimit/amule-run.sh starts them in a private network and gives
@@ -1178,6 +1180,15 @@ private slots:
         steady.slowBps = 8 * 1024;
         QList<Down *> downs;
         for (const DownOpts &o : {stop, trickle, steady}) QVERIFY(downs.emplace_back(side->add(o)));
+        // [mac-617] the three once a second: a line each always, every sample on a failure
+        WireWatch watchStop(side.get(), downs[0], 1000), watchTrickle(side.get(), downs[1], 1000), watchSteady(side.get(), downs[2], 1000);
+        auto wireLines = qScopeGuard([&] {
+            const std::pair<const char *, WireWatch *> ws[] = {{"stops", &watchStop}, {"trickles", &watchTrickle}, {"steady", &watchSteady}};
+            for (const auto &[who, w] : ws) {
+                qInfo("UPLIMIT wire stallRule %s (the one that %s): %s", QTest::currentDataTag(), who, qPrintable(w->summary()));
+                if (QTest::currentTestFailed()) w->print(who);
+            }
+        });
         QVERIFY(QTest::qWaitFor([&] { for (Down *d : downs) if (d->got() <= 0) return false; return true; }, 30000));
         auto lost = [&] {
             int n = 0;
@@ -2835,6 +2846,12 @@ private slots:
         QList<Down *> downs;
         for (int i = 0; i < 3; ++i) QVERIFY(downs.emplace_back(side->add(DownOpts{})));
         QVERIFY(downs.emplace_back(side->add(dead)));
+        // [mac-617] the one that stops, once a second: one line always, every sample on a failure
+        WireWatch watch(side.get(), downs.last(), 1000);
+        auto wireLines = qScopeGuard([&watch] {
+            qInfo("UPLIMIT wire stallKept (the one that stops): %s", qPrintable(watch.summary()));
+            if (QTest::currentTestFailed()) watch.print("UPLIMIT stallKept");
+        });
         QVERIFY(QTest::qWaitFor([&] { for (Down *d : downs) if (d->got() <= 0) return false; return true; }, 30000));
         QTest::qWait(16000);
         const int before = linesWith(*side, "the client takes no data:");
@@ -3058,6 +3075,12 @@ private slots:
         t.start();   // A's slot: its first byte leaves soon after (the window is the uploader's, from what A took)
         Down *a = side->add(slow);
         QVERIFY(a);
+        // [mac-617] A once a second: one line always, every sample on a failure
+        WireWatch watch(side.get(), a, 1000);
+        auto wireLines = qScopeGuard([&watch] {
+            qInfo("UPLIMIT wire slowRelease %s (A): %s", QTest::currentDataTag(), qPrintable(watch.summary()));
+            if (QTest::currentTestFailed()) watch.print("UPLIMIT slowRelease");
+        });
         Down *b = side->add(DownOpts{});
         QVERIFY(b);
         // on the OctoMX network A's first frame needs 20 s and more through its line of 1.5 KiB/s
@@ -3791,6 +3814,14 @@ private slots:
         QTest::addColumn<bool>("untold");
         QTest::addRow("the system tells") << false;
         QTest::addRow("the system tells nothing") << true;
+#ifndef Q_OS_MACOS
+        if (qEnvironmentVariableIsSet("MX_UPLIMIT_AGAIN"))
+#endif
+        {
+            // [mac-617] the first row three times more on macOS (where it failed once in two runs), in their own entry
+            // (MX_UPLIMIT_PART=again, uplimit_again); elsewhere with MX_UPLIMIT_AGAIN
+            for (int n = 2; n <= 4; ++n) QTest::addRow("the system tells, again %d", n) << false;
+        }
     }
     void ed2kHonestPaddedEnd()
     {
@@ -3811,15 +3842,22 @@ private slots:
         lim.setLimits(0, 60 * 1024);
         std::unique_ptr<Side> side = make(Ed2k);
         QVERIFY(side->start(&lim, root.path(), 1));
+        QElapsedTimer sideClock;   // [mac-617] about the side's own clock (the times of its log lines)
+        sideClock.start();
         DownOpts o;
         o.slowBps = 15 * 1024;
         o.ask = DownOpts::Ask::Padded;
         o.askBlocks = 5;
         Down *a = side->add(o);
         QVERIFY(a);
+        // [mac-617] A's connection on both ends every 250 ms (sampleWire), for the lines below and a failure
+        WireWatch watch(side.get(), a, 250, &sideClock);
+        const QList<WireSample> &wire = watch.samples;
         QVERIFY(QTest::qWaitFor([&] { return a->got() > 0; }, 30000));
         QElapsedTimer t;
         t.start();
+        const qint64 startAt = sideClock.elapsed();
+        const QString sockets = ed2kSocketFacts(side.get(), a);   // [mac-617] what A's connection really got
         Down *b = side->add(DownOpts{});
         QVERIFY(b);
         QTimer again;   // B asks again while it waits (its queued connection is closed after a while, as eMule's)
@@ -3840,6 +3878,52 @@ private slots:
                                  .arg(double(atLost) / 1000, 0, 'f', 1).arg(double(t.elapsed()) / 1000, 0, 'f', 1)
                                  .arg(stallLines(*side)).arg(slowLines(*side)).arg(linesWith(*side, ": no requests for "));
         qInfo("UPLIMIT %s", qPrintable(text));
+        const QList<WireSample> kept = wire;   // as it was at the end (the watch goes on)
+        // [mac-617] whether the system's answer was wrong, pass or fail: the largest fall of what the uploader counts as
+        // taken between two samples; the most the system told as unsent beyond what can be on its way (handed to the
+        // socket, not in Qt's buffer, not read by A); the samples where it told 0 while more than 32 KiB were on their
+        // way beyond what waits unread at A; A's rate (its reads from the first sample to its last read)
+        qint64 fall = 0, fallAt = -1, over = 0, overAt = -1, firstAt = -1, firstRead = 0, lastAt = -1, lastRead = 0;
+        int zeros = 0, valid = 0;
+        for (int i = 0; i < kept.size(); ++i) {
+            const WireSample &w = kept.at(i);
+            const qint64 at = w.at;
+            if (w.handed < 0 || w.read < 0) continue;
+            ++valid;
+            if (i > 0 && kept.at(i - 1).handed >= 0 && kept.at(i - 1).taken - w.taken > fall) {
+                fall = kept.at(i - 1).taken - w.taken;
+                fallAt = at;
+            }
+            const qint64 onWay = w.handed - w.backlog - w.read;
+            if (w.told - onWay > over) {
+                over = w.told - onWay;
+                overAt = at;
+            }
+            zeros += w.told == 0 && onWay - qMax<qint64>(0, w.avail) - qMax<qint64>(0, w.kernel) > 32 * 1024 ? 1 : 0;
+            if (firstAt < 0) {
+                firstAt = at;
+                firstRead = w.read;
+            }
+            if (w.read > lastRead) {
+                lastAt = at;
+                lastRead = w.read;
+            }
+        }
+        qInfo("UPLIMIT wire %s: %d samples; taken fell at most %lld bytes (at %.1f s); told above what can be on its way at "
+              "most %lld bytes (at %.1f s); told 0 with more than 32 KiB on its way %d times; A read %.1f KiB/s; %s",
+              QTest::currentDataTag(), valid, fall, double(fallAt) / 1000, over, double(overAt) / 1000, zeros,
+              lastAt > firstAt ? double(lastRead - firstRead) * 1000 / 1024 / double(lastAt - firstAt) : 0.0, qPrintable(sockets));
+        qInfo("UPLIMIT wire %s: %s", QTest::currentDataTag(), qPrintable(watch.summary()));
+        if (!(gotThen >= all && lostThen == 0 && b->got() > 0 && stallLines(*side) == 0 && slowLines(*side) == 0 &&
+              linesWith(*side, ": no requests for ") == 1)) {
+            // [mac-617] what tells why: the stall or slow line with its figures ("%2 bytes in %3 s": below 0, taken went
+            // back), the uploader's log, and the samples (WireWatch::print). Times: the side's clock
+            qInfo("UPLIMIT why: A's first data at %.1f s; lines %s", double(startAt) / 1000, qPrintable(slowText(*side)));
+            int shown = 0;
+            for (const auto &[at, line] : side->log)
+                if (shown++ < 300) qInfo("UPLIMIT why: %.1f s: %s", double(at) / 1000, qPrintable(line.left(300)));
+            watch.print("UPLIMIT");
+        }
         QVERIFY2(gotThen >= all && lostThen == 0, qPrintable(text));
         QVERIFY2(b->got() > 0 && stallLines(*side) == 0 && slowLines(*side) == 0 && linesWith(*side, ": no requests for ") == 1,
                  qPrintable(text));

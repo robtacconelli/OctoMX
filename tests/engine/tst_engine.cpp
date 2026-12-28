@@ -883,6 +883,9 @@ void TstEngine::sourceHashSetTrustedBlackBox()
     a.pref = c.pref = 1 << 20;
     a.hashSet = c.hashSet = ed2kParts(data);
     c.corrupt = {{P, 2 * P}};   // every byte carol serves in part 1 is bad
+    // [mac-617] and part 1 is all she has: with good parts of hers too her bad bytes could stay under the third of
+    // what she served that the black box bans at (macOS run 5: 24 % and 21 %, a strike, not a ban)
+    c.avail = {{P, 2 * P}};
     const SearchSource sa = ov->addSource(QStringLiteral("ovl://alice"), a, QStringLiteral("alice"));
     const SearchSource sc = ov->addSource(QStringLiteral("ovl://carol"), c, QStringLiteral("carol"));
     env.engineUp();

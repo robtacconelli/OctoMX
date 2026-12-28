@@ -12,6 +12,7 @@
 #include <QtCore/QTimer>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkProxy>
+#include <QtNetwork/QNetworkReply>   // [mac-617] StartsNam
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
 #include <QtCore/QCryptographicHash>
@@ -39,6 +40,21 @@
 
 using namespace mx;
 using namespace mx::web;
+
+// [mac-617] the time each request of a provider starts (ms of `clock`, when started) and its path, as it asks the access
+// manager for it
+class StartsNam : public QNetworkAccessManager {
+public:
+    const QElapsedTimer *clock = nullptr;
+    QList<std::pair<qint64, QString>> starts;
+
+protected:
+    QNetworkReply *createRequest(Operation op, const QNetworkRequest &req, QIODevice *data) override
+    {
+        starts.append({clock && clock->isValid() ? clock->elapsed() : -1, req.url().path()});
+        return QNetworkAccessManager::createRequest(op, req, data);
+    }
+};
 
 static QByteArray sample(const QString &name)
 {
@@ -469,7 +485,8 @@ private slots:
             ProviderDef def;
             QString err;
             QVERIFY2(parseProviderDef(o, &def, &err), qPrintable(err));
-            QNetworkAccessManager nam;
+            StartsNam nam;
+            nam.clock = &clock;
             HttpEnvironment env;
             env.nam = &nam;
             HttpIndexProvider index(def, &env);
@@ -488,9 +505,20 @@ private slots:
             QCOMPARE(detailAt.size(), 10);   // all ten within the window, before and now
             QCOMPARE(rows.first().at(1).value<QList<TorrentRecord>>().size(), 10);
             const int gap = before ? 1000 : 250;
-            QVERIFY2(detailAt.first() - pageAt.first() >= gap * 95 / 100, qPrintable(QStringLiteral("%1 ms").arg(detailAt.first() - pageAt.first())));
-            for (int i = 1; i < detailAt.size(); ++i)
-                QVERIFY2(detailAt.at(i) - detailAt.at(i - 1) >= gap * 95 / 100, qPrintable(QStringLiteral("%1 ms").arg(detailAt.at(i) - detailAt.at(i - 1))));
+            // [mac-617] the pace as the provider started the requests (before: as they came to the server of the test,
+            // whose handler runs on the same thread and was late by up to 50 ms on a loaded macOS runner: 201 ms). The
+            // provider starts the next one when its clock, started after the last start returned, says the interval is
+            // past: the gap or more, 1 ms less by the rounding of the two clocks
+            QList<qint64> pageStart, detailStart;
+            for (const auto &[at, path] : std::as_const(nam.starts))
+                (path.startsWith(QLatin1String("/metadata/")) ? detailStart : pageStart) << at;
+            QCOMPARE(pageStart.size(), 1);
+            QCOMPARE(detailStart.size(), 10);
+            QVERIFY2(detailStart.first() - pageStart.first() >= gap - 1,
+                     qPrintable(QStringLiteral("%1 ms (came %2 ms)").arg(detailStart.first() - pageStart.first()).arg(detailAt.first() - pageAt.first())));
+            for (int i = 1; i < detailStart.size(); ++i)
+                QVERIFY2(detailStart.at(i) - detailStart.at(i - 1) >= gap - 1,
+                         qPrintable(QStringLiteral("%1 ms (came %2 ms)").arg(detailStart.at(i) - detailStart.at(i - 1)).arg(detailAt.at(i) - detailAt.at(i - 1))));
             qInfo("%s: the page at %lld ms, the last details request at %lld ms, the first row at %lld ms", before ? "before" : "now",
                   pageAt.first(), detailAt.last(), firstRow);
         }

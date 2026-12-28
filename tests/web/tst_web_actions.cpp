@@ -474,6 +474,20 @@ QByteArray rowsAnswer(const QString &linkBase, const QByteArray &secret = "token
                             + "\",\"torrent\":\"" + b + "/t/1.torrent\",\"http\":\"" + b + "/f/1.mkv\",\"page\":\"" + b + "/p/1\"}]");
 }
 
+// [mac-617] the time each request of the provider starts (ms of `clock`), as it asks the access manager for it
+class StartsNam : public QNetworkAccessManager {
+public:
+    QElapsedTimer clock;
+    QList<qint64> starts;
+    StartsNam() { clock.start(); }
+
+protected:
+    QNetworkReply *createRequest(Operation op, const QNetworkRequest &req, QIODevice *data) override
+    {
+        starts << clock.elapsed();
+        return QNetworkAccessManager::createRequest(op, req, data);
+    }
+};
 
 // [maps-618] round 4: a site with a page of `items` rows at /s and their details at /d/<id>; details requests are held
 // until released (hold), the page too with holdPages. `most`: the most requests held at once; `connections`: the most
@@ -2623,14 +2637,14 @@ private slots:
     }
     void detailsKeepTheirIntervalAndWindow()
     {
-        // 400 ms between starts: page, details 1, 2, 3 at least that far apart (a timer may end up to 5 % early)
+        // 400 ms between starts: page, details 1, 2, 3 at least that far apart ([mac-617] the provider looks at its clock before each start)
         {
             HoldSite site(3, false);
             ProviderDef def;
             QString err;
             QVERIFY2(parseProviderDef(detailsDefinition(QStringLiteral("r4-interval"), site.base(), 400, 3), &def, &err), qPrintable(err));
             def.matchName = false;
-            QNetworkAccessManager nam;
+            StartsNam nam;
             HttpEnvironment env;
             env.nam = &nam;
             HttpIndexProvider index(def, &env);
@@ -2641,8 +2655,14 @@ private slots:
             index.search(q);
             QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
             QCOMPARE(site.came.size(), 4);
-            for (int i = 1; i < site.came.size(); ++i)
-                QVERIFY2(site.came.at(i) - site.came.at(i - 1) >= 380, qPrintable(QStringLiteral("request %1 came %2 ms after the one before").arg(i).arg(site.came.at(i) - site.came.at(i - 1))));
+            // [mac-617] the starts as the provider made them (before: as they came to the site, which a loaded macOS
+            // runner put 373 ms apart for starts 400 ms apart): the interval or more, 1 ms less by the rounding of the
+            // provider's clock and this one (tst_web.cpp internetArchivePace the same)
+            QCOMPARE(nam.starts.size(), 4);
+            for (int i = 1; i < nam.starts.size(); ++i)
+                QVERIFY2(nam.starts.at(i) - nam.starts.at(i - 1) >= 399,
+                         qPrintable(QStringLiteral("request %1 started %2 ms after the one before (came %3 ms after it)")
+                                        .arg(i).arg(nam.starts.at(i) - nam.starts.at(i - 1)).arg(site.came.at(i) - site.came.at(i - 1))));
         }
         // 3400 ms: within kDetailsWindowMs (10 s) two details can start (at about 3.4 s and 6.8 s), the other three not
         {

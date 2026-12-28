@@ -96,6 +96,11 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>   // [mac-617] SIGPIPE ignored
+#endif
+#ifdef Q_OS_MACOS
+#include <mach/mach.h>   // [mac-617] the resident size (no /proc there)
 #endif
 #include <fcntl.h>
 #include <unistd.h>
@@ -386,13 +391,26 @@ QString revBase32At616(const QByteArray &in)
 struct RevFlooder {
     std::atomic<bool> stop{false};
     std::atomic<qint64> sent{0};
+    // [mac-617] the sends that failed, by errno (the Intel Mac's run died of SIGPIPE in this thread)
+    std::atomic<qint64> epipe{0}, enobufs{0}, eagain{0}, other{0};
     std::thread th;
     std::vector<int> fds;
+    QString errors() const
+    {
+        return QStringLiteral("sends failed: EPIPE %1, ENOBUFS %2, EAGAIN %3, other %4")
+            .arg(epipe.load()).arg(enobufs.load()).arg(eagain.load()).arg(other.load());
+    }
     RevFlooder(const QList<QList<QByteArray>> &pool, quint16 target, int perSecond, int ports)
     {
         for (int i = 0; i < ports; ++i) {
             const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);   // SOCK_NONBLOCK is not there on macOS
             if (fd >= 0) ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+            if (fd >= 0) {   // [mac-617] a failed send is an error, not a signal (where MSG_NOSIGNAL is not known)
+                const int one = 1;
+                ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+            }
+#endif
             sockaddr_in a{};
             a.sin_family = AF_INET;
             a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -414,8 +432,16 @@ struct RevFlooder {
                     continue;
                 }
                 const int fd = fds[size_t(n % qint64(fds.size()))];
-                for (const QByteArray &d : pool[int(n % pool.size())])
-                    ::sendto(fd, d.constData(), size_t(d.size()), 0, reinterpret_cast<const sockaddr *>(&to), sizeof to);
+#ifdef MSG_NOSIGNAL
+                constexpr int flags = MSG_NOSIGNAL;   // [mac-617]
+#else
+                constexpr int flags = 0;
+#endif
+                for (const QByteArray &d : pool[int(n % pool.size())]) {
+                    if (::sendto(fd, d.constData(), size_t(d.size()), flags, reinterpret_cast<const sockaddr *>(&to), sizeof to) >= 0) continue;
+                    const int e = errno;
+                    (e == EPIPE ? epipe : e == ENOBUFS ? enobufs : e == EAGAIN ? eagain : other)++;
+                }
                 ++n;
                 sent = n;
             }
@@ -433,6 +459,7 @@ struct RevFlooder {
 struct RevFlooder {
     std::atomic<qint64> sent{0};
     RevFlooder(const QList<QList<QByteArray>> &, quint16, int, int) {}
+    QString errors() const { return QString(); }
 };
 #endif
 
@@ -447,6 +474,9 @@ private slots:
         QuicEndpoint::s_quicMsgForTests = [](const QuicEndpoint *e, bool sent, int type, QByteArrayView d) { frames()[e].msg(sent, type, d); };
         m_guardFrom = QuicEndpoint::s_guardFrom;            // r3: the rows that change them get the shipped values back
         m_newFlowsPerSecond = QuicEndpoint::s_newFlowsPerSecond;
+#ifndef Q_OS_WIN
+        ::signal(SIGPIPE, SIG_IGN);   // [mac-617] a send of the test's own sockets that fails is no end of the program
+#endif
     }
 
     void cleanup()
@@ -1621,9 +1651,17 @@ private slots:
     }
     static qint64 revRssKb()
     {
+#ifdef Q_OS_MACOS
+        // [mac-617] the resident size now, as /proc/self/statm says it on Linux (macOS has no /proc: it said +0 KB)
+        mach_task_basic_info_data_t info{};
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (::task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return 0;
+        return qint64(info.resident_size / 1024);
+#else
         QFile f(QStringLiteral("/proc/self/statm"));
         if (!f.open(QIODevice::ReadOnly)) return 0;
         return f.readAll().split(' ').value(1).toLongLong() * 4;
+#endif
     }
     static qint64 heapKb()                                  // [ed3kidle-617] r3: glibc's heap in use; 0 elsewhere
     {
@@ -2827,25 +2865,30 @@ private slots:
         QPointer<QuicConn> c = cli->dial(r.n->id(), relay.ep(), 10000);
         bool stopped = false;
         qint64 sent = 0, readyAt = -1;
+        QString stoppedErrors;   // [mac-617] the flooder's failed sends, when it stopped
         while (t.elapsed() < 12000 && c && !c->isClosed() && !c->isReady()) {
             QTest::qWait(10);
             if (!stopped && t.elapsed() >= 3000) {
                 stopped = true;
                 if (flood) sent = flood->sent;
+                if (flood) stoppedErrors = flood->errors();
                 flood.reset();
             }
         }
         if (c && c->isReady()) readyAt = t.elapsed();
         if (flood) sent = flood->sent;
+        QString floodErrors;   // [mac-617]
+        if (flood) floodErrors = flood->errors();
         flood.reset();
         const double cpu = revCpuMs() - c0;
         const double secs = (t.elapsed() + 1000) / 1000.0;
         qInfo("%d forged a second (%lld sent, %d flows when the dial began): the honest dial %s at %lld ms (the flood stopped at "
               "3 s); %d Retry (%.0f a second); process CPU %.0f ms (%.0f ms/s, the flooder thread included), RSS %+lld KB; "
-              "the dialler dropped %d foreign packets",
+              "the dialler dropped %d foreign packets; %s",
               perSecond, sent, fullFlows, readyAt >= 0 ? "connected" : "failed", readyAt >= 0 ? readyAt : t.elapsed(),
               r.n->quic()->retriesSent() - retries0, (r.n->quic()->retriesSent() - retries0) / secs, cpu, cpu / secs,
-              revRssKb() - m0, cli->initialsRefused());
+              revRssKb() - m0, cli->initialsRefused(),
+              qPrintable(floodErrors.isEmpty() ? (stoppedErrors.isEmpty() ? QStringLiteral("no flood") : stoppedErrors) : floodErrors));
         delete cli;
         if (perSecond <= 2000) QVERIFY(readyAt >= 0);
     }

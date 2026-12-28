@@ -823,8 +823,20 @@ void TstEngineRemove::withheldByIdentity()
     QVERIFY(QFile::rename(frag + QStringLiteral(".new"), frag));
     QTest::qWait(1000);
     QVERIFY(QTest::qWaitFor([&] { return !readFile(env.root + QStringLiteral("/withheld-files.json")).contains("frag.bin"); }, 10000));
-    settle();
-    QVERIFY2(listed(frag), "another file at the place stays withheld");
+    // [mac-617] listed by a scan that starts after its release: one more every 3 s until it is (one settle() could
+    // wait for a scan that began before the release, macOS run 5)
+    QElapsedTimer since;
+    since.start();
+    qint64 scannedAt = -3000;
+    const bool shown = QTest::qWaitFor([&] {
+        if (listed(frag)) return true;
+        if (!lib->isScanning() && since.elapsed() - scannedAt >= 3000) {
+            lib->rescan();
+            scannedAt = since.elapsed();
+        }
+        return false;
+    }, 30000);
+    QVERIFY2(shown, "another file at the place stays withheld");
 }
 
 // [net-611] B1: an identity noted without a birth time (ext3, some ext4, NFS, FUSE; here: an entry written so) is kept as

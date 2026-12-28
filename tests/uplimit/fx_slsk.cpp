@@ -49,6 +49,9 @@ public:
         : name(who), slowBps(slow), stopReadAfterMs(stopAfter)
     {
         if (!fl.listen(QHostAddress::LocalHost, 0)) return;
+        // [mac-617] macOS: the receive buffer of its file connection from the first segment on (set on the accepted
+        // socket, as below, macOS grew it to hundreds of KiB); nothing elsewhere
+        if (slowBps > 0 || stopReadAfterMs >= 0) receiveBufferForAccepted(fl.socketDescriptor(), slowBps > 0 ? 16384 : 131072);
         FakeServer::User u;
         u.port = fl.serverPort();
         srv.users.insert(name, u);
@@ -69,6 +72,7 @@ public:
     ~Taker() override { qDeleteAll(accepted); }
     qint64 got() override { return received; }
     qint64 unread() override { return f ? f->bytesAvailable() + kernelUnread(f->socketDescriptor()) : -1; }
+    QAbstractSocket *readerSocket() override { return f.data(); }   // [mac-617]
     void queue(const QString &path) { p.write(frame32(peer::QueueUpload, Writer().str(path).d)); }
     void messages(QTcpSocket *s, In &x)
     {
@@ -114,17 +118,24 @@ public:
             if (x.raw.size() < 4) return;
             x.raw.remove(0, 4);   // the token of the transfer
             tokenRead = true;
-            s->write(QByteArray(8, '\0'));   // from the start
-            since.start();
+            // [mac-617] its buffers and (macOS) segments in place before the offset goes out (was after it): no file data
+            // comes before
             if (stopReadAfterMs >= 0) {   // 128 KiB: above the loopback's segment size
                 s->setReadBufferSize(4096);
                 s->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 131072);
-                QObject::connect(&phase, &QTimer::timeout, s, [this] { paused = since.elapsed() >= stopReadAfterMs; });
-                phase.start(20);
             }
             if (slowBps > 0) {
                 s->setReadBufferSize(4096);
                 s->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
+            }
+            if (slowBps > 0 || stopReadAfterMs >= 0) segmentsErrno = internetSegmentsConnected(*s);
+            s->write(QByteArray(8, '\0'));   // from the start
+            since.start();
+            if (stopReadAfterMs >= 0) {
+                QObject::connect(&phase, &QTimer::timeout, s, [this] { paused = since.elapsed() >= stopReadAfterMs; });
+                phase.start(20);
+            }
+            if (slowBps > 0) {
                 QObject::connect(&slowTick, &QTimer::timeout, s, [this, s] {
                     allowance = qMin(allowance + slowBps / 20, slowBps / 10);
                     incoming(s);
@@ -198,6 +209,7 @@ public:
     // [ed2kslots-617] r2 it asks for the file again (QueueUpload, as the programs do when told the upload failed): 1 when
     // its file waits in the uploader's queue (asked again, it keeps its place)
     QList<std::pair<qint64, qint64>> linkBooking() override { return plugin->uploads()->linkBooking(); }   // [ed2kslots-617] r3
+    QObject *uploaderRoot() override { return plugin.get(); }   // [mac-617]
     int askAgain(Down *d) override
     {
         for (const auto &t : takers) {

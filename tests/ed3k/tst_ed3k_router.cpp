@@ -1687,7 +1687,10 @@ private slots:
         const Node::Frozen minute;                     // the limits "a minute": one minute however slow the machine
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
+        QElapsedTimer phase;   // [mac-617]
+        phase.start();
         const QMap<int, int> types = flood(bad.get(), cb, keywordStore(*id, "overword", 1, t + 3600), 15000);
+        const qint64 floodMs = phase.elapsed();
         QString seen;
         for (auto it = types.constBegin(); it != types.constEnd(); ++it) seen += QString(" %1:%2").arg(it.key()).arg(it.value());
         QVERIFY2(types.value(int(Msg::KadAnswer)) + types.value(int(Msg::Error)) == 15000, qPrintable(seen));
@@ -1696,7 +1699,13 @@ private slots:
         find.kind = int(Kind::Keyword);
         find.target = keywordTarget("overword");
         find.search.emplace();
-        QCOMPARE(ask(other.get(), co, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+        // [mac-617] reached again: a connection with no exchange open closes itself 27 s after its last packet (6.17's
+        // idle close), and the flood took longer than that on a slow runner (the answer was none at all, -1)
+        co = connectTo(other.get(), r.contact);
+        QVERIFY2(co, qPrintable(QStringLiteral("the other host not reached again; the flood took %1 ms").arg(floodMs)));
+        const int found = ask(other.get(), co, Msg::KadRequest, find.encode()).type;
+        QVERIFY2(found == int(Msg::KadAnswer),
+                 qPrintable(QStringLiteral("the other host's search: answer %1 (KadAnswer %2); the flood took %3 ms").arg(found).arg(int(Msg::KadAnswer)).arg(floodMs)));
         QCOMPARE(resultsOf(ask(other.get(), co, Msg::KadRequest, keywordStore(*id, "otherword", 2, t + 3600))),
                  QList<quint64>(2, quint64(Stored)));
         QVERIFY2(k->answersCounted() <= k->maxPerHost + 2, qPrintable(QString::number(k->answersCounted())));
@@ -1761,13 +1770,36 @@ private slots:
         const qint64 t = QDateTime::currentSecsSinceEpoch();
         const auto id = Identity::generate();
         int answered = 0, stored = 0;
-        for (int i = 0; i < 8; ++i)
+        // [mac-617] each host reached again before it asks: a connection with no exchange open closes itself 27 s after
+        // its last packet (6.17's idle close), and this phase took longer than that on a slow runner: a closed one ended
+        // its loop at once with no answer (-1), and the row passed without testing anything. Each loop must end refused
+        QElapsedTimer phase;
+        phase.start();
+        for (int i = 0; i < 8; ++i) {
+            cs[i] = connectTo(heavy[i].get(), r.contact);
+            QVERIFY2(cs[i], qPrintable(QStringLiteral("heavy host %1 not reached again at %2 ms").arg(i).arg(phase.elapsed())));
             stored += int(resultsOf(ask(heavy[i].get(), cs[i], Msg::KadRequest, keywordStore(*id, "lightword", 100, t + 3600))).count(quint64(Stored)));
-        for (int i = 0; i < 8; ++i)
-            while (ask(heavy[i].get(), cs[i], Msg::KadRequest, find.encode()).type == int(Msg::KadAnswer)) ++answered;
+        }
+        QStringList ends;
+        for (int i = 0; i < 8; ++i) {
+            cs[i] = connectTo(heavy[i].get(), r.contact);
+            QVERIFY2(cs[i], qPrintable(QStringLiteral("heavy host %1 not reached again at %2 ms").arg(i).arg(phase.elapsed())));
+            int last = -1, mine = 0;
+            while ((last = ask(heavy[i].get(), cs[i], Msg::KadRequest, find.encode()).type) == int(Msg::KadAnswer)) ++mine;
+            answered += mine;
+            ends << QStringLiteral("%1 answered then %2").arg(mine).arg(last);
+            QVERIFY2(last == int(Msg::Error), qPrintable(QStringLiteral("heavy host %1 was not refused (Error %2): %3; the phase took %4 ms")
+                                                          .arg(i).arg(int(Msg::Error)).arg(ends.join(QStringLiteral(", "))).arg(phase.elapsed())));
+        }
+        const qint64 heavyMs = phase.elapsed();
         QVERIFY2(stored <= 500, qPrintable(QString::number(stored)));       // 6 hosts' worth and two light ones
         QVERIFY2(answered + 8 <= 500, qPrintable(QString::number(answered)));
-        QCOMPARE(ask(light.get(), cl, Msg::KadRequest, find.encode()).type, int(Msg::KadAnswer));
+        cl = connectTo(light.get(), r.contact);   // [mac-617] reached again, as the heavy ones
+        QVERIFY2(cl, qPrintable(QStringLiteral("the light host not reached again; the heavy hosts' phase took %1 ms").arg(heavyMs)));
+        const int lightAnswer = ask(light.get(), cl, Msg::KadRequest, find.encode()).type;
+        QVERIFY2(lightAnswer == int(Msg::KadAnswer), qPrintable(QStringLiteral("the light host's search: answer %1 (KadAnswer %2); the heavy hosts: %3; "
+                                                                               "their phase took %4 ms")
+                                                                    .arg(lightAnswer).arg(int(Msg::KadAnswer)).arg(ends.join(QStringLiteral(", "))).arg(heavyMs)));
         QCOMPARE(resultsOf(ask(light.get(), cl, Msg::KadRequest, keywordStore(*id, "lightword", 1, t + 3600))), QList<quint64>({Stored}));
     }
 

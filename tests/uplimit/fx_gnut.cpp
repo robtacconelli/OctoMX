@@ -23,6 +23,7 @@
 #include <netinet/tcp.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <cerrno>
 #endif
 
 namespace uplimit {
@@ -39,6 +40,214 @@ qint64 kernelUnread(qintptr fd)
 #endif
 }
 
+QString socketFacts(qintptr fd)
+{
+    if (fd < 0) return QStringLiteral("no socket");
+    int rcv = -1, snd = -1;
+#ifdef Q_OS_WIN
+    int len = int(sizeof rcv);
+    ::getsockopt(SOCKET(fd), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<char *>(&rcv), &len);
+    len = int(sizeof snd);
+    ::getsockopt(SOCKET(fd), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char *>(&snd), &len);
+    return QStringLiteral("rcvbuf %1, sndbuf %2").arg(rcv).arg(snd);
+#else
+    int mss = -1;
+    socklen_t len = sizeof mss;
+    ::getsockopt(int(fd), IPPROTO_TCP, TCP_MAXSEG, &mss, &len);
+    len = sizeof rcv;
+    ::getsockopt(int(fd), SOL_SOCKET, SO_RCVBUF, &rcv, &len);
+    len = sizeof snd;
+    ::getsockopt(int(fd), SOL_SOCKET, SO_SNDBUF, &snd, &len);
+    return QStringLiteral("mss %1, rcvbuf %2, sndbuf %3").arg(mss).arg(rcv).arg(snd);
+#endif
+}
+
+qint64 systemNread(qintptr fd)
+{
+#if defined(Q_OS_MACOS) && defined(SO_NREAD)
+    int n = 0;
+    socklen_t len = sizeof n;
+    return fd >= 0 && ::getsockopt(int(fd), SOL_SOCKET, SO_NREAD, &n, &len) == 0 ? qint64(n) : -1;
+#else
+    Q_UNUSED(fd)
+    return -1;
+#endif
+}
+
+// [mac-617] ------------------------------------------------------------------ one look at a download's connection
+namespace {
+int intOption(qintptr fd, int level, int name)
+{
+    if (fd < 0) return -1;
+    int v = -1;
+#ifdef Q_OS_WIN
+    int len = int(sizeof v);
+    return ::getsockopt(SOCKET(fd), level, name, reinterpret_cast<char *>(&v), &len) == 0 ? v : -1;
+#else
+    socklen_t len = sizeof v;
+    return ::getsockopt(int(fd), level, name, &v, &len) == 0 ? v : -1;
+#endif
+}
+
+int segmentSize(qintptr fd)
+{
+#ifdef Q_OS_WIN
+    Q_UNUSED(fd)
+    return -1;
+#else
+    return intOption(fd, IPPROTO_TCP, TCP_MAXSEG);
+#endif
+}
+
+// macOS: the send window, segment size and send buffer bytes, or the receive window, of a connection (-1 elsewhere)
+void connectionInfo(qintptr fd, qint64 *sndWnd, qint64 *maxSeg, qint64 *sndBytes, qint64 *rcvWnd)
+{
+#if defined(Q_OS_MACOS) && defined(TCP_CONNECTION_INFO)
+    tcp_connection_info i{};
+    socklen_t len = sizeof i;
+    if (fd >= 0 && ::getsockopt(int(fd), IPPROTO_TCP, TCP_CONNECTION_INFO, &i, &len) == 0) {
+        if (sndWnd) *sndWnd = qint64(i.tcpi_snd_wnd);
+        if (maxSeg) *maxSeg = qint64(i.tcpi_maxseg);
+        if (sndBytes) *sndBytes = qint64(i.tcpi_snd_sbbytes);
+        if (rcvWnd) *rcvWnd = qint64(i.tcpi_rcv_wnd);
+    }
+#else
+    Q_UNUSED(fd) Q_UNUSED(sndWnd) Q_UNUSED(maxSeg) Q_UNUSED(sndBytes) Q_UNUSED(rcvWnd)
+#endif
+}
+} // namespace
+
+QAbstractSocket *Side::uploaderSocket(Down *d)
+{
+    QObject *root = uploaderRoot();
+    QAbstractSocket *r = d ? d->readerSocket() : nullptr;
+    if (!root || !r || r->state() != QAbstractSocket::ConnectedState) return nullptr;
+    for (QTcpSocket *x : root->findChildren<QTcpSocket *>())
+        if (x->state() == QAbstractSocket::ConnectedState && x->localPort() == r->peerPort() && x->peerPort() == r->localPort()) return x;
+    return nullptr;
+}
+
+WireSample sampleWire(Side *side, Down *d, qint64 at)
+{
+    WireSample w;
+    w.at = at;
+    if (QAbstractSocket *up = side->uploaderSocket(d)) {
+        w.backlog = up->bytesToWrite();
+        w.told = mx::systemUnsent(up);
+        connectionInfo(up->socketDescriptor(), &w.sndWnd, &w.sndMss, &w.sndBytes, nullptr);
+    }
+    side->uploaderCounts(d, &w.handed, &w.taken);
+    w.read = d->wireRead() >= 0 ? d->wireRead() : d->got();
+    if (QAbstractSocket *r = d->readerSocket(); r && r->state() == QAbstractSocket::ConnectedState) {
+        const qintptr fd = r->socketDescriptor();
+        w.avail = r->bytesAvailable();
+        w.kernel = kernelUnread(fd);
+        w.nread = systemNread(fd);
+        w.rcvbuf = intOption(fd, SOL_SOCKET, SO_RCVBUF);
+        w.mss = segmentSize(fd);
+        connectionInfo(fd, nullptr, nullptr, nullptr, &w.rcvWnd);
+    }
+    return w;
+}
+
+WireWatch::WireWatch(Side *side, Down *d, int ms, const QElapsedTimer *clock) : m_side(side), m_down(d), m_clock(clock)
+{
+    m_own.start();
+    m_tick.setTimerType(Qt::PreciseTimer);
+    connect(&m_tick, &QTimer::timeout, this, [this] {
+        samples.append(sampleWire(m_side, m_down, m_clock ? m_clock->elapsed() : m_own.elapsed()));
+    });
+    m_tick.start(ms);
+}
+
+QString WireWatch::summary() const
+{
+    qint64 rcvbuf = -1, kernel = -1, mss = -1, rcvWnd = -1, sndWnd = -1, worst = 0, worstAt = -1, lasting = 0, lastingAt = -1;
+    QList<std::pair<qint64, qint64>> offs;   // (at, taken - what reached the downloader)
+    for (const WireSample &w : samples) {
+        rcvbuf = qMax(rcvbuf, w.rcvbuf);
+        kernel = qMax(kernel, w.kernel);
+        rcvWnd = qMax(rcvWnd, w.rcvWnd);
+        sndWnd = qMax(sndWnd, w.sndWnd);
+        if (w.mss > 0) mss = w.mss;
+        // what the uploader counts as taken against what reached the downloader (read, Qt's buffer, the system's queue)
+        if (w.taken >= 0 && w.avail >= 0 && w.kernel >= 0) offs.append({w.at, w.taken - (w.read + w.avail + w.kernel)});
+    }
+    for (int i = 0; i < offs.size(); ++i) {
+        if (i == 0 || qAbs(offs.at(i).second) > qAbs(worst)) {
+            worst = offs.at(i).second;
+            worstAt = offs.at(i).first;
+        }
+        // a difference that lasts three samples in a row (one that is gone at the next sample is data the downloader
+        // has and has not acknowledged yet: a delayed ACK), the smallest of the three
+        if (i + 2 < offs.size()) {
+            const qint64 a = offs.at(i).second, b = offs.at(i + 1).second, c = offs.at(i + 2).second;
+            if ((a > 0) == (b > 0) && (b > 0) == (c > 0)) {
+                const qint64 least = qAbs(a) < qAbs(b) ? (qAbs(a) < qAbs(c) ? a : c) : (qAbs(b) < qAbs(c) ? b : c);
+                if (qAbs(least) > qAbs(lasting)) {
+                    lasting = least;
+                    lastingAt = offs.at(i).first;
+                }
+            }
+        }
+    }
+    const qint64 segment = mss > 0 ? mss : 16384, bound = 2 * segment + 4096;
+    const QString verdict = offs.isEmpty() ? QStringLiteral("taken not known here")
+                            : qAbs(lasting) <= bound ? QStringLiteral("the product's measure of taken is right (no difference above two "
+                                                                      "segments lasted three samples)")
+                            : lasting < 0 ? QStringLiteral("taken short for three samples and more: the system's figure (SO_NWRITE / "
+                                                           "SIOCOUTQ) was too high, a PRODUCT finding")
+                                          : QStringLiteral("taken above what reached the downloader for three samples and more: the "
+                                                           "system's figure was too low, a PRODUCT finding");
+    return QStringLiteral("%1 samples; the downloader's receive buffer (SO_RCVBUF) at most %2, its receive queue (FIONREAD) at most %3, "
+                          "TCP_MAXSEG read back %4 (its set after the connection: %5), receive window at most %6, the uploader's send "
+                          "window at most %7; taken against what reached the downloader (%8 samples): at worst %9 bytes at %10 s, "
+                          "lasting %11 bytes at %12 s: %13")
+        .arg(samples.size()).arg(rcvbuf).arg(kernel).arg(mss)
+        .arg(m_down->segmentsErrno < 0 ? QStringLiteral("not tried") : m_down->segmentsErrno == 0 ? QStringLiteral("taken")
+                                                                      : QStringLiteral("errno %1").arg(m_down->segmentsErrno))
+        .arg(rcvWnd).arg(sndWnd).arg(offs.size()).arg(worst).arg(double(worstAt) / 1000, 0, 'f', 1)
+        .arg(lasting).arg(double(lastingAt) / 1000, 0, 'f', 1).arg(verdict);
+}
+
+void WireWatch::print(const char *tag) const
+{
+    qInfo("%s wire (at: handed/Qt's buffer/told/taken/send window|read/Qt's buffer/FIONREAD/SO_RCVBUF/TCP_MAXSEG/receive window):", tag);
+    QStringList l;
+    for (const WireSample &w : samples) {
+        l << QStringLiteral("%1:%2/%3/%4/%5/%6|%7/%8/%9/%10/%11/%12")
+                 .arg(double(w.at) / 1000, 0, 'f', 2).arg(w.handed).arg(w.backlog).arg(w.told).arg(w.taken).arg(w.sndWnd)
+                 .arg(w.read).arg(w.avail).arg(w.kernel).arg(w.rcvbuf).arg(w.mss).arg(w.rcvWnd);
+        if (l.size() == 6) {
+            qInfo("%s wire: %s", tag, qPrintable(l.join(QLatin1Char(' '))));
+            l.clear();
+        }
+    }
+    if (!l.isEmpty()) qInfo("%s wire: %s", tag, qPrintable(l.join(QLatin1Char(' '))));
+}
+
+int internetSegmentsConnected(QAbstractSocket &s)
+{
+#ifdef Q_OS_MACOS
+    if (qEnvironmentVariableIsSet("MX_UPLIMIT_UNTOLD") || s.socketDescriptor() < 0) return -1;
+    const int mss = 1400;
+    return ::setsockopt(int(s.socketDescriptor()), IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof mss) == 0 ? 0 : errno;
+#else
+    Q_UNUSED(s)
+    return -1;
+#endif
+}
+
+void receiveBufferForAccepted(qintptr listeningFd, int bytes)
+{
+#ifdef Q_OS_MACOS
+    if (listeningFd >= 0) ::setsockopt(int(listeningFd), SOL_SOCKET, SO_RCVBUF, &bytes, sizeof bytes);
+#else
+    Q_UNUSED(listeningFd)
+    Q_UNUSED(bytes)
+#endif
+}
+
 bool internetSegmentsWork()
 {
 #ifdef Q_OS_WIN
@@ -47,7 +256,27 @@ bool internetSegmentsWork()
     // [upwin-617] MX_UPLIMIT_UNTOLD: as under Wine (Windows code on Linux sockets, TCP_MAXSEG refused: WSAENOPROTOOPT):
     // the loopback's own segments, and the system's buffers grow to megabytes in front of a downloader that reads slowly
     static const bool asWine = qEnvironmentVariableIsSet("MX_UPLIMIT_UNTOLD");
+#ifdef Q_OS_MACOS
+    // [mac-617] only when the set after the connection (internetSegmentsConnected) is taken: asked once, on a connection
+    // of its own, and read back
+    static const bool taken = [] {
+        if (asWine) return false;
+        QTcpServer srv;
+        QTcpSocket rx;
+        if (!srv.listen(QHostAddress::LocalHost)) return false;
+        rx.connectToHost(srv.serverAddress(), srv.serverPort());
+        if (!rx.waitForConnected(5000) || !srv.waitForNewConnection(5000)) return false;
+        if (internetSegmentsConnected(rx) != 0) return false;
+        int mss = -1;
+        socklen_t len = sizeof mss;
+        const bool ok = ::getsockopt(int(rx.socketDescriptor()), IPPROTO_TCP, TCP_MAXSEG, &mss, &len) == 0 && mss > 1000 && mss <= 1400;
+        qInfo("UPLIMIT internet segments after the connection: TCP_MAXSEG read back %d (%s)", mss, ok ? "taken" : "not taken");
+        return ok;
+    }();
+    return taken;
+#else
     return !asWine;
+#endif
 #endif
 }
 
@@ -73,6 +302,7 @@ qint64 systemHoldsForAStoppedReader(int receiveBuffer)
     internetSegments(rx);
     rx.connectToHost(srv.serverAddress(), srv.serverPort());
     if (!rx.waitForConnected(5000) || !srv.waitForNewConnection(5000)) return -1;
+    internetSegmentsConnected(rx);   // [mac-617]
     QTcpSocket *tx = srv.nextPendingConnection();
     // [upwin-617] written as the uploaders write (packets of some KiB, our socket buffer kept small): a stream socket of
     // Windows takes one send() whole while its buffer has any room (Wine queues the rest of a short write as Windows
@@ -129,6 +359,7 @@ public:
     quint16 port = 0;
     qint64 got() override { return received; }
     qint64 unread() override { return sock.bytesAvailable() + kernelUnread(sock.socketDescriptor()); }
+    QAbstractSocket *readerSocket() override { return &sock; }   // [mac-617]
     // early: [ed2kslots-617] r2 a slow one's small receive buffer from the connection's first segment on (set after the
     // connection, a window opened at the loopback's 64 KiB segments first never opened again for a reader that took less),
     // and segments of an internet line (1400 bytes: on the loopback's 64 KiB its window opened again once in 16 KiB, and
@@ -160,6 +391,8 @@ public:
         }
         if (stopReadAfterMs >= 0) {   // 128 KiB: above the loopback's segment size, the window opens again when read
             sock.setReadBufferSize(4096);
+            // [mac-617] bound first: Qt has no socket before, and the size set then never reached the system
+            if (!o.exempt && sock.state() == QAbstractSocket::UnconnectedState && !sock.bind(QHostAddress::LocalHost, 0)) return false;
             sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 131072);
             connect(&phase, &QTimer::timeout, this, [this] { paused = since.isValid() && since.elapsed() >= stopReadAfterMs; });
             phase.start(20);
@@ -167,6 +400,7 @@ public:
         sock.connectToHost(QHostAddress::LocalHost, port);
         if (!sock.waitForConnected(5000)) return false;
         if (slowBps > 0) sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
+        if (slowBps > 0 || stopReadAfterMs >= 0) segmentsErrno = internetSegmentsConnected(sock);   // [mac-617] before its request
         sock.write(request);
         return true;
     }
@@ -283,6 +517,7 @@ public:
         for (const auto &x : downs) if (x.get() == d) return x->askAgain();
         return -1;
     }
+    QObject *uploaderRoot() override { return p; }   // [mac-617]
     QList<std::pair<qint64, qint64>> linkBooking() override   // [ed2kslots-617] r3
     {
         QList<std::pair<qint64, qint64>> l;

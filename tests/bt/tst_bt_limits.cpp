@@ -371,17 +371,22 @@ void TstBtLimits::hungWorkerHeld()
         return n;
     };
     constexpr int kHangMs = 16000, kEndMs = 24000;
-    QList<qint64> at;   // every 250 ms from the hang
+    // [mac-617] each sample with its own time from the hang (before: its place times 250 ms; a loaded Mac took about
+    // 286 ms a sample, and the times of the place drifted seconds into the next phase)
+    QList<QPair<qint64, qint64>> at;   // (ms from the hang, bytes sent), about every 250 ms
     QElapsedTimer t;
     t.start();
     btOf(a)->hangWorkerForTests(kHangMs);
     while (t.elapsed() < kEndMs) {
-        at << sent();
+        const qint64 ms = t.elapsed();
+        at << qMakePair(ms, sent());
         QTest::qWait(250);
     }
-    auto kbs = [&](int fromMs, int toMs) {
-        const int i = qMin<int>(fromMs / 250, at.size() - 1), j = qMin<int>(toMs / 250, at.size() - 1);
-        return j > i ? double(at[j] - at[i]) / (double(j - i) * 0.25) / 1024 : 0.0;
+    auto kbs = [&](int fromMs, int toMs) {   // between the first sample at or after fromMs and the last at or before toMs
+        int i = 0, j = int(at.size()) - 1;
+        while (i < at.size() && at[i].first < fromMs) ++i;
+        while (j >= 0 && at[j].first > toMs) --j;
+        return j > i ? double(at[j].second - at[i].second) * 1000 / double(at[j].first - at[i].first) / 1024 : 0.0;
     };
     QStringList secs;
     for (int s2 = 0; s2 + 1 < kEndMs / 1000; ++s2) secs << QString::number(kbs(s2 * 1000, s2 * 1000 + 1000), 'f', 0);

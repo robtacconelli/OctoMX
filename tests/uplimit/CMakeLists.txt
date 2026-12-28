@@ -45,3 +45,7 @@ add_test(NAME uplimit_slots COMMAND tst_uplimit -maxwarnings 0)
 set_tests_properties(uplimit_slots PROPERTIES TIMEOUT 3000 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_UPLIMIT_PART=slots")
 add_test(NAME uplimit_slots2 COMMAND tst_uplimit -maxwarnings 0)
 set_tests_properties(uplimit_slots2 PROPERTIES TIMEOUT 2800 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_UPLIMIT_PART=slots2")
+# [mac-617] uplimit_again: ed2kHonestPaddedEnd("the system tells") three times more, on macOS only (each about 90 s,
+# at most 210; elsewhere it runs nothing). Alone (RUN_SERIAL): beside another upload entry its rates are not its own
+add_test(NAME uplimit_again COMMAND tst_uplimit -maxwarnings 0 ed2kHonestPaddedEnd)
+set_tests_properties(uplimit_again PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_UPLIMIT_PART=again")

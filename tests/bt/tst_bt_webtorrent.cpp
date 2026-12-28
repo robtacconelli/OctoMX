@@ -209,6 +209,7 @@ const Tracker *wsRow(const TorrentTrackers &t)
         if (isWebTorrentTracker(x.url)) return &x;
     return nullptr;
 }
+const Tracker *wsRow(const TorrentTrackers &&) = delete;   // [mac-617] a pointer into a temporary list would dangle
 
 QStringList connectionsOf(const TorrentSnapshot &s)
 {
@@ -741,7 +742,8 @@ void TstBtWebtorrent::exchangeOverWebRtcOnly()
     const int before = int(tracker.connectedFrom.size());
     QTest::qWait(3000);
     QCOMPARE(int(tracker.connectedFrom.size()), before);
-    const Tracker *ws = wsRow(ask(get, id));
+    const TorrentTrackers trackers = ask(get, id);   // [mac-617] kept: ws points into its list
+    const Tracker *ws = wsRow(trackers);
     QVERIFY(ws);
     QCOMPARE(int(ws->state), int(Tracker::NotUsed));
 }
@@ -851,7 +853,8 @@ void TstBtWebtorrent::notWithAProxy()
     QVERIFY2(!id.isEmpty(), qPrintable(err));
     QTest::qWait(8000);
     QCOMPARE(tracker.connectedFrom.size(), 0);
-    const Tracker *ws = wsRow(ask(seed, id));
+    const TorrentTrackers trackers = ask(seed, id);   // [mac-617] kept: ws points into its list
+    const Tracker *ws = wsRow(trackers);
     QVERIFY(ws);
     QCOMPARE(int(ws->state), int(Tracker::NotUsed));
     QCOMPARE(ws->notUsedWhy, int(Tracker::ProxySet));
