@@ -566,7 +566,7 @@ namespace {
 // [maps-618] a link or a Windows junction: never written through, never deleted through
 bool isLink(const QFileInfo &fi) { return fi.isSymLink() || fi.isJunction(); }
 // [maps-618] Windows: the longest path (MAX_PATH less its end) that every program there can open
-constexpr int kWindowsMaxPath = 259;
+[[maybe_unused]] constexpr int kWindowsMaxPath = 259;   // used on Windows only
 }
 
 bool WebSearchPlugin::installProviderFile(const QByteArray &json, const QString &suggestedName, QString *error)

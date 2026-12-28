@@ -97,6 +97,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #endif
+#include <fcntl.h>
 #include <unistd.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -390,7 +391,8 @@ struct RevFlooder {
     RevFlooder(const QList<QList<QByteArray>> &pool, quint16 target, int perSecond, int ports)
     {
         for (int i = 0; i < ports; ++i) {
-            const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+            const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);   // SOCK_NONBLOCK is not there on macOS
+            if (fd >= 0) ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
             sockaddr_in a{};
             a.sin_family = AF_INET;
             a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
