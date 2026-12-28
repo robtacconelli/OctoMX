@@ -804,7 +804,10 @@ void TstBtSeed::rowlessFileGoneChangedOrOffline()
     auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
     QVERIFY(sink);
     QVERIFY(QDir().rename(disk, away));
-    sink->setOfflineFiles(offline.files);
+    // [seedkeep-617] as the library tells it: the deleted file is away (missing below a folder that is there), the third
+    // one offline (its folder is not there)
+    sink->setAwayFiles(gone.files);
+    sink->setOfflineFiles(offline.files + gone.files);
     a.plugin->setSharedFiles(sharedList(changed.files));
     QVERIFY2(QTest::qWaitFor([&] { return a.removed.contains(gone.id) && a.removed.contains(changed.id); }, 15000),
              "a rowless torrent whose file is gone or changed stays");

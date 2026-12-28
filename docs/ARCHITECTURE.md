@@ -234,6 +234,17 @@ seeding; library files can additionally be seeded as single-file torrents (`seed
 setting `bt/seedLibrary`). [iss-9] After a restart those library seeds are in `torrents()` at once
 (from their records), but libtorrent gets them after the plugin's `init()`, 64 at a time, so the
 start and the listening socket do not wait for thousands of them.
+Making a library seed reads the whole file once (on one background thread, behind the library's
+own hashing); its record, `.torrent` and resume data are written when it is added and reused at
+every start. [iss-47] B6 / [seedkeep-617] A library seed whose file is offline (its shared folder
+is not there) or away (missing below a shared folder that is there, `LibraryAccess::awayFiles()`,
+told as offline: `mx/offline_files.h`) is paused and keeps its record; back with the same size
+and time it seeds again without a reading. It goes, record included, when the file is back with
+another size or time (made again once), when the library forgets the row (90 days, the shared
+folder removed, Don't Share), or when BitTorrent is switched off for its folder. A file not there
+at a start is held until it is listed and there; one listed at another place with the same torrent
+(moved within the shares, a copy) is seeded there. A torrent without its row waits only for a file
+whose folder is offline (`OfflineFilesSink::setAwayFiles()` tells the away ones apart).
 
 ## Bandwidth
 

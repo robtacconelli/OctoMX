@@ -175,9 +175,12 @@ RealCore::RealCore(const QString &profileDir, const QList<NetworkPlugin *> &plug
     // [iss-47] B6 the files of shared folders that are offline, to the networks that keep something for them (BitTorrent),
     // before the list that leaves them out
     connect(m_library, &Library::offlineFilesChanged, this, [this](const QStringList &paths) {
+        const QStringList away = m_library->awayPaths();   // [seedkeep-617]
         for (NetworkPlugin *p : m_network->plugins())
-            if (auto *s = dynamic_cast<OfflineFilesSink *>(p))
+            if (auto *s = dynamic_cast<OfflineFilesSink *>(p)) {
+                s->setAwayFiles(away);
                 s->setOfflineFiles(paths);
+            }
     });
     // [iss-47] round 3: the shared files seeded as torrents now, to the networks that name the torrent in their answers
     connect(m_engine, &DownloadEngine::librarySeedsChanged, this, [this](const QHash<QString, QByteArray> &seeds) {

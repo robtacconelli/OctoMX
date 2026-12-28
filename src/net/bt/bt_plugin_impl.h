@@ -73,6 +73,7 @@ public:
     void setSharedFiles(const QList<SharedFile> &files) override;
     PublishInfo publishInfo(const SharedFile &f) const override;   // [pubview]
     void setOfflineFiles(const QStringList &paths) override;   // [iss-47] B6
+    void setAwayFiles(const QStringList &paths) override;      // [seedkeep-617]
     // [iss-47] audit point 4: what proves that the torrent is announced and reached (saved with it); empty if unknown
     TorrentTrace torrentTrace(const QString &id) const { return m_traces.value(id); }
     void setOwnIndexAgeForTests(qint64 ms) { m_ownMaxAgeMs = ms; }
@@ -347,7 +348,7 @@ private:
     void endProbe(const QString &id, const std::shared_ptr<const lt::torrent_info> &ti, const QString &failure);
     void failAllProbes(const QString &why);
     bool newTorrentsI2pOnly() const;
-    void onSeedHashed(const QString &path, const QByteArray &torrent, const QString &error);
+    void onSeedHashed(const QString &path, const QByteArray &torrent, const QString &error, qint64 madeMs);   // [seedkeep-617] madeMs
     QString defaultSaveDir() const;
     void loadNodes();
     void saveNodes();
@@ -459,6 +460,14 @@ private:
         bool hasPath(const QString &path) const { ++m_steps; return m_byPath.contains(path); }
         QString idOf(const QString &path) const { ++m_steps; return m_byPath.value(path); }
         bool hasId(const QString &id) const { ++m_steps; return m_byId.contains(id); }
+        bool anyPathIn(const QString &id, const QSet<QString> &paths) const   // [seedkeep-617]
+        {
+            for (auto it = m_byId.constFind(id); it != m_byId.cend() && it.key() == id; ++it) {
+                ++m_steps;
+                if (paths.contains(it.value())) return true;
+            }
+            return false;
+        }
         void note(const QString &path, const QString &id);
         void forgetId(const QString &id);
         template <typename F> void forEach(F &&f) const
@@ -479,9 +488,20 @@ private:
     QSet<QString> m_hashing;                      // canonical paths being hashed
     QList<SharedFile> m_lastShared;               // [net-3] the Library's last list
     QStringList m_lastOffline;                    // [net-611] the last setOfflineFiles (for the I2P session)
+    QStringList m_lastAway;                       // [seedkeep-617] the last setAwayFiles (the same)
     QHash<QString, QString> m_canon;    // [hash-1] shared path -> canonicalPath()
     QSet<QString> m_seedWanted;                   // [net-3] canonical paths that may be seeded (bt/seedLibrary)
     QSet<QString> m_offline;                      // [iss-47] B6 canonical paths of shared files whose folder is offline
+                                                  // ([seedkeep-617] or that are away below a shared folder that is there)
+    QSet<QString> m_away;                         // [seedkeep-617] of those, the ones away below a folder that is there
+    QHash<QString, QString> m_offlineAs;          // [seedkeep-617] their paths as the library spells them -> canonical
+    // [seedkeep-617] a library seed kept while its file is offline or away: the size and time (ms) the file had in the
+    // last list that had it, -1 where not known. Back with another, the torrent is not that file's: it is made again
+    struct KeptAs {
+        qint64 size = -1;
+        qint64 mtimeMs = -1;
+    };
+    QHash<QString, KeptAs> m_keptAs;              // canonical path -> as it was listed
     QHash<QString, TorrentTrace> m_traces;        // [iss-47] the worker's, as it last told them
     QHash<QString, FileOrigins> m_leftWords;      // [own2-612] TorrentBackend::leftWord, until the engine takes it
     DhtCounts m_dhtCounts;                        // [iss-47] round 3

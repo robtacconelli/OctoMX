@@ -127,6 +127,8 @@ QVariantMap Record::toVariant() const
     m.insert(QStringLiteral("priority"), priority);
     if (!seededPath.isEmpty())
         m.insert(QStringLiteral("seededPath"), seededPath);
+    if (seededMtimeMs > 0)   // [seedkeep-617]
+        m.insert(QStringLiteral("seededMtimeMs"), seededMtimeMs);
     if (seedLimitReached)
         m.insert(QStringLiteral("seedLimitReached"), true);
     if (seedBaseUpload > 0 || seedBaseSecs > 0) {   // [iss-47]
@@ -240,6 +242,7 @@ Record Record::fromVariant(const QVariantMap &m)
     r.added = QDateTime::fromString(m.value(QStringLiteral("added")).toString(), Qt::ISODateWithMs);
     r.priority = m.value(QStringLiteral("priority")).toInt();
     r.seededPath = m.value(QStringLiteral("seededPath")).toString();
+    r.seededMtimeMs = m.value(QStringLiteral("seededMtimeMs")).toLongLong();   // [seedkeep-617]
     r.seedLimitReached = m.value(QStringLiteral("seedLimitReached")).toBool();
     r.seedBaseUpload = qMax<qint64>(0, m.value(QStringLiteral("seedBaseUpload")).toLongLong());   // [iss-47]
     r.seedBaseSecs = qMax<qint64>(0, m.value(QStringLiteral("seedBaseSecs")).toLongLong());

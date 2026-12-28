@@ -1802,6 +1802,61 @@ private slots:
             lib.stop();
         }
     }
+    // [seedkeep-617] issue 73: a file missing below a shared folder that is there (a drive not mounted below a folder that
+    // stays, files moved out for a while) is offline for the networks that keep something for it (BitTorrent: the
+    // torrent of a shared file), told before the list that leaves it out. Back as it was, it is listed again without a
+    // reading. Unshared while it is away, it is not offline any more, told before the list of the unsharing
+    void awayFileOfflineForNetworks()
+    {
+        QStringList heard;   // what the networks were told, in order (before the library: it may still tell at its end)
+        RevLib r;
+        const QString share = r.dir.filePath(QStringLiteral("share")), aside = r.dir.filePath(QStringLiteral("aside"));
+        const QString f = share + QStringLiteral("/Sample Show/Sample Show S01E01.mkv");
+        const QString g = share + QStringLiteral("/Sample Show/Sample Show S01E02.mkv");
+        writeFile(f, randomBytes(150000, 71));
+        writeFile(g, randomBytes(120000, 72));
+        ageFile(f, -3600);
+        ageFile(g, -3600);
+        QVERIFY(QDir().mkpath(aside));
+        QVERIFY(r.up({share}));
+        Library &lib = *r.lib;
+        const QString pf = QFileInfo(f).absoluteFilePath(), pg = QFileInfo(g).absoluteFilePath();
+        QVERIFY(lib.sharedFileAt(pf, nullptr));
+        QVERIFY(lib.offlineFiles().isEmpty());
+        const int runs = lib.hashRuns();
+        connect(&lib, &Library::offlineFilesChanged, this, [&heard](const QStringList &p) { heard << QStringLiteral("offline ") + p.join(QLatin1Char('|')); });
+        connect(&lib, &Library::sharedFilesUpdated, this, [&heard](const QList<SharedFile> &) { heard << QStringLiteral("list"); });
+        auto away = [&] {
+            QVERIFY(QFile::rename(pf, aside + QStringLiteral("/1.mkv")));
+            QVERIFY(QFile::rename(pg, aside + QStringLiteral("/2.mkv")));
+            heard.clear();
+            lib.rescan();
+            QVERIFY(lib.waitIdle(30000));
+        };
+        const QString both = QStringLiteral("offline ") + QStringList{pf, pg}.join(QLatin1Char('|'));
+
+        away();
+        QCOMPARE(lib.offlineFiles(), (QStringList{pf, pg}));
+        QVERIFY(!lib.sharedFileAt(pf, nullptr));
+        QVERIFY2(heard.indexOf(both) >= 0 && heard.indexOf(QStringLiteral("list"), heard.indexOf(both)) > heard.indexOf(both),
+                 qPrintable(heard.join(QStringLiteral(", "))));
+
+        QVERIFY(QFile::rename(aside + QStringLiteral("/1.mkv"), pf));   // back as they were
+        QVERIFY(QFile::rename(aside + QStringLiteral("/2.mkv"), pg));
+        lib.rescan();
+        QVERIFY(lib.waitIdle(30000));
+        QVERIFY(lib.offlineFiles().isEmpty());
+        QVERIFY(lib.sharedFileAt(pf, nullptr));
+        QCOMPARE(lib.hashRuns(), runs);
+
+        away();
+        QCOMPARE(lib.offlineFiles(), (QStringList{pf, pg}));
+        heard.clear();
+        lib.unshareFile(pf);   // Don't Share while it is away: its torrent goes with the list of the unsharing
+        QCOMPARE(lib.offlineFiles(), QStringList{pg});
+        QVERIFY2(!heard.isEmpty() && heard.first() == QStringLiteral("offline ") + pg, qPrintable(heard.join(QStringLiteral(", "))));
+        QVERIFY2(heard.contains(QStringLiteral("list")), qPrintable(heard.join(QStringLiteral(", "))));
+    }
     // [rehash-617] Windows: the scan's listing gives the directory entry's time (FindNextFile), a reading stores the file's
     // own (GetFileAttributesEx); on NTFS the two can differ for a long time. The hook gives the listing a time 3 s older
     // than the file's: the file was read again at every scan and every start. Read once; a real change still once

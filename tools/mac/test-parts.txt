@@ -144,7 +144,7 @@ netpolicy_settings	2	97
 bt_limits	2	96
 ui_tst_lang_values	2	90
 engine_crash_throughput	2	86
-bt_library	2	77
+bt_library	2	140
 core_ratelimiter	2	70
 engine_crash_lie_merged	2	60
 bt_restart	2	55

@@ -27,6 +27,10 @@ if(TARGET tst_bt_drop AND TARGET mxcore)   # [frag-611] partialNameTaken scans t
     target_link_libraries(tst_bt_drop PRIVATE mxcore)
     target_compile_definitions(tst_bt_drop PRIVATE MX_HAVE_CORE=1)
 endif()
+if(TARGET tst_bt_library AND TARGET mxcore)   # [seedkeep-617] the library tells the files away below a shared folder
+    target_link_libraries(tst_bt_library PRIVATE mxcore)
+    target_compile_definitions(tst_bt_library PRIVATE MX_HAVE_CORE=1)
+endif()
 if(TEST bt_drop)   # [frag-611] 26 functions, many with a kill and a restart: about 5 minutes here, beyond the 300 s of the others
     set_tests_properties(bt_drop PROPERTIES TIMEOUT 1200)
 endif()

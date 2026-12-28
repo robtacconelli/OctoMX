@@ -448,6 +448,8 @@ err  # error
 id.left(8)  # id
 error  # error
 id  # id
+c.second  # id: [seedkeep-617] the torrent of a shared file that came back with another size or time
+existing  # id: [seedkeep-617] the torrent kept for a place that is away, taken over by the file at its place now
 text  # marked: built at the wLog calls in bt_worker.cpp (Worker::handleAlert, Worker::checkListening)
 
 [src/net/bt/bt_trackers.cpp]

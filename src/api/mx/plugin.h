@@ -560,6 +560,7 @@ struct TorrentSnapshot {
     QString   name;
     QString   savePath;
     QString   seededPath;          // [lt-1] a shared file seeded as a torrent: that file
+    qint64    seededMtimeMs = 0;   // [seedkeep-617] that file's time (ms) when its torrent was made; 0: not known
     bool      hasMetadata = false;
     qint64    totalSize = 0;       // of wanted files
     qint64    totalDone = 0;

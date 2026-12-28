@@ -99,6 +99,7 @@ struct Record {
     QDateTime added;
     int priority = 0;       // -1 / 0 / 1
     QString seededPath;     // seedLocalFile(): the local file this torrent shares
+    qint64 seededMtimeMs = 0;   // [seedkeep-617] that file's time (ms) when its torrent was made; 0: not known (before 6.17)
     bool seedLimitReached = false;
     // [iss-47] the user let a torrent the seeding limit had stopped seed again: the limit counts from then (what it had
     // sent in all, and its seeding time, at that moment)

@@ -5,8 +5,18 @@
 #include "bt_plugin_impl.h"   // [iss-9] the plugin's counts
 
 #include "mx/durable_file.h"
+#include "mx/folder_nets.h"
 #include "mx/offline_files.h"
 #include "mx/hash_gate.h"
+
+#ifdef MX_HAVE_CORE   // [seedkeep-617] the library as in the program
+#include "core/database.h"
+#include "core/library.h"
+#include "mx/simple_settings.h"
+#include "mx/types.h"
+#endif
+
+#include <atomic>
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QRegularExpression>
@@ -67,6 +77,90 @@ qint64 metadataMs(Node &a, Node &seeder, const QString &id, const QString &dir)
     return t.elapsed();
 }
 
+// [seedkeep-617] the library's list of these files now: size and time from the disk, as Library::sharedFiles() gives them
+QList<mx::SharedFile> listedNow(const QStringList &paths)
+{
+    QList<mx::SharedFile> out;
+    for (const QString &p : paths) {
+        const QFileInfo fi(p);
+        mx::SharedFile s;
+        s.path = p;
+        s.name = fi.fileName();
+        s.size = fi.size();
+        s.mtime = fi.lastModified();
+        out << s;
+    }
+    return out;
+}
+
+// [seedkeep-617] what a library seed keeps in the profile: its record, its .torrent and its resume data, all there
+bool recordsThere(const Node &n, const QString &id)
+{
+    const QString base = n.profile + QStringLiteral("/bt/torrents/") + id;
+    return QFileInfo::exists(base + QStringLiteral(".json")) && QFileInfo::exists(base + QStringLiteral(".torrent"))
+           && QFileInfo::exists(base + QStringLiteral(".fastresume"));
+}
+bool recordsGone(const Node &n, const QString &id)
+{
+    const QString base = n.profile + QStringLiteral("/bt/torrents/") + id;
+    return !QFileInfo::exists(base + QStringLiteral(".json")) && !QFileInfo::exists(base + QStringLiteral(".torrent"))
+           && !QFileInfo::exists(base + QStringLiteral(".fastresume"));
+}
+
+// [seedkeep-617] libtorrent's check of a whole library seed when it is back ("(checked again)"): a reading of the file
+std::atomic<int> g_checkedAgain{0};
+QtMessageHandler g_prevHandler = nullptr;
+void checkHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+{
+    if (msg.contains(QLatin1String("(checked again)")))
+        ++g_checkedAgain;
+    if (g_prevHandler)
+        g_prevHandler(type, ctx, msg);
+}
+struct CheckWatch {
+    CheckWatch()
+    {
+        g_checkedAgain = 0;
+        g_prevHandler = qInstallMessageHandler(checkHandler);
+    }
+    ~CheckWatch() { qInstallMessageHandler(g_prevHandler); }
+};
+
+// [seedkeep-617] the library as the plugin sees it: only the folders switched off
+class NetsLibrary : public mx::LibraryAccess {
+public:
+    mx::FolderNets nets;
+    QList<mx::SharedFile> sharedFiles() const override { return {}; }
+    bool findByHash(const mx::FileHashes &, mx::SharedFile *) const override { return false; }
+    QByteArray read(const mx::FileHashes &, qint64, qint64) override { return {}; }
+    QList<QByteArray> ed2kPartHashes(const mx::FileHashes &) const override { return {}; }
+    mx::FolderNets folderNets() const override { return nets; }
+};
+
+// [seedkeep-617] two files of a season in a shared folder, seeded as torrents by `a` (started): their ids by file
+bool seedSeason(Node &a, const QStringList &files, QStringList *ids)
+{
+    a.plugin->setSharedFiles(listedNow(files));
+    if (!QTest::qWaitFor([&] { return a.seeded.size() == files.size(); }, 30000))
+        return false;
+    for (const QString &f : files)
+        *ids << a.seeded.value(QFileInfo(f).canonicalFilePath());
+    if (ids->contains(QString()))
+        return false;
+    return QTest::qWaitFor([&] {
+        for (const QString &id : std::as_const(*ids))
+            if (!a.snap(id).finished || a.snap(id).paused || !recordsThere(a, id)) return false;
+        return true;
+    }, 10000);
+}
+
+bool moveAll(const QStringList &from, const QStringList &to)
+{
+    for (int i = 0; i < from.size(); ++i)
+        if (!QFile::rename(from.at(i), to.at(i))) return false;
+    return true;
+}
+
 } // namespace
 
 class TstBtLibrary : public QObject {
@@ -85,6 +179,17 @@ private slots:
     void librarySeedsRunOutsideTheQueue();
     void librarySeedsQuietOnTheLan();
     void offlineLibrarySeedKept();   // [iss-47] round 2, audit B6
+    // [seedkeep-617] a file away below a shared folder that is there (the library's awayFiles(), told as offline)
+    void awaySeedKeptAndBack();
+    void awaySeedBackChanged();
+    void awaySeedDropped();
+    void awaySeedSilentAtStart();
+    void awaySeedCopyListed();
+    // [rev-seedkeep-617] review rows
+    void revAwayAtNextStart();
+    void revAwayThroughLink();
+    void revBackChangedNothingListed();
+    void revMovedWithinShares();
 };
 
 void TstBtLibrary::downloadsFindPeersWhileALibraryIsSeeded()
@@ -907,6 +1012,463 @@ void TstBtLibrary::offlineLibrarySeedKept()
     // no longer shared (and not offline): it goes, as before
     a.plugin->setSharedFiles(lib.mid(1));
     QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(id); }, 10000));
+}
+
+namespace {
+struct Season {
+    QString root, season, aside;
+    QStringList files, moved;
+    explicit Season(const QString &name)
+    {
+        root = freshDir(name);
+        season = root + QStringLiteral("/share/Sample Show/Season 1");
+        aside = root + QStringLiteral("/aside");
+        files = QStringList{season + QStringLiteral("/Sample Show S01E01.mkv"), season + QStringLiteral("/Sample Show S01E02.mkv")};
+        moved = QStringList{aside + QStringLiteral("/1.mkv"), aside + QStringLiteral("/2.mkv")};
+        makeFile(files.at(0), 300 * 1024, 7301);
+        makeFile(files.at(1), 200 * 1024, 7302);
+        QDir().mkpath(aside);
+    }
+};
+
+bool allPaused(const Node &n, const QStringList &ids)
+{
+    for (const QString &id : ids)
+        if (!n.snap(id).paused) return false;
+    return true;
+}
+
+bool allSeeding(const Node &n, const QStringList &ids)
+{
+    for (const QString &id : ids)
+        if (n.snap(id).paused || !n.snap(id).finished) return false;
+    return true;
+}
+
+bool allKept(const Node &n, const QStringList &ids)
+{
+    for (const QString &id : ids)
+        if (!recordsThere(n, id) || n.removed.contains(id) || !n.be->torrents().contains(id)) return false;
+    return true;
+}
+} // namespace
+
+// [seedkeep-617] issue 73: the files of a shared folder go while the folder stays (a drive not mounted below a mount point
+// that is there, files moved out for a while). The library, wired as in the program, tells them away (offline); their
+// torrents are kept, paused, with their records. Back as they were, they seed again and no file is read again: neither
+// to make its torrent nor by libtorrent's check
+void TstBtLibrary::awaySeedKeptAndBack()
+{
+#ifndef MX_HAVE_CORE
+    QSKIP("needs the library (mxcore)");
+#else
+    CheckWatch watch;
+    Season s(QStringLiteral("away-back"));
+    for (const QString &f : std::as_const(s.files)) {   // written an hour ago: nothing is being written
+        QFile h(f);
+        QVERIFY(h.open(QIODevice::ReadWrite));
+        QVERIFY(h.setFileTime(QDateTime::currentDateTime().addSecs(-3600), QFileDevice::FileModificationTime));
+    }
+    mx::SimpleSettings settings;
+    settings.setValue(mx::keys::library::WatchFolders, false);
+    settings.setValue(mx::keys::library::SharedTypes, mx::sharedTypeIds());
+    settings.setValue(mx::keys::library::ShareUnlistedTypes, true);
+    mx::Database db;
+    QVERIFY(db.open(s.root + QStringLiteral("/library.db")));
+    mx::Library lib(&settings, &db);
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    mx::NetworkPlugin *plugin = a.plugin.get();
+    QObject::connect(&lib, &mx::Library::sharedFilesUpdated, plugin, [plugin](const QList<mx::SharedFile> &f) { plugin->setSharedFiles(f); });
+    QObject::connect(&lib, &mx::Library::offlineFilesChanged, plugin, [sink](const QStringList &p) { sink->setOfflineFiles(p); });
+    QVERIFY(a.start());
+    lib.addFolder(s.root + QStringLiteral("/share"), true);
+    lib.start();
+    QVERIFY(lib.waitIdle(60000));
+    QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == 2; }, 30000));
+    QStringList ids;
+    for (const QString &f : std::as_const(s.files))
+        ids << a.seeded.value(QFileInfo(f).canonicalFilePath());
+    QVERIFY(!ids.contains(QString()));
+    QVERIFY(QTest::qWaitFor([&] { return allSeeding(a, ids) && allKept(a, ids); }, 10000));
+    QCOMPARE(countsOf(a).seedHashes, 2);
+
+    QVERIFY(moveAll(s.files, s.moved));   // their folder stays
+    lib.rescan();
+    QVERIFY(lib.waitIdle(30000));
+    QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids) || !allKept(a, ids); }, 10000));
+    bool kept = true;
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < 2000) {   // never gone in between
+        kept = kept && allKept(a, ids) && allPaused(a, ids);
+        QTest::qWait(50);
+    }
+    QVERIFY2(kept, "a torrent or its record went while its file was away");
+    QCOMPARE(lib.offlineFiles().size(), 2);   // told away (as offline) by the library
+    lib.rescan();   // a later scan (and its list) keeps them too
+    QVERIFY(lib.waitIdle(30000));
+    QTest::qWait(500);
+    QVERIFY(allKept(a, ids));
+
+    QVERIFY(moveAll(s.moved, s.files));
+    lib.rescan();
+    QVERIFY(lib.waitIdle(30000));
+    QVERIFY(QTest::qWaitFor([&] { return allSeeding(a, ids); }, 30000));
+    QTest::qWait(1000);
+    QCOMPARE(countsOf(a).seedHashes, 2);   // no file read again to make its torrent
+    QCOMPARE(g_checkedAgain.load(), 0);    // nor by libtorrent
+    for (const QString &id : std::as_const(ids))
+        QCOMPARE(a.snap(id).have.count(true), a.snap(id).have.size());
+    QVERIFY(allKept(a, ids));
+    lib.stop();
+#endif
+}
+
+// [seedkeep-617] back with another size (one episode) or with only another time (the other): neither torrent is that
+// file's any more. Each is made again once, from the file as it is now, and the record of the old one goes. Here the
+// library's list has them back at once (a short file read again between two of its lists)
+void TstBtLibrary::awaySeedBackChanged()
+{
+    Season s(QStringLiteral("away-changed"));
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    QStringList ids;
+    QVERIFY(seedSeason(a, s.files, &ids));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QVERIFY(moveAll(s.files, s.moved));
+    sink->setOfflineFiles(s.files);
+    a.plugin->setSharedFiles({});
+    QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids); }, 10000));
+    {   // while away: one longer, the other the same bytes with another time
+        QFile f(s.moved.at(0));
+        QVERIFY(f.open(QIODevice::Append));
+        f.write(QByteArray(1000, 'x'));
+    }
+    {
+        const QDateTime later = QFileInfo(s.moved.at(1)).lastModified().addSecs(3600);
+        QFile f(s.moved.at(1));
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(later, QFileDevice::FileModificationTime));
+    }
+    QVERIFY(moveAll(s.moved, s.files));
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listedNow(s.files));
+    QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(ids.at(0)) && a.removed.contains(ids.at(1)); }, 10000));
+    QVERIFY2(QTest::qWaitFor([&] { return countsOf(a).seedHashes == 4; }, 30000), qPrintable(QString::number(countsOf(a).seedHashes)));
+    const QString c0 = QFileInfo(s.files.at(0)).canonicalFilePath();
+    QVERIFY(QTest::qWaitFor([&] { return !a.seeded.value(c0).isEmpty() && a.seeded.value(c0) != ids.at(0); }, 30000));
+    const QString again = a.seeded.value(c0);
+    QVERIFY(QTest::qWaitFor([&] { return recordsGone(a, ids.at(0)); }, 10000));
+    QVERIFY(QTest::qWaitFor([&] { return allSeeding(a, {again}) && recordsThere(a, again); }, 30000));
+    // the other: the same bytes, so the same torrent, made again (it waits until the old one has gone)
+    QVERIFY(QTest::qWaitFor([&] { return a.be->torrents().contains(ids.at(1)) && allSeeding(a, {ids.at(1)}) && recordsThere(a, ids.at(1)); }, 30000));
+    QTest::qWait(1000);
+    QCOMPARE(countsOf(a).seedHashes, 4);   // once each
+}
+
+// [seedkeep-617] what keeps an away file's torrent ends with it: BitTorrent switched off for its folder (one season), the
+// library's row of it gone (the other: its 90 days, its shared folder removed). The torrent and its record go
+void TstBtLibrary::awaySeedDropped()
+{
+    const QString root = freshDir(QStringLiteral("away-dropped"));
+    const QString one = root + QStringLiteral("/share/Sample Show/Season 1"), two = root + QStringLiteral("/share/Sample Show/Season 2");
+    const QStringList files{one + QStringLiteral("/Sample Show S01E01.mkv"), two + QStringLiteral("/Sample Show S02E01.mkv")};
+    const QStringList moved{root + QStringLiteral("/aside/1.mkv"), root + QStringLiteral("/aside/2.mkv")};
+    makeFile(files.at(0), 200 * 1024, 7311);
+    makeFile(files.at(1), 200 * 1024, 7312);
+    QDir().mkpath(root + QStringLiteral("/aside"));
+    NetsLibrary lib;
+    Node a(root + QStringLiteral("/a"));
+    a.library = &lib;
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    QStringList ids;
+    QVERIFY(seedSeason(a, files, &ids));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QVERIFY(moveAll(files, moved));
+    sink->setOfflineFiles(files);
+    a.plugin->setSharedFiles({});
+    QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids); }, 10000));
+    QTest::qWait(500);
+    QVERIFY(allKept(a, ids));
+
+    QVERIFY(lib.nets.set(two, mx::Net::BitTorrent, false));
+    a.plugin->setSharedFiles({});   // the list that follows the switch
+    QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(ids.at(1)) && recordsGone(a, ids.at(1)); }, 10000));
+    QVERIFY(allKept(a, {ids.at(0)}));
+
+    sink->setOfflineFiles({});   // the library forgot the other row
+    a.plugin->setSharedFiles({});
+    QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(ids.at(0)) && recordsGone(a, ids.at(0)); }, 10000));
+}
+
+// [seedkeep-617] started while the files are still away: the library's first list comes from its records and has them,
+// before its scan finds them away. Nothing of them is offered meanwhile (another user does not even get a torrent's
+// metadata), and back as they were they seed again without a reading
+void TstBtLibrary::awaySeedSilentAtStart()
+{
+    CheckWatch watch;
+    Season s(QStringLiteral("away-start"));
+    QStringList ids;
+    QList<mx::SharedFile> listed;
+    {
+        Node a(s.root + QStringLiteral("/a"));
+        a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        a.create();
+        QVERIFY(a.start());
+        QVERIFY(seedSeason(a, s.files, &ids));
+        listed = listedNow(s.files);
+        auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+        QVERIFY(sink);
+        QVERIFY(moveAll(s.files, s.moved));
+        sink->setOfflineFiles(s.files);
+        a.plugin->setSharedFiles({});
+        QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids); }, 10000));
+        QTest::qWait(500);
+        a.plugin->stop();
+    }
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listed);   // from the library's records: the files are not there
+    QVERIFY(a.start());
+    QVERIFY(QTest::qWaitFor([&] { return countsOf(a).libraryArrived == 2; }, 30000));
+    Node b(s.root + QStringLiteral("/b"));
+    b.create();
+    QVERIFY(b.start());
+    QString err;
+    QCOMPARE(b.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:%1").arg(ids.at(0)), QByteArray(), s.root + QStringLiteral("/dl"), false, {}, &err), ids.at(0));
+    b.ctl->addPeer(ids.at(0), a.endpoint());
+    QTest::qWait(5000);
+    QVERIFY2(!b.metadata.contains(ids.at(0)), "offered while its file is away");
+    QVERIFY(allPaused(a, ids));
+
+    sink->setOfflineFiles(s.files);   // the library's scan: away
+    a.plugin->setSharedFiles({});
+    QTest::qWait(500);
+    QVERIFY(allPaused(a, ids));
+
+    QVERIFY(moveAll(s.moved, s.files));   // back as they were
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listedNow(s.files));
+    QVERIFY2(QTest::qWaitFor([&] { return allSeeding(a, ids); }, 30000), qPrintable(a.snap(ids.at(0)).statusText));
+    QCOMPARE(countsOf(a).seedHashes, 0);
+    QCOMPARE(g_checkedAgain.load(), 0);
+    for (const QString &id : std::as_const(ids))
+        QCOMPARE(a.snap(id).have.count(true), a.snap(id).have.size());
+    b.ctl->addPeer(ids.at(0), a.endpoint());
+    QVERIFY2(QTest::qWaitFor([&] { return b.snap(ids.at(0)).finished; }, 60000), qPrintable(b.snap(ids.at(0)).statusText));
+}
+
+// [seedkeep-617] the same file at two shared places (a copy: one torrent for both), one of them away: the one listed is
+// seeded, at its place (its torrent is not kept paused for the away copy)
+void TstBtLibrary::awaySeedCopyListed()
+{
+    const QString root = freshDir(QStringLiteral("copy-listed"));
+    const QString first = root + QStringLiteral("/share/Incoming/Sample Show S01E04.mkv");
+    const QString copy = root + QStringLiteral("/share/Sample Show/Season 1/Sample Show S01E04.mkv");
+    const QString aside = root + QStringLiteral("/aside/4.mkv");
+    makeFile(first, 250 * 1024, 7331);
+    makeFile(copy, 250 * 1024, 7331);
+    QDir().mkpath(QFileInfo(aside).absolutePath());
+    Node a(root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    QStringList ids;
+    QVERIFY(seedSeason(a, {first, copy}, &ids));
+    QCOMPARE(ids.at(0), ids.at(1));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QVERIFY(QFile::rename(first, aside));   // the first place is away
+    sink->setOfflineFiles({first});
+    a.plugin->setSharedFiles(listedNow({copy}));
+    const QString c = QFileInfo(copy).canonicalFilePath();
+    QVERIFY2(QTest::qWaitFor([&] {
+        const QString id = a.seeded.value(c);
+        return !id.isEmpty() && a.snap(id).finished && !a.snap(id).paused && a.snap(id).savePath == QFileInfo(copy).absolutePath();
+    }, 30000), qPrintable(QStringLiteral("paused %1 in %2").arg(a.snap(ids.at(0)).paused).arg(a.snap(ids.at(0)).savePath)));
+}
+
+// [rev-seedkeep-617] the commonest form of issue 73: the drive is there at the quit and not mounted at the next start.
+// The library's first list (its records) still has the files; its scan then finds them away. Nothing of them may be
+// offered meanwhile, and back as they were they must seed again without a reading (neither made again nor checked)
+void TstBtLibrary::revAwayAtNextStart()
+{
+    CheckWatch watch;
+    Season s(QStringLiteral("rev-away-next-start"));
+    QStringList ids;
+    QList<mx::SharedFile> listed;
+    {
+        Node a(s.root + QStringLiteral("/a"));
+        a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        a.create();
+        QVERIFY(a.start());
+        QVERIFY(seedSeason(a, s.files, &ids));
+        listed = listedNow(s.files);
+        QTest::qWait(500);
+        a.plugin->stop();   // seeding at the quit
+    }
+    QVERIFY(moveAll(s.files, s.moved));   // the drive is not mounted at the next start
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listed);   // from the library's records: the files are not there
+    QVERIFY(a.start());
+    QVERIFY(QTest::qWaitFor([&] { return countsOf(a).libraryArrived == 2; }, 30000));
+    Node b(s.root + QStringLiteral("/b"));
+    b.create();
+    QVERIFY(b.start());
+    QString err;
+    QCOMPARE(b.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:%1").arg(ids.at(0)), QByteArray(), s.root + QStringLiteral("/dl"), false, {}, &err), ids.at(0));
+    b.ctl->addPeer(ids.at(0), a.endpoint());
+    QTest::qWait(4000);   // the seconds before the library's scan has found them away
+    const bool offered = b.metadata.contains(ids.at(0));
+    sink->setOfflineFiles(s.files);   // the library's scan: away
+    a.plugin->setSharedFiles({});
+    QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids); }, 10000));
+    QTest::qWait(500);
+    QVERIFY(allKept(a, ids));
+    QVERIFY(moveAll(s.moved, s.files));   // back as they were
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listedNow(s.files));
+    QVERIFY2(QTest::qWaitFor([&] { return allSeeding(a, ids); }, 30000), qPrintable(a.snap(ids.at(0)).statusText));
+    QTest::qWait(1000);
+    qInfo("offered while away: %d, checked again: %d, made again: %d", int(offered), g_checkedAgain.load(), countsOf(a).seedHashes);
+    QCOMPARE(countsOf(a).seedHashes, 0);
+    QCOMPARE(g_checkedAgain.load(), 0);   // libtorrent's check reads the whole file
+    QVERIFY2(!offered, "its torrent was offered while its file was away");
+}
+
+// [rev-seedkeep-617] a shared folder named through a link (~/Videos -> a drive): the library spells the files through the
+// link, the plugin keeps them by their real path. One file goes, later another: the first must stay kept when the
+// offline list is told again (its real path cannot be asked of the disk any more)
+void TstBtLibrary::revAwayThroughLink()
+{
+#ifdef Q_OS_WIN
+    // QFile::link makes a shortcut file there, which the system does not follow as a folder
+    QSKIP("needs a link to a folder that the system follows");
+#endif
+    Season s(QStringLiteral("rev-away-link"));
+    const QString link = s.root + QStringLiteral("/Videos");
+    QVERIFY(QFile::link(s.root + QStringLiteral("/share"), link));
+    const QStringList named{link + QStringLiteral("/Sample Show/Season 1/Sample Show S01E01.mkv"),
+                            link + QStringLiteral("/Sample Show/Season 1/Sample Show S01E02.mkv")};
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    QStringList ids;
+    QVERIFY(seedSeason(a, named, &ids));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QVERIFY(QFile::rename(s.files.at(0), s.moved.at(0)));   // the first episode goes
+    sink->setOfflineFiles({named.at(0)});
+    a.plugin->setSharedFiles(listedNow({named.at(1)}));
+    QVERIFY(QTest::qWaitFor([&] { return allPaused(a, {ids.at(0)}); }, 10000));
+    QTest::qWait(500);
+    QVERIFY(allKept(a, ids));
+    QVERIFY(QFile::rename(s.files.at(1), s.moved.at(1)));   // later the second
+    sink->setOfflineFiles(named);
+    a.plugin->setSharedFiles({});
+    QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids) || !allKept(a, ids); }, 10000));
+    QTest::qWait(1000);
+    QVERIFY2(allKept(a, ids), "the first episode's torrent went when the offline list was told again");
+}
+
+// [rev-seedkeep-617] a session whose first list already leaves the file out (kept, held from the start): nothing of it
+// was listed in this session. It comes back with the same size and other bytes and time (a tag edited in place): its
+// torrent is not that file's, it must be made again
+void TstBtLibrary::revBackChangedNothingListed()
+{
+    Season s(QStringLiteral("rev-changed-unlisted"));
+    QStringList ids;
+    {
+        Node a(s.root + QStringLiteral("/a"));
+        a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        a.create();
+        QVERIFY(a.start());
+        QVERIFY(seedSeason(a, s.files, &ids));
+        auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+        QVERIFY(sink);
+        QVERIFY(moveAll(s.files, s.moved));
+        sink->setOfflineFiles(s.files);
+        a.plugin->setSharedFiles({});
+        QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids); }, 10000));
+        QTest::qWait(500);
+        a.plugin->stop();
+    }
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    sink->setOfflineFiles(s.files);
+    a.plugin->setSharedFiles({});   // the first list this session leaves them out
+    QVERIFY(a.start());
+    QVERIFY(QTest::qWaitFor([&] { return countsOf(a).libraryArrived == 2; }, 30000));
+    QTest::qWait(1000);
+    QVERIFY(allKept(a, ids));
+    {   // while away: the same size, other bytes at the start, a later time
+        QFile f(s.moved.at(0));
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.seek(0));
+        f.write(QByteArray(4096, 'T'));
+        f.close();
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(60), QFileDevice::FileModificationTime));
+    }
+    QVERIFY(moveAll(s.moved, s.files));
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listedNow(s.files));
+    QVERIFY2(QTest::qWaitFor([&] { return a.removed.contains(ids.at(0)); }, 10000), "the old torrent seeds the changed file");
+    QVERIFY(!a.removed.contains(ids.at(1)));
+}
+
+// [rev-seedkeep-617] the user moves a shared file to another folder of the shares outside OctoMX, under the same name (from
+// Incoming to its season's folder): the old place is away for the library (90 days), the file is listed at the new one.
+// Its torrent is the same (a single file torrent of the same name and bytes): the file at its new place must be seeded
+void TstBtLibrary::revMovedWithinShares()
+{
+    const QString root = freshDir(QStringLiteral("rev-moved"));
+    const QString from = root + QStringLiteral("/share/Incoming/Sample Show S01E03.mkv");
+    const QString to = root + QStringLiteral("/share/Sample Show/Season 1/Sample Show S01E03.mkv");
+    makeFile(from, 250 * 1024, 7321);
+    QDir().mkpath(QFileInfo(to).absolutePath());
+    Node a(root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    QStringList ids;
+    QVERIFY(seedSeason(a, {from}, &ids));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QVERIFY(QFile::rename(from, to));
+    sink->setOfflineFiles({from});   // the old place: missing below a shared folder that is there
+    a.plugin->setSharedFiles(listedNow({to}));
+    const QString c = QFileInfo(to).canonicalFilePath();
+    QVERIFY(QTest::qWaitFor([&] { return !a.seeded.value(c).isEmpty(); }, 30000));
+    const QString id = a.seeded.value(c);
+    QVERIFY2(QTest::qWaitFor([&] { return a.snap(id).finished && !a.snap(id).paused && a.snap(id).savePath == QFileInfo(to).absolutePath(); }, 30000),
+             qPrintable(QStringLiteral("%1 paused %2 in %3").arg(id).arg(a.snap(id).paused).arg(a.snap(id).savePath)));
+    a.plugin->setSharedFiles(listedNow({to}));   // a later list keeps it so
+    QTest::qWait(1000);
+    QVERIFY(!a.snap(id).paused);
 }
 
 #include "tst_bt_library.moc"

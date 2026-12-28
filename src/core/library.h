@@ -222,6 +222,8 @@ public:
     // [iss-47] B6 the files kept for shared folders that are offline (not there at the last look): not offered,
     // their hashes kept; offered again, without being read, when the folder is back
     QStringList offlineFiles() const;
+    // [seedkeep-617] of those, the files missing below a shared folder that is there (not of a folder offline)
+    QStringList awayPaths() const;
     // [audit-611] the last scan was complete (core/profile_sweep.h): not cut short, every folder could be read, no
     // shared folder lost all of its files at once. Only then is anything forgotten that is not shared any more.
     bool lastScanComplete() const { return m_lastComplete; }
@@ -489,6 +491,7 @@ private:
     QHash<QString, QString> m_netIds;  // [net-611] folder with choices -> its identity (to find it after a move outside)
     QHash<QString, QJsonObject> m_netUnknown;   // [net-611] names of networks of a newer version, kept as they were
     QStringList m_offlineSent;         // what offlineFilesChanged() said last
+    QStringList m_awaySent;            // [seedkeep-617] and awayPaths() then
     QTimer m_offlineTimer;             // looks for them now and then (on the scan's thread: a dead network drive can hang)
     bool m_offlineLooking = false;
     qint64 m_lastProgressMs = 0;

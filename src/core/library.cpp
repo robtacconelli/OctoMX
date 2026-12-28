@@ -673,6 +673,7 @@ bool Library::unshareNow(const QStringList &paths, bool evenIfUnwritten)
     }
     lookUnsharedSoon(look);
     dequeue([&set](const QString &q) { return underAny(q, set); });
+    emitOfflineFiles();   // [seedkeep-617] an offline or away file unshared: its torrent goes with this list, not later
     pushRemovalNow();
     return true;
 }
@@ -2272,6 +2273,20 @@ QStringList Library::offlineFiles() const
     QReadLocker l(&m_lock);
     for (const Entry &e : m_entries)
         if (e.shared && e.offline && e.file.hashed) out << e.file.path;
+    l.unlock();
+    // [seedkeep-617] and a file missing below a shared folder that is there (it may be a drive not mounted now, files
+    // moved out for a while: awayFiles()), for the 90 days its row is kept; not one the user unshared meanwhile
+    out << awayPaths();
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+QStringList Library::awayPaths() const   // [seedkeep-617]
+{
+    QStringList out;
+    QReadLocker l(&m_lock);
+    for (const SharedFile &f : m_missing)
+        if (!underAny(f.path, m_excluded)) out << f.path;
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -2291,8 +2306,10 @@ void Library::setOfflineRoots(const QStringList &roots)
 void Library::emitOfflineFiles()
 {
     QStringList now = offlineFiles();
-    if (now == m_offlineSent) return;
+    QStringList away = awayPaths();   // [seedkeep-617] which of them are away can change alone (a folder back, a file of it not)
+    if (now == m_offlineSent && away == m_awaySent) return;
     m_offlineSent = now;
+    m_awaySent = away;
     emit offlineFilesChanged(now);
 }
 

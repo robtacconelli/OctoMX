@@ -165,6 +165,7 @@ TorrentSnapshot snapshotFromParams(const lt::add_torrent_params &atp, const Reco
     s.added = rec.added;
     s.uploadedBytes = atp.total_uploaded;   // [ui-l]
     s.seededPath = rec.seededPath;
+    s.seededMtimeMs = rec.seededMtimeMs;   // [seedkeep-617]
     s.i2pMode = rec.i2p;   // [i2p-1]
     s.ranOpenly = !rec.notRun;
     s.noRow = rec.noRow;   // [seed-611]
@@ -518,6 +519,7 @@ void Worker::loadPersisted()
         sn.name = !rec.name.isEmpty() ? rec.name : QFileInfo(rec.seededPath).fileName();
         sn.savePath = rec.savePath;
         sn.seededPath = rec.seededPath;
+        sn.seededMtimeMs = rec.seededMtimeMs;   // [seedkeep-617]
         sn.added = rec.added;
         sn.uploadedBytes = m_seedUploads.value(rec.id);
         sn.i2pMode = rec.i2p;
@@ -769,6 +771,11 @@ bool Worker::restoreRecord(Record rec, bool haveRecord, QList<TorrentSnapshot> *
     if (librarySeed(t))   // [lt-1]
         atp.total_uploaded = qMax<std::int64_t>(atp.total_uploaded, m_seedUploads.value(id));
     t.uploadedAtStart = atp.total_uploaded;   // [ui-l]
+    // [seedkeep-617] a library seed whose file is not there at this start (a drive not mounted yet): held like one whose
+    // folder is offline until its file is listed and there (applySharing()). Added now, libtorrent would reject its
+    // resume data and the file would be taken as changed (its torrent removed) before the library has said it is away
+    if (!rec.seededPath.isEmpty() && !rec.notShared && !QFileInfo::exists(rec.seededPath))
+        t.rec.notShared = rec.notShared = true;
     if (rec.seedPaused   // [iss-5] the user paused its seeding: also when the resume data was lost or older
         || (rec.notShared && (!rec.seededPath.isEmpty() || rec.noRow)))   // [iss-47] B6 a library seed whose folder is offline; [seed-611]
         atp.flags = (atp.flags | lt::torrent_flags::paused) & ~lt::torrent_flags::auto_managed;
@@ -2780,7 +2787,10 @@ void Worker::applySharing(const QSet<QString> &sharedPaths, const QSet<QString> 
         t.sharingChecked = false;
         if (rowlessHeld(t, &rowBack))   // [seed-611]
             continue;
-        if (t.later && t.rec.notShared && !t.rec.seededPath.isEmpty() && !t.removing && !m_offlineSeeds.contains(kv.first)) {
+        // [seedkeep-617] and its file is there: the library's first list at a start comes from its records, before its
+        // scan has found a file away (below a shared folder that is there); such a file is not offered meanwhile
+        if (t.later && t.rec.notShared && !t.rec.seededPath.isEmpty() && !t.removing && !m_offlineSeeds.contains(kv.first)
+            && QFileInfo::exists(t.rec.seededPath)) {
             back << kv.first;   // [iss-47] B6 held since the start (restoreRecord()): its file is in the list again
             continue;
         }
@@ -7250,6 +7260,7 @@ TorrentSnapshot Worker::makeSnapshot(Torrent &t, bool withFiles)
     s.rateUpBps = moving ? st.upload_payload_rate : 0;
     s.uploadedBytes = qMax<qint64>(st.all_time_upload, t.uploadedAtStart);   // [ui-l] no status yet: what the resume data says
     s.seededPath = t.rec.seededPath;
+    s.seededMtimeMs = t.rec.seededMtimeMs;   // [seedkeep-617]
     s.noRow = t.rec.noRow || m_rowlessPending.contains(t.id);   // [seed-611] also while its note is being written
     s.isPrivate = t.ti && t.ti->priv();
     s.unsharedFile = m_unsharedFile.value(t.id);
