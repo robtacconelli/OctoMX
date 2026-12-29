@@ -870,6 +870,8 @@ private slots:
     void everySizeAndTheme()
     {
         QFETCH(double, scale);
+        // [mac-617] not a scale the program uses on this screen (maptest::scaleNotUsedHere)
+        if (const QString why = maptest::scaleNotUsedHere(scale); !why.isEmpty()) QSKIP(qPrintable(why));
         m_app.stop();                          // the scale is set before there are widgets
         setUiScale(scale);
         open();

@@ -19,15 +19,31 @@
 #include <QtCore/QStringList>
 
 #include <algorithm>
+#include <QtGui/QGuiApplication>
 #include <QtGui/QImage>
+#include <QtGui/QScreen>
 
 #include "mx/services.h"
 #include "mx/settings_keys.h"
 #include "ui/pages/maps/map_canvas.h"
 #include "ui/pages/maps/map_clock.h"
+#include "ui/kit/scale.h"
 #include "ui/pages/maps/map_pane.h"
 
 namespace maptest {
+
+// [mac-617] why the program never shows this interface scale on this screen (applyUiScale takes the largest that fits the
+// work area, maxScaleFor: the arm64 Mac runners' 1024x677 gets at most 125 %), empty where it does. Only with a real
+// screen: the offscreen platform has none, and the rows are run at every scale there
+inline QString scaleNotUsedHere(double scale)
+{
+    if (QGuiApplication::platformName() == QLatin1String("offscreen") || !QGuiApplication::primaryScreen()) return {};
+    const double fit = mx::ui::maxScaleFor(nullptr);
+    if (scale <= fit + 1e-6) return {};
+    const QRect a = QGuiApplication::primaryScreen()->availableGeometry();
+    return QStringLiteral("the program does not use %1 %% on this %2x%3 work area (at most %4 %%, applyUiScale)")
+        .arg(qRound(scale * 100)).arg(a.width()).arg(a.height()).arg(qRound(fit * 100));
+}
 
 using mx::ui::MapCanvas;
 using mx::ui::MapHit;

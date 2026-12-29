@@ -1030,9 +1030,12 @@ private slots:
         QCOMPARE(said, (QStringList{QStringLiteral("Remove the index Locked Index? Its file locked-index.json is deleted."),
                                     QStringLiteral("The index Locked Index was not removed. Its file locked-index.json could not be deleted: Permission denied")}));
         QVERIFY(t->model()->indexOf(locked).isValid());
-        // now the row says it (greyed, the same words)
-        select(t, {locked});
-        QCOMPARE(button(t, "btnSrvRemove")->toolTip(), QStringLiteral("Its file locked-index.json could not be deleted: Permission denied"));
+        // now the row says it (greyed, the same words). [mac-617] once the list has the server's new state: it comes with
+        // the next refresh of the servers, which a slow runner had not done yet (Mac run 7, arm64: the button still had its
+        // own tip)
+        uib::settleServers(m_app.core);
+        QTRY_COMPARE_WITH_TIMEOUT([&] { select(t, {locked}); return button(t, "btnSrvRemove")->toolTip(); }(),
+                                  QStringLiteral("Its file locked-index.json could not be deleted: Permission denied"), 5000);
         // one that goes: no second window
         select(t, {spare});
         said = boxesOf([&] { button(t, "btnSrvRemove")->click(); }, QMessageBox::Ok);

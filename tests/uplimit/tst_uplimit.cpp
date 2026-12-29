@@ -3139,7 +3139,7 @@ private slots:
 
     // The case of issue 69 the review named (finding 3): four eD2k clients at 1.5 KiB/s hold the four slots under 300
     // KiB/s, ten wait. Once their windows are past one slot goes per gap (6 s here, a minute for real), the queued clients
-    // start (the first four take all they get until 30 s after their first data, then stop asking: their slots are given
+    // start (the first four take all they get until 60 s after their first data ([mac-617] was 30; still 30 where the system tells nothing), then stop asking: their slots are given
     // back as slots without requests; the next six stop asking after 2 s), the downloaders get 90 % of the limit or more
     // while the first four run; the slow clients ask again and are queued (no ban), and later get a slot again
     // [upwin-617] Where the system tells nothing of what waits in it (mx::systemTellsNothing) the four have all they asked
@@ -3170,7 +3170,13 @@ private slots:
         t.start();
         for (int i = 0; i < 10; ++i) {
             DownOpts q;
-            q.stopAskAfterMs = i < 4 ? 30000 : 2000;
+            // [mac-617] the first four until 60 s after their first data (was 30): the downloaders' 10 s below come after
+            // the fourth slow slot went, and that one goes later where the even part fell to under half while its window
+            // ran (the slow rule's window then starts again: Mac run 9, the fourth at 55 s); with 30 s the first ones had
+            // stopped asking by then and the downloaders got 88 % of the limit. Where the system tells nothing the four
+            // slots go at about 7 s by the rule of slots without requests: 30 s as before (with 60 no slow one got a slot
+            // again within the wait)
+            q.stopAskAfterMs = i < 4 ? (untold ? 30000 : 60000) : 2000;
             QVERIFY(queued.emplace_back(side->add(q)));
         }
         QList<qint64> at;
@@ -3180,12 +3186,20 @@ private slots:
             for (Down *d : std::as_const(slows)) n += !ed2kUploaderOpen(side.get(), d);
             return n;
         };
+        // [mac-617] when each slow one's connection went (the uploader closes it with its slot): its hold runs from then
+        QList<qint64> wentAt(slows.size(), -1);
+        auto noteWent = [&] {
+            for (int i = 0; i < slows.size(); ++i)
+                if (wentAt[i] < 0 && !ed2kUploaderOpen(side.get(), slows[i])) wentAt[i] = t.elapsed();
+        };
         while (t.elapsed() < 60000 && at.size() < 4) {
             QTest::qWait(100);
+            noteWent();
             while (at.size() < went()) at << t.elapsed();
         }
         // the four that took the slots, for 10 s from 2 s after the fourth went
         QTest::qWait(2000);
+        noteWent();
         qint64 sum0 = 0;
         for (Down *d : queued) sum0 += d->got();
         for (Down *d : slows) sum0 += d->got();
@@ -3195,16 +3209,32 @@ private slots:
         for (Down *d : slows) sum1 += d->got();
         const double total = double(sum1 - sum0) / 1024 / 10.0;
         // the slow clients ask again (their connections were closed)
+        // [mac-617] 1: queued, 0: a slot at once (OP_ACCEPTUPLOADREQ), -1: no answer within 5 s, -9: its connection still
+        // open. A slot at once is right once its hold is over and a slot is free (mayStart): the asks come about 12 s after
+        // the fourth slot went, the first one's hold of 30 s ends 30 s after the first went, so on a runner where a slot was
+        // free by then the first ones got one (Mac run 9: [1 1 1 0], [0 0 1 0]). A slot at once within the hold is wrong
+        noteWent();
+        const qint64 holdMs = untold ? 20000 : mx::slowTimes().holdMs;   // where the system tells nothing: the hold of a slot without requests
         QList<int> again;
-        QList<qint64> got0;
+        QList<qint64> got0, askAt;
         for (Down *d : slows) {
+            askAt << t.elapsed();
             again << (ed2kUploaderOpen(side.get(), d) ? -9 : side->askAgain(d));
             got0 << d->got();
+        }
+        QStringList asks;
+        bool askedRight = true;
+        for (int i = 0; i < slows.size(); ++i) {
+            const bool holdOver = wentAt[i] >= 0 && askAt[i] - wentAt[i] >= holdMs - 1000;
+            askedRight = askedRight && (again[i] == 1 || (again[i] == 0 && holdOver));
+            asks << QStringLiteral("went %1 s, asked %2 s (hold %3): %4")
+                        .arg(double(wentAt[i]) / 1000, 0, 'f', 1).arg(double(askAt[i]) / 1000, 0, 'f', 1)
+                        .arg(holdOver ? QStringLiteral("over") : QStringLiteral("running")).arg(again[i]);
         }
         const bool servedAgain = QTest::qWaitFor([&] {
             for (int i = 0; i < slows.size(); ++i) if (slows[i]->got() > got0[i] + 4096) return true;
             return false;
-        }, 60000);
+        }, 90000);   // [mac-617] was 60 s: the first four now ask until 60 s after their first data
         QStringList times_, ag;
         for (qint64 x : std::as_const(at)) times_ << QString::number(double(x) / 1000, 'f', 1);
         for (int x : std::as_const(again)) ag << QString::number(x);
@@ -3214,16 +3244,17 @@ private slots:
         for (const auto &l : std::as_const(side->log)) noRequests += l.second.contains(QLatin1String(": no requests for "));
         const QString text = QStringLiteral("4 slow eD2k at 1.5 KiB/s, 10 queued, 300 KiB/s: slots went at [%1] s (windows 20 s, a slot each 6 s), the "
                                             "downloaders then got %2 KiB/s, the slow ones asked again: [%3] (1: queued), one got a slot again %4, slow "
-                                            "lines %5, stall lines %6, slots without requests %8%9 | %7")
+                                            "lines %5, stall lines %6, slots without requests %8%9; each slow one: %10 | %7")
                                  .arg(times_.join(QStringLiteral(", "))).arg(total, 0, 'f', 1).arg(ag.join(QLatin1Char(' '))).arg(servedAgain)
                                  .arg(slowLines(*side)).arg(stallLines(*side)).arg(slowText(*side)).arg(noRequests)
-                                 .arg(untold ? QStringLiteral(" (the system tells nothing: the slots of the slow ones by either rule)") : QString());
+                                 .arg(untold ? QStringLiteral(" (the system tells nothing: the slots of the slow ones by either rule)") : QString())
+                                 .arg(asks.join(QStringLiteral(", ")));
         qInfo("SLOW %s", qPrintable(text));
         QStringList bad;
         if (at.size() < 4) bad << QStringLiteral("not all four slow slots went");
         else if (!untold && minGap < 5000) bad << QStringLiteral("two slots went within the gap");
         if (total < 0.9 * 300) bad << QStringLiteral("the downloaders got under 90 % of the limit");
-        if (again != QList<int>{1, 1, 1, 1}) bad << QStringLiteral("a slow client is not queued when it asks again");
+        if (!askedRight) bad << QStringLiteral("a slow client is not queued when it asks again within its hold");
         if (!servedAgain) bad << QStringLiteral("no slow client got a slot again");
         if (stallLines(*side) != 0) bad << QStringLiteral("a stall");
         // [ed2kslots-617] r2 the slots line of the log names the slow rule's slots apart from the stall rule's

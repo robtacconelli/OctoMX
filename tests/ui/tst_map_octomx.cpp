@@ -861,6 +861,11 @@ private slots:
     {
         m_app.stop();
         for (const double scale : {1.0, 1.25, 1.5, 2.0}) {
+            // [mac-617] not a scale the program uses on this screen (maptest::scaleNotUsedHere)
+            if (const QString why = maptest::scaleNotUsedHere(scale); !why.isEmpty()) {
+                qInfo("%s", qPrintable(why));
+                continue;
+            }
             setUiScale(scale);
             installClassicLook(qApp);
             open();

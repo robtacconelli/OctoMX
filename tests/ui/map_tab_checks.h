@@ -703,17 +703,33 @@ inline QString tickLies(mx::ui::NetworkTab *tab)
     const qint64 now = tab->view()->now();
     b->click();
     const qint64 frozen = tab->view()->now();
+    // [mac-617] what the click itself set going lands first (the button's new word lays the tab out again; under a real
+    // window system the window's size and expose events come later than offscreen): well under the tick's second
+    QTest::qWait(150);
     for (MapCanvas *c : canvases) c->grab();
     QList<int> atPause;
-    for (MapCanvas *c : canvases) atPause << c->draws();
+    QList<QSize> sizeAtPause;
+    for (MapCanvas *c : canvases) {
+        atPause << c->draws();
+        sizeAtPause << c->size() * c->devicePixelRatioF();
+    }
     tab->view()->tickForTests();
     tab->view()->tickForTests();
     QTest::qWait(2 * mx::ui::NetworkView::kAgeTickMs + 200);
     for (qsizetype i = 0; i < canvases.size(); ++i) {
         canvases.at(i)->grab();
         if (canvases.at(i)->draws() != atPause.at(i)) {
+            // [mac-617] a canvas the window system gave another size meanwhile draws for its new size: that is no tick
+            // (Mac run 7, arm64, its screen smaller than the window). Said, not counted
+            const QSize sizeNow = canvases.at(i)->size() * canvases.at(i)->devicePixelRatioF();
+            if (sizeNow != sizeAtPause.at(i)) {
+                qInfo("%s drew while paused for a new size (%dx%d to %dx%d pixels), not a tick", qPrintable(canvases.at(i)->objectName()),
+                      sizeAtPause.at(i).width(), sizeAtPause.at(i).height(), sizeNow.width(), sizeNow.height());
+                continue;
+            }
             b->click();
-            return QStringLiteral("%1 drew while paused").arg(canvases.at(i)->objectName());
+            return QStringLiteral("%1 drew while paused (%2 draws, %3x%4 pixels as at the Pause)")
+                .arg(canvases.at(i)->objectName()).arg(canvases.at(i)->draws() - atPause.at(i)).arg(sizeNow.width()).arg(sizeNow.height());
         }
     }
     const bool frozenClock = tab->view()->now() == frozen;
