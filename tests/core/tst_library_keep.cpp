@@ -62,7 +62,11 @@ qint64 mtimeNs(const QString &path)
 #else
     struct stat st;
     if (::stat(QFile::encodeName(path).constData(), &st) != 0) return -1;
+#ifdef Q_OS_MACOS
+    return qint64(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
+#else
     return qint64(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+#endif
 #endif
 }
 
