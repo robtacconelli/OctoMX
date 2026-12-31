@@ -374,6 +374,7 @@ class HttpDown : public QObject, public Down {
 public:
     QTcpSocket sock;
     qint64 received = 0, slowBps = 0, allowance = 0;
+    QElapsedTimer slowClock;   // [mac-618] since the last tick of slowTick
     bool head = false;
     QByteArray hdr, request;
     QByteArray nextRequest;   // [stall-618] r2 DownOpts::firstFileBytes: asked once all of the first answer came
@@ -425,9 +426,13 @@ public:
             sock.setReadBufferSize(4096);
             connect(&slowTick, &QTimer::timeout, this, [this] {
                 const qint64 bps = firstLeft > 0 ? firstBps : slowBps;   // [stall-618] r2
-                allowance = qMin(allowance + bps / 20, bps / 10);
+                // [mac-618] by the time since the last tick, as fx_ed2k.cpp since [mac-617] (was bps / 20 a tick): on the arm64
+                // Mac runner a reader of 3 KiB/s read 2.0 to 2.1
+                allowance = qMin(allowance + bps * slowClock.restart() / 1000, bps / 10);
                 take();
             });
+            slowTick.setTimerType(Qt::PreciseTimer);
+            slowClock.start();
             slowTick.start(50);
         }
         if (stopReadAfterMs >= 0) {   // 128 KiB: above the loopback's segment size, the window opens again when read

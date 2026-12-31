@@ -67,9 +67,13 @@ class TstLocalIndexQuestion : public QObject {
     {
         QList<Asked> asked;
         QTimer t;
+        // [mac-618] each box is answered once: on macOS Esc is QAbstractButton::animateClick() (qmessagebox.cpp), which clicks
+        // 100 ms later and starts those 100 ms again at each call; an Esc every 10 ms kept the box open for good
+        QPointer<QMessageBox> answered;
         connect(&t, &QTimer::timeout, this, [&] {
             auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            if (!box) return;
+            if (!box || box == answered) return;
+            answered = box;
             Asked a;
             a.text = box->text();
             a.objectName = box->objectName();

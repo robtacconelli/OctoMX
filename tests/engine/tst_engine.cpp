@@ -664,7 +664,8 @@ void TstEngine::partAwayDeleteWaitsForItsDrive()
         qInfo("left: %s: %s", qPrintable(left.first().at(2).toStringList().join(QLatin1Char('|'))), qPrintable(left.first().at(3).toString()));
         QCOMPARE(left.first().at(2).toStringList(), QStringList{inc});
         QVERIFY(QFileInfo::exists(part));
-        QTRY_VERIFY_WITH_TIMEOUT(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(partName), 10000);
+        // [mac-618] 30 s (was 10: "10050 ms would have been sufficient" on the arm64 Mac runner)
+        QTRY_VERIFY_WITH_TIMEOUT(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(partName), 30000);
         env.engineDown(true);
         return;
     }

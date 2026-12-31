@@ -39,6 +39,7 @@ public:
     bool tokenRead = false, ok = false;
     qint64 size = 0, received = 0, slowBps = 0, allowance = 0;
     QTimer slowTick;
+    QElapsedTimer slowClock;   // [mac-618] since the last tick of slowTick
     // [ed2kslots-617] r2 the ms after its first data at which it stops reading the file connection (it stays open)
     qint64 stopReadAfterMs = -1;
     QElapsedTimer since;
@@ -137,9 +138,11 @@ public:
             }
             if (slowBps > 0) {
                 QObject::connect(&slowTick, &QTimer::timeout, s, [this, s] {
-                    allowance = qMin(allowance + slowBps / 20, slowBps / 10);
+                    allowance = qMin(allowance + slowBps * slowClock.restart() / 1000, slowBps / 10);   // [mac-618] by the clock, as fx_ed2k.cpp
                     incoming(s);
                 });
+                slowTick.setTimerType(Qt::PreciseTimer);
+                slowClock.start();
                 slowTick.start(50);
             }
         }

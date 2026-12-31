@@ -405,7 +405,15 @@ private slots:
         qInfo("said: %s (%s) after %lld ms", qPrintable(said), qPrintable(reason), took);
         QCOMPARE(said, QDir::toNativeSeparators(p));
         QVERIFY(!reason.isEmpty());
-        QVERIFY(took >= Database::kBusyRetryMs && took < Database::kBusyRetryMs + 10000);
+        // [mac-618] one try is three statements that each wait SQLite's busy timeout (5 s), and SQLite counts the sleeps it
+        // asked for, not the clock: 15 s a try on Linux, 23 and 28 s on the x86_64 and arm64 Mac runners, whose sleeps are
+        // late (46.6 and 57.1 s in all). A try that starts just under kBusyRetryMs is the last
+#ifdef Q_OS_MACOS
+        const int lastTryMs = 40000;
+#else
+        const int lastTryMs = 10000;
+#endif
+        QVERIFY2(took >= Database::kBusyRetryMs && took < Database::kBusyRetryMs + lastTryMs, qPrintable(QStringLiteral("%1 ms").arg(took)));
         QCOMPARE(bytes(), before);
         QVERIFY(!QFileInfo::exists(p + QStringLiteral(".bad")));
         QCOMPARE(QDir(dir.path()).entryList(QDir::Files), filesBefore);

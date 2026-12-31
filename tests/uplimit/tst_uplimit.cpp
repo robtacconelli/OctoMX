@@ -3441,7 +3441,13 @@ private slots:
         busy.setTimerType(Qt::PreciseTimer);
         connect(&busy, &QTimer::timeout, &busy, [&] {
             rnd = rnd * 1103515245u + 12345u;
-            QThread::msleep(quint32(block + (block2 > block ? int((rnd >> 16) % quint32(block2 - block + 1)) : 0)));
+            // [mac-618] held by the clock, not by a sleep: the Mac runners' sleeps end late, and blocks above the limiter's
+            // kCatchUpMs (300 ms) are not made up for (0.878 of the limit there; with the blocks and gaps 1.5 and 1.9 times
+            // as long on Linux 0.959 and 0.838)
+            const int ms = block + (block2 > block ? int((rnd >> 16) % quint32(block2 - block + 1)) : 0);
+            QElapsedTimer held;
+            held.start();
+            while (held.elapsed() < ms) QThread::yieldCurrentThread();
             busy.start(40);
         });
         busy.start(40);

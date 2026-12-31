@@ -248,7 +248,9 @@ jobs:
     name: Test part ${{ matrix.part }}
     needs: build
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 75
+    # [mac-618] a part is about 46 minutes at most (tools/mac/test-parts.txt), and a failed test runs a second time: the longest
+    # takes 32 minutes
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -343,6 +345,14 @@ jobs:
         run: |
           sudo tools/mac/loopback.sh add base
           defaults write NSGlobalDomain NSAppSleepDisabled -bool YES
+          # [mac-618] sleeps and timers that end when they are due: in run 52933187366 SQLite's 5 s of short sleeps took 7.6 s
+          # (x86_64) and 9.3 s (arm64), and a 50 ms timer about 73 ms; the rows that time the limiter failed, others each try.
+          # The figures before and after are printed; where the name is not there the step goes on
+          late() { perl -MTime::HiRes=time,sleep -e 'for my $ms (2, 50, 100) { my $n = $ms < 10 ? 200 : 20; my $t = time; sleep($ms / 1000) for 1 .. $n; printf("%s: a sleep of %d ms takes %.1f ms\n", $ARGV[0], $ms, (time - $t) * 1000 / $n) }' "$1"; }
+          late before
+          echo "before: kern.timer.coalescing_enabled = $(sysctl -n kern.timer.coalescing_enabled 2>/dev/null || echo 'not there')"
+          sudo sysctl -w kern.timer.coalescing_enabled=0 || echo "kern.timer.coalescing_enabled: not set"
+          late after
           # [mac-617] every part (the upload tests are in parts 1 to 4): no growth of a receive buffer the program set
           # (the slow readers of tests/uplimit set 16 KiB; macOS grew them to hundreds of KiB). Names a version does not
           # have are printed as such, the step goes on

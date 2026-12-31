@@ -1116,10 +1116,11 @@ void TstEngineClose::takeUpDroppedUnitsAreFetchedAgain()
     QSKIP("needs a build with MX_TEST_HOOKS (PartStore::setTestSyncFails)");
 #else
     Steps steps;
-    // 16 MB/s: the first sync of the part file (its timer, or 16 MB not synced) covers a whole part and more, all of it
+    // 40 MB/s: the first sync of the part file (its timer, or 16 MB not synced) covers a whole part and more, all of it
+    // ([mac-618] was 16 MB/s: the arm64 Mac runner had 8 MiB of it, less than a part, when the timer's second was over)
     // written before it runs (one queue); the click comes while it runs, then it fails, and so does the closing sync. The
     // part is written at the click and given to the new store; none of it is on the disk
-    Running r(QStringLiteral("close-takeup-units"), 37, 16 << 20, false);
+    Running r(QStringLiteral("close-takeup-units"), 37, 40 << 20, false);
     struct Phase {
         std::atomic<bool> clicked{false}, used{false};
         std::atomic<int> periodic{0};
@@ -1135,6 +1136,7 @@ void TstEngineClose::takeUpDroppedUnitsAreFetchedAgain()
         while (!st->clicked.load()) QThread::msleep(10);
         return true;
     });
+    const auto letGo = qScopeGuard([st] { st->clicked = true; });   // [mac-618] a row that fails before the click: its sync does not wait for good
     const qint64 part = hash::Ed2kHasher::PartSize;
     r.id = r.env.engine->download(req(QStringLiteral("Sample Show close-takeup-units.avi"), r.data, r.src));
     QVERIFY(!r.id.isEmpty());
