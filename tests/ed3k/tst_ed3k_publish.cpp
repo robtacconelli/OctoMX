@@ -400,15 +400,46 @@ private slots:
         Publisher::s_tickMs = 200;                             // [ed3k-614c-t] 1.5 -> 0.6 s a step: ticks 5 times as often
         u.pub()->stop();
         u.pub()->start();
-        bool stored = false;
-        for (int k = 0; k < 13 && !stored; ++k) {              // every 5 min, 65 min long
+        // [mac-618] The pass is due 60 min after the first change: at step 11, the first step past the hour, and at no
+        // other (a change after the hour begins a new wait, so step 12 never stores what step 11 missed). Each jump of
+        // 5 min leaves the only link unused for the index node's 300 s: it closes, and comes back at a moment the timers
+        // decide. With a fixed 600 ms for each step no store could go in step 11 when the link was down then (seen on
+        // Linux; the x86_64 Mac runner failed so twice). So the link is dialled again after a jump, and a step lasts
+        // until the publisher could have stored in 3 ticks
+        int ticks = 0, able = 0;                               // of a timer like the publisher's; ... with a link to store at
+        QTimer probe;
+        connect(&probe, &QTimer::timeout, this, [&] { ++ticks, able += u.p->node()->kad()->canStore(); });
+        probe.start(Publisher::s_tickMs);
+        const qint64 first = Node::now();
+        int storedAt = -1;
+        for (int k = 0; k < 12 && storedAt < 0; ++k) {         // every 5 min, 60 min long
             e.port = quint16(e.port + 1);
             u.p->node()->adoptForTests(e);
             u.pub()->addressChanged();
             Node::s_nowShift += 5 * 60000;
-            stored = QTest::qWaitFor([&] { return u.pub()->sourceLookupsForTests() > before; }, 600);
+            const bool up = u.p->node()->kad()->canStore();
+            ticks = able = 0;
+            int dials = 0;
+            QElapsedTimer real;
+            real.start();
+            const bool done = QTest::qWaitFor([&] {
+                if (!u.p->node()->kad()->canStore() && real.elapsed() >= dials * 500) {
+                    ++dials;
+                    PeerAddr p;
+                    p.id = index.contact.id;
+                    p.ep = index.contact.ep;
+                    u.p->node()->reach(p, [](QuicConn *) {});
+                }
+                if (u.pub()->sourceLookupsForTests() > before) storedAt = k;
+                return storedAt >= 0 || (k < 11 && able >= 3);
+            }, 30000);
+            qInfo("step %d, %.1f min after the first change: source lookups %d, due in %.1f min; link %d -> %d, dialled %d times; "
+                  "%d ticks, %d with a link, in %lld ms", k, double(Node::now() - first) / 60000,
+                  u.pub()->sourceLookupsForTests() - before, double(u.pub()->sourceDueIn(u.roots.first())) / 60000, int(up),
+                  int(u.p->node()->kad()->canStore()), dials, ticks, able, real.elapsed());
+            QVERIFY2(done, k < 11 ? "no link to the index node in 30 s" : "not stored 1 h after the first change");
         }
-        QVERIFY(stored);
+        QCOMPARE(storedAt, 11);                                // not while it came and went, then at the hour
     }
 
     // [rev2 ed3k-614b] a laptop that sleeps 90 s at a time, many times: each wake is under the 2 min of clockJumped, but
