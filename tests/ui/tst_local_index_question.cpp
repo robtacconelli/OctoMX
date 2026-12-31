@@ -10,10 +10,18 @@
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
 
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
+
 #include "uib_helpers.h"
 #include "ui/kit/quit_guard.h"
-#include "ui/kit/plain_text.h"
 #include "ui/kit/address_privacy.h"
+#include "ui/kit/plain_text.h"
+#include "ui/kit/theme.h"
 #include "ui/pages/networks/network_tab.h"
 #include "ui/models/server_model.h"
 #include "ui/kit/list_view.h"
@@ -49,12 +57,57 @@ struct Asked {
     bool escapeIsNo = false;
     bool plain = false;   // [localidx-618] review: the box's own text format, whatever the app-wide rule does
 };
+
+// [mac-618] no function waits for ever (as in tst_iss13): one that has not finished after 30 s (they need 5 s at most) gets
+// its windows closed as a quit closes them, and cleanup() fails it; one that still has not returned 15 s later (a loop that
+// serves no event of Qt: a native alert of macOS) ends the program with a FAIL! line. MX_LOCALIDX_WATCHDOG_MS: another time
+// for the first stage (the second comes half of it later), to see it work
+class Watchdog {
+public:
+    // `late` is set on the window's thread
+    Watchdog(const char *function, QString *late) : m_thread([this, name = QByteArray(function), late] { run(name, late); }) {}
+    ~Watchdog()
+    {
+        {
+            std::lock_guard<std::mutex> l(m_lock);
+            m_done = true;
+        }
+        m_cv.notify_all();
+        m_thread.join();
+    }
+
+private:
+    void run(const QByteArray &name, QString *late)
+    {
+        const int env = qEnvironmentVariableIntValue("MX_LOCALIDX_WATCHDOG_MS");
+        const std::chrono::milliseconds soft(env > 0 ? env : 30000);
+        const auto done = [this] { return m_done; };
+        std::unique_lock<std::mutex> l(m_lock);
+        if (m_cv.wait_for(l, soft, done)) return;
+        QMetaObject::invokeMethod(qApp, [name, late] {
+            *late = QString::fromLatin1(name);
+            quit::begin();   // rejects the boxes that wait, and no new one shows
+        }, Qt::QueuedConnection);
+        if (m_cv.wait_for(l, soft / 2, done)) return;
+        std::fprintf(stderr, "FAIL!  : TstLocalIndexQuestion::%s() did not return after %lld ms: a box nobody can answer (a native alert?)\n",
+                     name.constData(), static_cast<long long>((soft + soft / 2).count()));
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(3);
+    }
+    std::mutex m_lock;
+    std::condition_variable m_cv;
+    bool m_done = false;
+    std::thread m_thread;   // the last member: it uses the others
+};
 } // namespace
 
 class TstLocalIndexQuestion : public QObject {
     Q_OBJECT
     QTemporaryDir m_dir;
     uib::App m_app;
+    std::unique_ptr<Watchdog> m_watchdog;
+    QString m_late;   // the function the watchdog had to end
     NetworkService *net() const { return m_app.core->network(); }
     ServerEntry row(const QString &id) const
     {
@@ -98,14 +151,30 @@ class TstLocalIndexQuestion : public QObject {
 private slots:
     void initTestCase()
     {
+        {
+            // [mac-618] Qt's own box, as in the program: the question comes from a timer inside QTest::qWait(), and in a native
+            // alert opened there Qt for macOS serves no timer, so that nothing of this test could answer it
+            const QMessageBox box(QMessageBox::Warning, QStringLiteral("OctoMX"), QStringLiteral("text"));
+            QVERIFY2(box.testOption(QMessageBox::Option::DontUseNativeDialog), "message boxes may be native here: main() must set up the program's look");
+        }
         m_app.start(m_dir.path());
         m_app.mw->showPage(QStringLiteral("networks"));
     }
+    void init()
+    {
+        if (!m_late.isEmpty()) QSKIP(qPrintable(m_late + QStringLiteral("() did not finish in time")));
+        m_watchdog = std::make_unique<Watchdog>(QTest::currentTestFunction(), &m_late);
+    }
     void cleanup()
     {
+        const bool watched = m_watchdog != nullptr;
+        m_watchdog.reset();
         for (const ServerEntry &e : net()->servers(Net::Web))
             if (e.id.startsWith(QLatin1String("home"))) net()->removeServer(Net::Web, e.id);
         if (m_app.mw->isMinimized()) m_app.mw->showNormal();
+        if (!watched || m_late.isEmpty()) return;
+        quit::resetForTest();
+        QFAIL(qPrintable(m_late + QStringLiteral("() did not finish in time: the watchdog closed its windows")));
     }
 
     // one index that waits: one question, with the owner's words, No the default and the Escape button; yes: used, and
@@ -327,8 +396,7 @@ private slots:
     // its characters, the rest of the question not swallowed by "<!--"
     void hostileNameIsPlain()
     {
-        qInfo() << "plain text rule installed by the harness:" << qApp->property("mxPlainTextRule").toBool();
-        installPlainTextRule(qApp);   // as main() does
+        QVERIFY(qApp->property("mxPlainTextRule").toBool());   // installed by main(), as in the program
         ServerEntry e = localIndex(QStringLiteral("home-html"));
         e.name = QStringLiteral("<b>Sample</b> <a href=\"http://192.168.1.1/\">Index</a><img src=\"file:///etc/hostname\"><!--");
         bool plain = false, sawLabel = false;
@@ -393,5 +461,13 @@ private slots:
     }
 };
 
-QTEST_MAIN(TstLocalIndexQuestion)
+// [mac-618] the application as the program sets it up (not QTEST_MAIN): with it every message box is Qt's own, also on macOS
+int main(int argc, char **argv)
+{
+    preApplicationSetup();
+    QApplication app(argc, argv);
+    installClassicLook(&app);
+    TstLocalIndexQuestion t;
+    return QTest::qExec(&t, argc, argv);
+}
 #include "tst_local_index_question.moc"
