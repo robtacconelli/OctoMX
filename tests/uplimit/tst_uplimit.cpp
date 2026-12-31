@@ -44,11 +44,22 @@ namespace {
 // the core's limiter; 127.0.0.1 limited like the internet, the exempt address (fx: a LAN peer) exempt
 struct Lim : mx::CoreRateLimiter {
     qint64 upAsks = 0;
+    // [maclim-618] the row's own clock (RowClock below), -1: the computer's. Each call takes kCallNs of it, as a call takes
+    // time on any computer. With calls that take none, a slice begins at the very nanosecond of BitTorrent's last report,
+    // every time: each slice is then one without a report (slice(): reportedNs <= nowNs - dt), BitTorrent's rate is never
+    // read and an eD2k upload took 240 to 480 KiB/s of 480, its part 53 (quietSliceBeforeLate); 1 ns a call: 53
+    static constexpr qint64 kCallNs = 1000;
+    mutable qint64 rowNs = -1;
+    void step() const
+    {
+        if (rowNs >= 0) const_cast<Lim *>(this)->setTestClockNs(rowNs += kCallNs);
+    }
     Lim() : mx::CoreRateLimiter(nullptr) { setLimitLan(true); }
     bool exempt(const QHostAddress &peer) const override { return peer.isEqual(exemptAddress(), QHostAddress::ConvertV4MappedToIPv4); }
     qint64 acquireFor(Dir d, mx::Net net, qint64 bytes) override
     {
         if (d == Up) ++upAsks;
+        step();
         return mx::CoreRateLimiter::acquireFor(d, net, bytes);
     }
     // [limit-616] r2b the mutant of the starvation check (MX_UPLIMIT_MUTANT_STARVE): eD2k's uploads get nothing from
@@ -90,6 +101,7 @@ struct Lim : mx::CoreRateLimiter {
     const double btScale = qEnvironmentVariableIsSet("MX_REV617R3_BT_SCALE") ? qEnvironmentVariable("MX_REV617R3_BT_SCALE").toDouble() : 0;
     int budgetBps(Dir d, mx::Net net) const override
     {
+        step();
         int b = mx::CoreRateLimiter::budgetBps(d, net);
         if (d == Up && net == mx::Net::BitTorrent && btScale > 0) b = int(b * btScale);
         if (d != Up || net != mx::Net::BitTorrent || btGapFromMs < 0 || !clock.isValid()) return b;
@@ -134,18 +146,106 @@ struct Lim : mx::CoreRateLimiter {
     }
     void accountTraffic(Dir d, mx::Net net, qint64 wire, qint64 payload) override
     {
+        step();
         if (!holding(d, net, [=] { mx::CoreRateLimiter::accountTraffic(d, net, wire, payload); }))
             mx::CoreRateLimiter::accountTraffic(d, net, wire, payload);
     }
     void reportFlows(Dir d, mx::Net net, int flows) override
     {
+        step();
         if (!holding(d, net, [=] { mx::CoreRateLimiter::reportFlows(d, net, flows); })) mx::CoreRateLimiter::reportFlows(d, net, flows);
     }
     void reportWaiting(Dir d, mx::Net net, qint64 bytes) override
     {
+        step();
         if (!holding(d, net, [=] { mx::CoreRateLimiter::reportWaiting(d, net, bytes); })) mx::CoreRateLimiter::reportWaiting(d, net, bytes);
     }
 };
+
+// [maclim-618] the clock of the limiter's rows (uplimit_limiter, uplimit_limiter2): the limiter's test clock, a turn of the
+// row's loop 2.04 to 2.14 ms (msleep(2) on an idle Linux; the same series in every run. All turns of one length keep the
+// limiter's slices and BitTorrent's reports in step: quietSliceBeforeLate then passed without the hold of a slice with no
+// report, with 0.05 ms or more of this it is red). By the computer's clock they judged its timers too: on the Mac runners
+// (timers 1.5 to 1.9 times late) quietSliceBeforeLate, revFlakesEndJitter, revFlakesGraceBetween and revI69Spare were red
+// in turns. MX_UPLIMIT_REAL_CLOCK=1: the computer's clock and msleep(2), as before; it says how late the turns came.
+// MX_UPLIMIT_LATE="turn lo hi every [seed]" (ms): turns of that length (and up to 0.1) and a stall of lo to hi about each
+// `every`: the same lateness on any computer ("2.1 20 40 500": the Mac runners' red rows)
+class RowClock {
+public:
+    explicit RowClock(Lim &lim) : m_lim(lim)
+    {
+        const QStringList w = qEnvironmentVariable("MX_UPLIMIT_LATE").split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (w.size() >= 1) m_turnMs = w[0].toDouble();
+        if (w.size() >= 4) m_lo = w[1].toInt(), m_hi = w[2].toInt(), m_every = w[3].toInt();
+        static quint32 seed = w.size() >= 5 ? w[4].toUInt() : 0;
+        m_rnd = seed += 7919;
+        if (!m_real) {
+            m_lim.rowNs = 0;
+            m_lim.setTestClockNs(0);
+        }
+        m_clock.start();
+        planStall();
+    }
+    ~RowClock()
+    {
+        if (m_real && m_turns > 0)
+            qInfo("RowClock (%s): %d turns, %.2f ms each, the longest %.1f ms", QTest::currentDataTag() ? QTest::currentDataTag() : "", m_turns,
+                  double(m_clock.nsecsElapsed()) / 1e6 / m_turns, double(m_longestNs) / 1e6);
+    }
+    RowClock(const RowClock &) = delete;
+    RowClock &operator=(const RowClock &) = delete;
+    qint64 elapsed() const { return m_real ? m_clock.elapsed() : m_lim.rowNs / 1000000; }
+    void turn()   // the end of a turn of the row's loop
+    {
+        if (m_real) {
+            QThread::msleep(2);
+            const qint64 now = m_clock.nsecsElapsed();
+            m_longestNs = qMax(m_longestNs, now - m_lastNs);
+            m_lastNs = now;
+            ++m_turns;
+            return;
+        }
+        double ms = m_turnMs + double(rnd() % 1000u) / 10000.0;
+        if (m_every > 0 && elapsed() >= m_stallAt) {
+            ms += m_lo + int(rnd() % quint32(qMax(1, m_hi - m_lo + 1)));
+            planStall();
+        }
+        m_turnNs += qint64(ms * 1e6);
+        m_turnNs = qMax(m_turnNs, m_lim.rowNs);
+        m_lim.setTestClockNs(m_lim.rowNs = m_turnNs);
+    }
+
+private:
+    quint32 rnd()
+    {
+        m_rnd = m_rnd * 1103515245u + 12345u;
+        return m_rnd >> 16;
+    }
+    void planStall() { m_stallAt = elapsed() + (m_every > 0 ? m_every / 2 + int(rnd() % quint32(m_every)) : 0); }
+    Lim &m_lim;
+    const bool m_real = qEnvironmentVariableIntValue("MX_UPLIMIT_REAL_CLOCK") > 0;
+    double m_turnMs = 2.04;
+    int m_lo = 0, m_hi = 0, m_every = 0, m_turns = 0;
+    quint32 m_rnd = 0;
+    qint64 m_turnNs = 0, m_stallAt = 0, m_lastNs = 0, m_longestNs = 0;
+    QElapsedTimer m_clock;
+};
+
+// [maclim-618] BitTorrent's bytes in the row's bins of 100 ms: over the time they moved in, not all at the report (or the
+// late turn) that tells of them. At the report, a report late by a bin's edge moved 100 ms of its budget into the next
+// window of 2 s: revFlakesGraceBetween's worst 2 s was over 1.08 in 58 of 2400 rows with turns 3 to 4 ms long, now in none
+inline void spreadBytes(QList<double> &by100, qint64 fromMs, qint64 toMs, double bytes)
+{
+    if (toMs <= fromMs) {
+        by100[int(toMs / 100)] += bytes;
+        return;
+    }
+    for (qint64 at = fromMs; at < toMs;) {
+        const qint64 end = qMin(toMs, (at / 100 + 1) * 100);
+        by100[int(at / 100)] += bytes * double(end - at) / double(toMs - fromMs);
+        at = end;
+    }
+}
 
 struct TurnFlow {
     qint64 nextMs = 0, credit = 0;
@@ -2756,9 +2856,8 @@ private slots:
         double worst = 0;
         for (int round = 0; round < 8; ++round) {
             Lim lim;
+            RowClock t(lim);
             lim.setLimits(0, int(limit));
-            QElapsedTimer t;
-            t.start();
             // the pause 13 ms later in the slices each round; settled first (its rate follows its budget with a lag while
             // the budget climbs: 0.71 to 0.85 of it until about 3 s)
             const qint64 stopAt = 4500 + 13 * round, endAt = stopAt + 1000;
@@ -2778,7 +2877,7 @@ private slots:
                 }
                 const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
                 if (now >= stopAt + 200) quiet += n;   // from the moment the reports are late for certain
-                QThread::msleep(2);
+                t.turn();
             }
             const double kbs = double(quiet) / 1024 / 0.8;
             per << QString::number(kbs, 'f', 0);
@@ -5361,10 +5460,9 @@ private slots:
         QFETCH(bool, blocks);
         QFETCH(int, ed2kUploads);
         Lim lim;
+        RowClock t(lim);
         const double limit = 480 * 1024.0;
         lim.setLimits(0, int(limit));
-        QElapsedTimer t;
-        t.start();
         quint32 rnd = 12345;
         auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
         int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
@@ -5390,7 +5488,7 @@ private slots:
                 lastPoll = now;
             }
             for (int k = 0; k < ed2kUploads; ++k) otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &keys[k], 10240);
-            QThread::msleep(2);
+            t.turn();
         }
         auto kbs = [&](const QList<qint64> &l, int fromMs, int toMs) {
             qint64 n = 0;
@@ -5430,10 +5528,9 @@ private slots:
     {
         QFETCH(int, mode);
         Lim lim;
+        RowClock t(lim);
         const double limit = 480 * 1024.0;
         lim.setLimits(0, int(limit));
-        QElapsedTimer t;
-        t.start();
         quint32 rnd = 777;
         auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
         int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
@@ -5465,7 +5562,7 @@ private slots:
                 }
             }
             otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
-            QThread::msleep(2);
+            t.turn();
         }
         auto kbs = [&](const QList<qint64> &l, int fromMs, int toMs) {
             qint64 n = 0;
@@ -5510,10 +5607,9 @@ private slots:
     {
         QFETCH(bool, queue);
         Lim lim;
+        RowClock t(lim);
         const double limit = 480 * 1024.0;
         lim.setLimits(0, int(limit));
-        QElapsedTimer t;
-        t.start();
         quint32 rnd = 4242;
         auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
         int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
@@ -5540,7 +5636,7 @@ private slots:
                 lastPoll = now;
             }
             for (int &k : keys) otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::Gnutella, &k, 4096);
-            QThread::msleep(2);
+            t.turn();
         }
         auto rate = [&](int fromMs, int toMs) {
             qint64 n = 0;
@@ -5582,10 +5678,9 @@ private slots:
         QFETCH(bool, blocks);
         QFETCH(bool, climb);
         Lim lim;
+        RowClock t(lim);
         const double limit = kbs * 1024.0;
         lim.setLimits(0, int(climb ? limit / 2 : limit));
-        QElapsedTimer t;
-        t.start();
         quint32 rnd = 9876;
         auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
         int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
@@ -5594,7 +5689,8 @@ private slots:
         int key = 0;
         bool raised = false;
         constexpr int kEndMs = 14000;
-        QList<qint64> otherBy100(kEndMs / 100 + 1, 0), btBy100(kEndMs / 100 + 1, 0);
+        QList<qint64> otherBy100(kEndMs / 100 + 1, 0);
+        QList<double> btBy100(kEndMs / 100 + 1, 0);
         while (t.elapsed() < kEndMs) {
             const qint64 now = t.elapsed();
             if (climb && !raised && now >= 6000) {
@@ -5607,7 +5703,7 @@ private slots:
                 pending -= double(n);
                 if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
                 lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
-                btBy100[int(now / 100)] += n;
+                spreadBytes(btBy100, lastBt, now, double(n));
                 lastBt = now;
                 gap = 100 + next(16);
             }
@@ -5616,12 +5712,12 @@ private slots:
                 lastPoll = now;
             }
             otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
-            QThread::msleep(2);
+            t.turn();
         }
-        auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
-            qint64 n = 0;
-            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
-            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        auto rate = [&](const auto &l, int fromMs, int toMs) {
+            double n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += double(l[i]);
+            return n / ((toMs - fromMs) / 1000.0) / 1024;
         };
         const int from = climb ? 7000 : 4000;
         const double part = limit / 1024 / 9;
@@ -5971,10 +6067,9 @@ private slots:
     {
         QFETCH(int, span);
         Lim lim;
+        RowClock t(lim);
         const double limit = 480 * 1024.0;
         lim.setLimits(0, int(limit));
-        QElapsedTimer t;
-        t.start();
         quint32 rnd = 31337;
         auto next = [&rnd](int sp) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(sp)); };
         int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
@@ -5999,7 +6094,7 @@ private slots:
                 gap = 30 + next(span);
             }
             otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
-            QThread::msleep(2);
+            t.turn();
         }
         auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
             qint64 n = 0;
@@ -6125,10 +6220,9 @@ private slots:
         bool events = btOn;
         for (const F &f : std::as_const(flows)) events = events || f.from > 0 || f.pauseFrom >= 0;
         Lim lim;
+        RowClock t(lim);
         const double limit = kbs * 1024.0;
         lim.setLimits(0, int(limit));
-        QElapsedTimer t;
-        t.start();
         quint32 rnd = 777;
         auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(qMax(1, span))); };
         const int kEndMs = events ? 16000 : 10000;
@@ -6146,7 +6240,7 @@ private slots:
             st[i].by100 = QList<qint64>(kEndMs / 100 + 1, 0);
             st[i].nextMs = i * 7;
         }
-        QList<qint64> btBy100(kEndMs / 100 + 1, 0);
+        QList<double> btBy100(kEndMs / 100 + 1, 0);
         int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
         qint64 lastBt = 0, lastPoll = 0, lastMs = 0, btGap = 100, btMoveMs = 0;
         double btOwed = 0;
@@ -6166,7 +6260,7 @@ private slots:
                 if (now - btMoveMs >= 10) {   // libtorrent moves what it is handed (or what its peers take) all along
                     const double n = qMin(takes, double(budget)) * double(now - btMoveMs) / 1000.0;
                     btOwed += n;
-                    btBy100[int(now / 100)] += qint64(n);
+                    spreadBytes(btBy100, btMoveMs, now, n);
                     btMoveMs = now;
                 }
                 const bool lateNow = btMode == QLatin1String("late") && now >= 8000 && now < 11000;
@@ -6209,12 +6303,12 @@ private slots:
                     s.held += double(n);
                 }
             }
-            QThread::msleep(2);
+            t.turn();
         }
-        auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
-            qint64 n = 0;
-            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
-            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        auto rate = [&](const auto &l, int fromMs, int toMs) {
+            double n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += double(l[i]);
+            return n / ((toMs - fromMs) / 1000.0) / 1024;
         };
         auto totalIn = [&](int fromMs, int toMs) {
             double w = rate(btBy100, fromMs, toMs);
@@ -6839,6 +6933,7 @@ private slots:
         const int kEndMs = secsRun * 1000, kFrom = 2000;
         constexpr int stallEvery = 60;
         Lim lim;
+        RowClock t(lim);
         const double limit = kbs * 1024.0;
         lim.setLimits(0, int(limit));
         quint32 rnd = 4242;
@@ -6865,8 +6960,6 @@ private slots:
                 f.credit = 0;
             }
         };
-        QElapsedTimer t;
-        t.start();
         qint64 threadNext = 0, lastBt = 0, lastPoll = 0, btMoveMs = 0, btGap = 100;
         double btOwed = 0;
         int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent), stalls = 0, ticks = 0;
@@ -6907,7 +7000,7 @@ private slots:
                     turn(i, now);
                 }
             }
-            QThread::msleep(2);
+            t.turn();
         }
         const int bins = kEndMs / 100;
         QList<double> tot(bins, 0);
