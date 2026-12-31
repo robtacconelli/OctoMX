@@ -1705,7 +1705,8 @@ private slots:
                                        .toJson(QJsonDocument::Compact);
         writeFile(journal, written);
         env.engineUp();
-        QTRY_VERIFY_WITH_TIMEOUT(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(QStringLiteral("note 01.txt")), 10000);
+        // [mac-618] readList: while a save replaces the list there is only .old (see tst_engine partAwayDeleteWaitsForItsDrive)
+        QTRY_VERIFY_WITH_TIMEOUT(QString::fromUtf8(readList(env.root + QStringLiteral("/withheld-files.json"))).contains(QStringLiteral("note 01.txt")), 10000);
         QTest::qWait(1500);
         QVERIFY(QFileInfo::exists(file));
         QCOMPARE(readFile(journal), written);   // left as it is

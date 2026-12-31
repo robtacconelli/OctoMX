@@ -664,9 +664,22 @@ void TstEngine::partAwayDeleteWaitsForItsDrive()
         qInfo("left: %s: %s", qPrintable(left.first().at(2).toStringList().join(QLatin1Char('|'))), qPrintable(left.first().at(3).toString()));
         QCOMPARE(left.first().at(2).toStringList(), QStringList{inc});
         QVERIFY(QFileInfo::exists(part));
-        // [mac-618] 30 s (was 10: "10050 ms would have been sufficient" on the arm64 Mac runner)
-        QTRY_VERIFY_WITH_TIMEOUT(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(partName), 30000);
-        env.engineDown(true);
+        // [mac-618] no wait: the user is told once the note is on the disk (keepUnproven, afterLists), so it is there now.
+        // The looks at the file at this start (its samples, its drive) save the list again, and each save renames the list
+        // to .old before the new one is in place: for the length of a sync there is only .old, which has the note too and
+        // which a start would read then. So: the list, or .old while it is replaced (the list again: replaced meanwhile).
+        // QTRY_VERIFY on the list alone was red whatever its timeout: it evaluates its expression again after its wait, and
+        // a list seen at the first look and away at the next counted as a timeout, with no wait at all ("10050 ms would
+        // have been sufficient", or no hint)
+        const QString list = env.root + QStringLiteral("/withheld-files.json");
+        QByteArray noted = readFile(list);
+        if (noted.isEmpty()) noted = readFile(list + QStringLiteral(".old"));
+        if (noted.isEmpty()) noted = readFile(list);
+        QVERIFY2(noted.contains(partName.toUtf8()), qPrintable(QStringLiteral("told, and not noted as withheld: ") + QString::fromUtf8(noted)));
+        env.engineDown(true);   // every save is on the disk: the list itself has it, and the part file is still there
+        const QByteArray atEnd = readFile(list);
+        QVERIFY2(atEnd.contains(partName.toUtf8()), qPrintable(QStringLiteral("not in the list after the end: ") + QString::fromUtf8(atEnd)));
+        QVERIFY(QFileInfo::exists(part));
         return;
     }
     if (overRestart) {
