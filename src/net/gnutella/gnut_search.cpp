@@ -179,6 +179,10 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
 
     // source finding: any hit with a SHA-1 we are looking for
     if (anyFinders) {
+        // the signals go out after the loop: a slot that asks for (or stops) the sources of another download changes
+        // m_finders, which would leave this loop's iterator and Finder reference on moved or freed entries
+        struct Found { QString downloadId; QList<mx::SearchSource> sources; mx::FileHashes hint; };
+        QList<Found> found;
         for (const HitResult &r : qh.results) {
             if (r.hashes.sha1.isEmpty()) continue;
             for (auto it = m_finders.begin(); it != m_finders.end(); ++it) {
@@ -201,7 +205,7 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
                         claim.tth = r.hashes.tth;
                         src.extra[QStringLiteral("hashes")] = claim.toVariant();
                     }
-                    emit sourcesFound(f.downloadId, {src});
+                    found << Found{f.downloadId, {src}, {}};
                 }
                 // [core-5] a provisional hint for the core (Engine: Gnutella hashes are never trusted
                 // on their own), which can ask other networks by it
@@ -209,7 +213,7 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
                     f.hashes.tth = r.hashes.tth;
                     mx::FileHashes more;
                     more.tth = r.hashes.tth;
-                    emit hashesLearned(f.downloadId, more);
+                    found << Found{f.downloadId, {}, more};
                 }
                 // alt-locs carried in the hit
                 QList<mx::SearchSource> alts;
@@ -224,8 +228,12 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
                     f.known.insert(ak);
                     alts << makeSource(ad, 0, QueryHit());
                 }
-                if (!alts.isEmpty()) emit sourcesFound(f.downloadId, alts);
+                if (!alts.isEmpty()) found << Found{f.downloadId, alts, {}};
             }
+        }
+        for (const Found &x : std::as_const(found)) {
+            if (!x.sources.isEmpty()) emit sourcesFound(x.downloadId, x.sources);
+            else emit hashesLearned(x.downloadId, x.hint);
         }
     }
     if (!searchId) return;
@@ -258,7 +266,17 @@ void GnutellaPlugin::onQueryHit(UltrapeerConnection *c, const Message &m)
         h.hashes.sha1 = r.hashes.sha1;
         h.hashes.tth = r.hashes.tth;
         if (r.createTime > 0 && r.createTime < 4102444800LL) h.published = QDateTime::fromSecsSinceEpoch(r.createTime);
-        h.sources << makeSource(d, qh.speed, qh);
+        mx::SearchSource src = makeSource(d, qh.speed, qh);
+        if (!r.hashes.sha1.isEmpty() && !r.hashes.tth.isEmpty()) {
+            // what this servent's own hit says about the file, as for the sources found for a download: the core counts
+            // who names a tiger tree root and checks the claim against the finished file (a merged row's servents may
+            // not all have named the same root)
+            mx::FileHashes claim;
+            claim.sha1 = r.hashes.sha1;
+            claim.tth = r.hashes.tth;
+            src.extra[QStringLiteral("hashes")] = claim.toVariant();
+        }
+        h.sources << src;
         if (!r.hashes.sha1.isEmpty()) h.key = QStringLiteral("sha1:") + mx::hash::toHex(r.hashes.sha1);
         s.pending << h;
         ++s.hits;
@@ -364,8 +382,8 @@ void GnutellaPlugin::sendFinderQuery(Finder &f)
     qm.sha1s << f.hashes.sha1;
     const QByteArray guid = randomGuid(true);
     if (f.queries > 0) { QByteArray g = guid; g[15] = char(g[15] | 0x01); }   // (requery mark is informational)
+    if (m_finderGuids.size() >= 256) m_finderGuids.erase(m_finderGuids.begin());   // before: never the new query's
     m_finderGuids.insert(guid, f.downloadId);
-    if (m_finderGuids.size() > 256) m_finderGuids.erase(m_finderGuids.begin());
     const QByteArray payload = buildQueryPayload(qm);
     for (UltrapeerConnection *c : connectedUps())
         if (c->hopsFlow() != 0) c->send(Message::make(MsgQuery, payload, 4, guid));

@@ -8,6 +8,7 @@
 #include "slsk_proto.h"
 
 #include "mx/plugin.h"
+#include "mx/shown_rate.h"
 #include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
@@ -84,12 +85,14 @@ private:
         QByteArray offsetBytes;
         bool sending = false;
         qint64 pos = 0, sent = 0, start = 0, startedAt = 0, rateBytes = 0, rateAt = 0;
-        int rate = 0;
+        int rate = 0;                // handed to the socket since the last tick (rateUpBps: the totals)
+        mx::ShownRate shown;         // [upspeed-618] what the downloader took, over about 5 s: the Speed column (shownUpBps)
         mx::TransferInfo info;
         mx::StallWatch stall;        // [ed2kslots-617] r2 whether the downloader takes what waits for it
         mx::StallStrikes strikes;
         mx::SlowWatch slow;          // [ed2kslots-617] r2 the slow rule, from its first byte sent on
         mx::TakenRate takenRate;     // [ed2kslots-617] r3 what it took in the last second (mx::inFlightAllowance)
+        mx::TakenMeter taken;        // [stall-618] what it took as the rules read it: never goes back (a Windows figure does)
         qint64 slowAtMs = mx::kSlowNever;
     };
 

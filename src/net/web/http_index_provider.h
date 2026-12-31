@@ -7,6 +7,7 @@
 #include <QtCore/QHash>
 #include <QtCore/QPointer>
 #include <QtCore/QTimer>
+#include <QtNetwork/QHostAddress>
 
 #include <deque>
 #include <functional>
@@ -90,7 +91,16 @@ bool redirectAllowed(const QUrl &from, const QUrl &to);
 // the proxy resolves the name, OctoMX never sees its address and this is skipped (HttpEnvironment::namesByProxy).
 // The chosen adapter's relay (mx/net_policy.h) looks names up in this program, through the same cache: checked.
 // Called back with ctx alive only, never during the call for a name
-void lookUpSide(const QUrl &url, mx::netpolicy::HostClass side, QObject *ctx, std::function<void(WebRefusal)> then);
+// [macsafe-618] An answer comes within limitMs: a resolver that has not answered by then counts as "not found" (the
+// request of a page or details: its own timeout, at most kLookUpLimitMs)
+constexpr int kLookUpLimitMs = 10000;
+void lookUpSide(const QUrl &url, mx::netpolicy::HostClass side, QObject *ctx, std::function<void(WebRefusal)> then,
+                int limitMs = kLookUpLimitMs);
+// [macsafe-618] tests: lookUpSide() asks `f` instead of the system's resolver; `f` calls `answer` with the addresses of
+// `host` (none: not found), at once or later (the answer reaches lookUpSide's caller later in any case). An empty `f`:
+// the resolver again. False (and nothing changes) in a build without MX_TEST_HOOKS
+using LookUpForTests = std::function<void(const QString &host, std::function<void(const QList<QHostAddress> &)> answer)>;
+bool setLookUpForTests(LookUpForTests f);
 
 // [maps-618] a request on its way: the lookup of its name first (lookUpSide()), then the reply. abort() stops
 // either; before the reply nothing was sent and nothing is called back
@@ -171,7 +181,10 @@ private:
     void reportCut(Job *j, mx::SearchCut::Reason reason, int limit = -1);
 
     // fn: true when it sent a request (the next waits minIntervalMs), false when it sent nothing
-    // intervalMs: the time since the last start this request waits for; -1: the definition's minIntervalMs
+    // intervalMs: the time since the last start this request waits for; -1: the definition's minIntervalMs.
+    // [macsafe-618] the start is when the request really goes out (send()'s fire, after the lookup of its name and the
+    // wait for a slot of its host): the queue starts a paced entry (interval above 0) only once every request before it
+    // is out, and its interval from then; an entry without a pace goes beside them, as before (kMaxRunning)
     void enqueue(quint64 serial, std::function<bool()> fn, int intervalMs = -1);
     void pumpQueue();
     void startPage(Job *job);
@@ -198,7 +211,13 @@ private:
     };
     std::deque<Queued> m_queue;
     QTimer m_gate;
-    QElapsedTimer m_lastRequest;
+    QElapsedTimer m_lastRequest;             // [macsafe-618] since the last request went out (or was refused after its wait)
+    QList<QPointer<WebSending>> m_goingOut;  // [macsafe-618] sent, their names being looked up or their hosts busy
+    bool goingOut();                         // some of them are (the gone ones dropped)
+    int gapOf(const Queued &q) const;        // its interval: its own, else the definition's minIntervalMs
+    quint64 m_wentOut = 0;                   // [macsafe-618] requests gone out (or refused after their wait)
+    void wentOut(WebSending *s);             // [macsafe-618] its turn is over: the interval of the next one starts now
+    void paceNext();                         // the gate for the next entry, unless it is paced and one is going out
     int m_running = 0;                       // [maps-618] requests of this index on their way (kMaxRunning)
 };
 

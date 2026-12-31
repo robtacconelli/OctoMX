@@ -5770,14 +5770,59 @@
         <translation>&quot;%1&quot; n&apos;a pas pu revenir à &quot;Uniquement via I2P&quot; : il n&apos;est donc plus limité à I2P. Vous pouvez de nouveau choisir Uniquement via I2P pour lui.</translation>
     </message>
     <message>
+        <source>%1 %2</source>
+        <extracomment>Transfers, a tip of two sentences: %1 the first, %2 the second</extracomment>
+        <translation>%1 %2</translation>
+    </message>
+    <message>
         <source>%1 asked when the minimum interval of the tracker is over, in %2</source>
         <extracomment>[iss-51] Force Reannounce, Transfers status line. %1: &quot;2 trackers&quot;; %2: &quot;4 min&quot;. A tracker tells the shortest time it wants between two requests (its minimum interval); it is asked when that time is over</extracomment>
         <translation>%1 : demande à la fin de l&apos;intervalle minimal du tracker, dans %2</translation>
     </message>
     <message>
+        <source>%1 is not there now (a drive that is not connected?). Sharing goes on by itself when the folder is back.</source>
+        <extracomment>Transfers, the tip of the Status column of a finished torrent (it shares) that waits for its folder. %1 the folder</extracomment>
+        <translation>%1 est absent pour le moment (un lecteur non connecté ?). Le partage reprend de lui-même quand le dossier revient.</translation>
+    </message>
+    <message>
+        <source>%1 is not there now (a drive that is not connected?). The download goes on by itself when the folder is back.</source>
+        <extracomment>Transfers, the tip of the Status column of a download that waits for its folder. %1 the folder</extracomment>
+        <translation>%1 est absent pour le moment (un lecteur non connecté ?). Le téléchargement reprend de lui-même quand le dossier revient.</translation>
+    </message>
+    <message>
+        <source>%1 is there, but OctoMX could not confirm that the files in it belong to this download, so it does not write into them. If they do, choose Verify File to check them again.</source>
+        <extracomment>Transfers, the tip of the Status column of a download (also a finished one that shares) held for its folder: the folder is there, but its files were read and did not prove to be this download&apos;s (another drive than before, or one that cannot be recognised). %1 the folder. &quot;Verify File&quot; is the entry of the Transfers menu</extracomment>
+        <translation>%1 est là, mais OctoMX n&apos;a pas pu confirmer que ses fichiers appartiennent à ce téléchargement, il n&apos;y écrit donc pas. S&apos;ils lui appartiennent, choisissez Vérifier le fichier pour les contrôler de nouveau.</translation>
+    </message>
+    <message>
+        <source>%1 is there, but on another drive than before, or on one OctoMX cannot recognise. Its files are checked first, and the download goes on when they prove to be its own.</source>
+        <extracomment>Transfers, the tip of the Status column of a download (also a finished one that shares) held for its folder: the folder is there, on another drive than before or one that cannot be recognised; its files wait to be read, or are being read, before anything is written. %1 the folder</extracomment>
+        <translation>%1 est là, mais sur un autre lecteur qu&apos;avant, ou sur un lecteur qu&apos;OctoMX ne peut pas reconnaître. Ses fichiers sont d&apos;abord vérifiés, et le téléchargement reprend quand il est prouvé qu&apos;ils sont les siens.</translation>
+    </message>
+    <message>
+        <source>%1, but %2: Verify File repairs it</source>
+        <extracomment>[btaway-618] Transfers, Status column: a finished download whose file was changed after it finished (beside &quot;%1, but %2&quot;; %1 is &quot;Complete&quot;, %2 &quot;a file was changed&quot;)</extracomment>
+        <translation>%1, mais %2 : Vérifier le fichier le répare</translation>
+    </message>
+    <message>
         <source>%1, seeding</source>
         <extracomment>[iss-47] round 3, Transfers status of a finished torrent that uploads to other BitTorrent users (seeds). %1 is &quot;Complete&quot;; beside &quot;%1, paused&quot; and &quot;%1, not seeding: %2&quot;</extracomment>
         <translation>%1, en partage</translation>
+    </message>
+    <message>
+        <source>%1, seeding what it has: %2</source>
+        <extracomment>Transfers, the Status of a finished torrent whose files are not all there and that uploads the whole pieces it still has. %1 is &quot;Complete&quot;, %2 says why (beside &quot;%1, not seeding: %2&quot;). PROVISIONAL</extracomment>
+        <translation>%1, en partage partiel : %2</translation>
+    </message>
+    <message>
+        <source>A file of it was changed after it finished, so it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.</source>
+        <extracomment>[btaway-618] Transfers, why a finished download&apos;s seeding cannot be paused or resumed, nor files of its torrent added: a file of it was changed after it finished (found at a start or by the check after OctoMX was not closed properly). Verify File writes the download&apos;s data over the change; Restart Download is not offered for it</extracomment>
+        <translation>Un de ses fichiers a été modifié après la fin, il n&apos;est donc pas partagé. Vérifier le fichier le répare et écrase la modification : pour garder le fichier modifié, déplacez-le d&apos;abord ailleurs.</translation>
+    </message>
+    <message>
+        <source>A file of this download was changed after it finished, and Restart Download would write into it. Use Verify File, after moving the changed file away if you want to keep it.</source>
+        <extracomment>[btaway-618] Transfers, why Restart Download is not offered (and Verify File&apos;s answer when it cannot read such a file): a finished download whose file was changed after it finished (the restart would write the download&apos;s data into it or over it). Verify File writes over the change too: moving the changed file away first keeps it</extracomment>
+        <translation>Un fichier de ce téléchargement a été modifié après la fin, et Recommencer le téléchargement écrirait dedans. Utilisez Vérifier le fichier, après avoir déplacé ailleurs le fichier modifié si vous voulez le garder.</translation>
     </message>
     <message>
         <source>A tracker address starts with http://, https://, udp://, ws:// or wss://.</source>
@@ -5919,11 +5964,11 @@
     </message>
     <message>
         <source>Complete, paused</source>
-        <translation>Terminé, en pause</translation>
+        <translation>Complet, en pause</translation>
     </message>
     <message>
         <source>Complete, verified intact</source>
-        <translation>Terminé, vérifié intact</translation>
+        <translation>Complet, vérifié intact</translation>
     </message>
     <message>
         <source>Connected (%1, %2)</source>
@@ -6043,6 +6088,14 @@
         <translation>Fichier différent (le fichier a maintenant une autre taille)</translation>
     </message>
     <message>
+        <source>File Mismatch: found by a hash that proved to be another file&apos;s</source>
+        <translation>Fichier non correspondant : trouvé par un hash qui s&apos;est avéré être celui d&apos;un autre fichier</translation>
+    </message>
+    <message>
+        <source>File Mismatch: the torrent&apos;s file does not match the file you asked for</source>
+        <translation>Fichier non correspondant : le fichier du torrent ne correspond pas au fichier demandé</translation>
+    </message>
+    <message>
         <source>File changed on the server</source>
         <translation>Fichier modifié sur le serveur</translation>
     </message>
@@ -6148,8 +6201,22 @@
         <translation>Hôte introuvable : %1</translation>
     </message>
     <message>
+        <source>If the files are somewhere else now, choose Change Destination.</source>
+        <extracomment>Transfers, the tip of a download that waits for its folder, the sentence after &quot;... goes on by itself when the folder is back.&quot;: the way out when the files are on another drive or in another folder now. PROVISIONAL</extracomment>
+        <translation>Si les fichiers sont ailleurs maintenant, choisissez Changer la destination.</translation>
+    </message>
+    <message>
         <source>Invalid range</source>
         <translation>Plage non valide</translation>
+    </message>
+    <message>
+        <source>It is damaged and cannot be repaired, so it is not shared: Restart Download fetches it again.</source>
+        <extracomment>[crashlie-618] Transfers, why a finished torrent&apos;s seeding cannot be paused or resumed: it is damaged and the damage could not be repaired</extracomment>
+        <translation>Il est endommagé et ne peut pas être réparé, il n&apos;est donc pas partagé : Recommencer le téléchargement le récupère à nouveau.</translation>
+    </message>
+    <message>
+        <source>Its folder is not there (%1): nothing of it can be read now.</source>
+        <translation>Son dossier est absent (%1) : rien ne peut en être lu pour le moment.</translation>
     </message>
     <message>
         <source>JSON error at offset %1: %2</source>
@@ -6399,6 +6466,10 @@
     <message>
         <source>Not used: its hash values were for another size</source>
         <translation>Non utilisé : ses hashs étaient pour une autre taille</translation>
+    </message>
+    <message>
+        <source>Not used: nothing proves this torrent holds the file you asked for</source>
+        <translation>Non utilisé : rien ne prouve que ce torrent contient le fichier demandé</translation>
     </message>
     <message>
         <source>Nothing names this torrent: no info hash and no address of its .torrent file.</source>
@@ -6952,6 +7023,11 @@
         <translation>Utilisateur indisponible : %1</translation>
     </message>
     <message>
+        <source>Verified: %1 differs (%2), and its file was changed after it finished: nothing was repaired and it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.</source>
+        <extracomment>[btaway-618] Notice after Verify File or the check after OctoMX was not closed properly: %1 the download&apos;s name, %2 what differs (pieces and bytes). Verify File writes the download&apos;s data over the change; Restart Download is not offered</extracomment>
+        <translation>Vérifié : %1 diffère (%2), et son fichier a été modifié après la fin : rien n&apos;a été réparé et il n&apos;est pas partagé. Vérifier le fichier le répare et écrase la modification : pour garder le fichier modifié, déplacez-le d&apos;abord ailleurs.</translation>
+    </message>
+    <message>
         <source>Waiting</source>
         <translation>En attente</translation>
     </message>
@@ -6962,6 +7038,11 @@
     <message>
         <source>Waiting for callback...</source>
         <translation>En attente du rappel...</translation>
+    </message>
+    <message>
+        <source>Waiting for its folder</source>
+        <extracomment>Transfers, Status column: a download whose folder is not there now (a drive that is not connected); it goes on by itself when the folder is back</extracomment>
+        <translation>En attente du dossier</translation>
     </message>
     <message>
         <source>Waiting for its turn at this user</source>
@@ -6982,6 +7063,11 @@
     <message>
         <source>Waiting: choose its files</source>
         <translation>En attente : choisissez ses fichiers</translation>
+    </message>
+    <message>
+        <source>Waiting: its files are not confirmed</source>
+        <extracomment>[btfix10-618] Transfers, Status column: a download (also a finished one that shares) held for its folder: the folder is there, but its files were read and did not prove to be this download&apos;s, so nothing is written into them (the tip says more; Verify File checks them again). Beside &quot;Waiting: choose its files&quot;</extracomment>
+        <translation>En attente : fichiers non confirmés</translation>
     </message>
     <message>
         <source>Welcome to your new room</source>
@@ -7469,6 +7555,11 @@
         <translation>ses fichiers sont en cours de renommage ; déplacez-le dans un instant</translation>
     </message>
     <message>
+        <source>its files are not all in its folder (Resume downloads what is missing)</source>
+        <extracomment>Transfers, why a finished torrent does not download by itself (after &quot;Complete, not seeding: &quot; or &quot;Complete, seeding what it has: &quot;): files of it were deleted, shortened or changed; Resume downloads the rest. PROVISIONAL</extracomment>
+        <translation>ses fichiers ne sont pas tous dans son dossier (Reprendre télécharge ce qui manque)</translation>
+    </message>
+    <message>
         <source>key generation failed</source>
         <translation>échec de la génération de la clé</translation>
     </message>
@@ -7620,6 +7711,10 @@
     <message>
         <source>not a Soulseek connection</source>
         <translation>pas une connexion Soulseek</translation>
+    </message>
+    <message>
+        <source>not allowed by you</source>
+        <translation>non autorisé par vous</translation>
     </message>
     <message>
         <source>not bound</source>
@@ -8040,6 +8135,10 @@
     <message>
         <source>waiting for the connect-back</source>
         <translation>en attente de la connexion en retour</translation>
+    </message>
+    <message>
+        <source>waits for your answer</source>
+        <translation>attend votre réponse</translation>
     </message>
     <message>
         <source>you are not connected to any other OctoMX user</source>
@@ -16785,6 +16884,17 @@ OctoMX proposera de nouveau la mise à jour à la prochaine vérification.</tran
         <translation>Le routeur n&apos;a pas répondu à temps.</translation>
     </message>
     <message>
+        <source>OctoMX cannot open its database for writing:
+%1
+
+Nothing was changed. Check that this file can be written, that no other program is using it and that the disk has free space, then start OctoMX again.</source>
+        <extracomment>At start, before any window: the database of the profile cannot be opened for writing (a read-only file, another program holds it, the disk is full); the program ends. %1 the database file</extracomment>
+        <translation>OctoMX ne peut pas ouvrir sa base de données en écriture :
+%1
+
+Rien n&apos;a été modifié. Vérifiez que ce fichier est accessible en écriture, qu&apos;aucun autre programme ne l&apos;utilise et que le disque a de l&apos;espace libre, puis relancez OctoMX.</translation>
+    </message>
+    <message>
         <source>OctoMX stopped unexpectedly the last time. Nothing is lost.</source>
         <translation>OctoMX s&apos;est arrêté de façon inattendue la dernière fois. Rien n&apos;est perdu.</translation>
     </message>
@@ -18050,6 +18160,10 @@ Fermez-le et démarrez-le de nouveau pour voir la nouvelle langue.</translation>
     <message>
         <source>Enabled web indexes (per provider)</source>
         <translation>Index web activés (par fournisseur)</translation>
+    </message>
+    <message>
+        <source>Web indexes of your own network you allowed or refused</source>
+        <translation>Index web de votre propre réseau que vous avez autorisés ou refusés</translation>
     </message>
     <message>
         <source>Adult filter keywords (empty = built-in list)</source>
@@ -21999,6 +22113,54 @@ Reprendre poursuit ce téléchargement à partir de ses données (son lien est c
     </message>
 </context>
 <context>
+    <name>mx::ui::LocalIndexQuestion</name>
+    <message>
+        <source>The search index %1 sends its requests to devices in your own network. Use it only if you made it or trust who did.</source>
+        <extracomment>Web search indexes: the question before an index of the user&apos;s files is used whose requests all go to this computer or other devices of the user&apos;s home or office network (a router, a NAS). %1: the index&apos;s name and, in brackets, the address its requests go to</extracomment>
+        <translation>L&apos;index de recherche %1 envoie ses requêtes à des appareils de votre propre réseau. Ne l&apos;utilisez que si vous l&apos;avez créé ou si vous faites confiance à son auteur.</translation>
+    </message>
+    <message>
+        <source>These search indexes send their requests to devices in your own network:</source>
+        <extracomment>Web search indexes: the question before several indexes of the user&apos;s files are used whose requests all go to this computer or other devices of the user&apos;s home or office network. Their names follow, one a line</extracomment>
+        <translation>Ces index de recherche envoient leurs requêtes à des appareils de votre propre réseau :</translation>
+    </message>
+    <message>
+        <source>Use them only if you made them or trust who did.</source>
+        <extracomment>Web search indexes: the question about several indexes, after their names</extracomment>
+        <translation>Ne les utilisez que si vous les avez créés ou si vous faites confiance à leur auteur.</translation>
+    </message>
+    <message>
+        <source>Changed since you allowed it: %1</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: one of them was allowed by the user before its definition file changed. %1: its name and, in brackets, the address its requests go to now</extracomment>
+        <translation>Modifié depuis que vous l&apos;avez autorisé : %1</translation>
+    </message>
+    <message>
+        <source>Changed since you allowed them:</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: these were allowed by the user before their definition files changed. Their names follow, one a line</extracomment>
+        <translation>Modifiés depuis que vous les avez autorisés :</translation>
+    </message>
+    <message>
+        <source>Use this index?</source>
+        <extracomment>Web search indexes: the last line of the question about one index of the user&apos;s own network</extracomment>
+        <translation>Utiliser cet index ?</translation>
+    </message>
+    <message>
+        <source>Use these indexes?</source>
+        <extracomment>Web search indexes: the last line of the question about several indexes of the user&apos;s own network</extracomment>
+        <translation>Utiliser ces index ?</translation>
+    </message>
+    <message>
+        <source>Use in searches. OctoMX asks again only when a definition changes.</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: the tip of Yes</extracomment>
+        <translation>Utiliser dans les recherches. OctoMX ne repose la question que si une définition change.</translation>
+    </message>
+    <message>
+        <source>Leave off. The definition files are kept, and Switch On asks again.</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: the tip of No. &quot;Switch On&quot;: the action of the Web list that switches an index on</extracomment>
+        <translation>Laisser désactivé. Les fichiers de définition sont conservés, et Activer repose la question.</translation>
+    </message>
+</context>
+<context>
     <name>mx::ui::MainWindow</name>
     <message>
         <source>Upload slots, downloads and queue set for a %1 connection.</source>
@@ -23710,11 +23872,6 @@ Published tool tip, ed3k: its source record is stored (again) at the time given 
         </translation>
     </message>
     <message>
-        <source>waiting for its BLAKE3 tree to be read</source>
-        <extracomment>Published tool tip, ed3k: the file is read once more for its BLAKE3 tree before it is published</extracomment>
-        <translation>en attente de la lecture de son arbre BLAKE3</translation>
-    </message>
-    <message>
         <source>listed by name only: your node is not reachable</source>
         <extracomment>Published tool tip, ed3k: the node is not reachable from outside: others find the file by its name only</extracomment>
         <translation>listé par nom seulement : votre nœud n&apos;est pas joignable</translation>
@@ -23934,6 +24091,11 @@ a folder&apos;s tool tip, one line per network: %1 the network (&quot;Kad&quot;)
         <source>not seeding: its torrent ended when its row was removed from Transfers, because it also holds &quot;%1&quot;, which is not shared. A torrent goes on without its row only while all of its files are shared.</source>
         <extracomment>Published tool tip, BitTorrent: the user removed the row of this file&apos;s torrent from Transfers; the torrent did not go on seeding without its row because another file of it (%1, its name) is not shared (another folder, a type or name that is not shared)</extracomment>
         <translation>pas en partage : son torrent a pris fin quand sa ligne a été retirée de Transferts, car il contient aussi &quot;%1&quot;, qui n&apos;est pas partagé. Un torrent ne continue sans sa ligne que tant que tous ses fichiers sont partagés.</translation>
+    </message>
+    <message>
+        <source>waiting to be read for ed3k</source>
+        <extracomment>Published tool tip, ed3k: the file was hashed by an earlier version and still has to be read once for ed3k before it is published there</extracomment>
+        <translation>en attente de lecture pour ed3k</translation>
     </message>
     <message>
         <source>waiting: the last try to store it failed</source>
@@ -25617,6 +25779,21 @@ Les réseaux que vous avez désactivés pour eux et les fichiers que vous n&apos
         <translation>Seuls les fichiers non partagés sont affichés, et il n&apos;y en a aucun</translation>
     </message>
     <message>
+        <source>Only hashed files are shown</source>
+        <extracomment>[hashview-618] Shared Files, status bar while Show &gt; Only Hashed Files is chosen in the list&apos;s context menu</extracomment>
+        <translation>Seuls les fichiers hachés sont affichés</translation>
+    </message>
+    <message>
+        <source>Only files waiting to be hashed are shown</source>
+        <extracomment>[hashview-618] Shared Files, status bar while Show &gt; Only Files Waiting To Be Hashed is chosen in the list&apos;s context menu</extracomment>
+        <translation>Seuls les fichiers en attente de hachage sont affichés</translation>
+    </message>
+    <message>
+        <source>Only files waiting to be hashed are shown, and there are none</source>
+        <extracomment>[hashview-618] the same, when every shared file is hashed (the list is empty)</extracomment>
+        <translation>Seuls les fichiers en attente de hachage sont affichés, et il n&apos;y en a aucun</translation>
+    </message>
+    <message>
         <source>Show</source>
         <extracomment>[unshared-617] Shared Files, context menu: the sub menu that chooses which rows the list shows</extracomment>
         <translation>Afficher</translation>
@@ -25635,6 +25812,16 @@ Les réseaux que vous avez désactivés pour eux et les fichiers que vous n&apos
         <source>Only Files Not Shared</source>
         <extracomment>[unshared-617] Shared Files &gt; Show: only the greyed rows, the files and folders the user stopped sharing</extracomment>
         <translation>Seulement les fichiers non partagés</translation>
+    </message>
+    <message>
+        <source>Only Hashed Files</source>
+        <extracomment>[hashview-618] Shared Files &gt; Show: only the files the library has read for their hashes (other users can get them)</extracomment>
+        <translation>Seulement les fichiers hachés</translation>
+    </message>
+    <message>
+        <source>Only Files Waiting To Be Hashed</source>
+        <extracomment>[hashview-618] Shared Files &gt; Show: only the files not read for their hashes yet (the one being read now among them)</extracomment>
+        <translation>Seulement les fichiers en attente de hachage</translation>
     </message>
     <message>
         <source>  (no sub folders)</source>
@@ -26414,6 +26601,21 @@ Les réseaux que vous avez désactivés pour eux et les fichiers que vous n&apos
         <translation>Changer la destination</translation>
     </message>
     <message>
+        <source>Where Are the Files Now?</source>
+        <extracomment>Transfers, the title of the folder chooser of Change Destination for a download that waits for its folder (its drive is not connected): the user shows where its files are now. PROVISIONAL</extracomment>
+        <translation>Où sont les fichiers maintenant ?</translation>
+    </message>
+    <message>
+        <source>OctoMX looks at the files in %1 and goes on from what it finds there. Nothing is moved or copied, and files that do not belong to this download are not touched.</source>
+        <extracomment>Transfers, asked after a folder was chosen for a download that waits for its folder (Change Destination): the folder is taken as where its files are now. %1 the folder. PROVISIONAL</extracomment>
+        <translation>OctoMX examine les fichiers de %1 et reprend à partir de ce qu&apos;il y trouve. Rien n&apos;est déplacé ni copié, et les fichiers qui n&apos;appartiennent pas à ce téléchargement ne sont pas touchés.</translation>
+    </message>
+    <message>
+        <source>OctoMX looks at the files in %1 and goes on from what it finds there. Nothing is moved or copied, and files that do not belong to these downloads are not touched.</source>
+        <extracomment>Transfers, as the one above for several downloads that wait for the same folder. %1 the folder. PROVISIONAL</extracomment>
+        <translation>OctoMX examine les fichiers de %1 et reprend à partir de ce qu&apos;il y trouve. Rien n&apos;est déplacé ni copié, et les fichiers qui n&apos;appartiennent pas à ces téléchargements ne sont pas touchés.</translation>
+    </message>
+    <message>
         <source>The destination of &apos;%1&apos; cannot be changed (finished downloads and running torrents keep their place).</source>
         <translation>La destination de &apos;%1&apos; ne peut pas être changée (les téléchargements terminés et les torrents en cours restent où ils sont).</translation>
     </message>
@@ -26490,6 +26692,11 @@ Le fichier est plus grand que le téléchargement, ne peut pas être lu ou est d
         <translation>Voir, ajouter, modifier et retirer les trackers du torrent ; si plusieurs sont sélectionnés, ceux de tous à la fois</translation>
     </message>
     <message>
+        <source>Verify File will write this download&apos;s data over the change made to its file. To keep the changed file, move it away first. Repair it now?</source>
+        <extracomment>Transfers, the question before Verify File on a finished download a file of which was changed after it finished (its Status: &quot;Complete, but a file was changed: Verify File repairs it&quot;). Yes repairs, No does nothing</extracomment>
+        <translation>Vérifier le fichier va écrire les données de ce téléchargement par-dessus la modification de son fichier. Pour garder le fichier modifié, déplacez-le d&apos;abord ailleurs. Le réparer maintenant ?</translation>
+    </message>
+    <message>
         <source>its file is not on the disk any more, nothing is deleted</source>
         <translation>son fichier n&apos;est plus sur le disque, rien n&apos;est supprimé</translation>
     </message>
@@ -26524,6 +26731,11 @@ Tout est alors téléchargé de nouveau depuis zéro, avec les mêmes sources, l
     <message>
         <source>Restart Download</source>
         <translation>Recommencer le téléchargement</translation>
+    </message>
+    <message>
+        <source>Change Destination of %1 Downloads...</source>
+        <extracomment>Transfers, the menu entry for several selected downloads: %1 how many (more than one)</extracomment>
+        <translation>Changer la destination de %1 téléchargements...</translation>
     </message>
     <message>
         <source>This torrent already ran on the normal network, or its files did not come over I2P. Its trackers and the other users of the torrent may have seen your internet address with it, and which pieces you had. That cannot be undone, and no goodbye is sent, so its trackers and the DHT may go on listing that address for a while. From now on it runs only over I2P. Its files are taken out of your shared files on every network, and changing it back does not share them again. A copy of the same files shared from another folder stays shared. Whoever saw both can still tie your I2P address to that internet address, and through it to your other torrents that are only over I2P.</source>
@@ -26711,10 +26923,6 @@ Tout est alors téléchargé de nouveau depuis zéro, avec les mêmes sources, l
     <message>
         <source>Ask the trackers of the torrent and the DHT for peers now. A tracker is asked when its minimum interval since the last request is over; the status line says what was done</source>
         <translation>Demander maintenant des pairs aux trackers du torrent et à la DHT. Un tracker est interrogé quand son intervalle minimal depuis la dernière demande est écoulé ; la ligne d&apos;état indique ce qui a été fait</translation>
-    </message>
-    <message>
-        <source>Change Destination of %1...</source>
-        <translation>Changer la destination de %1...</translation>
     </message>
     <message>
         <source>Change Destination...</source>

@@ -413,6 +413,20 @@ def chain_len(src, start):
         j = close
 
 
+# [uifix-618] a download's status and error are stored in the database as plain English (DownloadsDao: status_text,
+# error_text) and come back as strings at the next start: a template that such a statement writes is read again, also
+# when it is only ever made typed. (Not the states of a running download, FindingSources, Connecting, ...: the start makes
+# them anew, Download::updateStatus; nor what Download::info only shows, never stored)
+STORED = re.compile(r'\b(?:setError|endVerify)\s*\(|\bsetState\s*\(\s*TransferState(?:\(m_rec\.state\)|::(?:Completed|Paused|Queued|Error))'
+                    r'|\b(?:m_rec|record\(\))\.(?:status|error)Text\s*=(?!=)')
+
+
+def stored_text(code, pos):
+    """whether the statement around code[pos] (masked code) sets a download's status or error"""
+    start = max(code.rfind(c, 0, pos) for c in ";{}") + 1
+    return bool(STORED.search(code, start, pos))
+
+
 problems = []
 unclassified = []
 last_exprs = []
@@ -487,7 +501,7 @@ def scan(root):
     comments_of = {}   # [plural-2] (text, disambiguation) -> {comment: first site}
     places = {}
     sites = {}
-    plain = set()   # [lang-1] review 3: templates written with MX_TR somewhere (they reach the reading as strings)
+    plain = set()   # [lang-1] review 3: templates written with MX_TR somewhere (they reach the reading as strings) or stored
     del problems[:]
     del unclassified[:]
     del unclassified_at[:]
@@ -498,6 +512,8 @@ def scan(root):
                     continue
                 raw = open(os.path.join(dp, f), encoding="utf-8").read()
                 src = blank_comments(raw)
+                code = masked(src)
+                engine = d == "src/core" and os.path.basename(dp) == "engine"
                 cmts = translator_comments(raw)
                 taken = set()
                 rel = os.path.relpath(os.path.join(dp, f), root)
@@ -549,7 +565,7 @@ def scan(root):
                         continue
                     start, sentence = chain_start(src, m)
                     typed = src[m.start():m.start() + 5] == "MX_TT"
-                    if not typed:
+                    if not typed or (engine and stored_text(code, m.start())):
                         plain.add(t)
                     ks = arg_kinds(src, start, sentence, typed, Ctx(src, m.start()))
                     if not sentence:

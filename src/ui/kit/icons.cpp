@@ -4,6 +4,8 @@
 #include "ui/kit/scale.h"
 #include "ui/kit/theme_manager.h"
 
+#include <QtCore/QCoreApplication>
+#include <QtCore/QDate>
 #include <QtCore/QHash>
 #include <QtGui/QIconEngine>
 #include <QtCore/QtMath>
@@ -203,6 +205,11 @@ constexpr QRgb PK = 0xfff2559f,   // main pink
     PS = 0xffb0246c,              // shadow side, underside of the arms
     SU = 0xffffd2ea,              // sucker dots
     BL = 0xffdc2f78;              // rosy cheeks
+// [xmas-618] the festive cap (below, after the plain logo)
+constexpr QRgb HR = 0xffe0121c,   // the cap's red (R in a map)
+    HH = 0xffff6a5c,              // its highlight (H)
+    HS = 0xff98081a,              // its shadow side (r)
+    FS = 0xffc2cbd9;              // the shade of the white fur (f)
 
 void rimAndFace(Canvas &c)
 {
@@ -267,6 +274,7 @@ struct Hit {
     double side = 0;  // > 0: on the underside
     double s = 0;     // arc fraction
     double r = 0;     // radius there
+    QPointF v;        // from the nearest point of the centre line to the point
 };
 
 Hit hitArm(const Arm &a, QPointF p)
@@ -285,6 +293,7 @@ Hit hitArm(const Arm &a, QPointF p)
             h.side = (AB.x() * v.y() - AB.y() * v.x()) * a.under;
             h.s = a.s[i] + (a.s[i + 1] - a.s[i]) * t;
             h.r = r;
+            h.v = v;
         }
     }
     return h;
@@ -351,7 +360,9 @@ double ellipseDist(QPointF p, QPointF c, double rx, double ry)
     return (f - 1) * f / std::hypot(dx / (rx * rx), dy / (ry * ry));
 }
 
-QImage large(int size)
+// evenEyes ([xmas-618], the festive badge of a size that is no multiple of 16, where the mirror image of
+// a pixel centre is no pixel centre): the right eye is the left eye's pixels mirrored, not drawn again
+QImage large(int size, bool evenEyes = false)
 {
     Canvas base(size);
     rimAndFace(base);
@@ -396,21 +407,34 @@ QImage large(int size)
     // eyes: white, with black pupils (and an outline and a gleam where there is room); the right eye
     // is the mirror image of the left one, so both have the same pixels
     const bool roomy = size >= 96;
-    const QPointF e(7.0, 5.0);
+    QPointF e(7.0, 5.0);
+    if (evenEyes)   // the eye's middle on a pixel edge, as it is at every multiple of 16 px (a pupil two pixels wide)
+        e = QPointF(std::round(e.x() * k) / k, std::round(e.y() * k) / k);
+    std::vector<std::pair<QPoint, QRgb>> leftEye;
     for (bool rightEye : {false, true}) {
+        if (rightEye && evenEyes) {
+            const int axis = int(std::lround(17.0 * k)) - 1;
+            for (const auto &px : leftEye)
+                if (img.rect().contains(axis - px.first.x(), px.first.y()))
+                    img.setPixel(axis - px.first.x(), px.first.y(), px.second);
+            break;
+        }
         const double ex = rightEye ? 17.0 - e.x() : e.x();
         paint(img, QRectF(ex - 1, e.y() - 1.1, 2, 2.2), [&](QPointF p) -> QRgb {
             const QPointF m = rightEye ? QPointF(17.0 - p.x(), p.y()) : p;
             const double d = ellipseDist(m, e, roomy ? 1.0 : 0.95, roomy ? 1.08 : 1.0);
             if (d > 0)
                 return 0;
+            QRgb c = W;
             if (roomy && d > -ow)
-                return K;
-            if (roomy && std::hypot(p.x() - (ex - 0.14), p.y() - (e.y() + 0.04)) <= 0.14)
-                return W;   // the gleam: top left in both eyes
-            if (ellipseDist(m, e + QPointF(0.0, 0.2), roomy ? 0.42 : 0.3, roomy ? 0.52 : 0.6) <= 0)
-                return K;
-            return W;
+                c = K;
+            else if (roomy && std::hypot(p.x() - (ex - 0.14), p.y() - (e.y() + 0.04)) <= 0.14)
+                c = W;   // the gleam: top left in both eyes
+            else if (ellipseDist(m, e + QPointF(0.0, 0.2), roomy ? 0.42 : 0.3, roomy ? 0.52 : 0.6) <= 0)
+                c = K;
+            if (evenEyes)
+                leftEye.push_back({QPoint(int(p.x() * k), int(p.y() * k)), c});
+            return c;
         });
     }
 
@@ -602,38 +626,362 @@ const char *const map40[40] = {
     "........................................",
     "........................................",
 };
+// the colour of a map's letter (0: the badge shows there)
+QRgb mapColour(char c)
+{
+    switch (c) {
+    case 'k': return K;
+    case 'w': return W;
+    case 's': return SL;
+    case 'g': return G;
+    case 'L': return LG;
+    case 'd': return DG;
+    case 'P': return PK;
+    case 'h': return PH;
+    case 'S': return PS;
+    case 'b': return BL;
+    case 'R': return HR;   // [xmas-618] the cap
+    case 'H': return HH;
+    case 'r': return HS;
+    case 'f': return FS;
+    default: return 0;
+    }
+}
+
+// the top `count` rows of a map of n x n cells over an image of `size` pixels with its corner at `at`
+void drawMap(QImage &img, QPoint at, int size, const char *const *rows, int n, int count)
+{
+    QPainter p(&img);
+    auto edge = [&](int v) { return int(std::lround(double(v) * size / n)); };
+    for (int y = 0; y < count; ++y)
+        for (int x = 0; x < n; ++x)
+            if (const QRgb col = mapColour(rows[y][x]))
+                p.fillRect(QRect(at + QPoint(edge(x), edge(y)), at + QPoint(edge(x + 1) - 1, edge(y + 1) - 1)), QColor::fromRgba(col));
+    p.end();
+}
+
 QImage fromMap(int size, const char *const *rows, int n)
 {
     Canvas c(size);
     rimAndFace(c);
     QImage img = c.render();
-    QPainter p(&img);
-    auto edge = [&](int v) { return int(std::lround(double(v) * size / n)); };
-    for (int y = 0; y < n; ++y)
-        for (int x = 0; x < n; ++x) {
-            QRgb col = 0;
-            switch (rows[y][x]) {
-            case 'k': col = K; break;
-            case 'w': col = W; break;
-            case 's': col = SL; break;
-            case 'g': col = G; break;
-            case 'L': col = LG; break;
-            case 'd': col = DG; break;
-            case 'P': col = PK; break;
-            case 'h': col = PH; break;
-            case 'S': col = PS; break;
-            case 'b': col = BL; break;
-            default: continue;
-            }
-            p.fillRect(QRect(QPoint(edge(x), edge(y)), QPoint(edge(x + 1) - 1, edge(y + 1) - 1)), QColor::fromRgba(col));
-        }
-    p.end();
+    drawMap(img, QPoint(0, 0), size, rows, n, n);
     return img;
+}
+
+// ---- [xmas-618] the badge with a Santa hat (8 December to 6 January) ----------------------------
+// A red cap with a white fur band and a white pompom, drawn the way the octopus is: per-pixel shapes
+// on the 16-unit grid from 48 px up (hard edges, a black outline), hand-made pixel maps below that.
+// The badge wears it on its upper right, tilted, the tip falling to the right; the badge is a little
+// smaller (7/8) and sits in the canvas's lower left corner, so that the cap has room.
+
+struct HatSpec {
+    double badge;           // the badge's size (1: the whole canvas)
+    double bx, by;          // its top left corner on the 16-unit grid
+    QList<QPointF> trim;    // the fur band's centre line, left to right
+    double rt;              // its half width
+    QList<QPointF> cone;    // the cap's centre line, from over the band to the tip
+    double r0, r1;          // the cap's half width there
+    QPointF pom;            // the pompom
+    double rp;
+};
+
+const HatSpec &hatSpec()
+{
+    static const HatSpec spec{0.875, 0, 2,
+                              {{8.2, 2.25}, {9.5, 2.75}, {10.95, 3.45}, {12.1, 4.45}, {13.0, 5.55}}, 0.72,
+                              {{10.6, 3.2}, {11.6, 2.1}, {13.2, 1.55}, {14.5, 2.4}, {15.0, 3.6}, {15.0, 4.2}}, 2.45, 0.42,
+                              {14.95, 5.1}, 0.9};
+    return spec;
+}
+
+// f(point on the grid) for each pixel centre inside `box` (grid units) of an image whose 16-unit
+// canvas starts `off` pixels in from its top left corner, at k pixels a unit
+template <class F> void paintAt(QImage &img, double k, int off, const QRectF &box, F f)
+{
+    const int x0 = qMax(0, int(std::floor(box.left() * k)) + off), x1 = qMin(img.width() - 1, int(std::ceil(box.right() * k)) + off);
+    const int y0 = qMax(0, int(std::floor(box.top() * k)) + off), y1 = qMin(img.height() - 1, int(std::ceil(box.bottom() * k)) + off);
+    for (int y = y0; y <= y1; ++y)
+        for (int x = x0; x <= x1; ++x)
+            if (const QRgb c = f(QPointF((x - off + 0.5) / k, (y - off + 0.5) / k)))
+                img.setPixel(x, y, c);
+}
+
+void paintHat(QImage &img, double k, int off, const HatSpec &s, double ow)
+{
+    const bool fur = k >= 6;   // the fur's tufts where a tuft is some pixels
+    Arm trim = makeArm(s.trim, s.rt, s.rt, 1, 2.0);
+    double len = 0;
+    for (size_t i = 1; i < trim.c.size(); ++i)
+        len += std::hypot(trim.c[i].x() - trim.c[i - 1].x(), trim.c[i].y() - trim.c[i - 1].y());
+    const int tufts = qMax(3, int(std::lround(len / (s.rt * 1.7))));
+    if (fur)
+        for (size_t i = 0; i < trim.r.size(); ++i)
+            trim.r[i] = s.rt * (1.0 + 0.11 * std::cos(trim.s[i] * tufts * 2 * M_PI));
+    trim.box.adjust(-0.3, -0.3, 0.3, 0.3);
+    const Arm cone = makeArm(s.cone, s.r0, s.r1, 1, 2.0);
+
+    // the cap: red, a highlight on the side towards the light (upper left), a shadow side, a shadow
+    // line over the band; nothing of it below the band's centre line
+    paintAt(img, k, off, cone.box, [&](QPointF p) -> QRgb {
+        const Hit t = hitArm(trim, p);
+        if (t.side > 0)
+            return 0;
+        const Hit h = hitArm(cone, p);
+        if (h.d > 0)
+            return 0;
+        if (h.d > -ow)
+            return K;
+        if (t.d < 0.34 && k >= 4)
+            return HS;
+        // the tube: -1 ... 1, how much its surface faces the light from the upper left
+        const double vl = std::hypot(h.v.x(), h.v.y());
+        const double light = vl > 0 ? (h.v.x() * -0.55 + h.v.y() * -0.83) / vl * h.u : 0;
+        if (light < -0.42)
+            return HS;
+        if (light > 0.38 && light < 0.7 && h.r * k >= 4)
+            return HH;
+        return HR;
+    });
+    // the fur band: white, shaded along its lower edge
+    paintAt(img, k, off, trim.box, [&](QPointF p) -> QRgb {
+        const Hit h = hitArm(trim, p);
+        if (h.d > 0)
+            return 0;
+        if (h.d > -ow)
+            return K;
+        return h.side > 0 && h.u > 0.42 && k >= 3 ? FS : W;
+    });
+    // the pompom
+    const double rp = s.rp;
+    paintAt(img, k, off, QRectF(s.pom.x() - rp * 1.2, s.pom.y() - rp * 1.2, rp * 2.4, rp * 2.4), [&](QPointF p) -> QRgb {
+        const double dx = p.x() - s.pom.x(), dy = p.y() - s.pom.y();
+        const double r = fur ? rp * (1.0 + 0.07 * std::cos(std::atan2(dy, dx) * 7)) : rp;
+        const double d = std::hypot(dx, dy) - r;
+        if (d > 0)
+            return 0;
+        if (d > -ow)
+            return K;
+        return std::hypot(dx + 0.3 * rp, dy + 0.3 * rp) > rp * 0.82 && k >= 3 ? FS : W;
+    });
+}
+
+// the same cap for a badge f times as large; the badge's lower left corner stays in the canvas's
+HatSpec scaledHat(HatSpec s, double f)
+{
+    auto at = [f](QPointF p) { return QPointF(p.x() * f, 16 - (16 - p.y()) * f); };
+    s.by = 16 - (16 - s.by) * f;
+    s.bx *= f;
+    s.badge *= f;
+    for (QPointF &p : s.trim)
+        p = at(p);
+    for (QPointF &p : s.cone)
+        p = at(p);
+    s.pom = at(s.pom);
+    s.rt *= f;
+    s.r0 *= f;
+    s.r1 *= f;
+    s.rp *= f;
+    return s;
+}
+
+// the painted festive badge; `bleed` transparent pixels are added on every side (the tests look
+// there for a part of the cap that the canvas would cut off)
+QImage festiveLarge(int size, int bleed)
+{
+    HatSpec s = hatSpec();
+    QImage img(size + 2 * bleed, size + 2 * bleed, QImage::Format_ARGB32);
+    img.fill(Qt::transparent);
+    const double k = size / 16.0;
+    const double ow = qMax(1, int(std::lround(size / 56.0))) / k;
+    int bs = int(std::lround(size * s.badge));
+    QImage badge;
+    if (bs < 48) {
+        // the badge at 48 ... 54 px would be under the painted octopus's smallest size: the 40 px
+        // map as it is, and the cap that much smaller with it
+        s = scaledHat(s, 40.0 / (size * s.badge));
+        bs = 40;
+        badge = fromMap(40, map40, 40);
+    } else {
+        // below 96 px an eye is a few pixels: both the same ones (from 96 px on they have a gleam on the same side)
+        badge = large(bs, bs % 16 != 0 && bs < 96);
+    }
+    {
+        QPainter p(&img);
+        p.drawImage(bleed + int(std::lround(s.bx * k)), bleed + int(std::lround((s.by + 16 * s.badge) * k)) - bs, badge);
+    }
+    paintHat(img, k, bleed, s, ow);
+    return img;
+}
+
+// the small sizes: the cap as a hand-made pixel map over the badge's own map, one for each size the
+// badge has a map for. R red, H its highlight, r its shadow, w white, f the fur's shade, g and k an
+// outline where white lies on the rim or outside the badge (a white title bar); a '.' keeps what the
+// badge's own map has there. The badge under it is the plain logo's map of the next smaller size, at
+// 14 px a map of its own (the X three columns wide).
+const char *const map14[14] = {
+    "......PPP.....",
+    ".....PhPPS....",
+    "....PhPPPPS...",
+    "....PwPPPwS...",
+    "....P.PPP.S...",
+    "...L...L.L.L..",
+    "...LL.LL.L.L..",
+    "...LdLdL..L...",
+    "...L.d.L.L.L..",
+    "...L...L.L.L..",
+    "...dP..d.d.dP.",
+    ".....PP..PP...",
+    "..............",
+    "..............",
+};
+const char *const hat16[] = {
+    "..........RRR...",
+    ".........RHRRR..",
+    "........wwRRRRR.",
+    "........kwwRRRRk",
+    ".........kwwRkRk",
+    "..........kkkwwk",
+    "............kwwk",
+    ".............kk.",
+};
+const char *const hat20[] = {
+    "............RRRR....",
+    "..........RRHRRRRR..",
+    ".........RRHRRRRRRR.",
+    "........wwRRRRRRRRR.",
+    "........kwwwRRRRRRR.",
+    ".........kkwwRRRrRR.",
+    "...........kwwRr.RR.",
+    "............kwwk.Rr.",
+    ".............kkkkwwk",
+    "................kwwk",
+    ".................kk.",
+};
+const char *const hat24[] = {
+    "...............RRRRR....",
+    ".............RRHHRRRRR..",
+    "............RRHHRRRRRRR.",
+    "...........wwwRRRRRRRRR.",
+    "...........kwwwwRRRRRRR.",
+    "............kkwwwwRRrRR.",
+    "..............kkwwwRr.Rr",
+    "................kwwk.Rr.",
+    ".................kkkwwwk",
+    "...................kwwwk",
+    "...................kwwfk",
+    "....................kkk.",
+};
+const char *const hat28[] = {
+    "...................RRRRR....",
+    ".................RRHHRRRRR..",
+    "...............RRRHHRRRRRRR.",
+    ".............wwwRRHRRRRRRRR.",
+    ".............kwwwwwRRRRRRRR.",
+    "..............kkfwwwwRRrRRr.",
+    "................kkfwwwwr.Rr.",
+    "..................kkfwwk.Rr.",
+    "....................kkkkwwwk",
+    ".......................kwwwk",
+    ".......................kwwfk",
+    "........................kkk.",
+};
+const char *const hat32[] = {
+    "......................RRRRR.....",
+    "....................RRRRRRRRR...",
+    "..................RRRHHRRRRRRR..",
+    "...............wwwRHHHRRRRRRRRR.",
+    "..............kwwwwwHRRRRRRrRRR.",
+    "...............kfwwwwwRRRRrrRRR.",
+    "................kkfwwwwwRrr.RRr.",
+    "..................kkfwwwwr..RRr.",
+    "....................kkfwwwk.RRr.",
+    "......................kkkk.kRrk.",
+    "...........................kwwk.",
+    "..........................kwwwwk",
+    "..........................kwwwfk",
+    "...........................kwfk.",
+    "............................kk..",
+};
+const char *const hat40[] = {
+    "........................................",
+    "........................................",
+    "...........................RRRRRR.......",
+    ".........................RRRHHRRRRR.....",
+    ".......................RRRHHHHRRRRRR....",
+    ".....................RRRHHHRRRRRRRRRR...",
+    "..................wwwwRHHHRRRRRRRRRRR...",
+    ".................kwwwwwwHRRRRRRRrRRRRR..",
+    "..................kfwwwwwwRRRRRrrRRRRr..",
+    "...................kkfwwwwwwRRrrr.RRRr..",
+    ".....................kkkfwwwwwrr..RRRr..",
+    "........................kkfwwwwwk..RRr..",
+    "..........................kkfwwwk.kRRrk.",
+    "............................kkffk.kwwwk.",
+    "..............................kkkkwwwwwk",
+    ".................................kwwwwfk",
+    ".................................kwwwffk",
+    "..................................kfffk.",
+    "...................................kkk..",
+};
+struct HatMap {
+    int n;                     // the canvas the cap is drawn for
+    int badge;                 // the badge under it: the map of this size ...
+    int bx, by;                // ... with its top left corner here
+    const char *const *rows;   // the cap: the canvas's top rows
+    int count;
+};
+
+template <int N> constexpr HatMap hatMap(int n, int badge, int bx, int by, const char *const (&rows)[N])
+{
+    return HatMap{n, badge, bx, by, rows, N};
+}
+
+const HatMap &smallHat(int size)
+{
+    static const HatMap maps[6] = {hatMap(16, 14, 0, 2, hat16), hatMap(20, 16, 0, 4, hat20), hatMap(24, 20, 0, 4, hat24),
+                                   hatMap(28, 24, 0, 4, hat28), hatMap(32, 28, 0, 4, hat32), hatMap(40, 32, 1, 7, hat40)};
+    return maps[size < 20 ? 0 : size < 24 ? 1 : size < 28 ? 2 : size < 32 ? 3 : size < 40 ? 4 : 5];
+}
+
+// the badge of a hand-made map at `px` pixels
+QImage badgeFromMap(int px, int mapSize)
+{
+    switch (mapSize) {
+    case 14: return fromMap(px, map14, 14);
+    case 16: return fromMap(px, map16, 16);
+    case 20: return fromMap(px, map20, 20);
+    case 24: return fromMap(px, map24, 24);
+    case 28: return fromMap(px, map28, 28);
+    case 32: return fromMap(px, map32, 32);
+    default: return fromMap(px, map40, 40);
+    }
+}
+
+QImage festiveSmall(int size, int bleed)
+{
+    const HatMap &m = smallHat(size);
+    QImage img(size + 2 * bleed, size + 2 * bleed, QImage::Format_ARGB32);
+    img.fill(Qt::transparent);
+    auto scaled = [&](int v) { return int(std::lround(double(v) * size / m.n)); };
+    // the badge keeps its place at a size between two maps: its lower edge and its left edge scale
+    const int bs = scaled(m.badge);
+    {
+        QPainter p(&img);
+        p.drawImage(bleed + scaled(m.bx), bleed + scaled(m.by + m.badge) - bs, badgeFromMap(bs, m.badge));
+    }
+    drawMap(img, QPoint(bleed, bleed), size, m.rows, m.n, m.count);
+    return img;
+}
+
+QImage festive(int size, int bleed = 0)
+{
+    return size < 48 ? festiveSmall(size, bleed) : festiveLarge(size, bleed);
 }
 
 } // namespace logo
 
-QImage appImage(int size)
+QImage plainLogo(int size)
 {
     // hand-made designs for the small sizes, the drawn one from 48 px (UI scale 300 %) up
     if (size < 20)
@@ -649,6 +997,30 @@ QImage appImage(int size)
     if (size < 48)
         return logo::fromMap(size, logo::map40, 40);
     return logo::large(size);
+}
+
+// [xmas-618] the day the program icon is drawn for (invalid: today); set by the tests through
+// setLogoDayForTest() and, in a build with test hooks only, by the environment
+QDate g_logoDay;
+
+void logoHooks()
+{
+#ifdef MX_LOGO_TEST_HOOKS
+    // MX_LOGO_DATE=<yyyy-mm-dd>: the picture script (tools/shots-xmas-618.sh) and tst_logo's rows that
+    // start the program, nothing else; a release build has no MX_TEST_HOOKS and does not read it
+    static bool read = false;
+    if (read)
+        return;
+    read = true;
+    const QDate day = QDate::fromString(qEnvironmentVariable("MX_LOGO_DATE"), Qt::ISODate);
+    if (day.isValid())
+        g_logoDay = day;
+#endif
+}
+
+QImage appImage(int size)
+{
+    return logoImage(size, logoFestiveNow());
 }
 
 QImage networks()
@@ -1069,8 +1441,10 @@ public:
 private:
     QIcon current()
     {
-        if (m_generation != themes::generation() || m_icon.isNull()) {
+        const bool festive = m_id == IconId::App && logoFestiveNow();   // [xmas-618]
+        if (m_generation != themes::generation() || m_festive != festive || m_icon.isNull()) {
             m_generation = themes::generation();
+            m_festive = festive;
             m_icon = makeIcon(m_id);
         }
         return m_icon;
@@ -1078,6 +1452,7 @@ private:
     IconId m_id;
     QIcon m_icon;
     int m_generation = -1;
+    bool m_festive = false;
 };
 
 } // namespace
@@ -1097,11 +1472,16 @@ QPixmap iconPixmap(IconId id)
     static QHash<int, QPixmap> cache;
     static int cachedSize = 0;
     static int cachedGeneration = 0;
+    static bool cachedFestive = false;   // [xmas-618] the program icon of another season is another picture
     const int size = S(16);
     if (cachedSize != size || cachedGeneration != themes::generation()) {
         cache.clear();
         cachedSize = size;
         cachedGeneration = themes::generation();
+    }
+    if (id == IconId::App && cachedFestive != logoFestiveNow()) {
+        cache.remove(int(id));
+        cachedFestive = !cachedFestive;
     }
     auto it = cache.constFind(int(id));
     if (it != cache.constEnd())
@@ -1134,6 +1514,57 @@ QIcon trayIcon()
     for (int s : {16, 20, 22, 24, 32, 48, 64})
         i.addPixmap(QPixmap::fromImage(themedImage(QStringLiteral("tray"), s)));
     return i;
+}
+
+// ---- [xmas-618] the season of the program icon ---------------------------------------------------
+
+bool logoFestive(QDate day)
+{
+    return day.isValid() && ((day.month() == 12 && day.day() >= 8) || (day.month() == 1 && day.day() <= 6));
+}
+
+QDate logoDay()
+{
+    logoHooks();
+    return g_logoDay.isValid() ? g_logoDay : QDate::currentDate();
+}
+
+void setLogoDayForTest(QDate day)
+{
+    logoHooks();
+    g_logoDay = day;
+}
+
+bool logoFestiveNow()
+{
+    logoHooks();
+    // the pictures written by --export-icons become the program file's icon and the website's logo
+    // (src/app/res, docs): those are the plain logo whatever the day of the export
+    static const bool exporting = [] {
+        for (const QString &a : QCoreApplication::arguments())
+            if (a.startsWith(QLatin1String("--export-icons")))
+                return true;
+        return false;
+    }();
+    if (exporting && !g_logoDay.isValid())
+        return false;
+    return logoFestive(logoDay());
+}
+
+QImage logoImage(int size, bool festive, int bleed)
+{
+    logoHooks();
+    if (!festive) {
+        if (bleed <= 0)
+            return plainLogo(size);
+        QImage img(size + 2 * bleed, size + 2 * bleed, QImage::Format_ARGB32);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.drawImage(bleed, bleed, plainLogo(size));
+        p.end();
+        return img;
+    }
+    return logo::festive(size, qMax(0, bleed));
 }
 
 QIcon appIcon()

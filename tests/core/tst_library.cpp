@@ -2,6 +2,8 @@
 #include <QtTest/QtTest>
 #include <thread>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <QtCore/QScopeGuard>
 #include <QtTest/QSignalSpy>
 
@@ -21,6 +23,8 @@
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QTemporaryDir>
+#include <QtCore/QFileSystemWatcher>
+#include <QtCore/private/qhooks_p.h>
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
 #else
@@ -31,6 +35,63 @@
 using namespace mx;
 
 namespace {
+    // [winquit-618] the thread each QObject is made on, and for the ones followed (followEnd), the thread it ends on:
+    // Qt's hooks of every QObject's start and end (QHooks::AddQObject, RemoveQObject), on every thread
+    struct Lifetimes {
+        static Lifetimes *self;
+        QMutex lock;
+        QHash<QObject *, QThread *> born;                       // alive, and the thread it was made on
+        QSet<QObject *> followed;
+        QHash<QObject *, QPair<QThread *, QThread *>> ended;    // followed ones that ended: made on, ended on
+        quintptr add = 0, remove = 0;                            // the hooks before these
+        static void onAdd(QObject *o)
+        {
+            {
+                QMutexLocker l(&self->lock);
+                self->born.insert(o, QThread::currentThread());
+            }
+            if (self->add) reinterpret_cast<QHooks::AddQObjectCallback>(self->add)(o);
+        }
+        static void onRemove(QObject *o)
+        {
+            {
+                QMutexLocker l(&self->lock);
+                QThread *made = self->born.take(o);
+                if (self->followed.remove(o)) self->ended.insert(o, qMakePair(made, QThread::currentThread()));
+            }
+            if (self->remove) reinterpret_cast<QHooks::RemoveQObjectCallback>(self->remove)(o);
+        }
+        Lifetimes()
+        {
+            self = this;
+            add = qtHookData[QHooks::AddQObject];
+            remove = qtHookData[QHooks::RemoveQObject];
+            qtHookData[QHooks::AddQObject] = reinterpret_cast<quintptr>(&onAdd);
+            qtHookData[QHooks::RemoveQObject] = reinterpret_cast<quintptr>(&onRemove);
+        }
+        ~Lifetimes()
+        {
+            qtHookData[QHooks::AddQObject] = add;
+            qtHookData[QHooks::RemoveQObject] = remove;
+            self = nullptr;
+        }
+        // the objects of type T made since the start (alive), with the thread each was made on; their ends are followed
+        template <typename T> QHash<T *, QThread *> follow()
+        {
+            QMutexLocker l(&lock);
+            QHash<T *, QThread *> out;
+            for (auto it = born.cbegin(); it != born.cend(); ++it)
+                if (T *t = qobject_cast<T *>(it.key())) {
+                    out.insert(t, it.value());
+                    followed.insert(t);
+                }
+            return out;
+        }
+        bool hasEnded(QObject *o) { QMutexLocker l(&lock); return ended.contains(o); }
+        QPair<QThread *, QThread *> endOf(QObject *o) { QMutexLocker l(&lock); return ended.value(o); }
+    };
+    Lifetimes *Lifetimes::self = nullptr;
+
     struct RevLib {
         QTemporaryDir dir;
         Database db;
@@ -1188,6 +1249,52 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return entered->load() == 1; }, 5000));
         r.reset();   // ~Library: stop, then the database and the folder go; the process ends after the row
     }
+    // [libgo-618] the library ends while a hashing task was taken by its thread but had not begun ("start": the thread
+    // still lowered its priority) or had its turn in the gate ("gate"): stop()'s wait ends without it, the task is let go
+    // of with its pool, and when it goes on it touches nothing of the library (freed with its settings, database and
+    // folder): its result is dropped. Run alone (TASK_LEFT=1): the pool that was let go of is never freed
+    void hashTaskLeftAtTheEnd_data()
+    {
+        QTest::addColumn<QByteArray>("where");
+        QTest::newRow("start") << QByteArray("start");
+        QTest::newRow("gate") << QByteArray("gate");
+    }
+    void hashTaskLeftAtTheEnd()
+    {
+        if (qEnvironmentVariableIsEmpty("TASK_LEFT")) QSKIP("run alone with TASK_LEFT=1");
+        QFETCH(QByteArray, where);
+        auto r = std::make_unique<RevLib>();
+        const QString share = r->dir.filePath(QStringLiteral("share"));
+        QVERIFY(QDir().mkpath(share));
+        QVERIFY(r->up({share}));
+        struct Hold {
+            std::mutex m;
+            std::condition_variable cv;
+            bool go = false;
+            std::atomic<int> in{0};
+        };
+        const auto hold = std::make_shared<Hold>();
+        r->lib->setHashTaskHookForTest([hold, where](const char *at) {
+            if (where != at) return;
+            ++hold->in;
+            std::unique_lock<std::mutex> l(hold->m);
+            hold->cv.wait(l, [&hold] { return hold->go; });
+        });
+        const QString file = share + QStringLiteral("/Sample Show 01.bin");
+        writeFile(file, randomBytes(30000, 87));
+        ageFile(file, -3600);
+        r->lib->rescan();
+        QVERIFY(QTest::qWaitFor([&] { return hold->in.load() == 1; }, 20000));
+        const auto back = r->lib->tasksBackAfterTheEndForTest();
+        r->lib->stop(100);   // its wait for the hashing ends without the task
+        r.reset();           // ~Library: the pool let go of; the library, its settings, database and folder freed
+        {
+            std::lock_guard<std::mutex> l(hold->m);
+            hold->go = true;
+        }
+        hold->cv.notify_all();
+        QVERIFY2(QTest::qWaitFor([&] { return back->load() == 1; }, 10000), "the task did not come back after the end");
+    }
 
     // [rev2 mine-614i] A: five drives hang. Four looks hang (the limit), a fifth and a sixth file let go of are never looked
     // at: shown by the scan that each release asks for (3 s), while the looks still hang. Threads counted
@@ -1476,8 +1583,10 @@ private slots:
         conflict.ed2k = QByteArray(16, 'y');
         QVERIFY(!lib.findByHash(conflict, nullptr));
 
-        QTRY_VERIFY_WITH_TIMEOUT(pushed.count() >= 1, 5000);
-        QCOMPARE(pushed.last().at(0).value<QList<SharedFile>>().size(), 3);
+        // The list is pushed more than once while the files are hashed (the first pushes hold fewer of them): the
+        // row waits for the push with all three, which under load comes after this point is reached.
+        QTRY_VERIFY_WITH_TIMEOUT(pushed.count() >= 1 && pushed.last().at(0).value<QList<SharedFile>>().size() == 3,
+                                 30000);
         lib.stop();
     }
 
@@ -1529,7 +1638,8 @@ private slots:
         Library lib(&m_settings, &m_db);
         QSignalSpy hashed(&lib, &Library::fileHashed);
         lib.start();
-        // the cached list is available immediately, before the scan finishes
+        // the cached list is available before the scan finishes ([i77c-618] read on the scan's thread, before the scan)
+        QTRY_VERIFY_WITH_TIMEOUT(lib.cacheLoaded(), 10000);
         QCOMPARE(lib.sharedFiles().size(), 3);
         QVERIFY(lib.waitIdle(30000));
         QCOMPARE(hashed.count(), 0);
@@ -1690,6 +1800,32 @@ private slots:
         lib.stop();
     }
 
+    // [winquit-618] the watcher of the shared folders runs on a thread of its own (i77-618): it is made there and ends
+    // there. 6.18's first build made it on the window's thread and moved it: on Windows Qt's watcher puts a native event
+    // filter (its removable-drive listener) into the dispatcher of the thread that makes it and takes it out of the one
+    // of the thread it ends on, so the window's thread kept a freed filter after the quit and its next message crashed
+    // the program (every quit with a shared folder, the release check of 6.18 under wine)
+    void watcherMadeAndEndedOnItsThread()
+    {
+        Lifetimes life;
+        auto lib = std::make_unique<Library>(&m_settings, &m_db);   // WatchFolders on (initTestCase)
+        lib->start();
+        QVERIFY(lib->waitIdle(30000));
+        QHash<QFileSystemWatcher *, QThread *> watchers;   // made at the scan's end; with no folder to add, nothing waits for it
+        QTRY_VERIFY_WITH_TIMEOUT(!(watchers = life.follow<QFileSystemWatcher>()).isEmpty(), 5000);
+        QCOMPARE(watchers.size(), 1);
+        QFileSystemWatcher *w = watchers.cbegin().key();
+        QThread *madeOn = watchers.cbegin().value();
+        QThread *livesOn = w->thread();
+        QVERIFY(livesOn != QThread::currentThread());   // not on the window's thread
+        QCOMPARE(livesOn->objectName(), QStringLiteral("mx.library.watch"));
+        QVERIFY2(madeOn == livesOn, "the watcher was made on another thread than its own");
+        lib->stop();
+        QTRY_VERIFY_WITH_TIMEOUT(life.hasEnded(w), 5000);
+        QVERIFY2(life.endOf(w).first == life.endOf(w).second, "the watcher ended on another thread than the one it was made on");
+        lib.reset();
+    }
+
     void removeFolder()
     {
         Library lib(&m_settings, &m_db);
@@ -1777,6 +1913,7 @@ private slots:
         {   // started while it is missing: not offered from the hash cache, but kept
             Library lib(&s, &db);
             lib.start();
+            QTRY_VERIFY_WITH_TIMEOUT(lib.cacheLoaded(), 10000);   // [i77c-618]
             QVERIFY(!offered(lib.sharedFiles()));
             QVERIFY(lib.waitIdle(30000));
             QVERIFY(!offered(lib.sharedFiles()));

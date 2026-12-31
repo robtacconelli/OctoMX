@@ -9,6 +9,7 @@
 #include <QtCore/QJsonObject>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSaveFile>
+#include <QtCore/QUrl>
 #include <algorithm>
 
 namespace mx::gnut {
@@ -95,7 +96,8 @@ bool HostCache::load()
             const QJsonObject o = v.toObject();
             const QString url = o.value(QStringLiteral("url")).toString();
             if (url.isEmpty() || url.size() > 300) continue;
-            auto it = std::find_if(list.begin(), list.end(), [&](const CacheEntry &c) { return c.url == url; });
+            const QString key = cacheKey(url);
+            auto it = std::find_if(list.begin(), list.end(), [&](const CacheEntry &c) { return cacheKey(c.url) == key; });
             CacheEntry *c = nullptr;
             if (it == list.end()) { list << CacheEntry(); c = &list.last(); c->url = url; }
             else c = &*it;
@@ -304,24 +306,82 @@ void HostCache::trim()
     m_dirty = true;
 }
 
-void HostCache::setBuiltinCaches(const QStringList &gwcs, const QStringList &uhcs)
+QString cacheKey(const QString &urlIn)
 {
-    for (const QString &u : gwcs) addGwc(u);
-    for (const QString &u : uhcs) addUhc(u);
-    for (CacheEntry &c : m_gwcs) c.builtin = gwcs.contains(c.url);
-    for (CacheEntry &c : m_uhcs) c.builtin = uhcs.contains(c.url);
+    const QString url = urlIn.trimmed();
+    const QUrl u(url);
+    if (!u.isValid() || u.host().isEmpty()) return url.toLower();   // a UHC "host:port"
+    QString path = u.path();
+    while (path.endsWith(QLatin1Char('/'))) path.chop(1);
+    const QString scheme = u.scheme().toLower();
+    const int port = u.port(scheme == QLatin1String("https") ? 443 : 80);
+    return scheme + QStringLiteral("://") + u.host().toLower() + QLatin1Char(':') + QString::number(port) + path;
 }
 
-static void addCache(QList<CacheEntry> &list, const QString &url)
+// own: a built-in cache or one of the user's, which always enters (in place of the named entry with the most failures,
+// then the one without a success for the longest time) and is marked built-in
+static bool addCache(QList<CacheEntry> &list, const QString &url, bool own)
 {
-    if (url.isEmpty() || url.size() > 300 || list.size() >= 100) return;
-    for (const CacheEntry &c : list) if (c.url == url) return;
+    if (url.isEmpty() || url.size() > 300) return false;
+    const QString key = cacheKey(url);
+    for (CacheEntry &c : list)
+        if (cacheKey(c.url) == key) {
+            c.builtin = c.builtin || own;
+            return false;
+        }
+    if (list.size() >= HostCache::MaxCaches) {
+        if (!own) return false;
+        int worst = -1;
+        for (int i = 0; i < list.size(); ++i) {
+            const CacheEntry &c = list.at(i);
+            if (c.builtin) continue;
+            if (worst < 0 || c.failures > list.at(worst).failures
+                || (c.failures == list.at(worst).failures && c.lastSuccess < list.at(worst).lastSuccess))
+                worst = i;
+        }
+        if (worst >= 0) list.removeAt(worst);   // none: the list holds only own caches, and grows past the cap
+    }
     CacheEntry c;
     c.url = url;
+    c.builtin = own;
     list << c;
+    return true;
 }
-void HostCache::addGwc(const QString &url) { addCache(m_gwcs, url.trimmed()); m_dirty = true; }
-void HostCache::addUhc(const QString &hp) { addCache(m_uhcs, hp.trimmed()); m_dirty = true; }
+
+void HostCache::setBuiltinCaches(const QStringList &gwcs, const QStringList &uhcs)
+{
+    for (CacheEntry &c : m_gwcs) c.builtin = false;
+    for (CacheEntry &c : m_uhcs) c.builtin = false;
+    for (const QString &u : gwcs) addCache(m_gwcs, u.trimmed(), true);
+    for (const QString &u : uhcs) addCache(m_uhcs, u.trimmed(), true);
+    pruneCaches();   // a list that the network filled before (an older version kept every cache named): healed here
+    m_dirty = true;
+}
+
+void HostCache::pruneCaches(qint64 now)
+{
+    if (now <= 0) now = nowSecs();
+    const auto dead = [now](const CacheEntry &c) {
+        return !c.builtin && c.failures >= 3 && (c.lastSuccess <= 0 || now - c.lastSuccess > CacheDeadSecs);
+    };
+    const qsizetype before = m_gwcs.size() + m_uhcs.size();
+    m_gwcs.removeIf(dead);
+    m_uhcs.removeIf(dead);
+    if (m_gwcs.size() + m_uhcs.size() != before) m_dirty = true;
+}
+
+bool HostCache::addGwc(const QString &url)
+{
+    const bool added = addCache(m_gwcs, url.trimmed(), false);
+    m_dirty = m_dirty || added;
+    return added;
+}
+bool HostCache::addUhc(const QString &hp)
+{
+    const bool added = addCache(m_uhcs, hp.trimmed(), false);
+    m_dirty = m_dirty || added;
+    return added;
+}
 
 static CacheEntry *nextCache(QList<CacheEntry> &list, qint64 now, int minInterval)
 {

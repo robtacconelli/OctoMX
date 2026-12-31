@@ -164,6 +164,58 @@ private slots:
         QVERIFY(link(A, B));
     }
 
+    // A peer's first messages are kept until its hello and handled after it. A presence sync among them makes many users
+    // known at once: the user table grows (and moves in memory) while the hello's own user is set up. The proof of that
+    // fault is a run under AddressSanitizer (a read of the table's old storage); here: no crash, every user of the sync
+    // known, the peer's own record whole
+    void presenceSyncBeforeHello()
+    {
+        Instance A(QStringLiteral("Target"));
+        A.plugin->setTestOptions(opts());
+        A.start();
+        FakePeer evil;
+        QVERIFY(evil.start(freshDir(QStringLiteral("evil-sync"))));
+        evil.node.connectTo(A.addr());
+        QVERIFY(waitFor([&] { return evil.node.peerCount() == 1; }));
+        const QString to = A.plugin->nodeId();
+        // 64 users of their own (the most one link brings), 16 to a message, all before the hello
+        const QString keys = freshDir(QStringLiteral("evil-sync-users"));
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        QStringList ids;
+        QJsonArray items, ages;
+        for (int i = 0; i < 64; ++i) {
+            mx::ovl::Identity who;
+            QVERIFY(who.loadOrCreate(keys + QStringLiteral("/u%1").arg(i)));
+            ids << who.userId();
+            items << QString::fromLatin1(presenceEnvelope(who, QStringLiteral("Sync_%1").arg(i), now).toBase64());
+            ages << 1000;
+            if (items.size() == 16) {
+                evil.send(to, QJsonObject{{QStringLiteral("t"), QStringLiteral("pres_sync")}, {QStringLiteral("v"), 1},
+                                          {QStringLiteral("items"), items}, {QStringLiteral("ages"), ages}});
+                items = QJsonArray();
+                ages = QJsonArray();
+            }
+        }
+        evil.hello(to, {{QStringLiteral("addrs"), QJsonArray{QStringLiteral("198.51.100.7:4662")}}});
+        QVERIFY(waitFor([&] { return A.plugin->helloVerified(evil.node.nodeId()); }));
+        const auto online = [&] {
+            int n = 0;
+            for (const QString &id : std::as_const(ids)) {
+                mx::UserRef u;
+                u.net = mx::Net::Overlay;
+                u.id = id;
+                n += A.plugin->isUserOnline(u) ? 1 : 0;
+            }
+            return n;
+        };
+        QVERIFY2(waitFor([&] { return online() == 64; }), qPrintable(QString::number(online())));
+        const OverlayPlugin::UserInfo *u = A.plugin->user(evil.userId());
+        QVERIFY(u);
+        QCOMPARE(u->name, evil.name);
+        QCOMPARE(u->addrs, QStringList{QStringLiteral("198.51.100.7:4662")});
+        QVERIFY(u->direct);
+    }
+
     void hostileInput()
     {
         Instance A(QStringLiteral("Target"));

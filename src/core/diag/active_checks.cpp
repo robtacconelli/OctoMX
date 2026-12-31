@@ -252,7 +252,7 @@ void publicPortCheck(QObject *ctx, QNetworkAccessManager *nam, const QString &ur
         r->deleteLater();
         CheckResult res;
         res.ms = t->elapsed();
-        const QByteArray body = r->readAll().trimmed();
+        const QByteArray body = netpolicy::replyBody(r).trimmed();   // [pub-618] not after its timeout closed it
         if (netpolicy::redirectedHome(r)) {   // [maps-618]
             res.error = netpolicy::redirectedHomeText();
         } else if (r->error() != QNetworkReply::NoError) {

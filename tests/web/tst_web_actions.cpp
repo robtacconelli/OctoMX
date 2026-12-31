@@ -205,6 +205,15 @@ struct Setup {
         return ServerEntry();
     }
     QString lastLog() const { return logs.isEmpty() ? QString() : logs.last().first().toString(); }
+    // [localidx-618] an index of the user's files on this computer (the servers of the tests) waits for the user's yes
+    // in the window (tst_web_local): given here, as the window would
+    void allowLocal()
+    {
+        QMap<QString, QString> keyById;
+        for (const ServerEntry &e : plugin.servers())
+            if (e.localAsk != LocalAsk::None) keyById.insert(e.id, e.localAskKey);
+        plugin.answerLocalIndexes(keyById, true);
+    }
     void search(quint32 id)
     {
         SearchQuery q;
@@ -478,8 +487,12 @@ QByteArray rowsAnswer(const QString &linkBase, const QByteArray &secret = "token
 class StartsNam : public QNetworkAccessManager {
 public:
     QElapsedTimer clock;
-    QList<qint64> starts;
-    StartsNam() { clock.start(); }
+    QList<qint64> starts, ends;   // [mac-617] ends: when each reply finished, in the order they finished
+    StartsNam()
+    {
+        clock.start();
+        connect(this, &QNetworkAccessManager::finished, this, [this] { ends << clock.elapsed(); });
+    }
 
 protected:
     QNetworkReply *createRequest(Operation op, const QNetworkRequest &req, QIODevice *data) override
@@ -854,6 +867,7 @@ private slots:
         Setup s;
         const QString id = QStringLiteral("a b+\u00FC");
         QVERIFY(s.install(definition(id, site.base()), QStringLiteral("x.json")));
+        s.allowLocal();   // [localidx-618]
         QVERIFY(QFile::exists(s.inFolder(QStringLiteral("a_b__.json"))));
         QVERIFY(s.offered(id));
         const auto node = [&s, &id] {
@@ -1583,6 +1597,7 @@ private slots:
             Setup s;
             QSignalSpy hits(&s.plugin, &NetworkPlugin::searchHits), done(&s.plugin, &NetworkPlugin::searchDone);
             QVERIFY(s.install(QJsonDocument(o).toJson(), QStringLiteral("x.json")));
+            s.allowLocal();   // [localidx-618]
             s.search(9);
             QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty(), 10000);
             const QStringList names = namesOf(hits);
@@ -1638,6 +1653,7 @@ private slots:
         Setup s;
         QSignalSpy hits(&s.plugin, &NetworkPlugin::searchHits), done(&s.plugin, &NetworkPlugin::searchDone);
         QVERIFY(s.install(QJsonDocument(o).toJson(), QStringLiteral("x.json")));
+        s.allowLocal();   // [localidx-618]
         s.search(9);
         QTRY_VERIFY_WITH_TIMEOUT(!done.isEmpty(), 10000);
         QCOMPARE(namesOf(hits).size(), 2);
@@ -2664,14 +2680,18 @@ private slots:
                          qPrintable(QStringLiteral("request %1 started %2 ms after the one before (came %3 ms after it)")
                                         .arg(i).arg(nam.starts.at(i) - nam.starts.at(i - 1)).arg(site.came.at(i) - site.came.at(i - 1))));
         }
-        // 3400 ms: within kDetailsWindowMs (10 s) two details can start (at about 3.4 s and 6.8 s), the other three not
+        // 3000 ms: within kDetailsWindowMs (10 s) three details can start (at about 3, 6 and 9 s after the page), the other
+        // two not. [mac-617] The window counts from the page's answer (HttpIndexProvider::runDetails: the k-th detail at
+        // (k + 1) intervals after the page, less what passed): with 3400 ms a page that took 200 ms or more let a third
+        // one in (at 10.2 s after the page, 10 s after its answer: arm64 Mac runner, run 10, both tries). With 3000 the
+        // count holds for a page that takes up to 2 s (a fourth at 12 s), and the third has 2 s before the window's end
         {
             HoldSite site(5, false);
             ProviderDef def;
             QString err;
-            QVERIFY2(parseProviderDef(detailsDefinition(QStringLiteral("r4-window"), site.base(), 3400, 5), &def, &err), qPrintable(err));
+            QVERIFY2(parseProviderDef(detailsDefinition(QStringLiteral("r4-window"), site.base(), 3000, 5), &def, &err), qPrintable(err));
             def.matchName = false;
-            QNetworkAccessManager nam;
+            StartsNam nam;
             HttpEnvironment env;
             env.nam = &nam;
             HttpIndexProvider index(def, &env);
@@ -2683,14 +2703,19 @@ private slots:
             q.maxResults = 100;
             index.search(q);
             QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 20000);
-            QCOMPARE(site.details, 2);
-            QCOMPARE(recordsOf(rows).size(), 5);   // all rows, three without their details
+            // [mac-617] the margins: the page's answer within 2 s of its start, the third detail within the window
+            QStringList at;
+            for (qint64 x : std::as_const(nam.starts)) at << QString::number(x - nam.starts.value(0));
+            qInfo("details window: starts at %s ms after the page's, the page answered after %lld ms", qPrintable(at.join(QStringLiteral(", "))),
+                  nam.ends.isEmpty() || nam.starts.isEmpty() ? -1LL : nam.ends.first() - nam.starts.first());
+            QCOMPARE(site.details, 3);
+            QCOMPARE(recordsOf(rows).size(), 5);   // all rows, two without their details
             QVERIFY(log.has("details not asked for"));
         }
     }
 
     // [maps-618] round 5: details.minIntervalMs paces the details requests on its own: with 3400 ms for pages and 0 for
-    // details all five details are asked (with 3400 ms for them too, two would be: the row above); the page waited for
+    // details all five details are asked (with 3400 ms for them too, two or three would be, by how long the page took: the row above); the page waited for
     // none of the pages' interval
     void detailsHaveAPaceOfTheirOwn()
     {
@@ -2891,6 +2916,301 @@ private slots:
             QVERIFY2(took >= 300, "the reading was too short to tell");
             QVERIFY2(longest < took / 2, qPrintable(QStringLiteral("the event loop stood still %1 ms of %2").arg(longest).arg(took)));
         }
+    }
+
+    // [macsafe-618] the interval of an index (here 250 ms, pages and details) holds between the moments its requests
+    // really go out, measured where Qt is asked for them (createRequest), also when something sits between send() and
+    // the request: the lookup of the name (the first details request's takes 600 ms, the others answer at once, as Qt's
+    // cache would), or the wait for a slot of the host (all six taken when the details begin; two are given back at once
+    // 700 ms later). Before, the interval counted from send(): the two went out together. No resolver of the system:
+    // the test answers the lookups (setLookUpForTests) and sends the name's requests to 127.0.0.1
+    void requestsKeepTheirIntervalWhenTheyGoOut_data()
+    {
+        QTest::addColumn<bool>("slotWait");
+        QTest::newRow("a slow lookup, then answers at once") << false;
+        QTest::newRow("a wait for a slot of the host") << true;
+    }
+    void requestsKeepTheirIntervalWhenTheyGoOut()
+    {
+        QFETCH(bool, slotWait);
+        struct StampNam : QNetworkAccessManager {
+            QElapsedTimer clock;
+            QList<qint64> at;
+            QStringList paths;
+            QString name;   // sent to 127.0.0.1
+            std::function<void(QNetworkReply *, const QString &)> created;
+
+        protected:
+            QNetworkReply *createRequest(Operation op, const QNetworkRequest &original, QIODevice *data) override
+            {
+                at << clock.elapsed();
+                paths << original.url().path();
+                QNetworkRequest req = original;
+                if (!name.isEmpty() && req.url().host() == name) {
+                    QUrl u = req.url();
+                    u.setHost(QStringLiteral("127.0.0.1"));
+                    req.setUrl(u);
+                }
+                QNetworkReply *r = QNetworkAccessManager::createRequest(op, req, data);
+                if (created) created(r, original.url().path());
+                return r;
+            }
+        };
+        HoldSite site(4, false);
+        const QString name = QStringLiteral("pace.example");
+        const Outside outside({name, endpointOf(site.server)});   // its address counts as one of the internet
+        int lookups = 0;
+        QObject holder;
+        if (!slotWait) {
+            QVERIFY2(setLookUpForTests([&lookups, &holder](const QString &, std::function<void(const QList<QHostAddress> &)> answer) {
+                         if (++lookups == 2)   // the first details request's
+                             QTimer::singleShot(600, &holder, [answer] { answer({QHostAddress(QHostAddress::LocalHost)}); });
+                         else
+                             answer({QHostAddress(QHostAddress::LocalHost)});
+                     }),
+                     "a build without MX_TEST_HOOKS");
+        }
+        struct NoHook {
+            ~NoHook() { setLookUpForTests({}); }
+        } noHook;
+        const QString base = slotWait ? site.base() : QStringLiteral("http://%1:%2").arg(name).arg(site.server.serverPort());
+        ProviderDef def;
+        QString err;
+        QVERIFY2(parseProviderDef(detailsDefinition(QStringLiteral("pace-out"), base, 250, 4), &def, &err), qPrintable(err));
+        def.matchName = false;
+        StampNam nam;
+        nam.name = name;
+        HttpEnvironment env;
+        env.nam = &nam;
+        const QString key = QStringLiteral("127.0.0.1");
+        int heldSlots = 0;
+        if (slotWait) {
+            for (; heldSlots < HostSlots::kRunning - 1; ++heldSlots) QVERIFY(env.hosts->acquire(key, &holder, [] {}));
+            // the sixth when the page ends: before the page gives its own back, so it is taken at once then
+            nam.created = [&](QNetworkReply *r, const QString &path) {
+                if (path.startsWith(QLatin1String("/s")))
+                    connect(r, &QNetworkReply::finished, &holder, [&] {
+                        if (env.hosts->acquire(key, &holder, [] {})) ++heldSlots;
+                    });
+            };
+        }
+        HttpIndexProvider index(def, &env);
+        QSignalSpy done(&index, &SearchBackend::finished);
+        BackendQuery q;
+        q.searchId = 1;
+        q.text = QStringLiteral("open movie");
+        nam.clock.start();
+        index.search(q);
+        if (slotWait) {
+            QTRY_VERIFY_WITH_TIMEOUT(env.hosts->waiting(key) > 0, 10000);   // a details request waits for a slot
+            QCOMPARE(env.hosts->running(key), HostSlots::kRunning);
+            QTest::qWait(700);
+            env.hosts->release(key);
+            env.hosts->release(key);
+            heldSlots -= 2;
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 20000);
+        for (; heldSlots > 0; --heldSlots) env.hosts->release(key);
+        QCOMPARE(nam.at.size(), 5);   // the page and four details
+        QCOMPARE(site.details, 4);
+        if (!slotWait) QCOMPARE(lookups, 5);
+        QStringList gaps;
+        for (int i = 1; i < nam.at.size(); ++i) gaps << QString::number(nam.at.at(i) - nam.at.at(i - 1));
+        qInfo("requests went out %s ms apart (%s)", qPrintable(gaps.join(QLatin1Char(' '))), qPrintable(nam.paths.join(QLatin1Char(' '))));
+        for (int i = 1; i < nam.at.size(); ++i)
+            QVERIFY2(nam.at.at(i) - nam.at.at(i - 1) >= 248, qPrintable(QStringLiteral("request %1 went out %2 ms after the one before")
+                                                                            .arg(i).arg(nam.at.at(i) - nam.at.at(i - 1))));
+    }
+    // [review macsafe-618] a request whose name is being looked up holds the queue of its index (m_goingOut): when its
+    // search is cancelled (or the index switched off, cancelAll) before the lookup answers, and the lookup never answers,
+    // the next search of the same index must still go out
+    void aCancelledLookupDoesNotHoldTheQueue_data()
+    {
+        QTest::addColumn<int>("how");
+        QTest::newRow("search cancelled") << 0;
+        QTest::newRow("index switched off (cancelAll)") << 1;
+        QTest::newRow("probe stays, its lookup late; search after") << 2;
+    }
+    void aCancelledLookupDoesNotHoldTheQueue()
+    {
+        QFETCH(int, how);
+        HoldSite site(1, false);
+        const QString name = QStringLiteral("stuck.example");
+        const Outside outside({name, endpointOf(site.server)});
+        int lookups = 0;
+        QObject holder;
+        std::function<void(const QList<QHostAddress> &)> heldAnswer;
+        QVERIFY2(setLookUpForTests([&](const QString &, std::function<void(const QList<QHostAddress> &)> answer) {
+                     if (++lookups == 1) heldAnswer = answer;   // the first never answers (until the end)
+                     else answer({QHostAddress(QHostAddress::LocalHost)});
+                 }),
+                 "a build without MX_TEST_HOOKS");
+        struct NoHook {
+            ~NoHook() { setLookUpForTests({}); }
+        } noHook;
+        struct RedirectNam : QNetworkAccessManager {
+            QString name;
+            int made = 0;
+        protected:
+            QNetworkReply *createRequest(Operation op, const QNetworkRequest &original, QIODevice *data) override
+            {
+                ++made;
+                QNetworkRequest req = original;
+                QUrl u = req.url();
+                if (u.host() == name) u.setHost(QStringLiteral("127.0.0.1"));
+                req.setUrl(u);
+                return QNetworkAccessManager::createRequest(op, req, data);
+            }
+        } nam;
+        nam.name = name;
+        ProviderDef def;
+        QString err;
+        QVERIFY2(parseProviderDef(detailsDefinition(QStringLiteral("stuck"), QStringLiteral("http://%1:%2").arg(name).arg(site.server.serverPort()), 0, 0), &def, &err), qPrintable(err));
+        def.matchName = false;
+        def.probeQuery = QStringLiteral("probe");
+        HttpEnvironment env;
+        env.nam = &nam;
+        HttpIndexProvider index(def, &env);
+        QSignalSpy done(&index, &SearchBackend::finished);
+        BackendQuery q;
+        q.text = QStringLiteral("open movie");
+        if (how == 2) {
+            index.probe();
+        } else {
+            q.searchId = 1;
+            index.search(q);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(lookups, 1, 3000);
+        if (how == 0) index.cancel(1);
+        if (how == 1) index.cancelAll();
+        QElapsedTimer t;
+        t.start();
+        q.searchId = 2;
+        index.search(q);
+        QTRY_VERIFY_WITH_TIMEOUT(nam.made >= 1, 3000);
+        qInfo("the next search went out after %lld ms", t.elapsed());
+        if (heldAnswer) heldAnswer({QHostAddress(QHostAddress::LocalHost)});
+        QTest::qWait(100);
+    }
+
+    // [review macsafe-618] an index without a pace: two requests of it whose names are looked up (different hosts, 800 ms
+    // each) used to wait for their lookups side by side (kMaxRunning 2); how long until both are out now?
+    void twoLookupsOfAnIndexWithoutPace()
+    {
+        HoldSite site(1, false);
+        const QStringList names{QStringLiteral("a.example"), QStringLiteral("b.example")};
+        const Outside outside({names.at(0), names.at(1), endpointOf(site.server)});
+        QObject holder;
+        QVERIFY(setLookUpForTests([&](const QString &, std::function<void(const QList<QHostAddress> &)> answer) {
+            QTimer::singleShot(800, &holder, [answer] { answer({QHostAddress(QHostAddress::LocalHost)}); });
+        }));
+        struct NoHook {
+            ~NoHook() { setLookUpForTests({}); }
+        } noHook;
+        struct RedirectNam : QNetworkAccessManager {
+            QElapsedTimer clock;
+            QList<qint64> at;
+        protected:
+            QNetworkReply *createRequest(Operation op, const QNetworkRequest &original, QIODevice *data) override
+            {
+                at << clock.elapsed();
+                QNetworkRequest req = original;
+                QUrl u = req.url();
+                u.setHost(QStringLiteral("127.0.0.1"));
+                req.setUrl(u);
+                return QNetworkAccessManager::createRequest(op, req, data);
+            }
+        } nam;
+        ProviderDef def;
+        QString err;
+        QVERIFY2(parseProviderDef(detailsDefinition(QStringLiteral("nopace"), QStringLiteral("http://a.example:%1").arg(site.server.serverPort()), 0, 0), &def, &err), qPrintable(err));
+        def.matchName = false;
+        def.probeQuery = QStringLiteral("probe");
+        HttpEnvironment env;
+        env.nam = &nam;
+        HttpIndexProvider index(def, &env);
+        nam.clock.start();
+        index.probe();
+        BackendQuery q;
+        q.searchId = 1;
+        q.text = QStringLiteral("open movie");
+        index.search(q);
+        QTRY_COMPARE_WITH_TIMEOUT(nam.at.size(), 2, 5000);
+        qInfo("out at %lld and %lld ms", nam.at.at(0), nam.at.at(1));
+        // [macsafe-618] without a pace the two lookups run side by side, as before: both out at about 800 ms (one after
+        // the other they would be out at about 800 and 1600)
+        QVERIFY2(nam.at.at(1) < 1300, qPrintable(QStringLiteral("the second went out at %1 ms").arg(nam.at.at(1))));
+    }
+
+    // [macsafe-618] review LOW-a: a paced index waits for a request whose name is being looked up, but not longer than
+    // the lookup's limit (the request's own timeout, here 1 s): a resolver that never answers counts as "not found",
+    // that search ends without rows, and the next one goes out its interval later. The resolver's late answer is
+    // dropped (no second end, nothing sent for it)
+    void aLookupThatNeverAnswersEndsAtItsLimit()
+    {
+        HoldSite site(1, false);
+        const QString name = QStringLiteral("silent.example");
+        const Outside outside({name, endpointOf(site.server)});
+        int lookups = 0;
+        std::function<void(const QList<QHostAddress> &)> late;
+        QVERIFY2(setLookUpForTests([&](const QString &, std::function<void(const QList<QHostAddress> &)> answer) {
+                     if (++lookups == 1) late = answer;   // the first answers only at the end
+                     else answer({QHostAddress(QHostAddress::LocalHost)});
+                 }),
+                 "a build without MX_TEST_HOOKS");
+        struct NoHook {
+            ~NoHook() { setLookUpForTests({}); }
+        } noHook;
+        struct StampNam : QNetworkAccessManager {
+            QElapsedTimer clock;
+            QList<qint64> at;
+            QString name;
+
+        protected:
+            QNetworkReply *createRequest(Operation op, const QNetworkRequest &original, QIODevice *data) override
+            {
+                at << clock.elapsed();
+                QNetworkRequest req = original;
+                QUrl u = req.url();
+                if (u.host() == name) u.setHost(QStringLiteral("127.0.0.1"));
+                req.setUrl(u);
+                return QNetworkAccessManager::createRequest(op, req, data);
+            }
+        } nam;
+        nam.name = name;
+        ProviderDef def;
+        QString err;
+        QVERIFY2(parseProviderDef(detailsDefinition(QStringLiteral("silent"), QStringLiteral("http://%1:%2").arg(name).arg(site.server.serverPort()), 250, 0),
+                                  &def, &err),
+                 qPrintable(err));
+        def.matchName = false;
+        def.timeoutMs = 1000;
+        HttpEnvironment env;
+        env.nam = &nam;
+        HttpIndexProvider index(def, &env);
+        QSignalSpy done(&index, &SearchBackend::finished);
+        const WebLog log;
+        BackendQuery q;
+        q.text = QStringLiteral("open movie");
+        nam.clock.start();
+        q.searchId = 1;
+        index.search(q);
+        q.searchId = 2;
+        index.search(q);
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(), 2, 5000);
+        QCOMPARE(done.at(0).at(0).toUInt(), 1u);
+        QVERIFY(!done.at(0).at(1).toBool());   // not found
+        QVERIFY(log.has("not sent: the name was not found"));
+        QCOMPARE(done.at(1).at(0).toUInt(), 2u);
+        QVERIFY2(done.at(1).at(1).toBool(), qPrintable(done.at(1).at(2).toString()));
+        QCOMPARE(nam.at.size(), 1);   // only the second search's page
+        qInfo("the second search went out at %lld ms", nam.at.at(0));
+        QVERIFY2(nam.at.at(0) >= 1000 + 248 && nam.at.at(0) < 3000, qPrintable(QString::number(nam.at.at(0))));
+        QVERIFY(late);
+        late({QHostAddress(QHostAddress::LocalHost)});   // the resolver answers at last
+        QTest::qWait(300);
+        QCOMPARE(done.size(), 2);
+        QCOMPARE(nam.at.size(), 1);
     }
 };
 

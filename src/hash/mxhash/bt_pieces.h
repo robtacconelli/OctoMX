@@ -28,4 +28,9 @@ private:
     QList<QByteArray> m_pieces;
 };
 
+// [onepass-618] the piece length libtorrent gives a v1 torrent of one file of `size` bytes when it chooses it
+// (lt::create_torrent(files, 0, v1_only)): 16 KiB up to 2,684,355 bytes ... 16 MiB above 703,687,441,777 (the table in
+// docs/designs/one-pass-hashing.md). tests/bt compares it with libtorrent on both sides of every step.
+qint64 btAutoPieceLength(qint64 size);
+
 } // namespace mx::hash

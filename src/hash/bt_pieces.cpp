@@ -59,4 +59,18 @@ qint64 BtPieceHasher::suggestedPieceLength(qint64 size)
     return len;
 }
 
+// [onepass-618] libtorrent's create_torrent with piece_size 0 (src/create_torrent.cpp): the first step whose bound is
+// not below the total size, 16 KiB doubled once per step passed; v1 only, so no other rule applies
+qint64 btAutoPieceLength(qint64 size)
+{
+    static constexpr qint64 kSteps[] = {2684355LL, 10737418LL, 42949673LL, 171798692LL, 687194767LL, 2748779069LL,
+                                        10995116278LL, 43980465111LL, 175921860444LL, 703687441777LL};
+    int i = 0;
+    for (const qint64 s : kSteps) {
+        if (s >= size) break;
+        ++i;
+    }
+    return qint64(16 * 1024) << i;
+}
+
 } // namespace mx::hash

@@ -89,6 +89,8 @@ struct LibraryRecord {
     QDateTime  hashedAt;
     qint64     uploaded = 0;
     int        requests = 0;
+    // [hashkeep-618] the UTC offset (seconds) of the computer when it was read (hashedAt); INT_MIN: not known
+    int        utcOffsetS = -2147483647 - 1;
 };
 
 class LibraryDao {
@@ -103,6 +105,8 @@ public:
     void removeExcluded(const QStringList &paths);           // [net-611] deferred, one statement prepared once
     // hash cache
     bool lookup(const QString &path, qint64 size, qint64 mtimeMs, LibraryRecord *out) const;
+    // [libfix-618] the rows with any of these hashes (by the indexes of each kind), at most `limit`
+    QList<LibraryRecord> byHashes(const FileHashes &h, int limit) const;
     void store(const LibraryRecord &r);                      // deferred
     void removeFiles(const QStringList &paths);              // deferred
     void renameFiles(const QList<QPair<QString, QString>> &moves);   // [iss-12] deferred: from -> to, hashes kept

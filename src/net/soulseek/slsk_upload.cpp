@@ -279,9 +279,10 @@ void UploadQueue::onData(const UpPtr &u)
     const quint64 off = qFromLittleEndian<quint64>(u->offsetBytes.constData());
     if (off > quint64(u->file.size)) return end(u, mx::TransferState::Error, MX_TT("The user asked for a place behind the end of the file"));
     u->sending = true;
-    u->slow.reset(u->sent - (u->sock->bytesToWrite() + mx::systemUnsent(u->sock)));   // [ed2kslots-617] r2
+    u->slow.reset(u->taken.taken(u->sent, u->sock->bytesToWrite() + mx::systemUnsent(u->sock)));   // [ed2kslots-617] r2; [stall-618]
     u->pos = u->start = qint64(off);
     u->startedAt = u->rateAt = m_clock.elapsed();
+    u->shown.reset();   // [upspeed-618]
     m_p->noteUploadStarted(u->file, u->start);   // [share-gnut]
     report(u, mx::TransferState::Transferring, MX_TT("Uploading"));
     pump(u);
@@ -386,7 +387,7 @@ bool UploadQueue::stalled(const UpPtr &u, qint64 now)
 {
     const qint64 left = u->sock ? u->sock->bytesToWrite() + mx::systemUnsent(u->sock) : 0;
     const bool link = onLink(u, now, left);
-    if (!u->stall.sample(now, u->sent - left, u->pos < u->file.size || link, link, m_p->timing.slotStallMs)) return false;
+    if (!u->stall.sample(now, u->taken.taken(u->sent, left), u->pos < u->file.size || link, link, m_p->timing.slotStallMs)) return false;
     return slotWanted(u, now);
 }
 
@@ -396,7 +397,7 @@ bool UploadQueue::onLink(const UpPtr &u, qint64 now, qint64 left)
 {
     mx::RateLimiter *lim = m_p->ctx().limiter;
     const qint64 share = lim && u->sock && !lim->exempt(u->sock->peerAddress()) ? lim->flowShareBps(mx::RateLimiter::Up, mx::Net::Soulseek, u.get()) : 0;
-    return left > mx::inFlightAllowance(share, u->takenRate.sample(now, u->sent - left));
+    return left > mx::inFlightAllowance(share, u->takenRate.sample(now, u->taken.taken(u->sent, left)));
 }
 
 QList<std::pair<qint64, qint64>> UploadQueue::linkBooking() const
@@ -447,7 +448,7 @@ bool UploadQueue::slow(const UpPtr &u, qint64 now)
     mx::RateLimiter *lim = m_p->ctx().limiter;
     const qint64 left = u->sock ? u->sock->bytesToWrite() + mx::systemUnsent(u->sock) : 0;
     const qint64 part = lim && u->sock && !lim->exempt(u->sock->peerAddress()) ? lim->evenPartBps(mx::RateLimiter::Up) : 0;
-    if (!u->slow.sample(now, u->sent - left, part, onLink(u, now, left), mx::slowTimes().windowMs)) return false;
+    if (!u->slow.sample(now, u->taken.taken(u->sent, left), part, onLink(u, now, left), mx::slowTimes().windowMs)) return false;
     if (!m_slowGap.due(now)) return false;
     int fresh = 0;
     const int waiting = queuedWanting(u, now, &fresh);
@@ -474,7 +475,7 @@ void UploadQueue::stallBack(const UpPtr &u, qint64 now, bool slowRule)
     if (dropped > 0)
         if (mx::RateLimiter *lim = m_p->ctx().limiter) lim->unaccount(mx::RateLimiter::Up, mx::Net::Soulseek, dropped, dropped);
     if (slowRule) m_p->noteUploadSlow(u->slow.takenBps(), u->slow.partBps(), u->slow.spanMs(), hold);
-    else m_p->noteUploadStalled(u->file, u->stall.takenInWindow(u->sent - left), u->stall.windowMs(now), hold);
+    else m_p->noteUploadStalled(u->file, u->stall.takenInWindow(u->taken.taken(u->sent, left)), u->stall.windowMs(now), hold);
     release(u);
     if (PeerLink *l = m_p->existingPeer(u->user)) l->send(peer::UploadFailed, Writer().str(u->rawPath).d);
     if (QTcpSocket *s = u->sock) {
@@ -492,6 +493,7 @@ void UploadQueue::stallBack(const UpPtr &u, qint64 now, bool slowRule)
     u->stage = Waiting;
     u->shownRank = -1;
     u->rate = 0;
+    u->shown.reset();   // [upspeed-618]
     u->notBefore = now + hold;
     m_ups.removeOne(u);
     m_ups << u;
@@ -513,6 +515,7 @@ void UploadQueue::end(const UpPtr &u, mx::TransferState st, const mx::TypedText 
     }
     u->info.completed = QDateTime::currentDateTime();
     u->rate = 0;
+    u->shown.reset();   // [upspeed-618]
     if (u->sending)   // [share-gnut] one line for every upload that sent bytes, no user and no name in it
         m_p->noteUploadEnded(u->file, st == mx::TransferState::Completed, text.english(), u->sent, m_clock.elapsed() - u->startedAt);
     report(u, st, text);
@@ -615,6 +618,9 @@ void UploadQueue::tick()
         else if (u->stage == Sending && u->sending && slow(u, now)) stallBack(u, now, true);   // [ed2kslots-617] r2
         else if (u->stage == Sending && u->sending) {
             if (now > u->rateAt) u->rate = int(u->rateBytes * 1000 / (now - u->rateAt));
+            // [upspeed-618] the Speed column: all written to the file connection less what waits in our socket and, as far
+            // as the system tells, in its queue, over about 5 s; a meter of its own beside the rules' (u->taken)
+            if (u->sock) u->shown.sample(now, u->sent, u->sock->bytesToWrite() + mx::systemUnsent(u->sock), quintptr(u->sock.data()));
             u->rateAt = now;
             u->rateBytes = 0;
             report(u, mx::TransferState::Transferring, MX_TT("Uploading"));
@@ -632,6 +638,7 @@ void UploadQueue::report(const UpPtr &u, mx::TransferState st, const mx::TypedTe
     t.statusText = text;
     t.done = u->sent;
     t.rateUpBps = u->rate;
+    t.shownUpBps = st == mx::TransferState::Transferring && u->sending ? u->shown.rowBps() : 0;   // [upspeed-618]
     t.priority = u->priority;
     if (!t.sources.isEmpty()) {
         t.sources[0].bytes = u->sent;

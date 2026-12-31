@@ -5,8 +5,13 @@
 # built. A new log line with an argument that is none of these fails the test: mark it, or list it here.
 # Format: [file] then one argument per line, exactly as written in the code, "  # " and the reason.
 
+[src/api/data_guard.cpp]
+line  # program: [ghost-618] the guard's line: kinds, an id's first 8 hex, numbers (no names, no paths)
+summary  # program: [ghost-618] r2 the guard's line for the items past 20 in a run: a count and kinds
+
 [src/api/hash_gate.cpp]
 one  # program: [hash-612] a line about a disk (its kind, scheduler and rates; no names, no paths)
+line  # program: [pub-618] the pressure back-off began or stopped (figures in percent and seconds; no names, no paths)
 
 [src/api/i2p_router.cpp]
 text.logged()  # marked where built: a typed text (mx/typed_text.h logged()), the values of others marked
@@ -16,6 +21,12 @@ t.samOptions()  # program: the numbers of the tunnel settings
 what  # program: the listener's name ("TCP listener", "streaming API")
 server->errorString()  # system: the socket error of a failed accept
 summary()  # marked where built: Monitor::summary marks the adapter, the proxy address (logReason)
+
+[src/api/stall_watch.cpp]
+stoodMs / 1000  # number: seconds
+l  # program: [i77] a thread's name (given by the program and its libraries), its state, kernel wait and system call, its frames as module + offset (no folders)
+(now - stuckSince) / 1000  # number: seconds
+mx::crash::programBuild().constData()  # program: [i77-618] the system, processor and build id of the program (as the crash file's build: line)
 
 [src/api/update_check.cpp]
 why  # program (what is wrong in the update server's answer)
@@ -68,8 +79,11 @@ i2pBytes  # program: [limit-617] r2 the I2P router's byte counts (numbers only)
 q.lastError().text()  # error
 
 [src/core/database.cpp]
+pages  # number: [i77-618] pages of the write-ahead log copied
+ms  # number: milliseconds
 why  # error
 why2  # error
+we.text()  # error
 db.lastError().text()  # error
 schemaVersion()  # number
 v.lastError().text()  # error
@@ -78,6 +92,9 @@ v  # number
 q.lastError().text()  # error
 sql  # program: a migration statement of the schema
 d.lastError().text()  # error
+end.lastError().text()  # error: [dblock-618] the deferred writes' COMMIT
+what  # error: [hashkeep-618] SQLite's text of a migration step that cannot run now
+e.text()  # error
 
 [src/core/diag/diagnostics_manager.cpp]
 x.proto  # program
@@ -161,9 +178,20 @@ m_rec.id  # id: the download's id (random)
 realFiles  # number: the files of the torrent's list
 
 [src/core/engine/download.cpp]
+i  # number: [btaway-618] a file index
+bad.join(QLatin1Char(','))  # program: names of hash kinds ("ed2k", "sha1") the torrent's file does not match
+chosenKept.join(QLatin1Char(','))  # program: names of hash kinds kept against the torrent's file
+m_started.toVariant().keys()  # program: names of hash kinds of the download's chosen identity
+m_started.toVariant().keys().join(QLatin1Char(','))  # program: names of hash kinds of the download's chosen identity
+back  # number: sources trusted again when an unproven torrent is set aside
+unbanned  # number: bans lifted when an unproven torrent is set aside
+kept  # program: what became of the set-aside torrent's file (fixed texts)
+tid.left(8)  # id: the start of a torrent's id
+m_tthClaimFailures  # number: blocks failed against a tiger tree only one servent vouches for
 missing  # numbers: [part-612] indexes of the files the torrent does not want and the row wants
 foreign  # number: indexes of files in the torrent [seed-611]
 want  # number: the indexes of the files a row takes up from a torrent that went on without its row [seed-611; small-611]
+now  # number: [i77-618] the indexes of the files a row takes up at once from a torrent that went on without its row (the others after the backend has looked)
 checkFirstWhy()  # program: why its files are checked first, a text of the program (small-611)
 (nowMs() - m_flushSinceMs) / 1000  # number: [flush-1] seconds waited for the backend's flush answer
 it.value()  # number: the unwanted files that stay for one reason [after-files]
@@ -237,6 +265,7 @@ tthUnit  # number
 data  # number
 bad.total()  # number
 sn.have.count(true)  # number
+m_verify.haveBefore.count(true)  # number: [crashlie-618] r2 the pieces a torrent's check counts as there before
 sn.numPieces  # number
 sn.totalDone  # number
 lost  # number
@@ -268,6 +297,10 @@ o.kept  # number: [del-611] files of a preview folder that stay
 m_rec.id  # id
 
 [src/core/engine/engine.cpp]
+d->checkCompletedAfter.toString(Qt::ISODate)  # program: [crashlie-618] r2 a time derived from the running mark's time
+auditText  # program: [ghost-618] the start audit, numbers only (counts of torrents by kind, kept downloads, deletes, part files, bytes)
+orphanParts.size() - 20  # number
+stay  # number: [i77c-618] removed rows that stay in the database at the end (the lists they wait for are still being written)
 unread  # a number: [unshared-617] downloads whose stored state could not be read
 unproven  # number: [own2-612] the files of a delete that nothing proved at the click
 v  # number: the version of the list of withheld files
@@ -318,12 +351,22 @@ x.id  # id
 tune.removeFallbackMs  # number
 done.listMs  # number
 done.skipped  # number: [del2] stamped paths a delete did not take
+stays.paths.size()  # number: [i77e-618] files of a delete's look that stay, named in the lines before
+counts.join(QStringLiteral(", "))  # program: [i77e-618] counts of the files that stay, by why (listDisk's words, no names)
+stays.why.value(i)  # program: [i77e-618] why a file of a delete stays (listDisk's words, no names)
+stays.paths.size() - kNamed  # number: [i77e-618] files that stay past the ones named
 done.disposeMs  # number
 busy  # number: [del-1] deletes running at the quit
 d->disposer.pending()  # number
 
 [src/core/engine/part_store.cpp]
 lost.total()  # number
+m_verified.total()  # number: [btaway-618] bytes
+s  # number: [btaway-618] a byte offset
+e  # number: [btaway-618] a byte offset
+err  # error: [btaway-618] what the system said about a read (QFile::errorString), no names in it
+v.total()  # number: [i77b-618] bytes verified and not held (heldCheck)
+where  # program: [i77b-618] heldCheck's caller, a literal of the program ("a sync that failed")
 
 [src/core/engine/torrent_store.cpp]
 m_id.left(8)  # id
@@ -339,6 +382,12 @@ salvaged  # number
 values.size() - salvaged  # number
 
 [src/core/library.cpp]
+hidden  # number: [hashkeep-618] files of a shared folder read again for a time change the system does not explain
+waitMs  # number: [i77c-618] the wait for the watch of the shared folders at the end, in ms
+c->rows  # number: [i77c-618] rows of the hash cache read at the start
+c->readMs  # number: [i77c-618] ms
+c->buildMs  # number: [i77c-618] ms
+what  # program: [i77c-618] review L7: which task of the library did not end at the end (a literal of the callers)
 kept  # a number: [unshared-617] paths Share Again left out (kept out for torrents only over I2P)
 cachedCount  # number
 r.error  # error
@@ -347,6 +396,9 @@ r->gap  # program: [audit-611] why a scan was not complete, numbers and the prog
 r->stamped  # number
 r->expired  # number
 why  # program: [small-611] the reason forgetExcluded() is given, a fixed text of the callers
+hashkeep::whyText(item->why)  # program: [hashkeep-618] why a file is read again (core/hash_keep.cpp whyText)
+hashkeep::quorumLine(q)  # program: [hashkeep-618] a shared folder's verdict (core/hash_keep.cpp quorumLine), numbers and fixed words only
+hashkeep::countsLine(m_keepRound)  # program: [hashkeep-618] the counts of a round (core/hash_keep.cpp countsLine), numbers only
 
 [src/core/map_hub.cpp]
 mapName(m)  # program: [maps-2] the name of a network ("Kad") or "I2P"
@@ -371,6 +423,9 @@ r  # number
 shown  # the window's copy of a log line: the marks taken off (withoutUserTextMarks)
 v.logReason  # marked where built: netpolicy::verdictFor, the adapter's name marked
 
+[src/core/one_pass.cpp]
+r.error  # error: the system's reading error, or a text of the program ("changed since the library read it")
+
 [src/core/profile_sweep.cpp]
 q.lastError().text()  # error
 countsText(c)  # program: [audit-611] the clean-up's counts and KB, no names
@@ -380,6 +435,7 @@ unreadable  # number
 line  # program: [limit-616] the upload limit line (network names, numbers)
 
 [src/core/real_core.cpp]
+why  # error: [hashkeep-618] SQLite's text of why the database cannot be opened
 lim  # program: ProcessMemory::raiseFileLimit, numbers and a system error text
 lo  # program: netpolicy::loopbackOnlyNotice, a fixed sentence (the test setting MX_LOOPBACK_ONLY)
 renamed  # program: setting names
@@ -432,11 +488,23 @@ se->api  # id
 id  # id
 
 [src/core/upload_tracker.cpp]
-info.done  # number: [iss-47] bytes of an upload
+sent  # number: [iss-47] bytes of an upload ([uprow-618] of the upload that ended, not of its row)
 how  # text of the program: [iss-47] how an upload ended
+
+[src/net/bt/bt_file_pass.cpp]
+why  # program: [onepass-618] why no torrent was made of the given pieces (piece length, count; no names)
+id  # id: the torrent's info-hash in hex
+
+[src/net/bt/bt_guard.cpp]
+t.id.left(8)  # id: a torrent's hash prefix [ghost-618]
+s.total_payload_download - before  # number: bytes [ghost-618] r2
+t->id.left(8)  # id: a torrent's hash prefix [ghost-618] r6
 
 [src/net/bt/bt_i2p.cpp]
 id.left(8)  # id
+
+[src/net/bt/bt_pacing.cpp]
+woken  # number: [flakes-618] peers that may be dialled again at once
 
 [src/net/bt/bt_plugin.cpp]
 hexId(atp->info_hashes).left(8)  # hash prefix: the torrent's info hash, 8 hex digits ([parent-files] metadata kept from a fetch of its file list)
@@ -458,6 +526,7 @@ t.id.left(8)  # id
 added  # number
 
 [src/net/bt/bt_rename.cpp]
+files  # number: [btaway-618] round 6, the torrent's file count
 id  # id
 userPathsIn(err)  # error of writing the record, the home and program folders in it marked
 rec.id.left(8)  # id
@@ -521,8 +590,22 @@ starts  # number: starts in a row a record could not be restored at
 ranMs / 3600000  # number: hours of running
 err.errorString()  # error: QJsonParseError, no names in it
 followed  # number: files of private torrents shared under another name
+id.left(8)  # id: [i77e-618] a torrent's hash prefix
+rowWhy  # program: [i77e-618] why a torrent leaves with its row (literals only)
+fileWhy  # program: [i77e-618] why its file does not let it go on without its row (literals only)
 
 [src/net/bt/bt_worker.cpp]
+index  # number: [btfix11-618] the torrent's file whose path changed while it is not shared (followShared)
+t.refused  # number: [btfix11-618] the files whose tick was not taken, and those in their way (applyWanted)
+who  # program: [btfix11-618] who asked for a stopped torrent to run (refuseRun: literals only)
+changedAt  # number: [btaway-618] r8b review (M1): the index of the file that changed after the proof's read
+why  # program: [btaway-618] round 6, a literal of the worker's (endUploadHold, letFetch: why a torrent may fetch again)
+pr->ownFiles  # number: [btaway-618] round 8, files at their names proven the torrent's
+pr->wrong  # number: [btaway-618] round 8, the first piece that does not hash right in the proof of a held torrent's files
+pr->checked  # number: pieces that hash right in that proof
+pr->claimed  # number: pieces its resume data said it had
+now.filesThere  # flag: [btaway-618] round 6, whether files are at the held path (true/false)
+whyNot  # program: [btaway-618] round 5, why a file is not the torrent's (literals and a piece number)
 lt::version()  # version: libtorrent's own [i2p-615]
 lt::octomx_lt_patch_level()  # number: the level of OctoMX's changes in libtorrent [i2p-615]
 line  # marked where built: an i2p listen or SAM session failure (the address in it marked at Worker::handleAlert, the rest the library's error text) and fixed texts of the program [i2p-615]
@@ -561,7 +644,7 @@ m_clock.elapsed() - m_libStartMs  # number
 t.id  # id
 err  # error
 m_resumePending  # number
-timeoutMs  # number
+limit()  # number: [i77c-618] the wait for the resume data in ms (shorter after Close now)
 n  # number
 endLimitMs  # number
 t->id  # id

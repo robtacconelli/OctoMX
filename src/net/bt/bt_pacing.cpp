@@ -110,7 +110,14 @@ struct NamesRenewals {
     int left = kNamesRenewals;
     // the peer and its address: looked up in the torrent's list of peers by the address before use, never dereferenced as is
     std::vector<std::pair<lt::aux::torrent_peer *, lt::address>> pending;
+    ClosedSources closedWhileFinished;   // [flakes-618]
 };
+
+// [flakes-618] libtorrent's wait before it dials a peer it was connected to again
+std::chrono::seconds reconnectWait(const lt::aux::torrent &t)
+{
+    return std::chrono::seconds(qMax(1, t.settings().get_int(lt::settings_pack::min_reconnect_time)));
+}
 
 // [iss-12] see NamesWait
 class NamesWaitPeer final : public lt::peer_plugin {
@@ -122,7 +129,11 @@ public:
         const auto pc = m_h.native_handle();
         if (!pc) return;
         const auto t = pc->associated_torrent().lock();
-        if (!t || !m_w->has(t->info_hash()))
+        if (!t)
+            return;
+        if (lt::aux::torrent_peer *pi = pc->peer_info_struct(); pi && t->is_finished() && !t->is_seed())
+            m_r->closedWhileFinished.closed(pi, pi->address(), ClosedSources::Clock::now(), reconnectWait(*t));   // [flakes-618] see wakeClosed
+        if (!m_w->has(t->info_hash()))
             return;
         // [find-612] libtorrent's two fast reconnects of the peer are spent (an encrypted handshake of ours takes one): a
         // connection that came this far and ended while the torrent only waits for its names gets a fresh one, by the
@@ -155,6 +166,7 @@ public:
     // rule holds again (min_reconnect_time)
     void tick() override
     {
+        wakeClosed();
         if (m_r->pending.empty())
             return;
         auto pending = std::move(m_r->pending);
@@ -178,6 +190,42 @@ public:
     }
 
 private:
+    // [flakes-618] A torrent that downloads again after it was finished for libtorrent without being a seed (its names
+    // held, a drop of a file that goes holding that file's pieces, pieces reserved for other networks, files ticked
+    // again): a source whose connection ended meanwhile (it closed the upload-only connection, or libtorrent closed it
+    // as redundant) was dialled again only min_reconnect_time (60 s) later, and was often the only one. A file unticked
+    // while the torrent ran: the drop held its pieces, the torrent was finished, its seed closed, and the piece the file
+    // shared with a wanted one came 59 s later (tst_engine_widen untickedFragmentsGo(chosen) waits 60 s for a part of
+    // file 0, 120 s for the completion: 2 failures in 20 runs). libtorrent itself forgets that time for every peer when
+    // a torrent leaves upload mode; so do we for those
+    // peers, once the torrent wants pieces again (one that failed to connect keeps libtorrent's wait)
+    void wakeClosed()
+    {
+        if (m_r->closedWhileFinished.empty())
+            return;
+        const auto t = m_t.lock();
+        if (!t) {
+            m_r->closedWhileFinished.clear();
+            return;
+        }
+        if (t->is_finished())
+            return;   // still finished: kept for when it downloads
+        const auto now = ClosedSources::Clock::now();
+        int woken = 0;
+        for (const ClosedSources::Source &p : m_r->closedWhileFinished.take(now, reconnectWait(*t))) {
+            const auto range = t->find_peers(p.addr);
+            for (auto it = range.first; it != range.second; ++it) {
+                if (*it != p.peer || (*it)->connection || (*it)->failcount > 0 || (*it)->last_connected == 0)
+                    continue;
+                (*it)->last_connected = 0;
+                m_r->closedWhileFinished.woken(p.peer, p.addr, now);
+                ++woken;
+            }
+        }
+        if (woken > 0)
+            qCInfo(lcBt) << "torrent downloads again: sources whose connection ended while it was finished may be dialled at once:" << woken;
+    }
+
     std::weak_ptr<lt::aux::torrent> m_t;
     std::shared_ptr<NamesWait> m_w;
     std::shared_ptr<NamesRenewals> m_r = std::make_shared<NamesRenewals>();
@@ -222,6 +270,34 @@ bool NamesWait::has(const lt::info_hash_t &ih) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     return (ih.has_v1() && m_ids.count(ih.v1)) || (ih.has_v2() && m_ids.count(truncatedV2(ih.v2)));
+}
+
+void ClosedSources::closed(const void *peer, const lt::address &addr, Clock::time_point now, std::chrono::seconds reconnect)
+{
+    const auto same = [&](const Source &s) { return s.peer == peer && s.addr == addr; };
+    const auto stale = [&](const Source &s) { return now - s.at > reconnect; };
+    m_closed.erase(std::remove_if(m_closed.begin(), m_closed.end(), [&](const Source &s) { return same(s) || stale(s); }), m_closed.end());
+    if (m_closed.size() >= kKept) m_closed.erase(m_closed.begin(), m_closed.begin() + std::ptrdiff_t(m_closed.size() - kKept + 1));
+    m_closed.push_back({peer, addr, now});
+}
+
+std::vector<ClosedSources::Source> ClosedSources::take(Clock::time_point now, std::chrono::seconds reconnect)
+{
+    m_woken.erase(std::remove_if(m_woken.begin(), m_woken.end(), [&](const Source &w) { return now - w.at >= kWakeAgain; }), m_woken.end());
+    std::vector<Source> out;
+    for (const Source &s : m_closed) {
+        if (now - s.at > reconnect) continue;   // libtorrent dials it anyway
+        if (std::any_of(m_woken.begin(), m_woken.end(), [&](const Source &w) { return w.peer == s.peer && w.addr == s.addr; })) continue;
+        out.push_back(s);
+    }
+    m_closed.clear();
+    return out;
+}
+
+void ClosedSources::woken(const void *peer, const lt::address &addr, Clock::time_point now)
+{
+    m_woken.erase(std::remove_if(m_woken.begin(), m_woken.end(), [&](const Source &w) { return w.peer == peer && w.addr == addr; }), m_woken.end());
+    m_woken.push_back({peer, addr, now});
 }
 
 std::shared_ptr<lt::plugin> makeNamesWaitPlugin(std::shared_ptr<NamesWait> wait)

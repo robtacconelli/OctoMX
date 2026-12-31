@@ -809,6 +809,10 @@ private slots:
             for (const fit::Finding &f : fit::check(m_app.mw, false))
                 QVERIFY2(!f.path.contains(QStringLiteral("mapPanes_gnutella")), qPrintable(f.describe()));
         }
+        if (scale == 1.25) return;
+        // [kadfit-618] the low windows (maptest::lowWindowLies), at 100, 150 and 200 %
+        const QString low = maptest::lowWindowLies(m_app.mw, tab());
+        QVERIFY2(low.isEmpty(), qPrintable(low));
     }
 
     void cleanupTestCase() { m_app.stop(); }

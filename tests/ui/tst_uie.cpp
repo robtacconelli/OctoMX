@@ -59,6 +59,26 @@ private slots:
         QCOMPARE(fmt::sizeOf(qint64(12.4 * 1048576), qint64(45.7 * 1048576)), QStringLiteral("12.4 of 45.7 MB"));
         QCOMPARE(fmt::sizeOf(0, qint64(45.7 * 1048576)), QStringLiteral("0 of 45.7 MB"));
         QCOMPARE(fmt::sizeOf(5000, 0), QStringLiteral("4.88 KB of ?"));
+        // [up0-618] a done part that would read "0.00" in the total's unit gets its own unit; from 0.01 of it the form
+        // above, and nothing at all stays "0"
+        const qint64 gib = qint64(1) << 30, total = qint64(1.10 * double(gib));
+        QCOMPARE(fmt::sizeOf(1495040, total), QStringLiteral("1.43 MB of 1.10 GB"));
+        QCOMPARE(fmt::sizeOf(1, total), QStringLiteral("1 B of 1.10 GB"));
+        QCOMPARE(fmt::sizeOf(5 * 1024, total), QStringLiteral("5.00 KB of 1.10 GB"));
+        // the rounding point, 0.005 GB (5 368 709.12 bytes): below it "0.00" (own unit), from it "0.01" (as before)
+        QCOMPARE(fmt::sizeOf(5368709, total), QStringLiteral("5.12 MB of 1.10 GB"));
+        QCOMPARE(fmt::sizeOf(5368710, total), QStringLiteral("0.01 of 1.10 GB"));
+        QCOMPARE(fmt::sizeOf(qint64(0.0049 * double(gib)), total), QStringLiteral("5.02 MB of 1.10 GB"));
+        QCOMPARE(fmt::sizeOf(qint64(0.01 * double(gib)), total), QStringLiteral("0.01 of 1.10 GB"));
+        QCOMPARE(fmt::sizeOf(0, total), QStringLiteral("0 of 1.10 GB"));
+        QCOMPARE(fmt::sizeOf(3, 500 * 1024), QStringLiteral("3 B of 500 KB"));
+        QCOMPARE(fmt::sizeOf(512, 900), QStringLiteral("512 of 900 B"));   // bytes of bytes: as before
+        qputenv("MX_DIGIT_GROUPING", "dot");
+        QCOMPARE(fmt::sizeOf(1495040, total), QStringLiteral("1,43 MB of 1,10 GB"));
+        QCOMPARE(fmt::sizeOf(5 * 1024, total), QStringLiteral("5,00 KB of 1,10 GB"));
+        QCOMPARE(fmt::sizeOf(5368710, total), QStringLiteral("0,01 of 1,10 GB"));
+        QCOMPARE(fmt::sizeOf(0, total), QStringLiteral("0 of 1,10 GB"));
+        qunsetenv("MX_DIGIT_GROUPING");
         QCOMPARE(fmt::rate(6666), QStringLiteral("6.51 KB/s"));
         QCOMPARE(fmt::rate(1310720), QStringLiteral("1.25 MB/s"));
         QCOMPARE(fmt::etaText(44), QStringLiteral("44 s"));

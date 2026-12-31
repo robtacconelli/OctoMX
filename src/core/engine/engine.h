@@ -77,10 +77,17 @@ public:
     void closeNow();
     void shutdown();
     static constexpr int kShutdownCapMs = 10 * 60 * 1000;
+    // [small-618] a shutdown (the engine's, the core's) that took at least this long names its stages and their ms in
+    // its log line ("engine shut down in 6307 ms (stopping transfers 2, saving downloads 5100, ...): ..."); a shorter
+    // one writes the line as before
+    static constexpr qint64 kShutdownStagesFromMs = 1000;
     // [safe-1] the last session did not end with shutdown() (a crash, a kill, a power cut): the
     // downloads that hold data are checked before they are trusted (Download::checkFirst)
     bool uncleanStart() const;
     static QString runningMarkPath(const QString &profileDir);
+    // [crashlie-618] r2: the program ends properly (Core::sessionOver): the mark goes, unless it names finished downloads
+    // whose check after a stop without the close has not ended (a quit during it): they are checked at the next start
+    static void endRunningMark(const QString &profileDir);
     // [ui-k] the running mark of the profile covers the whole session, not only the engine's part of it:
     // the core makes it before the networks start (beginSession) and takes it away when the program is
     // about to end (Core::sessionOver); in between, sessionSaved() notes that everything is saved and only the
@@ -140,6 +147,11 @@ public:
     QList<PartialFile> partialFiles() const override;
     // [ui-j] removing a download, keeping or deleting its file
     DownloadDiskInfo diskInfo(const QString &id) const override;
+    // [i77-618] where a download's data lies or will lie (its folder, its files, its part files), as its record and the
+    // session say: no look at the disk, and no question to the BitTorrent worker (diskInfo() asks it, through a delete's
+    // plan: the window's thread then waits for whatever the worker does, a synced write on a disk busy with a check).
+    // For the automatic clean of the stream caches at a start: a path too many only keeps a cache
+    QStringList diskPaths(const QString &id) const;
     void diskInfoLater(const QStringList &ids, QObject *context, std::function<void(const QList<DownloadDiskInfo> &)> done) override;   // [del-611]
     QByteArray librarySeedOf(const QString &path) const override;   // [iss-47] round 3
     bool canForceReannounce(const QString &id, QString *why = nullptr) const override;   // [iss-51]
@@ -205,6 +217,13 @@ public:
     void dropStream(const QString &id);
     // <incomplete>/Streams: every stream's cache lives below it
     QString streamCacheRoot() const;
+    // [ghost-618] the line of the start's audit (what runs or waits without a row, by kind); empty before the start
+    QString startAudit() const;
+    // [ghost-618] tests only: a row taken from the list underneath its running download, and given back
+    void testDropRowUnderneath(const QString &id);
+    void testPutRowBack(const QString &id);
+    // [ghost-618] r2 tests: how often the whole set of the rows' torrents was made, and the ids handed to the backend in all
+    QPair<qint64, qint64> testRowsTellCounts() const;
 
 signals:
     // [api-2] a download left the list (removeDownload, cancel, clearCompleted). finished: it was
@@ -216,6 +235,9 @@ signals:
     // file shared and there), path -> info-hash, whenever that changes; the networks that tell others the torrent
     // of a file they offer (the OctoMX network) read it
     void librarySeedsChanged(const QHash<QString, QByteArray> &seeds);
+    // [priv-618] the info-hashes of the private torrents in the session (metadata known), whenever that set changes: the
+    // networks that keep or tell hash links never name one of them
+    void privateTorrentsChanged(const QSet<QByteArray> &btihs);
 
 private slots:
     void onUrlTorrentAdded(const QString &url, const QString &id);

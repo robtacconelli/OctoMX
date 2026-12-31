@@ -70,6 +70,9 @@ public:
                   TorrentBackend *torrents, const QString &profileDir, QObject *parent = nullptr);
     ~StreamService() override;
 
+    // [ghost-618] before the networks' plugins read their records: the torrent backend knows the stream caches' folder, so
+    // a stream's torrent of an earlier run fetches nothing from its add on (before, it was told in start())
+    void tellCacheFolder();
     void start();                 // after the engine started: old caches go, the API listens if switched on
     void shutdown();              // before the engine shuts down: streams end (dropped or kept)
     StreamApiState state() const;

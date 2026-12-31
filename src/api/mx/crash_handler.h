@@ -34,5 +34,8 @@ QDateTime crashTime(const QString &text);
 // qFatal() (Qt's message handlers call it): Windows ends the process there without any handler, so
 // the file is written first. Elsewhere qFatal() aborts and the abort is recorded.
 void noteQtFatal();
+// [i77-618] the system, the processor and the build id of this program, as the crash file's "build:" line has them
+// (tools/crash-names.py finds the symbols by it); also in a stall report (mx/stall_watch.h)
+QByteArray programBuild();
 
 } // namespace mx::crash

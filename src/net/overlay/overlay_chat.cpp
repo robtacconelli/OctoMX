@@ -4,6 +4,7 @@
 
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QJsonArray>
+#include <utility>
 
 #include "mx/settings_keys.h"
 #include "mx/ui_text.h"
@@ -189,6 +190,7 @@ void OverlayPlugin::joinRoom(const QString &roomIdOrName)
     }
     r.joined = true;
     r.joinedMs = nowMs();
+    r.toldFiles = -1;   // [chatfiles-618] the join tells it
     r.historyAsks = 0;
     r.historyDone = false;
     r.greeted = false;
@@ -198,12 +200,15 @@ void OverlayPlugin::joinRoom(const QString &roomIdOrName)
     Q_EMIT ev(m_events)->roomJoined(roomInfo(r));
     Q_EMIT ev(m_events)->roomUsersChanged(id);
     // Give GossipSub a heartbeat to graft us into the room mesh before announcing ourselves.
+    ++r.joinsWaiting;   // [chatfiles-618] roomHeartbeat() sends nothing until then
     QTimer::singleShot(qMin(m_t.historyDelayMs, 1500), this, [this, id] {
         Room *rr = room(id);
+        if (rr && rr->joinsWaiting > 0) --rr->joinsWaiting;
         if (!rr || !rr->joined || !m_running) return;
         QJsonObject b = newBody("join");
         b[QStringLiteral("room")] = id;
-        b[QStringLiteral("files")] = m_shared.size();
+        rr->toldFiles = filesToAnnounce();   // [chatfiles-618]
+        b[QStringLiteral("files")] = rr->toldFiles;
         b[QStringLiteral("conn")] = connectionLabel();
         b[QStringLiteral("node")] = m_node ? m_node->nodeId() : QString();   // [ovl-2] see roomHeartbeat
         b[QStringLiteral("x")] = QString::fromLatin1(m_id.boxPublicKey().toHex());
@@ -278,7 +283,7 @@ QList<ChatUser> OverlayPlugin::roomUsers(const QString &roomId) const
     if (it->joined) {
         ChatUser me;
         me.user = localUser();
-        me.files = m_shared.size();
+        me.files = filesToAnnounce();   // [chatfiles-618] what the others are told
         me.connection = connectionLabel();
         out << me;
     }
@@ -440,22 +445,31 @@ void OverlayPlugin::onRoomEnvelope(Room &r, const QString &uid, const QJsonObjec
     if (fromHistory) return;
     if (t == QLatin1String("join") || t == QLatin1String("hb")) {
         bool added = false;
+        const auto was = r.members.constFind(uid);
+        const QString wasName = was == r.members.cend() ? QString() : was->name;
         Member &m = member(&added);
-        m.files = static_cast<int>(qBound(qint64(0), jInt(b, "files", 0), qint64(10000000)));
-        m.conn = cleanText(jStr(b, "conn", 24), 24);
+        // [chatfiles-618] a heartbeat that tells another figure (files, connection, name) changes the list: the
+        // Chat page reads it again only when told. A member who joined with 0 (restarted, their library not
+        // handed over yet) used to stay at 0 while their heartbeats said 40 000.
+        const int files = static_cast<int>(qBound(qint64(0), jInt(b, "files", 0), qint64(10000000)));
+        const QString conn = cleanText(jStr(b, "conn", 24), 24);
+        const bool changed = !added && (files != m.files || conn != m.conn || m.name != wasName);
+        m.files = files;
+        m.conn = conn;
         if (t == QLatin1String("join")) {
+            m.joinTs = ts;
             emitRoomLine(r, uid, name, MX_TT("%1 has joined the room").user(name), ChatKind::Join, ts);
             // answer with our heartbeat right away so the newcomer sees us without waiting
             roomHeartbeat(r);
         } else {
-            bool changed = false;
+            bool stateChanged = false;
             const QString topic = cleanText(jStr(b, "topic", 256), 256);
             const qint64 tts = jInt(b, "topicTs", 0);
             if (tts > r.topicTs && tts <= now + 5 * 60 * 1000 && !topic.isEmpty()) {
                 r.topic = topic;
                 r.topicTs = tts;
                 r.topicBy = uid;
-                changed = true;
+                stateChanged = true;
             }
             const QString motd = cleanMotd(jStr(b, "motd", kMaxMotd + 64));
             const qint64 mts = jInt(b, "motdTs", 0);
@@ -463,17 +477,22 @@ void OverlayPlugin::onRoomEnvelope(Room &r, const QString &uid, const QJsonObjec
                 r.motd = motd;
                 r.motdTs = mts;
                 r.motdBy = uid;
-                changed = true;
+                stateChanged = true;
             }
-            if (changed) Q_EMIT ev(m_events)->roomUpdated(roomInfo(r));
+            if (stateChanged) Q_EMIT ev(m_events)->roomUpdated(roomInfo(r));
             // a member answered our join with the room state: show it now instead of waiting
             if (!r.greeted) greetRoom(r.id);
             else showRoomState(r);
         }
-        if (added || t == QLatin1String("join")) Q_EMIT ev(m_events)->roomUsersChanged(r.id);
+        if (added || changed || t == QLatin1String("join")) Q_EMIT ev(m_events)->roomUsersChanged(r.id);
         return;
     }
     if (t == QLatin1String("part")) {
+        // [chatfiles-618] a part signed before the member's last join is their earlier session's, late through the mesh
+        // (they restarted): they are here. Both times come from the member's clock; a clock set back between the two
+        // sessions makes such a part look newer and it is taken, as before.
+        const auto m = r.members.constFind(uid);
+        if (m != r.members.cend() && m->joinTs > 0 && ts > 0 && ts < m->joinTs) return;
         if (r.members.remove(uid) > 0) {
             emitRoomLine(r, uid, name, MX_TT("%1 has left the room").user(name), ChatKind::Part, ts);
             Q_EMIT ev(m_events)->roomUsersChanged(r.id);
@@ -484,10 +503,11 @@ void OverlayPlugin::onRoomEnvelope(Room &r, const QString &uid, const QJsonObjec
 
 void OverlayPlugin::roomHeartbeat(Room &r)
 {
-    if (!m_running || !r.joined) return;
+    if (!m_running || !r.joined || r.joinsWaiting > 0) return;   // [chatfiles-618] not before our join
     QJsonObject b = newBody("hb");
     b[QStringLiteral("room")] = r.id;
-    b[QStringLiteral("files")] = m_shared.size();
+    r.toldFiles = filesToAnnounce();   // [chatfiles-618]
+    b[QStringLiteral("files")] = r.toldFiles;
     b[QStringLiteral("conn")] = connectionLabel();
     // [ovl-2] node id and box key: a member seen only in a room (before their presence arrives) can be
     // browsed, whois'd and messaged at once (4.2 members lack them until their next presence)
@@ -502,6 +522,33 @@ void OverlayPlugin::roomHeartbeat(Room &r)
         b[QStringLiteral("motdTs")] = static_cast<double>(r.motdTs);
     }
     publishSigned(r.topicStr, b);
+}
+
+// [chatfiles-618] our file count changed (useShared): the rooms and the presence that told another count hear the
+// new one, at once when nothing was told for filesAnnounceGapMs, else at the end of that gap (changes in between go
+// together: a long hashing tells one count per gap, not one per push of the library). Our own row is shown anew.
+// Every version takes the count of a heartbeat and a presence: no new message.
+void OverlayPlugin::tellChangedFiles(qint64 now)
+{
+    if (!m_filesChanged || now - m_filesToldMs < m_t.filesAnnounceGapMs) return;
+    m_filesChanged = false;
+    const int n = filesToAnnounce();
+    bool told = false;
+    if (m_lastPresenceMs != 0 && n != m_presenceFiles) {   // before the first presence: that one tells it
+        announcePresence();
+        told = true;
+    }
+    for (Room &r : m_rooms) {
+        if (!r.joined) continue;
+        // while our join waits for the graft it tells the count itself; a heartbeat of this tick (periodic, after a
+        // start, or a new connection type) may have told it already
+        if (r.joinsWaiting == 0 && r.toldFiles != n) {
+            roomHeartbeat(r);
+            told = true;
+        }
+        Q_EMIT ev(m_events)->roomUsersChanged(r.id);   // our own row
+    }
+    if (told) m_filesToldMs = now;
 }
 
 void OverlayPlugin::expireMembers()
@@ -564,13 +611,13 @@ void OverlayPlugin::relayRoomTopics()
     }
     for (const QString &t : want)
         if (!m_relayTopics.contains(t)) subscribeTopic(t, 8 * 1024);
-    for (const QString &t : std::as_const(m_relayTopics)) {
+    const QSet<QString> had = std::exchange(m_relayTopics, want);   // a copy: unsubscribe can end links (I2P), and
+    for (const QString &t : had) {                                   // what that reaches may come back here
         if (want.contains(t)) continue;
         bool joined = false;
         for (const Room &r : std::as_const(m_rooms)) joined |= r.joined && r.topicStr == t;
-        if (!joined) m_node->unsubscribe(t);
+        if (!joined && m_node) m_node->unsubscribe(t);
     }
-    m_relayTopics = want;
 }
 
 void OverlayPlugin::onDirectory(const QJsonObject &b)

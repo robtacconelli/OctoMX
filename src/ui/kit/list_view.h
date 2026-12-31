@@ -207,10 +207,14 @@ protected:
     void drawBranches(QPainter *, const QRect &, const QModelIndex &) const override {}
     void paintEvent(QPaintEvent *e) override;
     bool viewportEvent(QEvent *e) override;   // [ui-e] tool tip with the full text of an elided cell
+    // [uprow-618] a tip that is shown for a cell of this list follows the cell's text
+    void dataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles = QList<int>()) override;
 
 private:
     friend class MxHeaderView;
     friend class MxItemDelegate;   // [maps-618] visibleColumns() for the room of the last column
+    QString tipFor(const QModelIndex &idx) const;   // [ui-e] a cell's tip, with its full text when that is cut off
+    void followTip(const QModelIndex &topLeft, const QModelIndex &bottomRight);   // [uprow-618]
     void scheduleSave();
     void updateRowHeightSilently();   // [theme-1]
     QModelIndex lastVisibleRow() const;
@@ -278,6 +282,12 @@ private:
     QString m_stateName;
     QTimer *m_saveTimer = nullptr;
     bool m_restoring = false;
+    // [uprow-618] the tip this list shows for one of its cells, while it is up and the pointer rests there: the cell,
+    // the text as the tip has it, where it was asked for (on the screen, in the viewport), and when it goes
+    QPersistentModelIndex m_tipIndex;
+    QString m_tipText;
+    QPoint m_tipGlobal, m_tipAt;
+    QElapsedTimer m_tipClock;
 };
 
 } // namespace mx::ui

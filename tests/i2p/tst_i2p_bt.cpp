@@ -7,11 +7,14 @@
 #include "net_record.h"
 
 #include "bt_plugin_impl.h"
+#include "mx/data_guard.h"
 #include "mx/folder_nets.h"
 #include "mx/i2p.h"
 #include "mx/net_policy.h"
 
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QtEndian>
 #include <QtCore/QUrlQuery>
@@ -857,6 +860,71 @@ private slots:
         QCOMPARE(tracker.hits, 0);
     }
 
+    // [ghostrev-618] review of the guard (bt_guard.cpp): the engine tells the rows only when the set of their torrents
+    // changes (DownloadEngine::Private::tellRowsIfChanged). For a magnet the row's btih is known at adopt, so its tell is
+    // made BEFORE the add; the hidden session made by that add (makeHiddenSide: the first "only over I2P" torrent of a run
+    // with no record under bt/i2p at the start, or the first switch of a download to "only") never had a tell: its worker
+    // holds the row's torrent at its add and, with "no word for 30 s", judges it rowless: paused, auto-managed off, a
+    // "blocked" line. A legitimate download stalled until some other row changed. Simulated here as the engine does it:
+    // expectRows (RealCore), the tell naming the id, then the add / the switch. [ghost-618] r2: the hidden session gets
+    // the last tell before its init (BtPlugin::makeHiddenSide, Worker::setRowsAtStart), and no tell at all never pauses
+    void guardHiddenSideTold_data()
+    {
+        QTest::addColumn<int>("way");
+        QTest::newRow("hidden side made by the add of a magnet only over I2P") << 0;
+        QTest::newRow("hidden side made by the switch of an open download to only") << 1;
+        QTest::newRow("control: hidden side there before the tell") << 2;
+    }
+    void guardHiddenSideTold()
+    {
+        QFETCH(int, way);
+        mx::dataguard::resetForTest();
+        FakeSam sam;
+        const QString dir = freshDir(QStringLiteral("i2p-guard-told-%1").arg(way));
+        const QString file = dir + QStringLiteral("/seed/Sample Show.bin");
+        makeFile(file, 400000, 11);
+        const QByteArray torrent = makeTorrent(file, 32768);
+        const QString id = infoHashOf(torrent);
+        const QString magnet = QStringLiteral("magnet:?xt=urn:btih:") + id;
+        I2pNode seed(dir + QStringLiteral("/a"), sam.address()), get(dir + QStringLiteral("/b"), sam.address());
+        QString err;
+        get.up({sam.tracker()});
+        QTRY_VERIFY(get.i2p->ready());
+        get.be->expectRows();   // as RealCore
+        if (way == 2) {   // the control: some other torrent made the hidden side before (no row: it is held, not ours)
+            QVERIFY(!get.be->addTorrentI2p(QStringLiteral("magnet:?xt=urn:btih:") + QString(40, QLatin1Char('7')), QByteArray(),
+                                           dir + QStringLiteral("/other"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+            QTest::qWait(500);
+        }
+        if (way == 1) {   // an open download with its row, told; then switched to "only" (no hidden side yet)
+            get.be->torrentsWithRows({id});
+            QCOMPARE(get.be->addTorrent(magnet, QByteArray(), dir + QStringLiteral("/got"), false, {}, &err), id);
+            QTest::qWait(1500);
+            QVERIFY(get.be->setTorrentI2pMode(id, mx::I2pMode::Only));
+        } else {   // the engine's adopt: the row's btih (a magnet's) told before the add
+            get.be->torrentsWithRows({id});
+            QCOMPARE(get.be->addTorrentI2p(magnet, QByteArray(), dir + QStringLiteral("/got"), false, {}, mx::I2pMode::Only, &err), id);
+        }
+        QTRY_COMPARE(get.be->torrentI2pMode(id), mx::I2pMode::Only);
+        QTest::qWait(36000);   // past the guard's "no word for 30 s"
+        int lines = 0;
+        for (const QString &l : mx::dataguard::linesThisRun())
+            if (l.contains(id.left(8))) {
+                ++lines;
+                qInfo("%s", qPrintable(l));
+            }
+        QCOMPARE(lines, 0);
+        QVERIFY(!get.snap(id).paused);
+        // the seed comes: the row's download must finish
+        seed.up({sam.tracker()});
+        QVERIFY(!seed.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/seed"), false, {}, mx::I2pMode::Only, &err).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(seed.snap(id).finished, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!sam.announces().isEmpty(), 20000);
+        get.be->reannounce(id);
+        const bool done = QTest::qWaitFor([&] { return get.snap(id).finished; }, 60000);
+        QVERIFY(done);
+    }
+
     // [i2p-3] the I2P router hangs (it takes connections and answers nothing): OctoMX still closes in a bounded time,
     // and what was downloaded is saved. On macOS a session waited for such a bridge until the test timed out
     void hungRouterClose()
@@ -1112,6 +1180,85 @@ private slots:
         QVERIFY(QFileInfo::exists(dir + QStringLiteral("/got/g.bin")));
         get.be->removeTorrent(id, false);
         QTRY_COMPARE(get.removed.count(id), 1);
+    }
+
+    // [btfix9-618] a finished torrent moved to the other session (I2P "only" and back) goes with its record (BtPlugin::
+    // setTorrentI2pMode copies it). Whole: it seeds there, nothing fetched, its file not read again as a whole (seed mode).
+    // Finished with its file gone (held, T4): over I2P, where a seed has it, it fetches nothing until its row runs it
+    void finishedMovedKeepsItsHold()
+    {
+        FakeSam sam;
+        const QString dir = freshDir(QStringLiteral("i2p-heldmove"));
+        const QString file = dir + QStringLiteral("/got/Field Notes.bin");
+        makeFile(dir + QStringLiteral("/seed/Field Notes.bin"), 700000, 21);
+        const QByteArray torrent = makeTorrent(dir + QStringLiteral("/seed/Field Notes.bin"), 32768);
+        const QString id = infoHashOf(torrent);
+        const QByteArray whole = sha1File(dir + QStringLiteral("/seed/Field Notes.bin"));
+        QVERIFY(QDir().mkpath(dir + QStringLiteral("/got")));
+        QVERIFY(QFile::copy(dir + QStringLiteral("/seed/Field Notes.bin"), file));
+        QString err;
+        auto get = std::make_unique<I2pNode>(dir + QStringLiteral("/b"), sam.address());
+        get->up({sam.tracker()});
+        QCOMPARE(get->be->addTorrent(QString(), torrent, dir + QStringLiteral("/got"), false, {}, &err), id);
+        QTRY_VERIFY_WITH_TIMEOUT(get->snap(id).finished, 30000);
+        const QString record = dir + QStringLiteral("/b/bt/torrents/") + id + QStringLiteral(".json");
+        const auto completeNoted = [&] {
+            QFile f(record);
+            return f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("complete")).toBool();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(completeNoted(), 10000);
+        const QDateTime written = QFileInfo(file).lastModified();
+
+        // whole, to "only": seeds there (a user only over I2P gets the file from it), nothing fetched, not checked
+        bool checked = false;
+        QVERIFY(get->be->setTorrentI2pMode(id, mx::I2pMode::Only));
+        QElapsedTimer w;
+        w.start();
+        while (w.elapsed() < 6000) {
+            const mx::TorrentSnapshot x = get->snap(id);
+            checked = checked || x.state == mx::TransferState::Verifying;
+            QTest::qWait(50);
+        }
+        QVERIFY(get->snap(id).finished);
+        QVERIFY2(!checked, "the whole torrent was checked again in the other session");
+        I2pNode other(dir + QStringLiteral("/c"), sam.address());
+        other.up({sam.tracker()});
+        other.be->addTorrentI2p(QString(), torrent, dir + QStringLiteral("/other"), false, {}, mx::I2pMode::Only, &err);
+        QTRY_VERIFY_WITH_TIMEOUT(other.snap(id).finished, 90000);
+        QTRY_VERIFY_WITH_TIMEOUT(get->snap(id).uploadedBytes > 0, 10000);   // (the only one that has it)
+        // and back: finished, not checked
+        QVERIFY(get->be->setTorrentI2pMode(id, mx::I2pMode::Off));
+        w.restart();
+        while (w.elapsed() < 6000) {
+            checked = checked || get->snap(id).state == mx::TransferState::Verifying;
+            QTest::qWait(50);
+        }
+        QVERIFY(get->snap(id).finished);
+        QVERIFY2(!checked, "the whole torrent was checked again when it came back");
+        QCOMPARE(sha1File(file), whole);
+        QCOMPARE(QFileInfo(file).lastModified(), written);
+
+        // its file goes while the program does not run: at the start it is held (T4), nothing fetched
+        get.reset();
+        QVERIFY(QFile::remove(file));
+        get = std::make_unique<I2pNode>(dir + QStringLiteral("/b"), sam.address());
+        get->up({sam.tracker()});
+        QTRY_VERIFY_WITH_TIMEOUT(get->snap(id).filesMissing, 30000);
+        // to "only", where a seed has it (the other user): it fetches nothing there either
+        QVERIFY(get->be->setTorrentI2pMode(id, mx::I2pMode::Only));
+        QTRY_VERIFY_WITH_TIMEOUT(get->be->torrentI2pMode(id) == mx::I2pMode::Only && get->snap(id).state != mx::TransferState::Verifying
+                                     && !get->snap(id).checkPending, 30000);
+        QTest::qWait(15000);
+        const mx::TorrentSnapshot held = get->snap(id);
+        qInfo("moved held: done %lld finished %d filesMissing %d state %d '%s'", held.totalDone, int(held.finished), int(held.filesMissing),
+              int(held.state), qPrintable(held.statusText));
+        QVERIFY2(held.totalDone == 0 && !held.finished, "the finished torrent fetched by itself in the other session");
+        QVERIFY(held.filesMissing);
+        QVERIFY(!QFileInfo::exists(file) || QFileInfo(file).size() == 0 || sha1File(file) != whole);
+        // its row runs it (Resume): it fetches what it lacks there
+        get->be->resumeTorrent(id);
+        QTRY_VERIFY_WITH_TIMEOUT(get->snap(id).finished, 90000);
+        QCOMPARE(sha1File(file), whole);
     }
 
     // [i2p-616] issue #70: a seed that ran on the normal network (its tracker there and a peer there saw it) becomes

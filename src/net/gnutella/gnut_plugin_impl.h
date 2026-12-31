@@ -192,6 +192,7 @@ private:
     void sendQrp(UltrapeerConnection *c, bool force);
     void bootstrap();
     void queryGwc(const QString &url);
+    void sendGwcQuery(const QString &url);   // queryGwc once the cache's name is known not to lead here
     void onGwcReply(QNetworkReply *r, const QString &url);
     void pingUhc(const QString &hostPort);
     void onUdpReadyRead();

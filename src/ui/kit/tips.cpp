@@ -183,6 +183,16 @@ void explainMenu(QMenu *menu, const QHash<QString, QString> &extra)
         key.remove(QLatin1Char('&'));
         // a tool tip of its own (QAction's default is the text itself)
         const bool own = !a->toolTip().isEmpty() && a->toolTip().remove(QLatin1Char('&')) != key;
+        if (own && !a->isEnabled()) {
+            // [btfix10-618] greyed, and what looked like a tip of its own is only its name without the "..." (Qt's default
+            // for an entry that ends in "..."): no tip (QMenu shows only a tip that was set; its name alone read as an
+            // empty reason). A greyed entry whose default tip is its whole text keeps the table's explanation below, as
+            // "Trim 10K from end of file" has
+            QString name = key;
+            name.remove(QLatin1String("..."));
+            if (QString(a->toolTip()).remove(QLatin1Char('&')) == name.trimmed())
+                continue;
+        }
         if (!own) {
             QString src = translation::sourceOf(a->text());   // [lang-1] callers may key `extra` by the English text
             src.remove(QLatin1Char('&'));
@@ -323,12 +333,12 @@ protected:
 };
 } // namespace
 
-void show(const QPoint &globalPos, const QString &text, QWidget *w, const QRect &rect)
+void show(const QPoint &globalPos, const QString &text, QWidget *w, const QRect &rect, int msecShowTime)
 {
     // [iss-13] plain text: the program's rule makes Qt's tip label plain before it gets the text (installed here too,
     // for a program that has not installed the classic look yet)
     installPlainTextRule(qApp);
-    QToolTip::showText(globalPos, bounded(text), w, rect);
+    QToolTip::showText(globalPos, bounded(text), w, rect, msecShowTime);
 }
 
 void installToolTipWrapper(QObject *app)

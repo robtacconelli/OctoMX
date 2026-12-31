@@ -92,7 +92,10 @@ QString identityOf(const QStorageInfo &st)
     if (!st.isValid() || networkFs(st.fileSystemType()))
         return QString();
 #if defined(Q_OS_WIN)
-    // Qt gives the volume GUID path ("\\?\Volume{...}\") of a local volume; a network drive has none
+    // Qt gives the volume GUID path ("\\?\Volume{...}\") of a local volume; a network drive has none. [btaway-618] round 8:
+    // kept as 6.17 notes it (no change of kind at the update: every note of an updated profile stays comparable). Windows
+    // makes it anew for the same stick on another computer or after a reinstall (Different): a held torrent with its
+    // files there is let go by the proof of its pieces (Worker::proveHeld), never by the note
     const QString dev = QString::fromLocal8Bit(st.device());
     return dev.startsWith(QLatin1String("\\\\?\\Volume{")) ? QStringLiteral("guid:") + dev : QString();
 #elif defined(Q_OS_LINUX)
@@ -175,6 +178,33 @@ QString volumeIdentityOf(const QString &noted)
     const QString n = noted.trimmed();
     const int bar = identityMark(n);
     return bar > 0 ? n.mid(bar + 1) : QString();
+}
+
+IdentityMatch compareIdentities(const QString &noted, const QString &now)
+{
+    const QString a = volumeIdentityOf(noted), b = volumeIdentityOf(now);
+    const qsizetype ka = a.indexOf(QLatin1Char(':')), kb = b.indexOf(QLatin1Char(':'));
+    if (a.isEmpty() || b.isEmpty() || ka <= 0 || ka != kb || QStringView(a).left(ka) != QStringView(b).left(kb))
+        return IdentityMatch::CannotTell;
+    return a == b ? IdentityMatch::Same : IdentityMatch::Different;
+}
+
+bool notedDriveGone(const QString &noted, const QString &now)
+{
+    if (noted.trimmed().isEmpty())
+        return false;
+    if (now.trimmed().isEmpty())
+        return true;
+    const QString was = normalizedRoot(noted), is = normalizedRoot(now);
+    if (sameRoot(was, is))
+        return volumeIdentityOf(noted) != volumeIdentityOf(now) && !volumeIdentityOf(noted).isEmpty();
+    // the root now is above the noted one: the noted drive is not mounted there
+    const QString above = is.endsWith(QLatin1Char('/')) ? is : is + QLatin1Char('/');
+#ifdef Q_OS_WIN
+    return was.startsWith(above, Qt::CaseInsensitive);
+#else
+    return was.startsWith(above);
+#endif
 }
 
 QString storageRootOf(const QString &path)

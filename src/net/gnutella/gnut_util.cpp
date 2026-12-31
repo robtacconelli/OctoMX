@@ -172,13 +172,23 @@ QByteArray packHost6(const HostPort &h)
 
 QStringList splitKeywords(const QString &text)
 {
+    // [i77c-618] one pass over the UTF-16 text (it made a string per character: 48,000 names at a push stood the
+    // window's thread still for most of 300 ms); a lone surrogate is not a letter, as before
     QStringList out;
     QString cur;
-    const QList<uint> ucs = text.toUcs4();
-    for (uint c : ucs) {
+    const qsizetype n = text.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        const QChar ch = text.at(i);
+        char32_t c = ch.unicode();
+        if (ch.isHighSurrogate() && i + 1 < n && text.at(i + 1).isLowSurrogate()) c = QChar::surrogateToUcs4(ch, text.at(++i));
         if (QChar::isLetterOrNumber(c)) {
-            const uint l = QChar::toLower(c);
-            cur += QString::fromUcs4(reinterpret_cast<const char32_t *>(&l), 1);
+            const char32_t l = QChar::toLower(c);
+            if (QChar::requiresSurrogates(l)) {
+                cur += QChar(QChar::highSurrogate(l));
+                cur += QChar(QChar::lowSurrogate(l));
+            } else {
+                cur += QChar(char16_t(l));
+            }
         } else if (!cur.isEmpty()) {
             out << cur;
             cur.clear();

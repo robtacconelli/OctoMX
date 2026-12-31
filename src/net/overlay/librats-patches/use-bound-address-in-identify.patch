@@ -1,0 +1,103 @@
+diff --git a/src/librats/node/node.cpp b/src/librats/node/node.cpp
+--- a/src/librats/node/node.cpp
++++ b/src/librats/node/node.cpp
+@@ -49,6 +49,42 @@
+     return ip && ip->is_v6() != (family == AddressFamily::IPv6);
+ }
+ 
++// OctoMX: the local addresses a peer is told in identify. Bound to an address (an adapter chosen), only that address;
++// bound to "0.0.0.0" (IPv6 off), no IPv6 address; never a link-local one (fe80::/10, 169.254/16): another adapter's
++// address (the home address beside a VPN) is not said to anyone.
++bool advertisable(const std::string& bind_address, const std::string& ip) {
++    const auto a = IpAddress::parse(ip);
++    if (!a) return false;
++    const uint8_t* b = a->bytes().data();   // the address's own bytes (a lives on)
++    if (a->is_v4() && b[0] == 169 && b[1] == 254) return false;
++    if (a->is_v6() && b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return false;
++    if (bind_address.empty() || bind_address == "::") return true;
++    if (bind_address == "0.0.0.0") return a->is_v4();
++    const auto bound = IpAddress::parse(bind_address);
++    return bound && *bound == *a;
++}
++
++// OctoMX: an address that means something only on this computer or its own network: loopback, private (10/8, 172.16/12,
++// 192.168/16), link-local, shared carrier space (100.64/10), unique-local IPv6 (fc00::/7), also as an IPv4-mapped one.
++// Such addresses are told only to a peer that is itself at one (a peer of the same network or computer).
++bool local_only(const IpAddress& a) {
++    const uint8_t* b = a.bytes().data();
++    if (a.is_v6()) {
++        bool mapped = b[10] == 0xff && b[11] == 0xff;
++        for (int i = 0; i < 10 && mapped; ++i) mapped = b[i] == 0;
++        if (mapped) b += 12;
++        else {
++            bool loop = b[15] == 1;
++            for (int i = 0; i < 15 && loop; ++i) loop = b[i] == 0;
++            return loop || (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80);
++        }
++    } else if (!a.is_v4()) {
++        return false;
++    }
++    return b[0] == 127 || b[0] == 10 || (b[0] == 172 && (b[1] & 0xf0) == 16) || (b[0] == 192 && b[1] == 168)
++        || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && (b[1] & 0xc0) == 64);
++}
++
+ // A wildcard/empty IP is never a dialable endpoint; filter it out of identify.
+ bool is_unspecified_ip(const std::string& ip) {
+     return ip.empty() || ip == "0.0.0.0" || ip == "::";
+@@ -1102,6 +1138,12 @@
+     IdentifyMessage msg;
+     msg.listen_port = listen_port_;
+     msg.addresses   = advertised_addresses();
++    // OctoMX: a peer that is not itself on a local-only address hears none of ours (an inbound peer's IP is what we see)
++    if (const IpAddress peer = conn.remote_ip(); peer.is_any() || !local_only(peer)) {
++        msg.addresses.erase(std::remove_if(msg.addresses.begin(), msg.addresses.end(),
++                                           [](const Address& x) { return local_only(x.ip); }),
++                            msg.addresses.end());
++    }
+     // Both transports share listen_port_, so which of them a peer may dial there
+     // is a property of the node, not of the address — say it once, here.
+     msg.transports  = transports_;
+@@ -1190,8 +1232,8 @@
+     // The advertised set is every local interface IP paired with our listen port —
+     // so a match means the peer reached us without anything rewriting the endpoint
+     // on the way, i.e. there is no NAT between us.
+-    return std::find(advertised_addresses_.begin(), advertised_addresses_.end(), addr) !=
+-           advertised_addresses_.end();
++    // OctoMX: every local address counts here, also those not told to peers (local_endpoints_)
++    return std::find(local_endpoints_.begin(), local_endpoints_.end(), addr) != local_endpoints_.end();
+ }
+ 
+ std::vector<Address> Node::advertised_addresses() const {
+@@ -1203,16 +1245,18 @@
+     // Pair each local interface IP with our listen port. A non-listening node has
+     // nothing dialable to advertise. Called off the hot path: once at start() and
+     // again whenever the NetworkMonitor reports the interface set changed.
+-    std::vector<Address> fresh;
++    std::vector<Address> fresh, local;
+     if (listen_port_ != 0) {
+         for (const std::string& ip : local_ips) {
+             if (is_unspecified_ip(ip)) continue;
+-            fresh.push_back(Address{ip, listen_port_});
+-            if (fresh.size() >= IdentifyMessage::kMaxAddresses) break;
++            local.push_back(Address{ip, listen_port_});
++            if (!advertisable(config_.bind_address, ip)) continue;   // OctoMX
++            if (fresh.size() < IdentifyMessage::kMaxAddresses) fresh.push_back(Address{ip, listen_port_});
+         }
+     }
+     std::lock_guard<std::mutex> lock(advertised_mutex_);
+     advertised_addresses_ = std::move(fresh);
++    local_endpoints_ = std::move(local);
+ }
+ 
+ void Node::record_observed_address(const Address& addr) {
+diff --git a/src/librats/node/node.h b/src/librats/node/node.h
+--- a/src/librats/node/node.h
++++ b/src/librats/node/node.h
+@@ -460,6 +460,7 @@
+     // since interface enumeration is a syscall and the send path is hot.
+     mutable std::mutex   advertised_mutex_;
+     std::vector<Address> advertised_addresses_;
++    std::vector<Address> local_endpoints_;   // OctoMX: every local address (advertised_addresses_ is what peers are told)
+ };
+ 
+ } // namespace librats

@@ -10,6 +10,16 @@
 
 class QProcess;
 
+namespace mx {
+// [macsafe-618] Linux and macOS: SIGPIPE ignored in the whole program, called first in main() before anything opens a
+// socket: a write to a socket or pipe whose other end is gone fails (EPIPE) instead of ending the program without a
+// word (the crash handler does not catch SIGPIPE). Before, only Qt did it, at its first write to a TCP socket, so the
+// start and a program doing only UDP (librats' sockets carry no SO_NOSIGPIPE on macOS) were not covered. A program
+// OctoMX starts gets the default back (Qt's QProcess resets it in the child, both start() and startDetached(); see
+// tests/core/tst_memory_watch.cpp brokenPipe). Nothing on Windows (it has no SIGPIPE).
+void ignoreBrokenPipe();
+} // namespace mx
+
 namespace mx::child {
 
 // the soft open-file limit the program was started with (called before it is raised)

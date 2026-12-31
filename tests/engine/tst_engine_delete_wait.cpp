@@ -317,11 +317,11 @@ struct Rig {
     {
         return QTest::qWaitFor([&] { return !b.be->torrents().contains(f.tid); }, ms);
     }
-    QString withheldText() const { return QString::fromUtf8(readFile(withheldFile)); }
+    QString withheldText() const { return QString::fromUtf8(readList(withheldFile)); }
     // the stamp of a withheld path (-2: not withheld)
     qint64 withheldSize(const QString &path) const
     {
-        const QVariantList l = QJsonDocument::fromJson(readFile(withheldFile)).toVariant().toMap().value(QStringLiteral("files")).toList();
+        const QVariantList l = QJsonDocument::fromJson(readList(withheldFile)).toVariant().toMap().value(QStringLiteral("files")).toList();
         for (const QVariant &v : l)
             if (QFileInfo(v.toMap().value(QStringLiteral("path")).toString()).absoluteFilePath() == QFileInfo(path).absoluteFilePath())
                 return v.toMap().value(QStringLiteral("size")).toLongLong();
@@ -694,7 +694,7 @@ private slots:
         QCOMPARE(slowAfter, 1);
         QVERIFY(seen(QStringLiteral("a drive answered slowly")) >= 2);
         // nothing of the slow drive ended: every record is still there
-        const QByteArray json = readFile(env.root + QStringLiteral("/withheld-files.json"));
+        const QByteArray json = readList(env.root + QStringLiteral("/withheld-files.json"));
         for (const QString &x : slow + fast) QVERIFY2(json.contains(x.toUtf8()), qPrintable(x));
     }
 
@@ -777,15 +777,23 @@ private slots:
         const bool poolFree = QThreadPool::globalInstance()->waitForDone(3000);   // as UpdateController::finishOnExit
         const qint64 poolMs = t.elapsed();
         t.restart();
-        env.engineDown(true);
+        QString line;
+        const qint64 syncs = [&] {   // [small3-618] judged without the syncs of the records stage (a busy disk may hold them)
+            QuitWatch quit;
+            env.engineDown(true);
+            line = quit.lastLine();
+            return quit.syncsMs(QuitWatch::Syncs::DeleteListAndDatabase);
+        }();
         const qint64 downMs = t.elapsed();
         t.restart();
         const bool poolFreeAfter = QThreadPool::globalInstance()->waitForDone(3000);
-        qInfo("with a look waiting for a drive: the shared pool free %d in %lld ms, the engine ended in %lld ms, the pool free %d after",
-              int(poolFree), poolMs, downMs, int(poolFreeAfter));
+        qInfo("with a look waiting for a drive: the shared pool free %d in %lld ms, the engine ended in %lld ms (syncs %lld), the pool free %d after",
+              int(poolFree), poolMs, downMs, syncs, int(poolFreeAfter));
         QVERIFY2(poolFree, "the update's wait for the shared pool waits for the look");
         QVERIFY(poolFreeAfter);
-        QVERIFY2(downMs < 5000, "the end of the engine waited for the look");
+        QVERIFY2(syncs >= 0, qPrintable(QStringLiteral("no quit line of a known shape: ") + line));
+        QVERIFY2(downMs - syncs < 5000, qPrintable(QStringLiteral("the end of the engine waited for the look: %1 ms without its syncs; %2")
+                                                       .arg(QString::number(downMs - syncs), line)));
         QCOMPARE(seen(QStringLiteral("still waits for a drive")), 1);
         // the drive answers: the look stops before its next record, nothing reaches an engine
         release.release(10);
@@ -1006,10 +1014,14 @@ private slots:
         QVERIFY2(QTest::qWaitFor([&] { return seen(QStringLiteral("tried again in")) >= 1; }, 60000), "no try failed");
         QElapsedTimer t;
         t.start();
+        QuitWatch quit;
         r.env.engineDown(true);
         const qint64 downMs = t.elapsed();
-        qInfo("closed in %lld ms", downMs);
-        QVERIFY2(downMs < 5000, "the quit waited for the tries");
+        qInfo("closed in %lld ms: %s", downMs, qUtf8Printable(quit.lastLine()));
+        // [small3-618] judged without the syncs of the records stage (a busy disk may hold them)
+        const qint64 syncs = quit.syncsMs(QuitWatch::Syncs::DeleteListAndDatabase);
+        QVERIFY2(syncs >= 0, qPrintable(QStringLiteral("no quit line of a known shape: ") + quit.lastLine()));
+        QVERIFY2(downMs - syncs < 5000, qPrintable(quit.why("the tries", downMs - syncs)));
         QVERIFY2(QFileInfo::exists(r.journal), "the delete was not written down");
         QVERIFY2(r.withheldSize(r.big1) != -2, qPrintable(QStringLiteral("the incomplete file is not withheld: ") + r.withheldText()));
         hold.release();

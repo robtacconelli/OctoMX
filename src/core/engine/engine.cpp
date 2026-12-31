@@ -42,10 +42,12 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QSaveFile>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QMutex>
 #include <QtCore/QPointer>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QStorageInfo>
+#include <QtCore/QThread>   // [i77c-618] QThread::msleep (a test's busy window thread)
 #include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
 #include <QtCore/QCborValue>
@@ -54,7 +56,12 @@
 #include <QtCore/QFutureWatcher>
 
 #include <atomic>
+#include <cstdlib>      // [crashlie-618] r2: std::_Exit (a test hook)
+#include <filesystem>   // [crashlie-618] r2: the mark renamed over (std::filesystem::rename)
+#include <chrono>               // [i77c-618]
+#include <condition_variable>   // [i77c-618]
 #include <memory>
+#include <mutex>
 
 #include <algorithm>
 #include <optional>
@@ -82,7 +89,7 @@ quint64 infoSignature(const TransferInfo &t)
     num(t.sourcesTotal); num(t.sourcesActive); num(t.priority); num(t.autoFindSourcesMin); num(t.autoEnterQueue);
     // [iss-3] the states the menu shows with a check mark: a change of only these is a change of the row
     // (before, choosing "Download First And Last Pieces First" was never reported on a quiet download)
-    num(t.sequential ? 1 : 0); num(t.firstLastFirst ? 1 : 0); num(t.i2pMode); num(t.i2pOnlyClosed ? 1 : 0);
+    num(t.sequential ? 1 : 0); num(t.firstLastFirst ? 1 : 0); num(t.i2pMode); num(t.i2pLocked ? 1 : 0); num(t.i2pOnlyClosed ? 1 : 0);
     for (Net n : t.orderFollowedBy) num(100 + int(n));
     for (Net n : t.networks) num(int(n));
     num(t.i2pNow ? 1 : 0);   // [iss-10]
@@ -252,12 +259,42 @@ struct DownloadEngine::Private : public engine::EngineHost {
     QHash<QString, Download *> byId;
     bool started = false;
     bool stopped = false;
+    bool libraryListed = false;   // [libfix-618] the library's first scan listed its folders (its cache taken)
     bool rowsRead = false;   // [ask-612] start() read the rows: the names gate knows who holds a torrent
     bool closing = false;      // [safe-1] beginShutdown() ran
     bool closeNow = false;     // [safe-1] "Close now": shutdown() waits for nothing
     bool uncleanStart = false; // [safe-1] the last session was not shut down
     bool endedWhileClosing = false;   // [ui-k] it was, but the program did not get to its end
     bool sessionBegun = false, ownSession = false;   // [ui-k] beginSession() ran; from start()
+    // [crashlie-618] the downloads that became complete in the session that was not closed properly (noted in its running
+    // mark; r2: or a session that ended during their check), and those named in this session's mark (noteFinishing; the
+    // ones carried over until their check ends: checkedAfterUnclean)
+    QSet<QString> finishedUnclean, finishedNoted;
+    QString markHead;   // [crashlie-618] the mark's first line (the names follow it)
+    // [crashlie-618] r2: finished downloads completed after this are checked at an unclean start too: the mark's time (its
+    // last write) for one whose note never got to the disk (its completion waited 5 s for it), a day before the mark's time
+    // for a mark that is there but cannot be read (namesUnknown: empty, zeros; what it named is not known)
+    QDateTime checkCompletedAfter;
+    bool namesUnknown = false;
+    QHash<QString, qint64> noteSeqOf;   // [crashlie-618] r2: the mark write that has its name (noteSynced)
+    qint64 markSeq = 0;
+    // [crashlie-618] the mark's writes: one thread of their own, in order (not the window's thread, not behind the engine's
+    // pool); the gate closes when the end's mark is written or the mark removed (no write of a note after that). r2: each
+    // write a new file synced and renamed over the mark (a cut leaves the old mark or the new one, never an empty one);
+    // `synced` the number of the newest write on the disk; the pool is left behind at the end with a write that hangs
+    QThreadPool *markWriter = new QThreadPool;
+    struct MarkGate {
+        QMutex mutex;
+        std::atomic<bool> ended{false};
+        std::atomic<qint64> synced{0};
+    };
+    const std::shared_ptr<MarkGate> markGate = std::make_shared<MarkGate>();
+    void settleMarkWrites();
+    QString markText() const;
+    qint64 queueMark();
+    void forgetNamed(const QString &id);
+    QStringList stillToCheck() const;
+    void endMark(bool properly);
     QTimer tickTimer;
     QTimer flushTimer;
     QSet<QString> dirty;
@@ -298,6 +335,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
     quint32 sentPass = 0;
     QHash<QString, QByteArray> seedsRunning;   // [load-604] the library seeds that run: path -> info-hash (librarySeeds)
     QHash<QString, QByteArray> seedsTold;      // the same while library seeding is on (librarySeedsChanged)
+    QSet<QByteArray> privateNow, privateTold;  // [priv-618] the private torrents of the last look / every one seen
     QStringList runningNow;                    // [load-604] the running torrents of the last look
     quint64 seededGen = 0;                     // [load-604] counts the changes of librarySeeded
     quint64 seedsSig = 0, seedsSigGen = ~0ULL;
@@ -375,6 +413,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
     HashLinksDao *links() const override { return linksDao.get(); }
     Library *library() const override { return ctx.library; }
     TorrentBackend *backend() const override { return ctx.torrents; }
+    bool inList(const Download *x) const override { return byId.value(x->id()) == x; }   // [ghost-618]
+    void torrentKnown(const Download *x) override { tellRowAdded(x); }   // [ghost-618] r2
     QList<NetworkPlugin *> plugins() const override { return ctx.plugins; }
     bool i2pReady() const override { return ctx.i2p && ctx.i2p->ready(); }   // [iss-10]
     // [iss-10] issue #41: a file that the library seeds as a torrent now (its torrent is in the session and seeds)
@@ -480,6 +520,13 @@ struct DownloadEngine::Private : public engine::EngineHost {
         requestChecks();   // [safe-1] a check after an unclean stop ended: the next one
         updatePartials();   // [up-1] the finished file is no longer busy: the library may share it now
     }
+    void noteFinishing(Download *d) override;   // [crashlie-618]
+    bool noteSynced(const Download *d) const override   // [crashlie-618] r2
+    {
+        const auto it = noteSeqOf.constFind(d->id());
+        return it == noteSeqOf.constEnd() || markGate->ended.load() || markGate->synced.load() >= *it;
+    }
+    void checkedAfterUnclean(Download *d) override { forgetNamed(d->id()); }   // [crashlie-618] r2
     void completedFile(Download *d) override
     {
         noteOrigin(d);   // [after-files]
@@ -492,7 +539,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             const QString id = d->id();
             QTimer::singleShot(qMax(0, sec) * 1000, q, [this, id] {
                 Download *x = byId.value(id);
-                if (x && x->isFinished()) removeDownload(x, FileRemoval::Keep);
+                if (x && x->isFinished() && !x->checkFirst()) removeDownload(x, FileRemoval::Keep);   // [crashlie-618] r2
             });
         }
     }
@@ -734,6 +781,12 @@ struct DownloadEngine::Private : public engine::EngineHost {
         old->stopForRestart(false);
         DownloadRecord r = old->restartRecord();
         r.engineState = old->restartBlob(false, newSize > 0);
+        // [i77b-618] its part store closes on its queue (before: the window waited here for the task that ran on the disk);
+        // the old files are looked at and deleted once its last task has ended
+        // (a damaged file whose repair in place was given up: its store was of the finished file, still closing maybe)
+        QString oldPart = old->partPath();
+        if (!engine::PartStore::pathBusy(oldPart) && engine::PartStore::pathBusy(old->record().savePath)) oldPart = old->record().savePath;
+        old->retirePart();
         if (newSize > 0) {
             r.size = newSize;
             if (newSize != old->linkSize()) {
@@ -770,23 +823,30 @@ struct DownloadEngine::Private : public engine::EngineHost {
         // before that (the next start carries the restart out again from the mark) does not lose it
         if (newSize > 0) n->setRestartNote(text.shown(), text.logged());
         n->setRestartPending(true);
-        PendingDelete pd = restartDelete(id, r.name, tid, di.paths, prune);
-        if (newSize <= 0) {
-            pd.planned = true;
-            pd.plan = plan;
-            pd.at = nowMs();
-            pd.drive = driveOf(plan);
-        } else {   // [ed3k-1] its own part file only, as it is now
-            for (const QString &p : std::as_const(di.paths)) pd.stamps.insert(p, engine::stampOf(p));
-            pd.sizeSwitch = true;
-        }
-        if (inBackend) {
-            pendingDeletes << pd;
-            QTimer::singleShot(tune.removeFallbackMs, q, [this, id] { flushPendingDelete(id, QString()); });
-        } else {
-            n->persist(true);
-            runDelete(pd);
-        }
+        const QPointer<Download> np(n);
+        auto dispose = [this, id, tid, name = r.name, paths = di.paths, prune, plan, newSize, inBackend, np] {
+            if (!np || byId.value(id) != np.data() || !np->restartPending()) return;   // (it went meanwhile)
+            PendingDelete pd = restartDelete(id, name, tid, paths, prune);
+            if (newSize <= 0) {
+                pd.planned = true;
+                pd.plan = plan;
+                pd.at = nowMs();
+                pd.drive = driveOf(plan);
+            } else {   // [ed3k-1] its own part file only, as it is now
+                for (const QString &p : std::as_const(paths)) pd.stamps.insert(p, engine::stampOf(p));
+                pd.sizeSwitch = true;
+            }
+            if (inBackend) {
+                pendingDeletes << pd;
+                QTimer::singleShot(tune.removeFallbackMs, q, [this, id] { flushPendingDelete(id, QString()); });
+            } else {
+                np->persist(true);
+                runDelete(pd);
+            }
+        };
+        // [i77b-618] the stamps of its part file and the delete after its last write (a stamp taken while a write still
+        // ran would not match, a delete before it ended would leave a file the write makes again); at once without one
+        engine::PartStore::afterPathFree(oldPart, q, dispose);
         emitNow(n, true);
         updatePartials();
         requestRebalance();
@@ -908,8 +968,10 @@ struct DownloadEngine::Private : public engine::EngineHost {
     bool checksPending = false;
     // [iss-11] L5 folder -> disk, kept: QStorageInfo reads the mount table; asked again after 10 minutes
     // (a disk mounted elsewhere)
-    QHash<QString, QByteArray> diskCache;
+    QHash<QString, QByteArray> diskCache;   // [i77-618] download id -> its disk (asked on diskPool, startChecks reads it)
     QElapsedTimer diskCacheAge;
+    QThreadPool diskPool;                   // [i77-618] one thread
+    bool diskLooking = false;
     void requestChecks()
     {
         if (checksPending || stopped) return;
@@ -926,23 +988,45 @@ struct DownloadEngine::Private : public engine::EngineHost {
             diskCache.clear();
             diskCacheAge.start();
         }
-        QHash<QString, QByteArray> &disks = diskCache;   // folder -> disk
-        const auto diskOf = [&disks](Download *d) {
-            const QString part = d->partPath();
-            const QString dir = QFileInfo(QFileInfo::exists(part) ? part : d->record().savePath).absolutePath();
-            auto it = disks.constFind(dir);
-            if (it == disks.cend()) it = disks.insert(dir, QStorageInfo(dir).device());
-            return it.value();
-        };
+        // [i77-618] the disk of each download is asked on a thread (whether its part file is there, the mount table, the
+        // file system: on a disk busy with the checks of a start each of these may wait); one not known yet waits for it
+        QList<QPair<QString, QPair<QString, QString>>> ask;   // id -> (part file, save path)
+        for (Download *d : std::as_const(list))
+            if ((d->isVerifying() || d->checkFirst() || d->verifyWanted()) && !diskCache.contains(d->id()))
+                ask << qMakePair(d->id(), qMakePair(d->partPath(), d->record().savePath));
+        if (!ask.isEmpty() && !diskLooking) {
+            diskLooking = true;
+            QPointer<DownloadEngine> self(q);
+            diskPool.setMaxThreadCount(1);
+            diskPool.start([self, ask] {
+                QHash<QString, QByteArray> found;
+                QHash<QString, QByteArray> byDir;
+                for (const auto &a : ask) {
+                    const QString dir = QFileInfo(QFileInfo::exists(a.second.first) ? a.second.first : a.second.second).absolutePath();
+                    auto it = byDir.constFind(dir);
+                    if (it == byDir.cend()) it = byDir.insert(dir, QStorageInfo(dir).device());
+                    found.insert(a.first, it.value());
+                }
+                QMetaObject::invokeMethod(qApp, [self, found] {
+                    if (!self) return;
+                    Private *p = self->d.get();
+                    for (auto it = found.cbegin(); it != found.cend(); ++it) p->diskCache.insert(it.key(), it.value());
+                    p->diskLooking = false;
+                    p->requestChecks();
+                }, Qt::QueuedConnection);
+            });
+        }
+        const auto known = [this](Download *d) { return diskCache.contains(d->id()); };
+        const auto diskOf = [this](Download *d) { return diskCache.value(d->id()); };
         for (Download *d : std::as_const(list))
             if (d->isVerifying()) {
                 ++running;
-                busyDisks.insert(diskOf(d));
+                busyDisks.insert(known(d) ? diskOf(d) : QByteArray("?"));   // (not known yet: one disk for all of those)
             }
         const QList<Download *> l = list;   // a check that ends at once may change the list order
         for (Download *d : l) {
             if (running >= kChecksAtOnce) break;
-            if (!byId.contains(d->id()) || !d->checkFirst() || d->isVerifying()) continue;
+            if (!byId.contains(d->id()) || !d->checkFirst() || d->isVerifying() || !known(d)) continue;
             const QByteArray disk = diskOf(d);
             if (busyDisks.contains(disk)) continue;
             if (d->startCheckFirst() && d->isVerifying()) {
@@ -953,7 +1037,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         }
         for (Download *d : l) {   // [iss-11] then Verify File, in the order of the list
             if (running >= kChecksAtOnce) break;
-            if (!byId.contains(d->id()) || !d->verifyWanted() || d->isVerifying() || d->checkFirst()) continue;
+            if (!byId.contains(d->id()) || !d->verifyWanted() || d->isVerifying() || d->checkFirst() || !known(d)) continue;
             const QByteArray disk = diskOf(d);
             if (busyDisks.contains(disk)) continue;
             d->startVerify();
@@ -1020,6 +1104,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         auto *d = new Download(this, rec, q);
         list << d;
         byId.insert(rec.id, d);
+        tellRowAdded(d);   // [ghost-618] before its torrent's add: the backend's guard knows its row (r2: its ids only)
         return d;
     }
     // [ui-j] removing a download: Keep (finished file stays; partial data stays and is remembered
@@ -1033,8 +1118,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
         // that drive are not there (0: they are): it only lets the download continue, so it ends after 90 days away
         QString root;
         qint64 awaySince = 0;
+        // [i77b-618] in memory only: what its store had written at the removal while its closing still syncs it (the
+        // record claims only what was synced); a take-up before the closing ended holds it at once (Download::setWrittenClaims)
+        engine::RangeSet writtenHeld, writtenVerified;
+        quint64 serial = 0;      // [i77b-618] in memory only: this removal (its closing's result finds it by it)
+        quint64 writtenOf = 0;   // the closing writtenHeld waits for (its own, or the one it was taken up from)
     };
     QList<KeptDownload> kept;
+    quint64 keptSerials = 0;   // [i77b-618] KeptDownload::serial
     struct PendingDelete {
         QString id, name, torrentId;
         QStringList paths, pruneDirs;
@@ -1048,6 +1139,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
         bool quiet = false;                   // nobody waits for its outcome: logged only (a second look, a delete of
                                               // the last session)
         bool again = false;                   // a second look
+        // [btaway-618] asked for while the download waited for its folder: drive is the one its data was on (noted), not the
+        // one there now; while that drive is away or another is in its place it waits as a delete of the last session does
+        bool held = false;
         // [del-611] what could not go (a file in use) is tried again after growing pauses (Tuning::deleteRetryMs), then at
         // the next start
         int tries = 0;                        // tries of this session that failed
@@ -1074,7 +1168,69 @@ struct DownloadEngine::Private : public engine::EngineHost {
                                               // file born later is not proven the torrent's by its birth (ListLimits)
         bool noBirthProof = false;            // [own2-612] taken up with the clock behind its "at" or bornBy: no birth proof
         bool sizeSwitch = false;              // [del-611] a restart for another size: its own part file only
+        // [btaway-618] review r6 re-check: asked while its torrent was taken by Change Destination and the files in the folder
+        // taken were not judged (TorrentSnapshot::takePending): nothing there is its own: the plan takes nothing (no file,
+        // not its part file, no folder), in this session and after a restart ("noneOwn" in pending-deletes.json)
+        bool noneOwn = false;
+        engine::Stays stays;                  // [i77e-618] its look: the files on the disk that do not go, and why
+        bool staysTold = false;               // [i77e-618] r2: named once (a later try counts them, it does not name again)
+        // [i77e-618] r2: the backend's word as its torrent was taken out is in the plan (applyLeftWord): taken up at a later
+        // start, a file born after the click is the torrent's only by that word, never by its birth time alone
+        bool worded = false;
     };
+    static void takeNothing(engine::DiskPlan &plan)
+    {
+        plan.ownKnown = false;   // every file stays (listDisk: "OctoMX cannot tell whether this download created it")
+        plan.unproven.clear();
+        plan.parts.clear();
+        plan.topExisted = true;  // no folder of it is pruned
+    }
+    // [btaway-618] a delete of a download that waits for its folder (Download::folderWaitingFor, or its torrent's snapshot:
+    // TorrentSnapshot::folderWaiting): its data is on the drive noted for it (Download::heldDrive, folderDrive), never on
+    // what is at that place now. Without a noted drive (a record before 6.18)
+    // nothing there now is taken for its drive either: it waits, and a later start tells its files from others as for any
+    // delete of an earlier session without a drive (DisposeDone::unproven: they stay)
+    static void heldDelete(const Download *d, const TorrentSnapshot &sn, PendingDelete &p)
+    {
+        // the row knows it once its torrent's store saw it; a row that never ran this session (queued, paused) by the backend
+        if (d->folderWaitingFor().isEmpty() && sn.folderWaiting.isEmpty()) return;
+        p.held = true;
+        p.drive = !d->folderWaitingFor().isEmpty() ? d->heldDrive() : sn.folderDrive;
+        // [btaway-618] review r6: taken in a folder by Change Destination and its files there not judged yet: none of them is
+        // proven the torrent's; as without a noted drive, nothing there is deleted now (DisposeDone::unproven: they stay)
+        if (sn.takePending) {
+            p.drive.clear();
+            p.noneOwn = true;
+            takeNothing(p.plan);
+            qCInfo(lcEngine) << "the delete of" << p.id << userText(p.name) << "comes while the files in the folder it was taken in are judged:"
+                             << "nothing there is taken for its own";
+        }
+        if (p.canon.isEmpty()) {   // the folder is not there: where it is, by the nearest folder above it that is (links resolved)
+            QString dir = QDir::cleanPath(p.plan.kind == engine::DiskPlan::Kind::Torrent ? p.plan.save : QFileInfo(p.plan.path).absolutePath());
+            QString rest;
+            int hops = 0;   // links followed (a loop of links ends the walk)
+            while (!dir.isEmpty() && !QFileInfo::exists(dir)) {
+                // a link whose target is not there (a link to the drive that is away): where it points, not the link's place
+                const QFileInfo link(dir);
+                if (link.isSymLink() && hops < 16) {
+                    const QString target = link.symLinkTarget();
+                    if (!target.isEmpty()) {
+                        ++hops;
+                        dir = QDir::cleanPath(target);
+                        continue;
+                    }
+                }
+                const QString up = QFileInfo(dir).absolutePath();
+                if (up == dir) break;
+                rest = QFileInfo(dir).fileName() + (rest.isEmpty() ? QString() : QLatin1Char('/') + rest);
+                dir = up;
+            }
+            const QString base = QFileInfo(dir).canonicalFilePath();
+            if (!base.isEmpty()) p.canon = rest.isEmpty() ? base : QDir::cleanPath(base + QLatin1Char('/') + rest);
+        }
+        qCInfo(lcEngine) << "the delete of" << p.id << userText(p.name) << "is for the drive its data was on:"
+                         << (p.drive.isEmpty() ? QStringLiteral("(not noted)") : userText(p.drive));
+    }
     // [del-611] the drive of a plan's folder now (empty when it cannot be told)
     static QString driveOf(const engine::DiskPlan &pl)
     {
@@ -1109,6 +1265,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
     // file (.<hash>.parts: the edges of files not wanted) goes once the torrent has left (removeLeftPartFiles)
     QHash<QString, QString> leftParts;
     QSet<QString> lastDeletes;   // [seed-611] the torrents of the unfinished deletes of the last session (resumeDeletes)
+    QStringList orphanParts;     // [ghost-618] part files in the temporary folder that no download or kept download has
+    qint64 orphanPartBytes = 0;
+    QString auditText;           // [ghost-618] startAudit()'s line, for the problem report
     qint64 lastKeptCheck = 0;
     qint64 lastRecordSweep = 0;   // [del-611] sweepRecords()
     bool sweepingRecords = false;
@@ -1119,6 +1278,103 @@ struct DownloadEngine::Private : public engine::EngineHost {
     QHash<QString, qint64> recordLooked;   // [own3-613] a record's last answer (engine::nowMs()): the oldest come first
     QHash<QString, qint64> slowDrives;     // [own3-613] a drive that answered slowly: not asked before this time
     bool sweepPutOff = false;     // [own3-613] it left out files a delete was taking: again once no delete runs
+    // [i77-618] the writes of pending-deletes.json, the kept and the withheld list: on the list writer's thread
+    // ([i77c-618] listWriter, before the deletes and the rows that follow them), not on the window's thread, which would
+    // wait for the file system's journal under write load. gen: the saves asked here, written: the newest on the disk
+    // (an older one that comes later is not written over it: the last save at the end is written here, synced)
+    // [i77c-618] round 4: the window's thread takes only a snapshot of a list at a save (a copy of its entries, shared
+    // until one side changes them) and counts the save (gen); the list writer turns the newest snapshot into JSON and
+    // writes it, once per run however many saves came meanwhile (500 removals at once: one serialization of the list,
+    // not 500 of a list that grows, on the window's thread). Each file has one writer at a time (ListFile::busy, taken
+    // under the lock): the list writer, or the window's thread at the end. The writing itself (the sync) is outside the
+    // lock, so the window's thread never waits on a sync it did not ask for; written only grows, and the one who writes
+    // takes the newest snapshot there is, so an older save never lands over a newer one
+    struct ListWrites {
+        enum Which { Deletes, Kept, Withheld, Origins, Count };
+        struct ListFile {
+            quint64 gen = 0, written = 0;   // the saves asked (window's thread), the newest on the disk
+            bool queued = false;            // a run of the list writer for it is queued and has not started
+            bool busy = false;              // it is being written now (by the list writer, or at the end by the window's thread)
+            std::function<void(ListWrites &)> pending;   // the newest save: its snapshot, turned into JSON and written by the call
+        };
+        std::mutex lock;
+        std::condition_variable idle;   // a file is not busy any more
+        ListFile files[Count];
+        bool noMore = false;            // the engine went without shutdown(): the write that runs ends, none after it
+        engine::SavedFile deletesSaved;          // [small2-618] the last write of pending-deletes.json in this session
+        std::atomic<qint64> deletesWriteMs{0};   // [small3-618] the ms of the last saveDeletes()'s write itself (0: none)
+        bool withheldMainGood = false;           // the list file is one this version wrote or read as good: it may become .old
+                                                 // (deletesSaved and withheldMainGood: only the one whose file is busy)
+    };
+    const std::shared_ptr<ListWrites> listWrites = std::make_shared<ListWrites>();
+    // [i77c-618] round 4: writes the file until its newest save is on the disk, the lock held by g (let go of while it
+    // writes). false: another writes it now (that one writes the newest after the one it is in). After a write the
+    // snapshot is let go of: the window's thread changes its lists from then on without a copy
+    static bool writeListFile(ListWrites &lw, int which, std::unique_lock<std::mutex> &g)
+    {
+        ListWrites::ListFile &f = lw.files[which];
+        while (f.written < f.gen) {
+            if (f.busy) return false;
+            f.busy = true;
+            const quint64 gen = f.gen;
+            const std::function<void(ListWrites &)> write = f.pending;
+            g.unlock();
+            write(lw);
+            g.lock();
+            f.written = gen;
+            f.busy = false;
+            lw.idle.notify_all();
+            if (lw.noMore) break;
+        }
+        if (f.written >= f.gen) f.pending = nullptr;
+        return true;
+    }
+    // [i77c-618] round 4: what the window's thread does at a save of a list (write: the snapshot taken there and how it is
+    // written); after the end it is written here at once, unless the list writer is in a write of it (endList)
+    bool listsEnding = false;   // shutdown() writes the lists itself, with its own wait
+    bool listsLeft = false;     // shutdown() left a list to the list writer (it was in a write of it)
+    void saveList(int which, std::function<void(ListWrites &)> write)
+    {
+        const std::shared_ptr<ListWrites> lw = listWrites;
+        std::function<void(ListWrites &)> old;   // let go of after the lock (the last copy of an older snapshot)
+        bool start = false;
+        {
+            const std::lock_guard<std::mutex> g(lw->lock);
+            ListWrites::ListFile &f = lw->files[which];
+            old.swap(f.pending);
+            f.pending = std::move(write);
+            ++f.gen;
+            start = !stopped && !f.queued;
+            if (start) f.queued = true;
+        }
+        if (stopped) {
+            if (!listsEnding) endList(which, 0);
+            return;
+        }
+        if (start)
+            listWriter->start([lw, which] {
+                std::unique_lock<std::mutex> g(lw->lock);
+                lw->files[which].queued = false;
+                if (!lw->noMore) writeListFile(*lw, which, g);
+            });
+    }
+    // [i77c-618] round 4: at the end, on the window's thread: the newest save of a list on the disk, written here, unless
+    // the list writer is in a write of it: then waited for up to waitMs (0 with Close now), and if it still is, left to it.
+    // It writes the newest save after the one it is in, also after the engine has gone (it holds ListWrites and the
+    // snapshots, nothing of the engine). false: left to it
+    bool endList(int which, int waitMs)
+    {
+        ListWrites &lw = *listWrites;
+        std::unique_lock<std::mutex> g(lw.lock);
+        ListWrites::ListFile &f = lw.files[which];
+        if (f.busy && waitMs > 0) lw.idle.wait_for(g, std::chrono::milliseconds(waitMs), [&f] { return !f.busy; });
+        return writeListFile(lw, which, g);
+    }
+    bool listWritten(int which, quint64 gen) const
+    {
+        const std::lock_guard<std::mutex> g(listWrites->lock);
+        return listWrites->files[which].written >= gen;
+    }
     bool deletesOfNewer = false;  // [del-611] pending-deletes.json is of a newer OctoMX: never written, nothing carried out
     // [hot-603b] files of torrents that were not complete when their row left the list with its files kept: never hashed,
     // listed or offered while they stay as they were (same size and time); a download that writes one of them again
@@ -1244,8 +1500,23 @@ struct DownloadEngine::Private : public engine::EngineHost {
     void saveOrigins()
     {
         if (originsFile().isEmpty()) return;
+        // [i77c-618] on the list writer's thread, in order: before the row of the download it is noted for goes. Round 4:
+        // a snapshot here, the JSON there (originsBytes)
+        const QList<Origin> snap = origins;
+        const QString path = originsFile();
+        saveList(ListWrites::Origins, [snap, path](ListWrites &) {
+            const QByteArray bytes = originsBytes(snap);
+            QSaveFile f(path);
+            if (f.open(QIODevice::WriteOnly)) {
+                f.write(bytes);
+                if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(path);
+            }
+        });
+    }
+    static QByteArray originsBytes(const QList<Origin> &origins)
+    {
         QVariantList l;
-        for (const Origin &o : std::as_const(origins)) {
+        for (const Origin &o : origins) {
             QVariantList files;
             for (const BundleFile &b : o.files) files << QVariant(QVariantList{b.index, b.path, b.size});
             QVariantList made;
@@ -1262,11 +1533,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             }
             l << m;
         }
-        QSaveFile f(originsFile());
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(QJsonDocument::fromVariant(QVariantMap{{QStringLiteral("v"), 1}, {QStringLiteral("torrents"), l}}).toJson(QJsonDocument::Compact));
-            if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(originsFile());
-        }
+        return QJsonDocument::fromVariant(QVariantMap{{QStringLiteral("v"), 1}, {QStringLiteral("torrents"), l}}).toJson(QJsonDocument::Compact);
     }
     void noteOrigin(Download *d)
     {
@@ -1363,7 +1630,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             return ListRead::Damaged;
         return ListRead::Ok;
     }
-    QString keepAside(const QString &path, const char *why)
+    static QString keepAside(const QString &path, const char *why)
     {
         const QString aside = QStringLiteral("%1.%2-%3").arg(path, QLatin1String(why)).arg(QDateTime::currentMSecsSinceEpoch());
         if (!QFile::rename(path, aside)) {
@@ -1372,11 +1639,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
         }
         return aside;
     }
-    bool withheldMainGood = false;      // the list file is one this version wrote or read as good: it may become .old
     void loadWithheld()
     {
         withheld.clear();
-        withheldMainGood = false;
+        bool withheldMainGood = false;   // (kept in listWrites: the writes are made on the list writer's thread)
+        const auto noteGood = qScopeGuard([&] {
+            const std::lock_guard<std::mutex> g(listWrites->lock);
+            listWrites->withheldMainGood = withheldMainGood;
+        });
         if (withheldFile().isEmpty()) return;
         const QString main = withheldFile(), old = main + QStringLiteral(".old");
         QVariantMap root;
@@ -1436,24 +1706,41 @@ struct DownloadEngine::Private : public engine::EngineHost {
     void saveWithheld()
     {
         if (withheldFile().isEmpty()) return;
-        // [net-611] the list as it was becomes .old (one this version did not read as good is kept aside instead), then
-        // the new one is put there; an empty list is written too (a missing list means "read the one before")
-        const QString main = withheldFile(), old = main + QStringLiteral(".old");
-        if (QFile::exists(main)) {
-            if (withheldMainGood) {
-                QFile::remove(old);
-                if (!QFile::rename(main, old)) qCWarning(lcEngine) << "cannot keep the list of withheld files as" << userText(old);
-            } else {
-                QVariantMap probe;
-                const bool known = readWithheldList(main, &probe) == ListRead::Ok && probe.value(QStringLiteral("v")).toInt() <= 1;
-                if (known) {   // e.g. written by 6.10: a good list, it becomes .old
+        // [i77-618] on the list writer's thread, in order (ListWrites), the steps with the files there too. [i77c-618]
+        // round 4: a snapshot here, the JSON there (withheldBytes)
+        const QHash<QString, Withheld> snap = withheld;
+        const QStringList moving = movePlaces;
+        const QString main = withheldFile();
+        saveList(ListWrites::Withheld, [snap, moving, main](ListWrites &lw) {
+            const QByteArray bytes = withheldBytes(snap, moving);
+            // [net-611] the list as it was becomes .old (one this version did not read as good is kept aside instead),
+            // then the new one is put there; an empty list is written too (a missing list means "read the one before")
+            const QString old = main + QStringLiteral(".old");
+            if (QFile::exists(main)) {
+                if (lw.withheldMainGood) {
                     QFile::remove(old);
-                    QFile::rename(main, old);
-                } else if (keepAside(main, probe.value(QStringLiteral("v")).toInt() > 1 ? "later" : "damaged").isEmpty()) {
-                    return;   // never written over
+                    if (!QFile::rename(main, old)) qCWarning(lcEngine) << "cannot keep the list of withheld files as" << userText(old);
+                } else {
+                    QVariantMap probe;
+                    const bool known = readWithheldList(main, &probe) == ListRead::Ok && probe.value(QStringLiteral("v")).toInt() <= 1;
+                    if (known) {   // e.g. written by 6.10: a good list, it becomes .old
+                        QFile::remove(old);
+                        QFile::rename(main, old);
+                    } else if (keepAside(main, probe.value(QStringLiteral("v")).toInt() > 1 ? "later" : "damaged").isEmpty()) {
+                        return;   // never written over
+                    }
                 }
             }
-        }
+            QSaveFile f(main);
+            if (f.open(QIODevice::WriteOnly)) {
+                f.write(bytes);
+                if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(main);
+                else lw.withheldMainGood = true;
+            }
+        });
+    }
+    static QByteArray withheldBytes(const QHash<QString, Withheld> &withheld, const QStringList &movePlaces)
+    {
         QVariantList l;
         for (auto it = withheld.cbegin(); it != withheld.cend(); ++it) {
             QVariantMap m{{QStringLiteral("path"), it.key()}, {QStringLiteral("size"), it->size}, {QStringLiteral("mtime"), it->mtimeMs}};
@@ -1467,14 +1754,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
             if (it->filledSince > 0) m.insert(QStringLiteral("filled"), it->filledSince);
             l << m;
         }
-        QSaveFile f(withheldFile());
-        if (f.open(QIODevice::WriteOnly)) {
-            QVariantMap root{{QStringLiteral("v"), 1}, {QStringLiteral("files"), l}};
-            if (!movePlaces.isEmpty()) root.insert(QStringLiteral("moving"), movePlaces);   // [net-611]
-            f.write(QJsonDocument::fromVariant(root).toJson(QJsonDocument::Compact));
-            if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(withheldFile());
-            else withheldMainGood = true;
-        }
+        QVariantMap root{{QStringLiteral("v"), 1}, {QStringLiteral("files"), l}};
+        if (!movePlaces.isEmpty()) root.insert(QStringLiteral("moving"), movePlaces);   // [net-611]
+        return QJsonDocument::fromVariant(root).toJson(QJsonDocument::Compact);
     }
     // [del-611] stampNow false: the torrent is still in the session (libtorrent may still write the files): the entries
     // get their stamps when it has left (stampWithheld), withheld as they are until then; also a file not made yet
@@ -2051,6 +2333,96 @@ struct DownloadEngine::Private : public engine::EngineHost {
 
     // [del-1] the files of a delete go on a thread of their own (disposer.h), one delete after the other
     engine::Disposer disposer;
+    // [i77c-618] the writes of the engine's lists (pending deletes, kept, withheld), one after the other on a thread of
+    // their own: never behind a delete that runs (a large folder takes minutes), never on the window's thread. A delete
+    // goes to the disposer from here (submitAfterLists), after every list write asked before it: the record of a delete
+    // is on the disk before the delete runs, as the withheld entries of its download; a row of the database goes when
+    // the lists written before it are on the disk (removeRowAfterLists). Destroyed before the disposer and the rest
+    // [i77c-618] round 4: on the heap: ~DownloadEngine waits for it only within a bound; a write of a list still running
+    // then is left to end by itself (it holds ListWrites and its snapshot, nothing of the engine) and the pool with it
+    QThreadPool *const listWriter = new QThreadPool;
+    // [i77c-618] round 4: the runs of the list writer that reach into the engine (a delete to the disposer, a call queued
+    // to it) take this lock and do nothing once alive is false: ~DownloadEngine sets it first, so none of them runs on
+    // after it, whatever the bound of its wait
+    struct EngineGate {
+        std::mutex lock;
+        bool alive = true;
+    };
+    const std::shared_ptr<EngineGate> gate = std::make_shared<EngineGate>();
+    void submitAfterLists(const engine::DisposeJob &job, std::function<void(const engine::DisposeJob &, const engine::DisposeDone &)> done)
+    {
+        if (!gate->alive) return;   // [i77c-618] round 4: the engine is going (alive: written on this thread only)
+        listWriter->start([this, g = gate, job, done = std::move(done)] {
+            const std::lock_guard<std::mutex> l(g->lock);
+            if (g->alive) disposer.submit(job, q, done);
+        });
+    }
+    // [i77c-618] fn on this thread once the lists asked for before are on the disk (at once after the end)
+    void afterLists(std::function<void()> fn)
+    {
+        if (stopped) {
+            fn();
+            return;
+        }
+        if (!gate->alive) return;
+        DownloadEngine *engine = q;
+        listWriter->start([engine, g = gate, fn = std::move(fn)] {
+            const std::lock_guard<std::mutex> l(g->lock);
+            if (g->alive) QMetaObject::invokeMethod(engine, fn, Qt::QueuedConnection);
+        });
+    }
+    // [i77c-618] id -> removals whose lists are not on the disk yet (the row stays meanwhile); round 4: with the saves of
+    // each list asked by then (its last removal's), for the end (rowsGoneNow)
+    struct RowGoing {
+        int n = 0;
+        quint64 gens[ListWrites::Count] = {};
+    };
+    QHash<QString, RowGoing> rowsGoing;
+    // [i77c-618] round 4: a test's stand-in for a window's thread that is busy when the row may go (MX_TEST_ROWGONE_LATE_MS,
+    // tst_engine_crash listkill): the list writer waits that long before it asks for it (what the delete does on this
+    // thread meanwhile comes first), and this thread is busy that long before the row goes. 0: not
+    static int rowGoneLateMs()
+    {
+        static const int ms = qEnvironmentVariableIntValue("MX_TEST_ROWGONE_LATE_MS");
+        return ms;
+    }
+    void removeRowAfterLists(const QString &id)
+    {
+        if (!daoPtr || !gate->alive) return;
+        RowGoing &r = rowsGoing[id];
+        ++r.n;
+        for (int i = 0; i < ListWrites::Count; ++i) r.gens[i] = listWrites->files[i].gen;   // (gen: changed on this thread only)
+        DownloadEngine *engine = q;
+        listWriter->start([engine, g = gate, id] {
+            if (const int ms = rowGoneLateMs(); ms > 0) QThread::msleep(ulong(ms));
+            const std::lock_guard<std::mutex> l(g->lock);
+            if (g->alive) QMetaObject::invokeMethod(engine, [engine, id] { engine->d->rowGone(id); }, Qt::QueuedConnection);
+        });
+    }
+    void rowGone(const QString &id)
+    {
+        if (const int ms = rowGoneLateMs(); ms > 0) QThread::msleep(ulong(ms));
+        const auto it = rowsGoing.find(id);
+        if (it == rowsGoing.end() || --it->n > 0) return;   // (another removal of it waits for its own lists)
+        rowsGoing.erase(it);
+        if (byId.contains(id) || !daoPtr) return;   // taken up again meanwhile (a kept download resumed): its row is that one's
+        daoPtr->remove(id);
+    }
+    // [i77c-618] at the end, once the lists are written here. Round 4: a row only when every list it waited for is on the
+    // disk; one the list writer still writes (Close now, a disk that hangs) keeps its row, which comes back at the next
+    // start as after a kill (a kept one is joined to it, a delete in the list is finished: resumeDeletes)
+    void rowsGoneNow()
+    {
+        int stay = 0;
+        for (auto it = rowsGoing.cbegin(); it != rowsGoing.cend(); ++it) {
+            bool written = true;
+            for (int i = 0; i < ListWrites::Count; ++i) written = written && listWritten(i, it->gens[i]);
+            if (!written) ++stay;
+            else if (!byId.contains(it.key()) && daoPtr) daoPtr->remove(it.key());
+        }
+        rowsGoing.clear();
+        if (stay > 0) qCInfo(lcEngine) << stay << "removed rows stay in the database: the lists they wait for are still being written";
+    }
     QList<PendingDelete> disposing;           // given to the disposer, not done yet
     QHash<QString, PendingDelete> lookAgain;  // by torrent: its files went before it had left the session (the
                                               // fallback timer came first): looked at once more when it has
@@ -2131,8 +2503,34 @@ struct DownloadEngine::Private : public engine::EngineHost {
     {
         if (deletesFile().isEmpty()) return;
         if (deletesOfNewer) return;   // [del-611] left as it is (its entries are not ours to drop)
-        QVariantList l;
+        // [i77c-618] round 4: a snapshot of the lists here (copies, shared until one side changes them) and the time of
+        // the save; the JSON is made on the list writer's thread (deletesBytes), once for every save asked meanwhile: 500
+        // removals at once no longer serialize a growing list 500 times on the window's thread
+        const QList<PendingDelete> a = pendingDeletes, b = disposing, c = soon, w = waiting;
+        const QHash<QString, PendingDelete> again = lookAgain;
         const qint64 now = nowMs();
+        const QString path = deletesFile();
+        saveList(ListWrites::Deletes, [a, b, c, again, w, now, path](ListWrites &lw) {
+            lw.deletesWriteMs = 0;
+            const QByteArray bytes = deletesBytes(a, b, c, again, w, now);
+            if (bytes.isEmpty()) {
+                lw.deletesSaved.forget();
+                QFile::remove(path);
+                return;
+            }
+            // [small2-618] the same bytes as the last write of this session, still on the disk as written: not written again
+            qint64 ms = 0;
+            if (engine::saveIfChanged(path, bytes, &lw.deletesSaved, &ms) == engine::SaveOutcome::Failed)
+                qCWarning(lcEngine) << "cannot write" << userText(path);
+            lw.deletesWriteMs = ms;
+        });
+    }
+    // [i77c-618] round 4: pending-deletes.json of a snapshot (now: the time of its save); empty: none (the file goes)
+    static QByteArray deletesBytes(const QList<PendingDelete> &pending, const QList<PendingDelete> &disposingNow,
+                                   const QList<PendingDelete> &soonNow, const QHash<QString, PendingDelete> &again,
+                                   const QList<PendingDelete> &waitingNow, qint64 now)
+    {
+        QVariantList l;
         const QString machine = machineId();
         // [own2-612] "v" 3 when a plan has files that only a proof may take (DiskPlan::unproven): 6.11 knows no such files
         // and would take them by its own rules; it carries out no delete of a newer version (the files stay, not shared)
@@ -2150,6 +2548,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
             if (p.bornBy > 0) m.insert(QStringLiteral("bornBy"), p.bornBy);   // [own2-612]
             if (p.noBirthProof) m.insert(QStringLiteral("noBirthProof"), true);   // [own2-612] (also when the clock has caught up)
             if (!p.drive.isEmpty()) m.insert(QStringLiteral("drive"), p.drive);   // [del-611]
+            if (p.noneOwn) m.insert(QStringLiteral("noneOwn"), true);   // [btaway-618] review r6 re-check
+            if (p.worded) m.insert(QStringLiteral("worded"), true);   // [i77e-618] r2
             if (p.listed) {
                 m.insert(QStringLiteral("listed"), true);
                 m.insert(QStringLiteral("paths"), p.paths);
@@ -2161,20 +2561,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
             }
             l << m;
         };
-        for (const PendingDelete &p : std::as_const(pendingDeletes)) add(p, true);
-        for (const PendingDelete &p : std::as_const(disposing)) add(p, false);
-        for (const PendingDelete &p : std::as_const(soon)) add(p, false);
-        for (const PendingDelete &p : std::as_const(lookAgain)) add(p, true);
-        for (const PendingDelete &p : std::as_const(waiting)) add(p, false);   // [del-611]
-        if (l.isEmpty()) {
-            QFile::remove(deletesFile());
-            return;
-        }
-        QSaveFile f(deletesFile());
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(QJsonDocument::fromVariant(QVariantMap{{QStringLiteral("v"), proofs ? 3 : 2}, {QStringLiteral("deletes"), l}}).toJson(QJsonDocument::Compact));
-            if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(deletesFile());
-        }
+        for (const PendingDelete &p : pending) add(p, true);
+        for (const PendingDelete &p : disposingNow) add(p, false);
+        for (const PendingDelete &p : soonNow) add(p, false);
+        for (const PendingDelete &p : again) add(p, true);
+        for (const PendingDelete &p : waitingNow) add(p, false);   // [del-611]
+        if (l.isEmpty()) return {};
+        return QJsonDocument::fromVariant(QVariantMap{{QStringLiteral("v"), proofs ? 3 : 2}, {QStringLiteral("deletes"), l}})
+            .toJson(QJsonDocument::Compact);
     }
     // [del2] why an entry of pending-deletes.json is not finished (empty: it may be)
     // [del-611] *folderMissing: every rule before the folder's was met and the folder is not there
@@ -2252,7 +2646,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             : MX_TR("An earlier version was to move them to the Recycle Bin or trash, which OctoMX no longer uses. OctoMX does "
                     "not share them. Delete them yourself if you do not need them.");
         const QString id = p.id, name = p.name;
-        QTimer::singleShot(0, q, [this, id, name, where, text] {
+        afterLists([this, id, name, where, text] {   // [i77c-618] "not shared" is told when the withheld list says so on the disk
             if (!stopped) emit q->downloadFilesLeft(id, name, {where}, text);
         });
     }
@@ -2302,9 +2696,28 @@ struct DownloadEngine::Private : public engine::EngineHost {
             : MX_TR("They were to be deleted after OctoMX was closed, but it is not certain any more that they are the same "
                     "files. OctoMX does not share them. Delete them yourself if you do not need them.");
         const QString id = p.id, name = p.name;
-        QTimer::singleShot(0, q, [this, id, name, where, text] {
+        afterLists([this, id, name, where, text] {   // [i77c-618] "not shared" is told when the withheld list says so on the disk
             if (!stopped) emit q->downloadFilesLeft(id, name, {where}, text);
         });
+    }
+    // [btaway-618] a delete of the last session that is dropped (its folder is not the one it was, older than 7 days, ...):
+    // the files of an unfinished download stay where they are, not shared, and the user is told where (keepUnproven), so
+    // that partial files in a shared folder do not become ordinary files of the library without a word. Not an entry of
+    // 6.10 (it promised the trash; del-611 drops those quietly)
+    void leaveDropped(const PendingDelete &p)
+    {
+        if (p.plan.finished || p.dirsOnly || !p.direct) return;
+        QStringList files;
+        if (p.plan.kind == engine::DiskPlan::Kind::Torrent) {
+            const QDir dir(p.plan.save);
+            const QSet<QString> pre(p.plan.preexisting.cbegin(), p.plan.preexisting.cend());
+            for (const QString &rel : p.plan.files)
+                if (!pre.contains(rel) && engine::safeRelative(rel)) files << QDir::cleanPath(dir.absoluteFilePath(rel));
+        } else if (!p.plan.path.isEmpty()) {
+            files << QDir::cleanPath(p.plan.path);
+        }
+        files.removeDuplicates();
+        keepUnproven(p, files);
     }
     void waitOrEnd(const QList<PendingDelete> &missing)
     {
@@ -2348,6 +2761,37 @@ struct DownloadEngine::Private : public engine::EngineHost {
             }
             return out;
         }));
+    }
+    // [i77c-618] round 4: the row of a download is removed from the database only once the lists are on the disk (rowGone,
+    // queued by the list writer), and the disposer's removal step can run before the window's thread gets to it: a stop
+    // in that moment leaves the row and the delete, listed and maybe carried out. Before, the row came back as "taken up
+    // again" (takenAgain: the id is in the list) and the delete was skipped: the download reappeared without its files.
+    // A download taken up again after the removal is told apart by its own record, not by the row's existence: the same
+    // torrent taken again is a new download (a new id, its own record), and a row with the id of the delete whose record
+    // was made before the delete was asked ("added" not after its "at") is the removed one
+    bool removedRowBack(const Download *x, const PendingDelete &p) const
+    {
+        if (x->id() != p.id || p.restart) return false;
+        const QDateTime added = x->record().added;
+        return !added.isValid() || added.toMSecsSinceEpoch() <= p.at;
+    }
+    // the removed row goes again, as the removal had it go: out of the list and the database, nothing done with its files
+    // here (the delete in the list takes them), its torrent left in the backend for the delete to take out (below)
+    void dropRemovedRow(Download *x, const PendingDelete &p)
+    {
+        const QString id = x->id();
+        x->stopForRemoval(false, true);
+        list.removeAll(x);
+        byId.remove(id);
+        dirty.remove(id);
+        lastEmit.remove(id);
+        lastSig.remove(id);
+        for (int i = int(follows.size()) - 1; i >= 0; --i)
+            if (follows.at(i).downloadId == id) follows.removeAt(i);
+        if (daoPtr) daoPtr->remove(id);
+        x->deleteLater();
+        qCWarning(lcEngine) << "the row of" << p.id << userText(p.name)
+                            << "was back from the database: it was removed with its files (its delete is in the list), it goes again";
     }
     void resumeDeletes()
     {
@@ -2410,6 +2854,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
             p.noBirthProof = m.value(QStringLiteral("noBirthProof")).toBool() || now < p.at || now < p.bornBy;
             p.canon = m.value(QStringLiteral("canon")).toString();
             p.drive = m.value(QStringLiteral("drive")).toString();   // [del-611] (6.10 noted none)
+            p.noneOwn = m.value(QStringLiteral("noneOwn")).toBool();   // [btaway-618] review r6 re-check
+            if (p.noneOwn) takeNothing(p.plan);
+            p.worded = m.value(QStringLiteral("worded")).toBool();   // [i77e-618] r2
             p.resumed = true;
             p.listed = m.value(QStringLiteral("listed")).toBool();
             if (p.listed) {
@@ -2442,6 +2889,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             }
             if (!bad.isEmpty()) {
                 qCWarning(lcEngine) << "dropped the unfinished delete of" << p.id << userText(p.name) << "of the last session, nothing deleted:" << userText(bad);
+                leaveDropped(p);   // [btaway-618]
                 continue;
             }
             if (!p.direct) {   // [del-611] 6.10 promised the trash: not carried out
@@ -2458,6 +2906,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
         waitOrEnd(folderMissing);   // [del-611]
         TorrentBackend *be = ctx.torrents;
         for (const PendingDelete &p : std::as_const(todo)) {
+            // [i77c-618] round 4: the removed row itself, back from the database: the list says the user removed it, so the
+            // row goes and the delete is finished (its files may be gone already: the stop came after its removal step)
+            if (Download *x = byId.value(p.id); x && removedRowBack(x, p)) dropRemovedRow(x, p);
             if (takenAgain(p.id, p.torrentId, p.plan.save)) {   // [del-611] into the same folder only
                 qCInfo(lcEngine) << "not finishing the delete of" << p.id << "of the last session: it is downloading again";
                 continue;
@@ -2503,23 +2954,29 @@ struct DownloadEngine::Private : public engine::EngineHost {
     void saveKept()
     {
         if (keptFile().isEmpty()) return;
-        if (kept.isEmpty()) {
-            QFile::remove(keptFile());
-            return;
-        }
-        QVariantList l;
-        for (const KeptDownload &k : std::as_const(kept)) {
-            QVariantMap m{{QStringLiteral("record"), recordToVariant(k.rec)}, {QStringLiteral("paths"), k.paths},
-                          {QStringLiteral("held"), k.held}, {QStringLiteral("keptAt"), k.keptAt.toString(Qt::ISODate)}};
-            if (!k.root.isEmpty()) m.insert(QStringLiteral("root"), k.root);   // [del-611]
-            if (k.awaySince > 0) m.insert(QStringLiteral("awaySince"), k.awaySince);
-            l << m;
-        }
-        QSaveFile f(keptFile());
-        if (f.open(QIODevice::WriteOnly)) {
-            f.write(QJsonDocument::fromVariant(QVariantMap{{QStringLiteral("v"), 1}, {QStringLiteral("kept"), l}}).toJson(QJsonDocument::Indented));
-            if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(keptFile());
-        }
+        // [i77-618] on the list writer's thread, in order (ListWrites); none kept: the file goes. [i77c-618] round 4: a
+        // snapshot here, the JSON there
+        const QList<KeptDownload> snap = kept;
+        const QString path = keptFile();
+        saveList(ListWrites::Kept, [snap, path](ListWrites &) {
+            if (snap.isEmpty()) {
+                QFile::remove(path);
+                return;
+            }
+            QVariantList l;
+            for (const KeptDownload &k : snap) {
+                QVariantMap m{{QStringLiteral("record"), recordToVariant(k.rec)}, {QStringLiteral("paths"), k.paths},
+                              {QStringLiteral("held"), k.held}, {QStringLiteral("keptAt"), k.keptAt.toString(Qt::ISODate)}};
+                if (!k.root.isEmpty()) m.insert(QStringLiteral("root"), k.root);   // [del-611]
+                if (k.awaySince > 0) m.insert(QStringLiteral("awaySince"), k.awaySince);
+                l << m;
+            }
+            QSaveFile f(path);
+            if (f.open(QIODevice::WriteOnly)) {
+                f.write(QJsonDocument::fromVariant(QVariantMap{{QStringLiteral("v"), 1}, {QStringLiteral("kept"), l}}).toJson(QJsonDocument::Indented));
+                if (!f.commit()) qCWarning(lcEngine) << "cannot write" << userText(path);
+            }
+        });
     }
     // kept data that is gone from the disk (deleted by the user, resumed elsewhere) is forgotten. [del-611] Only where that
     // is certain here (its folder is there without it); data whose folder is not there either may be on a drive that is
@@ -2574,6 +3031,18 @@ struct DownloadEngine::Private : public engine::EngineHost {
         }
         return nullptr;
     }
+    // [btfix10-618] (8) the row of this torrent, whatever its state (a torrent of one file, held for its folder, kept as
+    // changed, asking for its files: rows torrentDownloadFor does not widen): by the request's info-hash or the ids the
+    // backend reads from its .torrent. A request for it is that row, never a second row of the torrent (6.17 made one: its
+    // torrent was the first row's in the session, and the new row waited for the choice of its files for good)
+    Download *sameTorrentRow(const DownloadRequest &req) const
+    {
+        QList<QByteArray> ids = torrentIdsOfFile(req);
+        if (req.hashes.btih.size() == 20) ids.prepend(req.hashes.btih);
+        for (const QByteArray &id : std::as_const(ids))
+            if (Download *x = findByTorrent(QString::fromLatin1(id.toHex()))) return x;
+        return nullptr;
+    }
     Download *torrentDownloadFor(const DownloadRequest &req, QList<int> *want, QList<SearchSource> *srcs) const
     {
         TorrentBackend *be = ctx.torrents;
@@ -2594,7 +3063,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
         for (const Ask &a : std::as_const(asks)) {
             const QString tid = QString::fromLatin1(a.btih.toHex());
             for (Download *x : list) {
-                if (x->torrentId() != tid || !x->canWiden()) continue;
+                // [btaway-618] round 8d: a row kept as changed is met too (not widened: the request is refused there, never a
+                // second download over its names)
+                if (x->torrentId() != tid || (!x->canWiden() && !x->keptChangedNoRestart())) continue;
                 *want = a.files;
                 srcs->clear();
                 if (torrentRequest) {
@@ -2684,6 +3155,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         r.sortOrder = list.isEmpty() ? 0 : list.last()->record().sortOrder + 1;
         Download *x = adopt(r);
         x->restoreState(r.engineState);
+        if (!k.writtenHeld.isEmpty()) x->setWrittenClaims(k.writtenHeld, k.writtenVerified, k.writtenOf);   // [i77b-618]
         if (x->isPausedByUser() && !paused) x->setUserPaused(false);
         if (req) {
             x->persist(true);   // [slsk-1] its row first: the sources are stored with it
@@ -2767,12 +3239,14 @@ struct DownloadEngine::Private : public engine::EngineHost {
         const QString name = d->record().name;
         const bool finished = d->isFinished();
         const bool keep = mode == FileRemoval::Keep;
+        forgetNamed(id);   // [crashlie-618] r2: no longer named in the running mark
         // [del-1] a delete looks at the disk when the files are free, on the disposer's thread: here only what stays
         const engine::DiskPlan plan = d->diskPlan(!keep);   // [own2-612] a delete: with what proves its files
         const DownloadDiskInfo di = engine::listDisk(plan, nullptr, keep ? engine::ListMode::Dispose : engine::ListMode::KeptOnly);
         const QString torrentId = d->torrentId();
         TorrentBackend *be = ctx.torrents;
         const bool inBackend = be && !torrentId.isEmpty() && be->torrents().contains(torrentId);
+        const TorrentSnapshot heldSnap = inBackend && !keep ? be->snapshot(torrentId) : TorrentSnapshot();   // [btaway-618]
         // [hot-603b] before its torrent leaves the backend. [del-611] also with a delete (what it cannot take stays
         // withheld), and stamped only when the torrent has left the session (its last writes change the files);
         // withheld once the row is out of the list (a download of the torrent in the list owns its files)
@@ -2790,7 +3264,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
             const QString streams = QDir::cleanPath(q->streamCacheRoot());
             return !sp.isEmpty() && !streams.isEmpty() && (QDir::cleanPath(sp) + QLatin1Char('/')).startsWith(streams + QLatin1Char('/'));
         }();
-        const bool rowless = keep && finished && inBackend && !inStreams && be->keepWithoutRow(torrentId);
+        // [crashlie-618] r2: not one that waits for its check after a stop without the close (never proved: it leaves with its row)
+        const bool rowless = keep && finished && inBackend && !inStreams && !d->checkFirst() && be->keepWithoutRow(torrentId);
         const bool waitTorrent = !keep && inBackend;
         if (inBackend && !rowless) removingTorrents.insert(torrentId);
         if (waitTorrent) be->wantLeftWord(torrentId);   // [own2-612] before stopForRemoval takes it out
@@ -2801,7 +3276,30 @@ struct DownloadEngine::Private : public engine::EngineHost {
         // [unshared-617] round 2: a torrent only over I2P leaves the list (its files kept or deleted): they are no longer
         // kept out for it (a kept file is a greyed row the user may share again), save what another such torrent has
         const QStringList keptOutTops = d->hidden() && !rowless ? d->keptOutTops() : QStringList();
-        d->stopForRemoval(keep, rowless);
+        // [i77b-618] the part file closes on its queue, nothing waits for it here. Kept: its writes are written and synced
+        // there, then the kept record claims what is on the disk (until then, what was synced at the click)
+        // (a damaged file whose repair in place was given up: its store was of the finished file, still closing maybe)
+        QString partFile = d->partPath();
+        if (!engine::PartStore::pathBusy(partFile) && engine::PartStore::pathBusy(d->record().savePath)) partFile = d->record().savePath;
+        Download::KeptState keptState;
+        const quint64 serial = ++keptSerials;
+        if (keep && !finished)
+            keptState = [this, serial](const engine::PartStore::Closed &c) {
+                bool save = false;
+                for (KeptDownload &k : kept) {
+                    if (k.writtenOf != serial) continue;
+                    if (k.serial == serial && !c.failed)   // its own record: what is on the disk now
+                        k.rec.engineState = Download::stateWithClaims(k.rec.engineState, c.held, c.verified);
+                    if (c.failed || k.serial == serial) k.writtenHeld = k.writtenVerified = engine::RangeSet();   // claimed, or fetched again
+                    k.writtenOf = 0;   // (taken up from, then kept again before its store was made: on the disk now)
+                    save = true;
+                }
+                if (save) saveKept();
+                // taken up again meanwhile (resurrect): what the closing said, to the download that holds those bytes
+                engine::PartStore::earlierCloseDone(serial, c);   // the stores given its bytes, let go of or not
+                for (Download *x : std::as_const(list)) x->earlierCloseDone(serial, c);
+            };
+        d->stopForRemoval(keep, rowless, q, keptState);
         releaseKeptOut(d, keptOutTops);
         if (rowless)
             qCInfo(lcEngine) << "removed" << id << userText(name) << "from the list: its torrent" << torrentId.left(8)
@@ -2819,6 +3317,10 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 held = qMin(QFileInfo(plan.path).size(), qMax(plan.recDone, plan.held));
             k.held = held;
             k.keptAt = QDateTime::currentDateTime();
+            k.writtenHeld = d->writtenAtRemoval();   // [i77b-618]
+            k.writtenVerified = d->writtenVerifiedAtRemoval();
+            k.serial = serial;
+            k.writtenOf = d->writtenOf() ? d->writtenOf() : serial;
             for (int i = int(kept.size()) - 1; i >= 0; --i)
                 if (kept.at(i).rec.id == k.rec.id) kept.removeAt(i);
             kept << k;
@@ -2832,7 +3334,6 @@ struct DownloadEngine::Private : public engine::EngineHost {
         dirty.remove(id);
         lastEmit.remove(id);
         lastSig.remove(id);
-        if (daoPtr) daoPtr->remove(id);
         // [api-2] the marker of a move to the target folder belongs to the record that just went (a
         // finished download's marker stays until the next start otherwise; a failed move's is stale)
         if (torrentId.isEmpty()) QFile::remove(engine::PartStore::moveMarkerPath(d->partPath()));
@@ -2852,15 +3353,28 @@ struct DownloadEngine::Private : public engine::EngineHost {
             p.at = nowMs();   // [del2]
             p.canon = canonOf(plan);
             p.drive = driveOf(plan);   // [del-611]
+            heldDelete(d, heldSnap, p);   // [btaway-618]
             if (waitTorrent) {
                 // libtorrent closes the files when the torrent has left the session (torrentRemoved)
                 pendingDeletes << p;
                 QTimer::singleShot(tune.removeFallbackMs, q, [this, id] { flushPendingDelete(id, QString()); });
                 saveDeletes();
+            } else if (engine::PartStore::pathBusy(partFile)) {
+                // [i77b-618] its part file is still closed on its queue: the delete comes once its last task has ended (no
+                // write after it, its "at" then); written down meanwhile, a quit before it carries it out at the next start.
+                // This save is needed for that: the download's record goes below (daoPtr->remove), so a stop before the
+                // delete ran would leave its file nobody knows of; runDelete saves the list again when it runs
+                pendingDeletes << p;
+                saveDeletes();
+                engine::PartStore::afterPathFree(partFile, q, [this, id] { flushPendingDelete(id, QString()); });
             } else {
                 runDelete(p);
             }
         }
+        // [i77c-618] the row goes when what the lists say of it is on the disk (kept: its record; pending deletes: its
+        // delete; withheld: the incomplete files of its torrent), all asked above: a kill before brings the row back at
+        // the next start (a kept one is joined to it: joinKept; a delete is asked again), never none of them
+        removeRowAfterLists(id);
         updatePartials();
         requestRebalance();
     }
@@ -2874,6 +3388,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 if (word && word->known && x.planned) {   // [own2-612]
                     const int unproven = int(x.plan.unproven.size());
                     const int n = engine::applyLeftWord(x.plan, word->written, word->origins, word->savePath);
+                    x.worded = n >= 0;   // [i77e-618] r2
                     if (n > 0)
                         qCInfo(lcEngine) << x.id << "the backend's word as its torrent left: libtorrent wrote into" << n << "of the"
                                          << unproven << "files nothing proved at the click";
@@ -2896,6 +3411,39 @@ struct DownloadEngine::Private : public engine::EngineHost {
             }
         }
     }
+    // [i77e-618] a delete whose torrent the quit finds still leaving the session: libtorrent writes the blocks it was
+    // writing as it was taken out until they are on the disk, also after the list of deletes is written below with the
+    // quit's time (under load 27 files of 401 were made after it: the next start, which takes a file the torrent had not
+    // written at the click only when born before that time, left them). The backend's word, taken as the torrent was
+    // taken out with those blocks counted (TorrentBackend::leftWord), goes into the plan now, as torrentGone gives it:
+    // the files it names are the download's whenever they were made. Not come yet (a quit right at the click): the next
+    // start takes a file born after the click only by another proof (worded false)
+    // [i77e-618] r2: also the copy the fallback timer queued (soon) or whose look runs (disposing): written down before
+    // the second look and taken up in its place at the next start, it must carry the word too
+    void leftWordsAtQuit()
+    {
+        if (!ctx.torrents) return;
+        QHash<QString, TorrentBackend::FileOrigins> words;
+        const auto apply = [&](PendingDelete &p) {
+            if (!p.planned || p.restart || p.listed || p.worded || p.torrentId.isEmpty() || !removingTorrents.contains(p.torrentId)) return;
+            if (!words.contains(p.torrentId)) words.insert(p.torrentId, ctx.torrents->leftWord(p.torrentId));
+            const TorrentBackend::FileOrigins &word = words[p.torrentId];
+            if (!word.known) return;
+            const int unproven = int(p.plan.unproven.size());
+            const int n = engine::applyLeftWord(p.plan, word.written, word.origins, word.savePath);
+            p.worded = n >= 0;
+            if (n >= 0)
+                qCInfo(lcEngine) << p.id << "the backend's word at the quit, its torrent still leaving: libtorrent wrote into" << n
+                                 << "of the" << unproven << "files nothing proved at the click";
+            else
+                qCWarning(lcEngine) << p.id << "the backend's word at the quit is of another folder" << userText(word.savePath)
+                                    << "than its delete" << userText(p.plan.save) << ": not used";
+        };
+        for (PendingDelete &p : pendingDeletes) apply(p);
+        for (PendingDelete &p : soon) apply(p);
+        for (PendingDelete &p : disposing) apply(p);
+        for (PendingDelete &p : lookAgain) apply(p);
+    }
     void torrentGone(const QString &id)
     {
         torrentLeft(id);   // [ui-l]
@@ -2911,7 +3459,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
             if (lookAgain.contains(id)) {   // [del-1] the fallback came first: once more
                 // [del2] only what was not modified after the torrent left the session (and the allowance)
                 PendingDelete again = lookAgain.take(id);
-                if (word.known && again.planned) engine::applyLeftWord(again.plan, word.written, word.origins, word.savePath);   // [own2-612]
+                if (word.known && again.planned)   // [own2-612]
+                    again.worded = engine::applyLeftWord(again.plan, word.written, word.origins, word.savePath) >= 0;   // [i77e-618] r2
                 again.at = nowMs();
                 again.notAfter = again.at + engine::kWriteAllowanceMs;
                 runSoon(again);
@@ -2951,6 +3500,44 @@ struct DownloadEngine::Private : public engine::EngineHost {
     // it, Download::stopForRemoval): what the backend keeps for that torrent's next add (TorrentBackend::torrentsWithRows)
     // goes now, not at the next start. Once per turn of the event loop (a removal of many rows)
     bool rowsTellQueued = false;
+    // [ghost-618] the rows told last; the tick tells them again within a second of a change (a row added, its torrent
+    // known): the backend's guard holds a torrent no tell names (TorrentBackend::torrentsWithRows)
+    QSet<QString> rowsTold;
+    bool rowsToldOnce = false;   // the start's tell is made (reconcileTorrents): a new row is told at once (adopt)
+    QHash<QString, Download *> droppedForTest;   // DownloadEngine::testDropRowUnderneath
+    bool rowsDirty = false;      // [ghost-618] r2 the list changed since the last tellRowsIfChanged
+    qsizetype rowsListSize = 0;  // the list's size then
+    int rowsQuietTicks = 0;      // ticks since then
+    qint64 rowsSetBuilds = 0;    // tests: how often the whole set was made (claimedTorrentIds)
+    qint64 rowsIdsSent = 0;      // tests: ids handed to the backend in all
+    // [ghost-618] r2 a new row (adopt) or its torrent known: only its ids are told (TorrentBackend::rowsAdded), O(its ids)
+    void tellRowAdded(const Download *x)
+    {
+        rowsDirty = true;
+        if (!ctx.torrents || !rowsToldOnce || byId.value(x->id()) != x) return;
+        QStringList add;
+        for (const QString &t : x->claimedTorrents())
+            if (!t.isEmpty() && !rowsTold.contains(t)) {
+                rowsTold.insert(t);
+                add << t;
+            }
+        if (add.isEmpty()) return;
+        rowsIdsSent += add.size();
+        ctx.torrents->rowsAdded(add);
+    }
+    void tellRowsIfChanged()
+    {
+        if (!ctx.torrents) return;
+        rowsDirty = false;
+        rowsListSize = list.size();
+        rowsQuietTicks = 0;
+        ++rowsSetBuilds;
+        QSet<QString> ids = claimedTorrentIds();
+        if (ids == rowsTold) return;
+        rowsTold = ids;
+        rowsIdsSent += ids.size();
+        ctx.torrents->torrentsWithRows(QStringList(ids.cbegin(), ids.cend()));
+    }
     void tellTorrentRows()
     {
         if (rowsTellQueued || !ctx.torrents) return;
@@ -2959,6 +3546,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             rowsTellQueued = false;
             if (!ctx.torrents) return;
             const QSet<QString> ids = claimedTorrentIds();
+            rowsTold = ids;   // [ghost-618]
             ctx.torrents->torrentsWithRows(QStringList(ids.cbegin(), ids.cend()));
         }, Qt::QueuedConnection);
     }
@@ -2983,12 +3571,19 @@ struct DownloadEngine::Private : public engine::EngineHost {
         leaving.remove(QString());
         const QSet<QString> claimedIds = claimedTorrentIds();   // once: a start with thousands of rows and torrents
         be->torrentsWithRows(QStringList(claimedIds.cbegin(), claimedIds.cend()));   // [readd-617] r5
+        rowsTold = claimedIds;   // [ghost-618] (the rows that come back below are told again after them)
+        rowsToldOnce = true;
         int back = 0, taken = 0, left = 0;
         for (const QString &id : be->torrents()) {
             if (removingTorrents.contains(id) || lookAgain.contains(id)) continue;
             const TorrentSnapshot sn = be->snapshot(id);
             if (sn.id.isEmpty() || !sn.seededPath.isEmpty()) continue;
-            if (!sn.savePath.isEmpty() && (QDir::cleanPath(sn.savePath) + QLatin1Char('/')).startsWith(streams)) continue;
+            if (!sn.savePath.isEmpty() && (QDir::cleanPath(sn.savePath) + QLatin1Char('/')).startsWith(streams)) {
+                // [ghost-618] the backend holds every torrent there at nothing from its add on (a stream's of an earlier
+                // run fetches nothing); a row's (a stream kept as a download) fetches what its row wants
+                if (claimedIds.contains(id)) be->setStreamPieces(id, {}, false, 0);
+                continue;
+            }
             if (claimedIds.contains(id)) {
                 if (sn.noRow && be->takeRowBack(id)) {
                     ++taken;
@@ -3009,6 +3604,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             rowBack(sn);
             ++back;
         }
+        tellRowsIfChanged();   // [ghost-618] with the rows that came back: before the backend's guard judges
         if (back + taken + left > 0)
             qCInfo(lcEngine) << "torrents and rows:" << back << "rows came back," << taken << "notes gave way to their rows," << left << "torrents left";
     }
@@ -3076,6 +3672,42 @@ struct DownloadEngine::Private : public engine::EngineHost {
         qCWarning(lcEngine) << "torrent" << sn.id.left(8) << userText(r.name)
                             << "had no row (OctoMX stopped while its row was removed, or its note was lost): its row is back";
     }
+    // [ghost-618] issue 73: at the start, once every torrent of the backend has its row, its note or left
+    // (reconcileTorrents), one line says what runs or waits without a row, by kind, so that a report of data fetched for
+    // something the user does not see in Transfers says where it is. Nothing here changes anything; the part files that
+    // no download has are named (at most 20) and left where they are
+    void startAudit()
+    {
+        int rows = 0, rowless = 0, rowlessHeld = 0, library = 0, streams = 0, leaving = 0, other = 0;
+        if (TorrentBackend *be = ctx.torrents) {
+            const QString streamRoot = QDir::cleanPath(q->streamCacheRoot()) + QLatin1Char('/');
+            const QSet<QString> claimedIds = claimedTorrentIds();
+            for (const QString &id : be->torrents()) {
+                const TorrentSnapshot sn = be->snapshot(id);
+                if (removingTorrents.contains(id) || lookAgain.contains(id)) ++leaving;
+                else if (claimedIds.contains(id)) ++rows;
+                else if (!sn.seededPath.isEmpty()) ++library;
+                else if (!sn.savePath.isEmpty() && (QDir::cleanPath(sn.savePath) + QLatin1Char('/')).startsWith(streamRoot)) ++streams;
+                else if (sn.noRow && sn.paused) ++rowlessHeld;
+                else if (sn.noRow) ++rowless;
+                else ++other;
+            }
+        }
+        auditText = QStringLiteral("torrents with a row %1, seeded without a row %2 (paused or held %3), shared files seeded as "
+                                   "torrents %4, of streams of earlier runs %5, leaving %6, none of these %7; kept downloads %8, "
+                                   "deletes waiting %9")
+                        .arg(QString::number(rows), QString::number(rowless), QString::number(rowlessHeld), QString::number(library),
+                             QString::number(streams), QString::number(leaving), QString::number(other), QString::number(kept.size()),
+                             QString::number(pendingDeletes.size() + disposing.size()))
+                    + QStringLiteral("; part files no download has ") + QString::number(orphanParts.size()) + QStringLiteral(" (")
+                    + QString::number(orphanPartBytes) + QStringLiteral(" bytes)");
+        qCInfo(lcEngine).noquote() << "start audit:" << auditText;
+        for (int i = 0; i < orphanParts.size() && i < 20; ++i)
+            qCInfo(lcEngine) << "start audit: a part file no download has, left as it is:" << userText(orphanParts.at(i));
+        if (orphanParts.size() > 20)
+            qCInfo(lcEngine) << "start audit:" << orphanParts.size() - 20 << "more part files no download has, left as they are";
+        orphanParts.clear();
+    }
     void runDelete(const PendingDelete &p)
     {
         if (stopped) return;   // [del-1] in pending-deletes.json for the next start
@@ -3093,8 +3725,10 @@ struct DownloadEngine::Private : public engine::EngineHost {
             saveDeletes();
             updatePartials();
             const QStringList paths = p.planned ? p.plan.busy : p.paths;
-            if (!p.quiet)
-                emit q->downloadFilesDeleted(p.id, p.name, {}, {}, paths, QStringList(paths.size(), MX_TR("it is used by a download again")));
+            if (!p.quiet)   // [i77c-618] when the list of deletes is on the disk
+                afterLists([this, p, paths] {
+                    emit q->downloadFilesDeleted(p.id, p.name, {}, {}, paths, QStringList(paths.size(), MX_TR("it is used by a download again")));
+                });
             return;
         }
         submitDelete(p);
@@ -3105,15 +3739,26 @@ struct DownloadEngine::Private : public engine::EngineHost {
     {
         engine::DisposeJob job = jobIn;
         if (!job.stamps.isEmpty()) job.limits.claims = claimsBesides(job.id, false);
-        disposer.submit(job, q, [done = std::move(done)](const engine::DisposeJob &, const engine::DisposeDone &d) {
+        submitAfterLists(job, [done = std::move(done)](const engine::DisposeJob &, const engine::DisposeDone &d) {
             if (done) done(d);
         });
     }
     // [del-1] the look at the disk, the moves and the empty folders on the disposer's thread; the outcome here
     // [del2] a planned delete in two steps: the look (what goes, and what each file is), written down, then the files
     // that are still what they were
-    void submitDelete(const PendingDelete &p)
+    // [i77e-618] r2: a delete of an earlier session without the backend's word (a quit before it came): a file born after
+    // the click may be one the user put there before the quit; its birth time proves nothing then (it stays, named)
+    static bool noBirthProof(const PendingDelete &p) { return p.noBirthProof || (p.resumed && !p.worded); }
+    void submitDelete(const PendingDelete &asked)
     {
+        PendingDelete p = asked;
+        if (p.noneOwn) {   // [btaway-618] review r6 re-check: nothing in the folder taken is its own, whatever was looked at
+            takeNothing(p.plan);
+            p.paths.clear();
+            p.pruneDirs.clear();
+            p.stamps.clear();
+            qCInfo(lcEngine) << "the delete of" << p.id << userText(p.name) << "takes nothing in the folder its torrent was taken in (its files were not judged)";
+        }
         disposing << p;
         saveDeletes();
         engine::DisposeJob job;
@@ -3127,19 +3772,26 @@ struct DownloadEngine::Private : public engine::EngineHost {
             job.limits.claims = claimsBesides(p.id);
             job.limits.notAfterMs = p.notAfter;
             job.limits.bornByMs = p.bornBy > 0 ? qMin(p.at, p.bornBy) : p.at;   // [own2-612]
-            job.limits.noBirthProof = p.noBirthProof;
-            disposer.submit(job, q, [this, p](const engine::DisposeJob &, const engine::DisposeDone &done) { deleteDone(p, done); });
+            job.limits.noBirthProof = noBirthProof(p);
+            submitAfterLists(job, [this, p](const engine::DisposeJob &, const engine::DisposeDone &done) { deleteDone(p, done); });
             return;
         }
         if (p.planned && !p.listed) {
+            if (p.resumed && !p.worded && !p.noBirthProof)   // [i77e-618] r2
+                for (const QVariant &how : std::as_const(p.plan.unproven))
+                    if (how.toMap().value(QStringLiteral("after")).toBool()) {
+                        qCInfo(lcEngine) << "the delete of" << p.id << userText(p.name) << "is taken up without the backend's word on its"
+                                         << "torrent's last writes: a file made after the click is taken only by another proof";
+                        break;
+                    }
             job.planned = true;
             job.plan = p.plan;
             job.listOnly = true;
             job.limits.claims = claimsBesides(p.id);
             job.limits.notAfterMs = p.notAfter;
             job.limits.bornByMs = p.bornBy > 0 ? qMin(p.at, p.bornBy) : p.at;   // [own2-612] the torrent had left, or the last session ended
-            job.limits.noBirthProof = p.noBirthProof;
-            disposer.submit(job, q, [this, p](const engine::DisposeJob &, const engine::DisposeDone &done) { deleteListed(p, done); });
+            job.limits.noBirthProof = noBirthProof(p);
+            submitAfterLists(job, [this, p](const engine::DisposeJob &, const engine::DisposeDone &done) { deleteListed(p, done); });
             return;
         }
         job.paths = p.paths;
@@ -3156,7 +3808,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             job.limits.claims = claimsBesides(p.id);
             if (p.stamps.isEmpty()) job.paths.clear();
         }
-        disposer.submit(job, q, [this, p](const engine::DisposeJob &, const engine::DisposeDone &done) { deleteDone(p, done); });
+        submitAfterLists(job, [this, p](const engine::DisposeJob &, const engine::DisposeDone &done) { deleteDone(p, done); });
     }
     void deleteListed(const PendingDelete &p, const engine::DisposeDone &done)
     {
@@ -3181,7 +3833,23 @@ struct DownloadEngine::Private : public engine::EngineHost {
         x.paths = done.paths;
         x.pruneDirs = done.pruneDirs;
         x.stamps = done.stamps;
+        x.stays = done.stays;   // [i77e-618] counted with the outcome
         submitDelete(x);
+    }
+    // [i77e-618] every file of a delete's look that is on the disk and does not go, named with why: a delete ends with
+    // each of its paths in one count (deleted, not taken, failed, or one of these), never with a file left unsaid
+    static void tellStays(const PendingDelete &p, const engine::Stays &stays)
+    {
+        if (stays.paths.isEmpty()) return;
+        QMap<QString, int> byWhy;
+        for (const QString &w : stays.why) ++byWhy[w];
+        QStringList counts;
+        for (auto it = byWhy.cbegin(); it != byWhy.cend(); ++it) counts << QString::number(it.value()) + QLatin1Char(' ') + it.key();
+        qCInfo(lcEngine).noquote() << p.id << stays.paths.size() << "of its files stay:" << counts.join(QStringLiteral(", "));
+        constexpr int kNamed = 50;
+        for (int i = 0; i < stays.paths.size() && i < kNamed; ++i)
+            qCInfo(lcEngine) << p.id << "stays:" << userText(stays.paths.at(i)) << "(" << stays.why.value(i) << ")";
+        if (stays.paths.size() > kNamed) qCInfo(lcEngine) << p.id << stays.paths.size() - kNamed << "more of its files stay";
     }
     void deleteDone(const PendingDelete &p, const engine::DisposeDone &done)
     {
@@ -3194,11 +3862,22 @@ struct DownloadEngine::Private : public engine::EngineHost {
         // [del-611] the folder is not there, or on another drive than when the delete was asked for: nothing was looked at.
         // A delete of an earlier session (or given up for now) waits for a later start while the drive is away or another
         // one is in its place, and ends when the folder was deleted (#47)
-        if ((done.away || done.folderGone) && (p.quiet || p.resumed)) {
+        if ((done.away || done.folderGone) && (p.quiet || p.resumed || p.held)) {
             if (done.folderGone) {
                 dropWaiting(p);
                 qCInfo(lcEngine) << "the delete of" << p.id << userText(p.name) << "of the last session ends: its folder is gone";
                 saveDeletes();
+                updatePartials();
+                return;
+            }
+            if (p.held && !p.quiet) {   // [btaway-618] the user asked now: told once, then it waits as one of the last session
+                const QString where = done.folder.isEmpty() ? (p.plan.kind == engine::DiskPlan::Kind::Torrent ? p.plan.save : p.plan.path) : done.folder;
+                qCInfo(lcEngine) << "the delete of" << p.id << userText(p.name) << "waits for the drive its data is on:"
+                                 << (done.otherDrive ? "another drive is at the place of its folder" : "its folder is not there");
+                emit q->downloadFilesDeleted(p.id, p.name, {}, {}, {where},
+                                             {MX_TR("%1 was not deleted: its drive is not connected, or another drive is in its place")
+                                                  .arg(outsideText(QStringLiteral("\"%1\"").arg(p.name)))});
+                keepWaiting(p);
                 updatePartials();
                 return;
             }
@@ -3215,6 +3894,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
             qCWarning(lcEngine) << "not deleting the data of" << p.id << userText(p.name) << ": refused," << userText(done.refused);
         if (done.skipped > 0)
             qCInfo(lcEngine) << p.id << done.skipped << "paths not deleted: changed since they were looked at, or another download's";
+        const engine::Stays stays{p.stays.paths + done.stays.paths, p.stays.why + done.stays.why};
+        if (!p.staysTold) tellStays(p, stays);   // [i77e-618] (r2: once)
         trash::Result r = done.result;
         if (ctx.library && !r.deleted.isEmpty()) ctx.library->forgetPaths(r.deleted);
         r.deleted = p.deletedBefore + r.deleted;
@@ -3243,6 +3924,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
             }
             if (!again.isEmpty()) {
                 PendingDelete next = p;
+                next.stays = stays;   // [i77e-618] r2: counted again in its outcome, named once
+                next.staysTold = true;
                 next.paths = again;   // [del2] only what failed, still as it was looked at
                 next.deletedBefore = r.deleted;
                 next.failedBefore = failedNow;
@@ -3285,6 +3968,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
         if (r.failed.isEmpty() && tries && !done.waitDirs.isEmpty()) {
             if (p.tries < tune.deleteRetryMs.size()) {
                 PendingDelete next = p;
+                next.stays = {};   // [i77e-618] r2: its folders only (the files that stay were counted in this outcome)
                 next.paths.clear();
                 next.pruneDirs = done.waitDirs;
                 next.deletedBefore = r.deleted;
@@ -3299,6 +3983,7 @@ struct DownloadEngine::Private : public engine::EngineHost {
             } else {
                 // [own3-613] written down: the next start tries them once more (kFolderStarts starts, 7 days)
                 PendingDelete later = p;
+                later.stays = {};   // [i77e-618] r2
                 later.paths.clear();
                 later.stamps.clear();
                 later.pruneDirs = done.waitDirs;
@@ -3315,8 +4000,10 @@ struct DownloadEngine::Private : public engine::EngineHost {
                                  << "tried again at the next start; first" << userText(done.waitDirs.first());
             }
         }
+        // [del-611] what went is not withheld any more; what stays is. [i77c-618] written before the list of deletes (the
+        // list writer keeps the order): when the delete's record is gone from the disk, the withheld list is as it ends
+        forgetDeletedWithheld(p.id);
         saveDeletes();
-        forgetDeletedWithheld(p.id);   // [del-611] what went is not withheld any more; what stays is
         updatePartials();   // what it removed is no longer hidden from the library (an incomplete file that stays: withheld)
         if (p.restart) {
             Download *n = byId.value(p.id);
@@ -3341,7 +4028,8 @@ struct DownloadEngine::Private : public engine::EngineHost {
         qCInfo(lcEngine) << (p.dirsOnly ? (done.pruned.isEmpty() ? "tried the empty folders of" : "removed the folders of")
                                         : p.again ? "looked again at the data of" : "deleted the data of") << p.id
                          << userText(p.name) << "in" << userText(done.folder) << ":" << r.deleted.size() << "deleted," << done.skipped
-                         << "not taken (changed or another download's)," << done.pruned.size() << "empty folders removed," << r.failed.size()
+                         << "not taken (changed or another download's)," << stays.paths.size() << "stay as named,"   // [i77e-618]
+                         << done.pruned.size() << "empty folders removed," << r.failed.size()
                          << "failed; first" << userText(first) << "failed" << userText(failedFirst) << userText(errorsFirst) << "(looked at in"
                          << done.listMs << "ms, removed in" << done.disposeMs << "ms)";
         // [del-611] the fallback came first and libtorrent may still hold what failed: the second look tells the outcome
@@ -3353,7 +4041,10 @@ struct DownloadEngine::Private : public engine::EngineHost {
             qCInfo(lcEngine) << p.id << "the outcome is told after the second look";
             return;
         }
-        if (!p.quiet) emit q->downloadFilesDeleted(p.id, p.name, {}, r.deleted, r.failed, r.errors);   // [del-611] nothing to the trash
+        // [del-611] nothing to the trash. [i77c-618] told when the lists it changed are on the disk (what is withheld of it,
+        // what is still to be deleted): what the user does next, or a kill, meets them as the outcome says
+        if (!p.quiet)
+            afterLists([this, p, r] { emit q->downloadFilesDeleted(p.id, p.name, {}, r.deleted, r.failed, r.errors); });
     }
     Download *findByTorrent(const QString &id) const
     {
@@ -3374,6 +4065,9 @@ struct DownloadEngine::Private : public engine::EngineHost {
         if (now - lastTick >= 950) {
             lastTick = now;
             timed(JobRows, [&] { for (Download *d : std::as_const(list)) d->tick(now); });
+            // [ghost-618] r2 the whole set again only when the list changed since (a row added, its torrent known, a row
+            // gone), and every 10th tick for a claim a download changed by itself: never per row
+            if (rowsDirty || list.size() != rowsListSize || ++rowsQuietTicks >= 10) tellRowsIfChanged();
             timed(JobChecks, [&] { startChecks(); });   // [safe-1]
             timed(JobNameSearches, [&] { startNameSearches(now); });
             timed(JobPartials, [&] { updatePartials(); });
@@ -3423,9 +4117,11 @@ struct DownloadEngine::Private : public engine::EngineHost {
         int seen = 0;
         quint64 sig = 0;
         runningNow.clear();   // keeps its capacity
+        privateNow.clear();
         auto one = [&](const TorrentSnapshot &sn) {
             if (sn.id.isEmpty()) return;
             ++seen;
+            if (sn.isPrivate) privateNow.insert(hash::fromHex(sn.id));   // [priv-618]
             Sent &e = torrentSentSeen[sn.id];
             const qint64 sent = sn.uploadedSession;
             grew += e.pass == 0 ? sent : sent >= e.bytes ? sent - e.bytes : sent;   // new, grown, or added again
@@ -3445,6 +4141,11 @@ struct DownloadEngine::Private : public engine::EngineHost {
             for (auto it = torrentSentSeen.begin(); it != torrentSentSeen.end();)
                 it = it->pass == sentPass ? std::next(it) : torrentSentSeen.erase(it);
         if (ctx.uploads && grew > 0) ctx.uploads->addTorrentBytes(grew);
+        // [priv-618] told when one more is seen; one that left the session stays known as private for the session
+        if (!privateNow.isEmpty() && !privateTold.contains(privateNow)) {
+            privateTold.unite(privateNow);
+            emit q->privateTorrentsChanged(privateTold);
+        }
         if (sig == seedsSig && seededGen == seedsSigGen && seedOn == seedsSigOn) return;
         if (sig != seedsSig || seededGen != seedsSigGen) {
             seedsRunning.clear();
@@ -3626,9 +4327,32 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 // against the trusted kinds confirms or refutes them; a liar is banned then, the
                 // download goes on. Other networks' hashes are bound to the hash they were asked by.
                 // [ed3k-1] an eD2k hash from an ed3k uploader is a claim too
-                const bool provisional = pp && (pp->net() == Net::Gnutella || pp->net() == Net::Ed3k);
-                if (Download *d = byId.value(id); d && !d->isFinished())
-                    d->learnHashes(h, !provisional, pp ? netName(pp->net()) : QStringLiteral("plugin"));
+                // An OctoMX user's answer to a source lookup is that user's word as well (it named a torrent of its own
+                // for a file it was asked by another hash)
+                // What each network can vouch for is listed here, kind by kind; anything else it says is a hint until the
+                // whole file decides (a new emitter, or a new kind from one, widens nothing by accident):
+                //   eD2k / Kad   the AICH root a majority of source networks agreed on (Ed2kCore), as before
+                //   HTTP         a Digest header's hashes, only when the URL is the user's own request (the signal names
+                //                the download, not the answering URL: a mirror counts as announced by the user's server)
+                //   any other    (Gnutella, ed3k, the overlay, BitTorrent, ...) nothing: hints
+                Download *d = byId.value(id);
+                if (!d || d->isFinished()) return;
+                const Net n = pp ? pp->net() : Net::Unknown;
+                FileHashes vouched;
+                if (n == Net::ED2K || n == Net::Kad) {
+                    vouched.aich = h.aich;
+                } else if (n == Net::Http) {
+                    const QString uri = d->originalUri();
+                    if (uri.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) || uri.startsWith(QLatin1String("https://"), Qt::CaseInsensitive))
+                        vouched = engine::fileKinds(h);
+                }
+                FileHashes rest = h;
+                for (const auto k : {&FileHashes::ed2k, &FileHashes::aich, &FileHashes::sha1, &FileHashes::tth, &FileHashes::sha256,
+                                     &FileHashes::md5, &FileHashes::blake3})
+                    if (!(vouched.*k).isEmpty()) (rest.*k).clear();
+                const QString why = pp ? netName(n) : QStringLiteral("plugin");
+                if (!vouched.isEmpty()) d->learnHashes(vouched, true, why);
+                if (!rest.isEmpty()) d->learnHashes(rest, false, why);
             });
             QObject::connect(p, &NetworkPlugin::hashSetLearned, q,
                              [this](const QString &id, const QString &kind, qint64 unit, const QList<QByteArray> &hs) {
@@ -3725,6 +4449,15 @@ struct DownloadEngine::Private : public engine::EngineHost {
                 for (Download *d : std::as_const(list)) if (d->awaitsHashOf(p)) d->onFileHashed(f);
                 if (pendingSeeds.contains(p)) linkSeed(p);
             });
+            // [libfix-618] the library builds its shared files from its cache on the scan's thread (issue 77): a finished
+            // torrent reported before that found no file at its place (Download::torrentBack, the heal of a record that
+            // never took in its file's hashes) and was not looked at again. Once per engine, when the first scan has
+            // listed the shared folders (the cache is taken before that)
+            QObject::connect(ctx.library, &Library::scanListed, q, [this] {
+                if (stopped || libraryListed) return;
+                libraryListed = true;
+                for (Download *d : std::as_const(list)) d->torrentBack();
+            });
             // [net-611] a network switched off for a folder: what downloads into it is no longer served there, at once
             QObject::connect(ctx.library, &LibraryService::folderNetsChanged, q, [this] {
                 if (!stopped) updatePartials();
@@ -3739,6 +4472,8 @@ DownloadEngine::DownloadEngine(const EngineContext &ctx, QObject *parent)
     : TransferServiceBase(ctx.uploads, parent), d(std::make_unique<Private>())
 {
     d->q = this;
+    d->listWriter->setMaxThreadCount(1);   // [i77c-618] in order
+    d->listWriter->setObjectName(QStringLiteral("mx-engine-lists"));
     d->ctx = ctx;
     if (ctx.db) {
         d->daoPtr = std::make_unique<DownloadsDao>(ctx.db);
@@ -3767,7 +4502,26 @@ DownloadEngine::DownloadEngine(const EngineContext &ctx, QObject *parent)
 
 DownloadEngine::~DownloadEngine()
 {
+    const bool wasShutDown = d->stopped;
     d->stopped = true;
+    // [i77c-618] round 4: no run of the list writer reaches into the engine after this (EngineGate)
+    {
+        const std::lock_guard<std::mutex> g(d->gate->lock);
+        d->gate->alive = false;
+    }
+    // [i77c-618] kill-style: what was not written is not (the one that runs ends). Round 4: after shutdown() the newest
+    // saves were left to the list writer only where it was in a write of that list (Close now, a disk that hangs): it
+    // writes them on its own
+    if (!wasShutDown) {
+        const std::lock_guard<std::mutex> g(d->listWrites->lock);
+        d->listWrites->noMore = true;
+    }
+    d->listWriter->clear();
+    // [i77c-618] round 4: waited for within a bound (none after Close now, or when shutdown() already waited its cap for
+    // it). What may still run then is one write of a list: it holds ListWrites (shared) and copies of a snapshot, nothing
+    // of the engine (the other runs stopped at the gate above); the pool is left with it and ends with the program
+    const bool listsDone = d->listWriter->waitForDone(d->closeNow || d->listsLeft ? 0 : kShutdownCapMs);
+    if (!listsDone) qCWarning(lcEngine) << "a write of the engine's lists still runs: it ends by itself, the engine does not wait for it";
     d->endRecordLook();   // [own3-613]
     d->tickTimer.stop();
     if (d->ctx.library) {
@@ -3783,6 +4537,15 @@ DownloadEngine::~DownloadEngine()
     qDeleteAll(findChildren<Download *>(Qt::FindDirectChildrenOnly));
     *d->sampleStop = true;
     d->threadPool.waitForDone(2000);
+    // [sls-618] a store of a part file let go of while it waited in the path gate (behind an older store of its file: a
+    // removal or a restart that keeps the data, then the download again) outlives this pool when the engine ends without
+    // its shutdown or after Close now: when the older store ends, it runs on the shared pool, not on this one (SIGSEGV)
+    engine::PartStore::poolGone(&d->threadPool);
+    if (listsDone) delete d->listWriter;   // [i77c-618] round 4: (else left with the write it runs)
+    // [crashlie-618] r2: a write of the mark that hangs (the profile's disk) is not waited for: left with it (it holds
+    // nothing of the engine)
+    d->markWriter->clear();
+    if (d->markWriter->waitForDone(0)) delete d->markWriter;
 }
 
 // [net-611] before Library::start(): the paths (as busy paths, the library leaves them alone) and the identities (under
@@ -3808,7 +4571,8 @@ void DownloadEngine::start()
 {
     if (d->started) return;
     d->started = true;
-    QDir().mkpath(d->incompleteDir());
+    // [btaway-618] the folder of the partial files is not made here: when it is not there (a drive not mounted) a download
+    // with data on record waits for it (PartStore::open); one with nothing on record makes it when it begins
     // [dl-1] preview links / copies of the last session (one still open in a player stays)
     engine::Download::cleanPreviews(d->incompleteDir());   // [del-611] only what OctoMX made there, never by a folder's name
     d->uploadTotals->load();   // [ui-l]
@@ -3839,6 +4603,7 @@ void DownloadEngine::start()
         beginSession();
         d->ownSession = true;
     }
+    bool lateNamed = false;   // [crashlie-618] r2
     if (d->daoPtr) {
         const QList<DownloadRecord> recs = d->daoPtr->all();
         // [freeze-611] the sources of every row in one query (one query per row before); a restore below writes only
@@ -3850,15 +4615,32 @@ void DownloadEngine::start()
             Download *x = d->adopt(r);
             x->restoreState(r.engineState);
             x->noteFinishedBefore();   // [ui-k] before anything finishes in this session
+            const bool finishedAtLoad = x->isFinished();   // [crashlie-618] before an interrupted move may complete it
             x->resolveInterruptedMove();   // [safe-1]
             x->resolveInterruptedRename();   // [iss-12]
             // [ask-files] one that waits for the choice of its files has no data: nothing to check
-            if (d->uncleanStart && !x->isFinished() && !x->holdsForChoice()) x->setCheckFirst(true);   // one with nothing to check is cleared at once
+            // [crashlie-618] also one that became complete in the session that was not closed properly (its running mark
+            // names it) or just now (its interrupted move had ended): a disk that acknowledged syncs it did not do may have
+            // lost what that session wrote; it is checked before it says Complete, is seeded or shared (startCheckFirst)
+            // r2: also one completed after the mark's time (its note may be missing), or in the day before a mark that cannot
+            // be read; and one named in the mark of a session that ended properly during its check
+            // r2m: and one whose completion went on without its note on the disk (its record says so), after any end
+            const bool named = d->finishedUnclean.contains(r.id) || (finishedAtLoad && x->noteMissing());
+            const bool late = finishedAtLoad && d->checkCompletedAfter.isValid()
+                              && (r.completed.isValid() ? r.completed > d->checkCompletedAfter : d->namesUnknown);
+            if (((d->uncleanStart && (!finishedAtLoad || late)) || (finishedAtLoad && named)) && !x->holdsForChoice()) {
+                x->setCheckFirst(true);   // one with nothing to check is cleared at once
+                if (finishedAtLoad && !d->finishedNoted.contains(r.id)) {   // named until its check ends
+                    d->finishedNoted.insert(r.id);
+                    lateNamed = true;
+                }
+            }
             QList<SearchSource> srcs;
             for (const SourceRecord &s : sources.value(r.id)) srcs << s.source;
             x->addSources(srcs, nullptr, true);
         }
     }
+    if (lateNamed) d->queueMark();   // [crashlie-618] r2
     {   // [slsk-1] when every one knows its file. [freeze-611] The folder is listed once (one listing per download took
         // 2.5 s of the start with 5,000 rows): the files that end in .part, by the id they would belong to (<id>.part,
         // <id>-<8 hex digits>.part); each download keeps its own rule (Download::ownPartFile) of what goes
@@ -3873,6 +4655,19 @@ void DownloadEngine::start()
         for (Download *x : std::as_const(d->list)) {
             const auto it = byId.constFind(x->id());
             if (it != byId.constEnd()) x->removeStaleParts(it.value());
+        }
+        // [ghost-618] the part files of no download in the list and no kept one (an earlier version's, a removal a stop cut):
+        // counted and named by startAudit(), never deleted here
+        QSet<QString> known;
+        for (const Download *x : std::as_const(d->list)) known.insert(x->id());
+        for (const auto &k : std::as_const(d->kept)) known.insert(k.rec.id);
+        for (const QFileInfo &fi : parts) {
+            const QString n = fi.fileName();
+            if (!n.endsWith(QLatin1String(".part"))) continue;
+            const bool suffixed = n.size() > 14 && n.at(n.size() - 14) == QLatin1Char('-');
+            if (known.contains(n.chopped(5)) || (suffixed && known.contains(n.left(n.size() - 14)))) continue;
+            d->orphanParts << fi.absoluteFilePath();
+            d->orphanPartBytes += fi.size();
         }
     }
     // [safe-1] markers of moves to the target folder whose download is gone (finished ones are
@@ -3939,6 +4734,7 @@ void DownloadEngine::start()
     }
     d->resumeDeletes();   // [del-1] deletes the last session did not finish
     d->reconcileTorrents();   // [seed-611] every torrent of the backend has its row, its note or leaves
+    d->startAudit();   // [ghost-618] what runs or waits without a row, in one line
     QTimer::singleShot(0, this, [this] { d->sweepRecords(); });   // [del-611] the records of files that went (6.10's too)
     // [safe-1] torrents to be checked are paused in the backend until their check (nothing of them is
     // sent to peers before it); the check runs a paused torrent and pauses it again
@@ -3981,15 +4777,154 @@ bool DownloadEngine::endedWhileClosing() const { return d->endedWhileClosing; }
 
 namespace {
 const char kMarkClosing[] = "OctoMX is closing";
+const char kMarkRunning[] = "OctoMX is running";   // [crashlie-618] r2
+const char kMarkEnded[] = "OctoMX ended properly";   // [crashlie-618] r2: + the names whose check a quit cut
+const char kMarkFinished[] = "complete in this session: ";   // [crashlie-618] + the download's id
 
-void writeMark(const QString &path, const QString &text)
+// [crashlie-618] r2: the mark's text in a file of its own, synced, then renamed over the mark: a cut leaves the old mark or
+// the new one (never one cut short, or empty: "unclean, nobody named"). The rename under the gate (no write of a note after
+// the end's mark); the syncs outside it (Close now waits for none)
+bool writeSyncedFile(const QString &path, const QByteArray &data)
 {
     QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
-    f.write(text.toUtf8());
-    durable::syncFile(f);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+#ifdef MX_TEST_HOOKS
+    if (Q_UNLIKELY(qEnvironmentVariableIntValue("MX_TEST_MARK_CUT") > 0)) {   // tests: the process ends between the open and the data
+        qCWarning(lcEngine) << "test hook: the process ends in a write of the running mark (MX_TEST_MARK_CUT)";
+        std::_Exit(3);
+    }
+#endif
+    bool ok = f.write(data) == data.size() && f.flush();
+#ifdef MX_TEST_HOOKS
+    // [crashlie-618] r2m tests: the mark's sync takes this long (read at each write: a test sets it in the middle of a run)
+    if (const int ms = qEnvironmentVariableIntValue("MX_TEST_MARK_SLOW_SYNC_MS"); Q_UNLIKELY(ms > 0)) QThread::msleep(ulong(ms));
+#endif
+    ok = ok && durable::syncFile(f);
+    f.close();
+    return ok;
+}
+
+// [crashlie-618] r2m: end marks of Private::endMark still on the mark's thread (one left after its 3 s): endRunningMark
+// writes nothing meanwhile (two writers of one mark; a late rename would put "closing" back over its end)
+std::atomic<int> g_markEndsRunning{0};
+
+bool replaceFile(const QString &from, const QString &to)
+{
+    std::error_code ec;   // replaces the file at once (POSIX rename; MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows)
+    std::filesystem::rename(std::filesystem::path(QDir::toNativeSeparators(from).toStdWString()),
+                            std::filesystem::path(QDir::toNativeSeparators(to).toStdWString()), ec);
+    return !ec;
+}
+
+template <typename Gate>
+void writeMarkNow(const QString &mark, const QByteArray &text, qint64 seq, const std::shared_ptr<Gate> &g, bool end)
+{
+    if (!end && g->ended.load()) return;   // the end's mark (or its removal) came first
+    const QString tmp = mark + (end ? QStringLiteral(".ending") : QStringLiteral(".new"));   // r2m: not endRunningMark's ".end"
+    bool ok = writeSyncedFile(tmp, text);
+    if (ok) {
+        QMutexLocker l(&g->mutex);
+        ok = (end || !g->ended.load()) && replaceFile(tmp, mark);
+    }
+    if (!ok) {
+        QFile::remove(tmp);
+        return;
+    }
+    durable::syncDir(QFileInfo(mark).absolutePath());
+    if (seq > 0) g->synced.store(seq);
+}
+
+QStringList namesIn(const QByteArray &body)
+{
+    QStringList ids;
+    for (const QByteArray &l : body.split('\n'))
+        if (l.startsWith(kMarkFinished)) ids << QString::fromLatin1(l.mid(int(qstrlen(kMarkFinished))).trimmed());
+    ids.removeAll(QString());
+    return ids;
 }
 } // namespace
+
+QString DownloadEngine::Private::markText() const
+{
+    QStringList ids(finishedNoted.cbegin(), finishedNoted.cend());
+    ids.sort();
+    QString t = markHead;
+    for (const QString &id : std::as_const(ids)) t += QLatin1String(kMarkFinished) + id + QLatin1Char('\n');
+    return t;
+}
+
+// [crashlie-618] r2: the mark as it is now, written on the mark's thread; the number of that write (noteSynced)
+qint64 DownloadEngine::Private::queueMark()
+{
+    const QString mark = runningMarkPath(ctx.profileDir);
+    if (mark.isEmpty() || !markWriter || markGate->ended.load()) return 0;
+    const qint64 seq = ++markSeq;
+    markWriter->setMaxThreadCount(1);
+    markWriter->start([mark, text = markText().toUtf8(), seq, g = markGate] { writeMarkNow(mark, text, seq, g, false); });
+    return seq;
+}
+
+// [crashlie-618] r2: its check after the stop ended, or its row went: no longer named (the carry-over does not only grow)
+void DownloadEngine::Private::forgetNamed(const QString &id)
+{
+    finishedUnclean.remove(id);
+    noteSeqOf.remove(id);
+    if (finishedNoted.remove(id) && sessionBegun && !stopped) queueMark();
+}
+
+// [crashlie-618] r2: the named finished downloads whose check has not ended (a quit during it): still named at the end
+QStringList DownloadEngine::Private::stillToCheck() const
+{
+    QStringList ids;
+    for (const QString &id : finishedNoted)
+        if (Download *x = byId.value(id); x && x->isFinished() && x->checkFirst()) ids << id;
+    ids.sort();
+    return ids;
+}
+
+// [crashlie-618] r2: the end's mark ("closing": everything is saved; "properly": the program ends), on the mark's thread,
+// waited for 3 s at most (a hung profile disk does not hold the end: the mark it leaves then says "unclean": a start that
+// checks). Properly and nobody to name: the mark goes
+void DownloadEngine::Private::endMark(bool properly)
+{
+    const QString mark = runningMarkPath(ctx.profileDir);
+    if (mark.isEmpty() || !markWriter) return;
+    const QStringList ids = stillToCheck();
+    if (properly && ids.isEmpty()) {
+        QFile::remove(mark);
+        return;
+    }
+    QString text = properly ? QStringLiteral("%1: still to be checked\n").arg(QLatin1String(kMarkEnded))
+                            : QStringLiteral("%1: everything is saved\n").arg(QLatin1String(kMarkClosing));
+    for (const QString &id : ids) text += QLatin1String(kMarkFinished) + id + QLatin1Char('\n');
+    ++g_markEndsRunning;   // r2m
+    markWriter->start([mark, t = text.toUtf8(), g = markGate] {
+        writeMarkNow(mark, t, 0, g, true);
+        --g_markEndsRunning;
+    });
+    if (!markWriter->waitForDone(3000)) qCWarning(lcEngine) << "the running mark's end is not written in 3 s (the profile's disk): left to its thread";
+}
+
+void DownloadEngine::endRunningMark(const QString &profileDir)
+{
+    const QString mark = runningMarkPath(profileDir);
+    if (mark.isEmpty()) return;
+    if (g_markEndsRunning.load() > 0) {   // [crashlie-618] r2m: the engine's end mark is still written: it stays as that write leaves it
+        qCWarning(lcEngine) << "the running mark's end is still being written: left as that write leaves it";
+        return;
+    }
+    QFile f(mark);
+    const QStringList ids = f.open(QIODevice::ReadOnly) ? namesIn(f.read(1 << 20)) : QStringList();
+    f.close();
+    if (ids.isEmpty()) {
+        QFile::remove(mark);
+        return;
+    }
+    QString text = QStringLiteral("%1: still to be checked\n").arg(QLatin1String(kMarkEnded));
+    for (const QString &id : ids) text += QLatin1String(kMarkFinished) + id + QLatin1Char('\n');
+    const QString tmp = mark + QStringLiteral(".end");
+    if (!writeSyncedFile(tmp, text.toUtf8()) || !replaceFile(tmp, mark)) QFile::remove(tmp);
+}
 
 void DownloadEngine::beginSession()
 {
@@ -3999,21 +4934,82 @@ void DownloadEngine::beginSession()
     const QString mark = runningMarkPath(d->ctx.profileDir);
     if (mark.isEmpty()) return;
     QFile old(mark);
-    if (old.exists()) {
-        d->endedWhileClosing = old.open(QIODevice::ReadOnly) && old.read(200).startsWith(kMarkClosing);
-        d->uncleanStart = !d->endedWhileClosing;
+    const bool hadMark = old.exists();
+    if (hadMark) {
+        const QDateTime markTime = QFileInfo(mark).lastModified();
+        const QByteArray body = old.open(QIODevice::ReadOnly) ? old.read(1 << 20) : QByteArray();
         old.close();
+        d->endedWhileClosing = body.startsWith(kMarkClosing);
+        const bool endedProperly = body.startsWith(kMarkEnded);   // [crashlie-618] r2
+        d->uncleanStart = !d->endedWhileClosing && !endedProperly;
+        // [crashlie-618] the downloads that became complete in that session (Private::noteFinishing); r2: or whose check a
+        // proper end cut
+        for (const QString &id : namesIn(body)) d->finishedUnclean.insert(id);
+        if (d->uncleanStart) {   // [crashlie-618] r2
+            const QDateTime now = QDateTime::currentDateTime();
+            const QDateTime at = markTime.isValid() && markTime <= now.addSecs(60) ? markTime : QDateTime();
+            if (body.startsWith(kMarkRunning)) {
+                // a completion whose note never got to the disk (it waited 5 s for it, then went on): completed after the
+                // mark's last write (each write has every name noted before it). r2m: 6 s before it, the safe side (a
+                // completion's time is stored to the second, the mark's by the file system; the extra ones are named anyway)
+                if (at.isValid()) d->checkCompletedAfter = at.addSecs(-6);
+            } else {   // there, but nothing in it can be read (empty, zeros): what it named is not known
+                d->namesUnknown = true;
+                d->checkCompletedAfter = (at.isValid() ? at : now).addSecs(-24 * 3600);
+                qCWarning(lcEngine) << "the running mark of the last session cannot be read: the downloads completed in the day before"
+                                    << d->checkCompletedAfter.toString(Qt::ISODate) << "are checked too";
+            }
+        }
     }
-    writeMark(mark, QStringLiteral("OctoMX is running (pid %1) since %2\n").arg(QCoreApplication::applicationPid())
-                        .arg(QDateTime::currentDateTime().toString(Qt::ISODate)));
+    // [crashlie-618] those stay named until their check ends: a stop before it leaves them to be checked
+    d->markHead = QStringLiteral("%1 (pid %2) since %3\n").arg(QLatin1String(kMarkRunning)).arg(QCoreApplication::applicationPid())
+                      .arg(QDateTime::currentDateTime().toString(Qt::ISODate));
+    d->finishedNoted = d->finishedUnclean;
+    // [i77-618] the start's mark is synced on a thread (on a disk busy with the checks of a start the sync waits seconds,
+    // and the window's thread with it). [crashlie-618] r2: on the mark's thread, a new file renamed over the old one: until
+    // then the old mark (with its names) stays
+    // No mark before (the last session ended properly): nothing to lose, the mark is in the file at once (a crash of the
+    // program sees it; unsynced), the synced one follows
+    if (!hadMark) {
+        QFile now(mark);
+        if (now.open(QIODevice::WriteOnly | QIODevice::Truncate)) now.write(d->markText().toUtf8());
+    }
+    const qint64 seq = d->queueMark();
+    for (const QString &id : std::as_const(d->finishedUnclean)) d->noteSeqOf.insert(id, seq);
     if (d->uncleanStart) qCWarning(lcEngine) << "the last session was not closed properly: downloads with data are checked first";
     if (d->endedWhileClosing) qCWarning(lcEngine) << "the last session ended unexpectedly while closing: everything was saved";
+    if (!d->uncleanStart && !d->finishedUnclean.isEmpty())
+        qCInfo(lcEngine) << "finished downloads whose check after a stop without the close did not end:" << d->finishedUnclean.size() << "(checked now)";
+}
+
+// [crashlie-618] a download becomes complete (its completion begins, or its record says Complete): named in the running
+// mark, so a start after a stop without the close checks it (start()). The ids of this session and of the unclean ones
+// before it only, each until its check ended or its row went (forgetNamed). The write is queued on the mark's own thread
+// when the completion begins; r2: the record says Complete only once that write is on the disk (noteSynced: the
+// completion waits for it, 5 s at most)
+void DownloadEngine::Private::noteFinishing(Download *x)
+{
+    if (!sessionBegun || stopped || runningMarkPath(ctx.profileDir).isEmpty() || finishedNoted.contains(x->id())) return;
+    finishedNoted.insert(x->id());
+    if (const qint64 seq = queueMark()) noteSeqOf.insert(x->id(), seq);
+}
+
+// [crashlie-618] the end: a quit waits for the notes queued (until the end's mark they are what a kill leaves), at most a
+// few writes of a small file; Close now waits for none (the session ends properly: its end's mark makes them moot), the
+// queued ones are dropped and a write that runs ends first (the gate: only its rename is waited for)
+void DownloadEngine::Private::settleMarkWrites()
+{
+    if (!markWriter) return;
+    if (!closeNow) markWriter->waitForDone(5000);
+    else markWriter->clear();
+    QMutexLocker l(&markGate->mutex);
+    markGate->ended = true;
 }
 
 void DownloadEngine::sessionSaved()
 {
-    if (const QString mark = runningMarkPath(d->ctx.profileDir); !mark.isEmpty())
-        writeMark(mark, QStringLiteral("%1: everything is saved\n").arg(QLatin1String(kMarkClosing)));
+    d->settleMarkWrites();   // [crashlie-618]
+    d->endMark(false);   // [crashlie-618] r2
 }
 
 QString DownloadEngine::runningMarkPath(const QString &profileDir)
@@ -4029,13 +5025,23 @@ void DownloadEngine::shutdown()
     QElapsedTimer t;
     t.start();
     beginShutdown();
+    const qint64 stoppedAt = t.elapsed();   // [small-618] the ends of the stages, named in the line of a long shutdown
     // [safe-1] every part file written and synced, as long as it takes (a hung disk: the last resort
     // cap), then the records, which claim only what is synced
     bool saved = true;
+    // [i77b-618] the part stores let go of (removed, restarted, replaced) end their last tasks first, here as the rest of
+    // this stage: a new store of the same file runs only then, and what waits for them (a kept record's claims, a delete,
+    // a restart's delete) is done now, before the records and the deletes are written
+    saved &= engine::PartStore::waitClosing(d->closeNow ? 0 : int(qMax<qint64>(0, kShutdownCapMs - t.elapsed())));
     for (Download *x : std::as_const(d->list))
         saved &= x->shutdown(d->closeNow ? 0 : int(qMax<qint64>(0, kShutdownCapMs - t.elapsed())));
+    const qint64 savedAt = t.elapsed();
     // [del-1] a delete that runs ends within the same rules; what is not done stays in pending-deletes.json and the next
     // start finishes it (a delete still waiting for its torrent to leave the session too)
+    // [i77c-618] the deletes the list writer still holds (each after its record) reach the disposer first
+    // [i77c-618] round 4: what it still holds when the wait ends (Close now) is not run: the deletes are in
+    // pending-deletes.json (written below), the rows that wait go by rowsGoneNow()
+    if (!d->listWriter->waitForDone(d->closeNow ? 0 : int(qMax<qint64>(0, kShutdownCapMs - t.elapsed())))) d->listWriter->clear();
     if (d->disposer.pending() > 0) {
         if (d->closeNow) d->disposer.stop();
         d->disposer.closing();   // [own2-612] a read for a proof (a file of zeros, as large as it may be) is not waited for
@@ -4051,21 +5057,47 @@ void DownloadEngine::shutdown()
             qCWarning(lcEngine) << "deletes not finished while closing:" << d->disposer.pending() << "of" << busy << "(finished at the next start)";
         }
     }
+    const qint64 deletesAt = t.elapsed();
+    d->leftWordsAtQuit();   // [i77e-618]
     d->stopped = true;
+    d->listsEnding = true;
     d->saveDeletes();
+    d->listsEnding = false;
+    // [i77-618] the newest save of each list, if the list writer has not made it: here, synced; then the rows that waited
+    // for them go. [i77c-618] round 4: a list the list writer is in a write of is waited for within the cap (not at all
+    // with Close now: the window's thread waits for no sync it did not ask for); if it still is, the list writer writes
+    // the newest save after it, and the rows that wait for that list stay (rowsGoneNow)
+    for (int w = 0; w < Private::ListWrites::Count; ++w)
+        if (!d->endList(w, d->closeNow ? 0 : int(qMax<qint64>(0, kShutdownCapMs - t.elapsed())))) d->listsLeft = true;
+    if (d->listsLeft) qCWarning(lcEngine) << "the engine's lists are still being written on their thread: left to it";
+    d->rowsGoneNow();   // [i77c-618]
     if (d->ctx.library) {
         d->ctx.library->setPartialProvider({}, {});
         d->ctx.library->setPartialDetails({});
         d->ctx.library->setPartialLister({});   // [share-ed2k] round 2
     }
     d->uploadTotals->setClosing();   // [ui-l] uploads end after this, when the networks stop
+    QElapsedTimer dbTime;   // [small3-618] the database's commits: with the write of the delete list, the syncs of the records
+    dbTime.start();
     if (d->ctx.db) d->ctx.db->flush();
+    const qint64 databaseMs = dbTime.elapsed();
     // the records are stored. The mark stays until the networks have stopped too (the torrents' resume
     // data is saved by the plugin's stop(), which runs after this) and the program ends: the core's part
-    if (d->ownSession)
-        if (const QString mark = runningMarkPath(d->ctx.profileDir); !mark.isEmpty()) QFile::remove(mark);
-    qCInfo(lcEngine) << "engine shut down in" << t.elapsed() << "ms:"
-                     << (saved ? "every download is saved" : "not everything was saved in time, it is downloaded again");
+    d->settleMarkWrites();   // [crashlie-618] no queued write of the mark after this
+    if (d->ownSession) d->endMark(true);   // [crashlie-618] r2: it goes, unless a finished download's check did not end
+    const qint64 total = t.elapsed();
+    if (total < kShutdownStagesFromMs) {
+        qCInfo(lcEngine) << "engine shut down in" << qint64(total) << "ms:"
+                         << (saved ? "every download is saved" : "not everything was saved in time, it is downloaded again");
+    } else {   // [small-618] where the time went: stopping the sources and checks, syncing the part files (and their
+               // records queued), the deletes that run, the records; [small3-618] in these the two writes that sync (the
+               // delete list's write itself, the database's commits): the rest of the records stage is no sync
+        qCInfo(lcEngine).nospace() << "engine shut down in " << qint64(total) << " ms (stopping transfers " << qint64(stoppedAt)
+                                   << ", saving downloads " << qint64(savedAt - stoppedAt) << ", deletes " << qint64(deletesAt - savedAt)
+                                   << ", records " << qint64(total - deletesAt) << " (delete list " << qint64(d->listWrites->deletesWriteMs.load())
+                                   << ", database " << qint64(databaseMs) << ")): "
+                                   << (saved ? "every download is saved" : "not everything was saved in time, it is downloaded again");
+    }
 }
 
 int DownloadEngine::knownSourceCount() const
@@ -4358,6 +5390,12 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         if (x) {
             const QList<int> more = x->missingFiles(want);
             // [ask-files] it waits for the user's choice already: the window is offered again (with the file asked for)
+            if (!more.isEmpty() && x->keptChangedNoRestart()) {   // [btaway-618] round 8d: refused, with the row's reason
+                qCInfo(lcEngine) << "request for" << userText(req.name) << "meets download" << x->id() << "kept as changed: not widened";
+                emit downloadNotice(x->id(), Download::keptChangedText());
+                place(x);
+                return x->id();
+            }
             if (x->choosingFiles() == 2) {
                 qCInfo(lcEngine) << "request for" << userText(req.name) << "meets download" << x->id() << "that waits for the choice of its files";
                 place(x);
@@ -4388,6 +5426,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
                 }
             } else if (x->isFinished()) {
                 qCInfo(lcEngine) << "download of" << userText(req.name) << "already complete in" << x->id();
+                if (x->keptChangedState()) emit downloadNotice(x->id(), Download::keptChangedText());   // [btfix10-618] (8)
                 openAlready(x->id(), x->record().name);
                 place(x);
                 return x->id();
@@ -4401,8 +5440,27 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
             }
         }
     }
+    // [btfix10-618] (8) a row of the torrent that is not widened (one file, held for its folder, kept as changed, asking for
+    // its files; or a request limited to I2P): that row, never a second row of the torrent
+    // [btfix11-618] a request that joins a running download below (same hash or address) still does: its hashes and sources
+    // are merged into it (a row held for its folder or asking for its files takes nothing)
+    const auto joins = [&req](const Download *x) {
+        return !x->isFinished() && x->folderWaitingFor().isEmpty() && x->choosingFiles() == 0
+               && (req.hashes.isEmpty() ? !req.uri.isEmpty() && x->originalUri() == req.uri.trimmed() : x->hashes().matches(req.hashes));
+    };
+    Download *const joined = torrent ? d->sameTorrentRow(req) : nullptr;
+    if (Download *x = joined; x && !joins(x)) {
+        qCInfo(lcEngine) << "request for" << userText(req.name.isEmpty() ? req.uri : req.name) << "meets download" << x->id()
+                         << "of the same torrent: no second row";
+        if (x->keptChangedState()) emit downloadNotice(x->id(), Download::keptChangedText());
+        else if (!x->hidden()) openAlready(x->id(), x->record().name);   // (asked for "only over I2P": it is not)
+        place(x);
+        pausedNote(x);
+        return x->id();
+    }
     // join a download of the same file
     for (Download *x : std::as_const(d->list)) {
+        if (joined && x != joined) continue;   // [btfix11-618] the row of its torrent, as looked at above
         const bool sameHash = !req.hashes.isEmpty() && x->hashes().matches(req.hashes);
         const bool sameUri = req.hashes.isEmpty() && !req.uri.isEmpty() && x->originalUri() == req.uri.trimmed();
         if (!sameHash && !sameUri) continue;
@@ -4421,6 +5479,7 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         }
         x->mergeRequest(req);
         place(x);
+        if (joined) pausedNote(x);   // [btfix11-618]
         d->requestRebalance();
         return x->id();
     }
@@ -4431,10 +5490,11 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
         if (x->torrentId().isEmpty()) place(x);
         return x->id();
     }
-    // already in the library?
+    // already in the library? [libfix-618] also in the first seconds of a start (a link that started OctoMX), before the
+    // library has taken in its hash cache: from the stored hashes (findByHashAtStart)
     if (d->ctx.library && !req.hashes.isEmpty() && !req.again) {   // [ask-612] not when the user said "download it again"
         SharedFile f;
-        if (d->ctx.library->findByHash(req.hashes, &f) && QFileInfo::exists(f.path) && !f.path.endsWith(QLatin1String(".part"))) {
+        if (d->ctx.library->findByHashAtStart(req.hashes, &f) && QFileInfo::exists(f.path) && !f.path.endsWith(QLatin1String(".part"))) {
             DownloadRecord r;
             r.id = newDownloadId();
             r.name = f.name.isEmpty() ? req.name : f.name;
@@ -4471,7 +5531,17 @@ QString DownloadEngine::download(const DownloadRequest &reqIn)
     const bool stream = d->nextStream;   // [str-1]
     d->nextStream = false;
     const QString streamDir = stream ? QDir(d->nextStreamDir).filePath(r.id) : QString();
-    if (stream) r.saveDir = streamDir;
+    if (stream) {
+        // [i77b-618] r5: its folder is not made through an incomplete folder that is not there while downloads of the list
+        // have their data in it (a drive not mounted: nothing is made at its place); not there and holding none (a new
+        // profile, a folder the user emptied): made
+        const QString inc = QFileInfo(QDir::cleanPath(d->nextStreamDir)).absolutePath();
+        if (engine::PartStore::folderClaimed(inc) && !QFileInfo(inc).isDir()) {
+            qCWarning(lcEngine) << "stream not started: the incomplete folder" << userText(inc) << "is not there";
+            return QString();
+        }
+        r.saveDir = streamDir;
+    }
     const bool paused = !stream && (req.startPaused || (d->ctx.settings && d->ctx.settings->b(keys::transfers::StartPaused)));
     r.state = int(paused ? TransferState::Paused : TransferState::Queued);
     r.statusText = transferStateTyped(TransferState(r.state));
@@ -4563,19 +5633,31 @@ QList<HereFile> DownloadEngine::hereFor(const DownloadRequest &reqIn) const
     QList<SearchSource> srcs;
     Download *t = req.hashes.isEmpty() ? nullptr : d->torrentDownloadFor(req, &want, &srcs);
     if (!t) t = d->fileTorrentDownload(req, &want, &srcs);   // [mine-612] a .torrent of this computer
-    if (t && t->isFinished() && t->missingFiles(want).isEmpty()) {
+    // [btfix11-618] a row kept as changed, or whose files are not all there now, is not "here": the request goes on and
+    // meets that row (its reason is told, or the row is shown: download())
+    if (!t) {   // [btfix10-618] (8) a finished row of the torrent that is not widened (one file): here, whole
+        Download *y = d->sameTorrentRow(req);
+        const QList<int> asked = req.hashes.btFileIndex >= 0 ? QList<int>{req.hashes.btFileIndex} : req.wantedFiles;
+        if (y && y->filesHere() && y->hasAsked(asked) && y->folderWaitingFor().isEmpty() && !y->record().savePath.isEmpty())
+            return {HereFile{QDir::cleanPath(y->record().savePath), name.isEmpty() ? y->record().name : name, y->id(), true}};
+    }
+    if (t && t->filesHere() && t->hasAsked(want)) {
         if (!t->record().savePath.isEmpty())
             out << HereFile{QDir::cleanPath(t->record().savePath), name.isEmpty() ? t->record().name : name, t->id(), true};
         return out;
     }
     if (req.hashes.isEmpty()) return out;
     for (const Download *x : std::as_const(d->list)) {
-        if (!x->isFinished() || x->hidden() || x->record().savePath.isEmpty() || !x->hashes().matches(req.hashes)) continue;
+        if (!x->filesHere() || x->hidden() || x->record().savePath.isEmpty() || !x->hashes().matches(req.hashes)) continue;
+        // [btfix11-618] met by the torrent's hash: the files asked for must be known to be there (see hasAsked)
+        if (!x->torrentId().isEmpty() && req.hashes.btih.size() == 20 && x->hashes().btih == req.hashes.btih
+            && !x->hasAsked(req.hashes.btFileIndex >= 0 ? QList<int>{req.hashes.btFileIndex} : req.wantedFiles))
+            continue;
         out << HereFile{QDir::cleanPath(x->record().savePath), name.isEmpty() ? x->record().name : name, x->id(), !x->torrentId().isEmpty()};
         return out;
     }
     SharedFile f;
-    if (d->ctx.library && d->ctx.library->findByHash(req.hashes, &f) && !f.path.endsWith(QLatin1String(".part")))
+    if (d->ctx.library && d->ctx.library->findByHashAtStart(req.hashes, &f) && !f.path.endsWith(QLatin1String(".part")))   // [libfix-618]
         out << HereFile{QDir::cleanPath(f.path), name.isEmpty() ? f.name : name, QString(), false};
     return out;
 }
@@ -4669,6 +5751,22 @@ DownloadDiskInfo DownloadEngine::diskInfo(const QString &id) const
 {
     if (Download *x = d->byId.value(id)) return x->diskInfo();
     return {};
+}
+
+QStringList DownloadEngine::diskPaths(const QString &id) const
+{
+    QStringList out;
+    Download *x = d->byId.value(id);
+    if (!x) return out;
+    const engine::DiskPlan pl = x->diskPlan(false);   // (false: not a delete, the worker is not asked)
+    if (!pl.save.isEmpty()) {
+        out << pl.save;
+        for (const QString &f : pl.files) out << QDir(pl.save).filePath(f);
+    }
+    if (!pl.parts.isEmpty()) out << pl.parts;
+    if (!pl.path.isEmpty()) out << pl.path;
+    out << pl.busy;
+    return out;
 }
 
 // [del-611] the plans are taken here (from what the downloads know, no look at the disk); the look runs on the global
@@ -4777,8 +5875,8 @@ void DownloadEngine::setPriority(const QString &id, int priority)
 void DownloadEngine::clearCompleted()
 {
     const QList<Download *> l = d->list;
-    for (Download *x : l)
-        if (finishedState(TransferState(x->record().state))) d->removeDownload(x, FileRemoval::Keep);
+    for (Download *x : l)   // [crashlie-618] r2: not one that waits for its check (it is not proved complete yet)
+        if (finishedState(TransferState(x->record().state)) && !x->checkFirst()) d->removeDownload(x, FileRemoval::Keep);
     if (m_uploads) m_uploads->clearFinished();
 }
 
@@ -5235,6 +6333,29 @@ void DownloadEngine::setNextStream(int fileIndex, const QString &cacheDir)
 }
 
 void DownloadEngine::clearNextStream() { d->nextStream = false; }
+
+// [ghost-618] tests: the row goes from the list underneath its download (which goes on as it was), and comes back
+void DownloadEngine::testDropRowUnderneath(const QString &id)
+{
+    Download *x = d->byId.value(id);
+    if (!x) return;
+    d->list.removeAll(x);
+    d->byId.remove(id);
+    d->droppedForTest.insert(id, x);
+}
+
+void DownloadEngine::testPutRowBack(const QString &id)
+{
+    Download *x = d->droppedForTest.take(id);
+    if (!x) return;
+    d->list << x;
+    d->byId.insert(id, x);
+    d->rowsDirty = true;
+}
+
+QPair<qint64, qint64> DownloadEngine::testRowsTellCounts() const { return {d->rowsSetBuilds, d->rowsIdsSent}; }   // [ghost-618] r2
+
+QString DownloadEngine::startAudit() const { return d->auditText; }   // [ghost-618]
 
 QString DownloadEngine::streamCacheRoot() const { return QDir(d->incompleteDir()).filePath(QStringLiteral("Streams")); }
 

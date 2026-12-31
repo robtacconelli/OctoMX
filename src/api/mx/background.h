@@ -6,6 +6,7 @@
 #include <QtCore/QFile>
 #include <QtCore/QString>
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -26,6 +27,21 @@ bool lowerThread(Level level);
 
 // What lowerThread() did to the calling thread, for the tests and the log: "nice 19, io idle".
 QString threadPriorityText();
+
+// [dblock-618] While it lives, a thread lowered to Idle reads and writes the disk at the normal priority again (its CPU
+// priority stays): around SQLite's write lock. A commit may sync the database's log while it holds that lock, and the
+// window's writers wait for it: at the idle disk class on a busy disk that sync waited behind everything else, the
+// window stood 5 s each time and its writes were lost ("database is locked"). Nothing on other threads and levels
+class NormalIo {
+public:
+    NormalIo();
+    ~NormalIo();
+    NormalIo(const NormalIo &) = delete;
+    NormalIo &operator=(const NormalIo &) = delete;
+
+private:
+    int m_saved = -1;   // what to put back; -1: nothing was changed
+};
 
 // Sequential reader in blocks. Linux: pages that were not in the disk cache before the read are dropped
 // again after it, so reading a terabyte does not push out what other programs keep there; pages that were
@@ -77,5 +93,11 @@ int openUnder(const QString &path);          // Readers with a file at or under 
 quint64 holdFiles(const QString &path);      // a token for releaseFiles(); never 0
 void releaseFiles(quint64 token);
 bool heldFile(const QString &path);          // at or under a path that is held now
+
+// [onepass-618] tests: every block a Reader of this process reads: the path it opened, the offset of the block and the
+// bytes read (called on the reading thread, after the read). Empty (the default): nothing is called. Set it while no
+// Reader reads.
+using ReadTally = std::function<void(const QString &path, qint64 offset, qint64 bytes)>;
+void setReadTally(ReadTally tally);
 
 } // namespace mx::background

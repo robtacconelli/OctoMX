@@ -111,12 +111,15 @@ private slots:
     void intactNothingFetched();
     void pausedPartialDamagedHeld();
     void finishedFileGoneOrChanged();
+    void keptChangedMovedAway();   // [btfix9-618]
     void wholeFileChecksumOnly();
     void noChecksumAtAll();
     void restartDownloads();
     void restartTorrentBundle();
     void programRestartDuringCheckAndRepair();
     void pauseDuringCheck();
+    void stopATorrentsCheckAtItsEnd_data();
+    void stopATorrentsCheckAtItsEnd();
     void manyAtOnceWaitTheirTurn();
 };
 
@@ -339,6 +342,67 @@ void TstEngineVerify::finishedFileGoneOrChanged()
         QCOMPARE(readFile(path), before);
         QCOMPARE(QFileInfo::exists(path), mode != 0);
     }
+}
+
+// [btfix9-618] a finished eD2k download kept as changed (the check after a stop that was not proper found its file
+// changed after it finished: Download::keepChanged; set here in its record) whose file the user then moved away. There is
+// no torrent to fetch from: Verify File says the file is gone and that Restart Download fetches it again, which is true
+// now (nothing is at its name, Restart is offered) and is what Restart then does; the moved file is never touched
+void TstEngineVerify::keptChangedMovedAway()
+{
+    Env env(QStringLiteral("ver-kept-away"));
+    const QByteArray data = randomBytes(int(P) + 54321, 7811);
+    SourceConfig c;
+    c.data = data;
+    c.hashSet = ed2kParts(data);
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges);
+    const QString uri = QStringLiteral("ed2k://kept-away");
+    const SearchSource s = ed->addSource(uri, c, QStringLiteral("198.51.100.8:4662"));
+    env.engineUp();
+    const QString id = env.engine->download(req(QStringLiteral("Harbour Lights.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY2(env.waitDone(id, 60000), qPrintable(env.info(id).statusText));
+    const QString path = env.info(id).savePath;
+    env.engineDown(true);
+    {   // kept as changed (the state keepChanged leaves), and the user's change of the same size
+        DownloadsDao dao(env.db.get());
+        DownloadRecord r;
+        QVERIFY(dao.get(id, &r));
+        QVariantMap m = QCborValue::fromCbor(r.engineState).toVariant().toMap();
+        m.insert(QStringLiteral("damaged"), true);
+        m.insert(QStringLiteral("keptChanged"), true);
+        r.engineState = QCborValue::fromVariant(m).toCbor();
+        QVERIFY(dao.upsert(r));
+        env.db->flush();
+        QVERIFY(damage(path, P / 2, 4096));
+    }
+    const QByteArray changed = readFile(path);
+    env.engineUp();
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).state == TransferState::Completed; }, 10000));
+    QString why;
+    QVERIFY2(!env.engine->canRestartDownload(id, &why), "a row kept as changed with its file there offers Restart Download");
+    // the user moves the changed file away
+    const QString away = env.root + QStringLiteral("/kept/Harbour Lights (mine).bin");
+    QVERIFY(QDir().mkpath(QFileInfo(away).absolutePath()));
+    QVERIFY(QFile::rename(path, away));
+    const qint64 servedBefore = ed->served(uri);
+    QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+    QVERIFY(env.engine->verifyDownload(id));
+    QTRY_VERIFY_WITH_TIMEOUT(!notices.isEmpty(), 10000);
+    const QString text = notices.last().at(1).toString();
+    qInfo("Verify File: %s; status: %s", qPrintable(text), qPrintable(env.info(id).statusText));
+    QVERIFY2(text.contains(QLatin1String("no longer at")) && text.contains(QLatin1String("Restart Download fetches it again")), qPrintable(text));
+    QVERIFY2(env.info(id).statusText.contains(QLatin1String("the file is gone: Restart Download fetches it again")), qPrintable(env.info(id).statusText));
+    QCOMPARE(env.info(id).state, TransferState::Completed);
+    QTest::qWait(1000);
+    QCOMPARE(ed->served(uri), servedBefore);   // nothing fetched by the check
+    QVERIFY(!QFileInfo::exists(path));
+    // what the text says is offered, and does what it says
+    QVERIFY2(env.engine->canRestartDownload(id, &why), qPrintable(why));
+    QVERIFY(env.engine->restartDownload(id));
+    QTRY_VERIFY_WITH_TIMEOUT(ed->served(uri) >= servedBefore + data.size(), 60000);   // fetched again from its source
+    QVERIFY2(env.waitDone(id, 60000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    QCOMPARE(readFile(away), changed);   // the moved file is never touched
 }
 
 // ---- 5. only a whole-file checksum (an older record): block hashes from a source; and none
@@ -620,6 +684,103 @@ void TstEngineVerify::pauseDuringCheck()
     QVERIFY(nobodyBlamed(env.engine->debugInfo(id)));
 }
 
+// ---- 10b. a torrent's check stopped at the moment it ends. The real backend answers a pause with a report of the torrent at
+// once (BtPlugin::noteChanged), inside the engine's stop of the check: when the check has just ended there, that report must
+// not end it a second time (the row said "intact" and "stopped", and a torrent taken back only for the check left the
+// session although its row waited to be resumed). One answer, the torrent stays, and Resume completes the download
+
+namespace {
+class CheckingBackend : public FakeTorrentBackend {
+public:
+    bool running = false;    // the check goes on (nothing of its result is told)
+    bool endsAtPause = false;
+    void recheck(const QString &id, unsigned how = RecheckFresh) override
+    {
+        FakeTorrentBackend::recheck(id, how);
+        running = true;
+    }
+    void pauseTorrent(const QString &id) override
+    {
+        FakeTorrentBackend::pauseTorrent(id);
+        if (!active.contains(id)) return;
+        if (endsAtPause) running = false;
+        emit events->torrentChanged(id);
+    }
+    TorrentSnapshot snapshot(const QString &id) const override
+    {
+        TorrentSnapshot s = FakeTorrentBackend::snapshot(id);
+        if (running && s.hasMetadata) {
+            s.checkPending = true;
+            s.state = TransferState::Verifying;
+        }
+        return s;
+    }
+};
+} // namespace
+
+void TstEngineVerify::stopATorrentsCheckAtItsEnd_data()
+{
+    QTest::addColumn<bool>("finished");
+    QTest::addColumn<bool>("left");
+    QTest::addColumn<bool>("ends");
+    QTest::newRow("finished, stopped at the end") << true << false << true;
+    QTest::newRow("finished, stopped in the middle") << true << false << false;
+    QTest::newRow("finished, its torrent had left, stopped at the end") << true << true << true;
+    QTest::newRow("finished, its torrent had left, stopped in the middle") << true << true << false;
+    QTest::newRow("not finished, stopped at the end") << false << false << true;
+    QTest::newRow("not finished, stopped in the middle") << false << false << false;
+}
+
+void TstEngineVerify::stopATorrentsCheckAtItsEnd()
+{
+    QFETCH(bool, finished);
+    QFETCH(bool, left);
+    QFETCH(bool, ends);
+    Env env(QStringLiteral("ver-stop-torrent"));
+    CheckingBackend be;
+    const QByteArray data = randomBytes(60 * 16384 + 321, 8400);
+    const QString tid = be.makeTorrent(QStringLiteral("Harbour.mkv"), {{QStringLiteral("Harbour.mkv"), data}}, 16384);
+    be.known[tid].peers = 2;
+    be.known[tid].peerPiecesPerTick = finished ? 20 : 1;
+    // the kept .torrent file gives a torrent that left the session back (Download::startReaddedVerify)
+    const QString file = env.root + QLatin1Char('/') + tid + QStringLiteral(".torrent");
+    {
+        QFile f(file);
+        QVERIFY(f.open(QIODevice::WriteOnly) && f.write("x") == 1);
+    }
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(file);
+    QVERIFY(!id.isEmpty());
+    if (finished) QVERIFY(env.waitDone(id, 30000));
+    else QTRY_VERIFY_WITH_TIMEOUT(be.snapshot(tid).have.count(true) >= 3, 20000);
+    if (left) {
+        be.removeTorrent(tid, false);
+        QTest::qWait(300);
+        QCOMPARE(env.info(id).state, TransferState::Completed);
+        QVERIFY(!be.active.contains(tid));
+    }
+    QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+    QVERIFY(env.engine->verifyDownload(id));
+    QTRY_VERIFY_WITH_TIMEOUT(be.running, 20000);
+    QTest::qWait(400);   // the row looked at the running check
+    QVERIFY(be.running);
+    QCOMPARE(notices.size(), 0);
+    be.endsAtPause = ends;
+    env.engine->pause(id);
+    be.running = false;
+    be.endsAtPause = false;
+    QTest::qWait(600);   // whatever would end it once more
+    QStringList said;
+    for (const auto &n : std::as_const(notices)) said << n.at(1).toString();
+    QVERIFY2(said.size() == 1 && said.first().startsWith(QLatin1String("Verification of 'Harbour.mkv' stopped")), qPrintable(said.join(QStringLiteral(" | "))));
+    QCOMPARE(env.info(id).state, TransferState::Paused);
+    QVERIFY(be.active.contains(tid));
+    QVERIFY(be.active.value(tid).paused);
+    be.active[tid].peerPiecesPerTick = 20;
+    env.engine->resume(id);
+    QVERIFY2(env.waitDone(id, 30000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+}
 
 // ---- 11. [iss-11] Verify File on many rows at once: they wait for their turn (two at a time, one per
 // disk: here one, every file is in the same folder), and a stop in the middle loses none of them

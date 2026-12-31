@@ -40,6 +40,7 @@
 #include "ui/dialogs/setup_wizard.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/icons.h"
+#include "ui/kit/logo_season.h"
 #include "ui/kit/plain_text.h"
 #include "ui/kit/theme_manager.h"
 #include "ui/kit/scale.h"
@@ -328,6 +329,7 @@ TrayController::TrayController(MainWindow *mw) : QObject(mw), m_mw(mw)
     m_icon = new QSystemTrayIcon(mx::ui::trayIcon(), this);   // [theme-1] the program's icon unless a theme has "tray"
     m_icon->setObjectName(QStringLiteral("trayIcon"));
     connect(themes::Manager::instance(), &themes::Manager::changed, m_icon, [this] { m_icon->setIcon(mx::ui::trayIcon()); });
+    connect(LogoSeason::instance(), &LogoSeason::changed, m_icon, [this] { m_icon->setIcon(mx::ui::trayIcon()); });   // [xmas-618]
     // [theme-1] a theme that was not kept (OctoMX ended during "Keep This Theme?") was taken back at this start
     QTimer::singleShot(0, mw, [mw] {
         const QString notice = themes::Manager::instance()->takeStartNotice();

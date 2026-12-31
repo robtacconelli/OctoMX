@@ -3,6 +3,8 @@
 #include "mx/durable_file.h"
 #include "mx/file_names.h"   // [iss-12] renameNoReplace
 
+#include <QtCore/QCoreApplication>
+#include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
@@ -11,6 +13,8 @@
 #include <QtCore/QMutex>
 #include <QtCore/QPair>
 #include <QtCore/QThread>
+
+#include <atomic>
 
 #ifdef Q_OS_WIN
 #include <io.h>
@@ -24,11 +28,40 @@ namespace mx::durable {
 
 namespace {
 
+// test seam: a hard disk. One setting for every way a test makes the syncs slow: MX_TEST_SLOW_SYNC_MS (read at the
+// first sync; the syncs of files, on every thread), changed while a test runs by setTestSlowSyncMs ([i77b-618] r4: the
+// same reach) or by setSlowSyncForTests ([i77-618]: the folders' syncs too, and on which threads). -1: not read yet
+std::atomic<int> g_slowSyncMs{-1}, g_slowWhere{0}, g_slowOnMain{0};
+std::atomic<bool> g_slowDirs{false};
+
+int slowSyncMs()
+{
+    int v = g_slowSyncMs.load();
+    if (v < 0) {
+        int unset = -1;
+        g_slowSyncMs.compare_exchange_strong(unset, qMax(0, qEnvironmentVariableIntValue("MX_TEST_SLOW_SYNC_MS")));
+        v = g_slowSyncMs.load();
+    }
+    return v;
+}
+
+// the seam's wait before a sync (dir: a folder's sync, slowed only as setSlowSyncForTests asked)
+void slowSeam(bool dir)
+{
+    const int ms = slowSyncMs();
+    if (ms <= 0 || (dir && !g_slowDirs.load())) return;
+    const QCoreApplication *app = QCoreApplication::instance();
+    const bool main = app && QThread::currentThread() == app->thread();
+    const int where = g_slowWhere.load();
+    if ((where == 1 && main) || (where == 2 && !main)) return;   // SlowOffMain, SlowMainOnly
+    if (main) ++g_slowOnMain;
+    QThread::msleep(ulong(ms));
+}
+
 bool syncFd(int fd)
 {
     if (fd < 0) return false;
-    static const int slowMs = qEnvironmentVariableIntValue("MX_TEST_SLOW_SYNC_MS");   // test seam: a hard disk
-    if (slowMs > 0) QThread::msleep(ulong(slowMs));
+    slowSeam(false);
 #ifdef Q_OS_WIN
     const HANDLE h = HANDLE(_get_osfhandle(fd));
     return h != INVALID_HANDLE_VALUE && FlushFileBuffers(h);
@@ -82,6 +115,7 @@ bool syncDir(const QString &dir)
     Q_UNUSED(dir)
     return true;
 #else
+    slowSeam(true);   // [i77-618]
     const QByteArray p = QFile::encodeName(dir.isEmpty() ? QStringLiteral(".") : dir);
     const int fd = ::open(p.constData(), O_RDONLY);
     if (fd < 0) return false;
@@ -90,6 +124,17 @@ bool syncDir(const QString &dir)
     return ok;
 #endif
 }
+
+#ifdef MX_DISK_TEST_HOOKS
+void setSlowSyncForTests(int ms, SlowWhere where)
+{
+    g_slowWhere.store(int(where));
+    g_slowDirs.store(ms > 0);
+    g_slowSyncMs.store(qMax(0, ms));
+}
+
+int slowSyncsOnMainForTests() { return g_slowOnMain.load(); }
+#endif
 
 QString copyTempName(const QString &to)
 {
@@ -195,6 +240,8 @@ qint64 simulatePowerCut(QString *report)
     QStringList lines;
     for (auto it = j.unsynced.constBegin(); it != j.unsynced.constEnd(); ++it) {
         QFile f(it.key());
+        // [crashlie-618] r2: what a cut loses keeps the file's time (the zeros of a lost write were never written)
+        const QDateTime was = QFileInfo(it.key()).lastModified();
         if (!f.open(QIODevice::ReadWrite)) continue;
         qint64 n = 0;
         for (const auto &r : it.value()) {
@@ -204,6 +251,7 @@ qint64 simulatePowerCut(QString *report)
             if (f.write(zeros) == zeros.size()) n += zeros.size();
         }
         f.flush();
+        if (was.isValid()) f.setFileTime(was, QFileDevice::FileModificationTime);
         syncFd(f.handle());
         zeroed += n;
         lines << QStringLiteral("%1: %2 bytes").arg(QFileInfo(it.key()).fileName(), QString::number(n));
@@ -235,5 +283,19 @@ void loadJournal(const QString &file)
         if (p.size() == 3) j.unsynced[p.at(2)].append(qMakePair(p.at(0).toLongLong(), p.at(1).toLongLong()));
     }
 }
+
+#ifdef MX_DURABLE_TEST_HOOKS
+void setTestSlowSyncMs(int ms)
+{
+    g_slowWhere.store(0);
+    g_slowDirs.store(false);
+    g_slowSyncMs.store(qMax(0, ms));
+}
+
+int testSlowSyncMs()
+{
+    return slowSyncMs();
+}
+#endif
 
 } // namespace mx::durable

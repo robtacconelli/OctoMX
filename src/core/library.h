@@ -30,11 +30,14 @@
 #include <QtCore/QThreadPool>
 #include <QtCore/QTimer>
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 
+#include "core/hash_keep.h"
+#include "mx/file_pass.h"
 #include "mx/plugin.h"
 #include "mx/services.h"
 
@@ -46,6 +49,7 @@ namespace mx {
 
 class Database;
 class LibraryDao;
+class OnePass;
 class PublishView;
 
 class Library : public LibraryService, public LibraryAccess {
@@ -98,7 +102,7 @@ public:
     void keptOutKnown();
     bool keptOutWaits() const { return m_keptOutWait && !m_keptOutKnown; }
     // [unshared-617] tests: paths looked at on the scan's thread for unsharedPaths() since the start
-    qint64 unsharedLooksForTest() const { return m_unsharedLooked.load(); }
+    qint64 unsharedLooksForTest() const { return m_look->unsharedLooked.load(); }
     void forgetPaths(const QStringList &paths) override;   // [ui-j] deleted from the disk
     // [pubview] where a shared file is really published, through the core's PublishView (RealCore sets it;
     // without one, as in the library's own tests, the answers are empty: not known)
@@ -131,6 +135,8 @@ public:
     // [mine-614i] tests: called on the look's thread before it looks at a file a download let go of (it may block there)
     void setLookHookForTest(std::function<void(const QString &)> hook) { m_lookHook = std::move(hook); }
     int looksRunningForTest() const { return m_looksRunning; }
+    // [i77c-618] tests: called on its thread before the look at where the folders of busy files are (it may block there)
+    void setBusyLookHookForTest(std::function<void()> hook) { m_busyLookHook = std::move(hook); }
     // [rehash-617] tests: the modification time the scan's listing gives for a file (path, time from the listing), as a
     // directory entry on Windows can differ from the file's own record (called on the scan's thread)
     void setListedTimeHookForTest(std::function<qint64(const QString &, qint64)> hook) { m_listedHook = std::move(hook); }
@@ -160,6 +166,10 @@ public:
     // [iss-9] The file files() lists under this path (the same spelling as QFileInfo::absoluteFilePath()),
     // hashed or not: one lookup instead of the whole list (the engine asks once per seeded file)
     bool sharedFileAt(const QString &path, SharedFile *out) const;
+    // [libfix-618] findByHash, also before the hash cache is taken in (main thread only): from the stored hashes, a file
+    // that is on the disk with the size and time they were read at, in a shared folder by the rules now, not unshared,
+    // not in a folder that is away. Once the cache is taken: findByHash
+    bool findByHashAtStart(const FileHashes &h, SharedFile *out) const;
     // [del-611] whether the file at `path` is in a shared folder by its rules (shared or to be shared once the scan has
     // hashed it): what the clean-up of the stream caches never deletes. Main thread
     bool inSharedFolder(const QString &path) const;
@@ -189,9 +199,23 @@ public:
     void addHashed(const QString &path, const FileHashes &hashes, const QList<QByteArray> &ed2kParts,
                    const QList<QByteArray> &aichParts);
     // Number of files actually read + hashed by this Library (cache hits not counted). For tests.
-    int hashRuns() const { return m_hashRuns.load(); }
-    int peakParallelHashes() const { return m_hashPeak.load(); }   // [set-1] most files hashed at once (tests)
-    int hashingNow() const { return m_hashingNow.load(); }          // [del-611] files being read now (tests)
+    // [i77c-618] the start's entries from the hash cache are taken in (read on the scan's thread): before, files() and
+    // sharedFiles() are empty and no list goes to the networks
+    bool cacheLoaded() const { return m_loaded; }
+    // [libfix-618] tests: the hash cache read at start() is taken in only when released (false)
+    void holdCacheForTest(bool hold);
+    int hashRuns() const { return m_look->hashRuns.load(); }
+    // [hashkeep-618] tests: what a shared folder's volume is (file system type, identity), the UTC offset of now
+    void setVolumeProbeForTest(std::function<hashkeep::Volume(const QString &folder)> probe) { m_volumeOf = std::move(probe); }
+    void setUtcOffsetForTest(std::function<int()> offset) { m_utcOffsetNow = std::move(offset); }
+    int peakParallelHashes() const { return m_look->hashPeak.load(); }   // [set-1] most files hashed at once (tests)
+    // [libgo-618] tests: called on a hashing task's thread at its first line ("start") and after its turn in the gate
+    // ("gate"), before it asks anything more (it may block there); set before the tasks start
+    void setHashTaskHookForTest(std::function<void(const char *where)> hook) { m_hashTaskHook = std::move(hook); }
+    // [libgo-618] tests: the hashing tasks that came back after the library ended (their result dropped), readable after
+    // the library is gone
+    std::shared_ptr<const std::atomic<int>> tasksBackAfterTheEndForTest() const { return {m_look, &m_look->backAfterEnd}; }
+    int hashingNow() const { return m_look->hashingNow.load(); }          // [del-611] files being read now (tests)
     // [iss-11] the library's tables for the memory line: files, their block hashes, files waiting to be hashed
     QList<MemoryUse> memoryUse() const;
     void recordUpload(const FileHashes &h, qint64 bytes);   // per-file statistics
@@ -242,8 +266,16 @@ public:
     std::shared_ptr<HashGate> hashGate() const override { return m_gate; }   // [lt-1]
     QStringList sharedFolderPaths() const override;                           // [share-gnut]
     bool scanComplete() const override { return pathlessMayGo(); }            // [audit-611] (mx/plugin.h)
+    int storedSharedCount() const override { return int(m_storedListed.load()); }   // [libfix3-618] (mx/plugin.h)
     QList<SharedFile> awayFiles() const override;                             // [audit-611]
     HashGate::Load engineLoad() const { return m_load; }
+    // [onepass-618] one read per shared file (mx/file_pass.h, core/one_pass.h). wants: on the main thread, what the
+    // networks want of a shared file's read beyond its hashes (FilePass kinds; the folder's networks already left out)
+    void setPassWants(std::function<int(const QString &path)> wants);
+    bool askFilePass(const SharedFile &f, int kinds) override { return askFilePassFor(f, kinds, 0); }
+    bool askFilePassFor(const SharedFile &f, int kinds, quint32 deny);   // a network's view (NetLibrary)
+    OnePass *onePass() const { return m_onePass; }                       // tests
+    quint64 listsMade() const { return m_listsMade; }   // [onepass-618] r3: sharedFilesUpdated() so far (the last one's number)
     // The network plugins get the list again after at least this time when the last push took costMs
     // on the main thread (at most one per cent of it), and a change on the disk starts the next scan
     // after at least this time when the last scan took costMs.
@@ -256,6 +288,8 @@ signals:
     // sharedFilesUpdated() that leaves them out, so a network can keep what it has for them
     void offlineFilesChanged(const QStringList &paths);
     void fileHashed(const mx::SharedFile &file);
+    // [onepass-618] what a read gave beyond the hashes, right after it (main thread): to the networks (FilePassSink)
+    void filePassed(const mx::FilePass &pass);
     void scanFinished();
     void scanListed();   // [del-611] a scan listed the shared folders (every file in them has its entry, hashed or not)
 
@@ -266,25 +300,91 @@ private:
         QList<QByteArray> aichParts;
         bool shared = true;            // false: hashed on request only (not in a shared folder)
         bool offline = false;          // [iss-47] B6 its shared folder is not there: kept, not offered, not indexed
+        quint32 scanMark = 0;          // [i77c-618] the scan that listed it last (onScanDone: m_scanGen)
     };
     struct ScanItem;
     struct ScanResult;
     struct HashResult;
+    // [i77c-618] the start's entries from the hash cache, read and built on the scan's thread (48,000 rows: 2 s of the
+    // window's thread before), taken in with one turn of the event loop (takeCache). Until then the library is "not
+    // loaded": no list goes to the networks (a network without a list reads it as not known, never as unshared) and the
+    // scan waits
+    struct CacheRules {
+        QList<SharedFolder> folders;
+        QSet<QString> excluded;
+        QStringList patterns;
+        bool hidden = false;
+        QStringList typeIds;
+        QString otherExt;
+        bool unlisted = false;
+        FolderNets nets;
+        bool operator==(const CacheRules &o) const;
+    };
+    struct LoadedCache {
+        QHash<QString, Entry> entries;
+        QMultiHash<QByteArray, QString> index;
+        qint64 readMs = 0, buildMs = 0;
+        int rows = 0;
+    };
+    CacheRules cacheRules() const;
+    static void buildFromCache(const QString &dbPath, const CacheRules &rules, const QSet<QString> &offline, LoadedCache *out,
+                               const std::atomic<bool> *cancel);
+    void takeCache(LoadedCache *c, const CacheRules &rules, const QStringList &offlineRoots);
+    bool m_loaded = false;   // [i77c-618] takeCache ran
+    // [libfix3-618] the count and size of the shared files as last listed (kv libraryFigures), given by fileCount() and
+    // totalBytes() from start() until the hash cache is taken in (the status from the first paint); -1: none
+    // (and storedSharedCount() the length of that list)
+    std::atomic<qint64> m_storedCount{-1}, m_storedBytes{-1}, m_storedListed{-1};
+    std::array<qint64, 3> m_noted{-1, -1, -1};   // what was last written: count, bytes, listed
+    int m_lastListed = 0;                        // the length of the last list pushed
+    void noteFigures(int listed);                // after each list: written when it changed (deferred)
+    bool m_holdCache = false;               // [libfix-618] holdCacheForTest
+    std::function<void()> m_heldTake;       // the take of a held cache
+    quint64 m_listsMade = 0;   // [onepass-618] r3 listsMade()
+    QList<QPair<SharedFile, int>> m_asksBeforeCache;   // [onepass-618] askFilePassFor before takeCache
+    QList<QPair<QString, QString>> m_inLoad;   // [i77d-618] deleted (no new path) or renamed in OctoMX during the load
+    quint32 m_scanGen = 0;   // [i77c-618] onScanDone: the entries this scan listed carry it (no set of 48,000 paths)
 
     QList<SharedFolder> effectiveFolders() const;
-    bool isUnderSharedFolder(const QString &path, const QList<QRegularExpression> *patterns = nullptr) const;
+    // [i77c-618] hiddenDirs: folder -> hidden, kept by a caller that asks for many files (the hidden rule asks the disk
+    // on Windows and macOS: once per folder then, not once per file and folder)
+    bool isUnderSharedFolder(const QString &path, const QList<QRegularExpression> *patterns = nullptr,
+                             QHash<QString, bool> *hiddenDirs = nullptr) const;
     void startScan();
     void onScanDone();
     void pumpHashQueue();
-    bool deliverFromCache(const QString &path, bool priority);
+    // [i77c-618] review L6: stat, when given, is what a thread found of the file (exists, size, mtime): not asked here
+    struct FileStat {
+        bool exists = false, isFile = false;
+        qint64 size = -1, mtimeMs = 0;
+    };
+    static FileStat statOf(const QString &path);
+    bool deliverFromCache(const QString &path, bool priority, const FileStat *stat = nullptr);
+    // [i77c-618] review L6: the spelling under which the scan knows a file and what the disk says of it, asked on
+    // m_spellPool (a drive that spins up held the window at every completed download); then requestHashAt / the store
+    struct Spelled {
+        QString path;   // sharedSpelling()
+        FileStat stat;
+    };
+    static Spelled spellOf(const QString &asked, const QList<SharedFolder> &folders);
+    void requestHashAt(const QString &asked, const Spelled &s);
+    std::unique_ptr<QThreadPool> m_spellPool = std::make_unique<QThreadPool>();
+    int m_spellsOut = 0;   // asked on m_spellPool, not taken yet (waitIdle waits for them)
     void startHashJob(const QString &path, bool prompt);       // [hash-1]
-    HashResult hashNow(const QString &path, const HashGate::Job &job);   // on a hashing thread
+    // [libgo-618] what a hashing task holds of the library: shared state, taken on the window's thread when the task is
+    // made. A task that does not end in stop()'s time is let go of at the end (~Library) and may go on after the library
+    // is gone: it touches nothing of it (hashNow is static), and its result is dropped once the state says the end
+    struct LookState;
+    struct HashTask {
+        std::shared_ptr<HashGate> gate;
+        std::shared_ptr<LookState> state;
+        std::function<void(const char *)> hook;   // tests
+    };
+    static HashResult hashNow(const HashTask &t, const QString &path, const HashGate::Job &job, int passKinds);   // on its thread
     void store(const HashResult &r);
     void dequeue(const std::function<bool(const QString &)> &gone);
     void announce(const SharedFile &f);                         // fileHashed(), for every spelling asked for
     struct Root { QString path, real; };
-    QList<Root> realRoots() const;
-    QString sharedSpelling(const QString &path) const;
     void applyHashSettings();
     void onHashed(const HashResult &r);
     void queueChangedLater(const QString &path);   // [net-612]
@@ -298,6 +398,7 @@ private:
     int countedLocked(const QString &path) const;   // [iss-64] 0 not counted, 1 shared and not hashed, 2 shared and hashed
     void shownProgress(int *done, int *total, bool keep) const;   // [iss-64] hashed (never back) and shared, while it reads
     void updateWatcher(const QStringList &dirs);
+    void stopWatcher(int waitMs = 0);   // [i77-618] [i77c-618] waitMs: at the end, how long its thread may take to end
     QString findPathLocked(const FileHashes &h, quint32 deny = 0) const;
     bool partialFound(const FileHashes &h, SharedFile *out, quint32 deny) const;   // [net-611] a running download
     // [net-611]
@@ -331,8 +432,11 @@ private:
     void loadDriveNotes();
     void dropUnheldDriveNotes();
     bool busyLocked(const QString &path) const;
+    bool heldByDownload(const QString &normPath) const;   // [i77-618] heldForDownload without the rules of the shares (takes m_lock)
     // [iss-47] offline; busy; [mine-614h] let go of by a download and not compared with the disk yet
     bool hiddenLocked(const Entry &e) const { return e.offline || busyLocked(e.file.path) || m_afterBusy.contains(e.file.path); }
+    bool offeredLocked(const Entry &e) const { return e.shared && !hiddenLocked(e); }   // [onepass-618] r3: what the lists show
+    bool offeredNow(const QString &path) const;   // [onepass-618] r3: listed, and under a shared folder by the rules now
     void setOfflineRoots(const QStringList &roots);   // [iss-47] B6
     void emitOfflineFiles();                          // [iss-47] B6 when they changed
     void lookForOfflineRoots();                       // [iss-47] B6
@@ -380,9 +484,24 @@ private:
     struct LookState {   // [mine-614j] shared with the looks' threads: stop() and a look's post under one lock
         std::mutex mutex;
         std::atomic<bool> stop{false};
+        // [i77c-618] review L7: what the threads of the scan and of the hashing touch of the library, here: a thread left
+        // running at the end (a read that does not come back) touches nothing that was freed
+        std::atomic<bool> cancel{false};
+        std::atomic<int> hashRuns{0};
+        std::atomic<int> hashingNow{0}, hashPeak{0};   // [set-1]
+        std::atomic<qint64> unsharedLooked{0};
+        std::atomic<int> backAfterEnd{0};   // [libgo-618] tests: hashing tasks that came back after the end
+        // [libgo-618] what a hashing task asks of the busy paths: m_busy and m_busyUnsureNames, copied here with them on
+        // the window's thread (busyForTask)
+        std::mutex busyMutex;
+        QSet<QString> busy, unsureNames;
+        std::atomic<bool> unsureRefused{false};   // a file was not hashed for an unsure name: looked at again when known
     };
+    static bool busyForTask(LookState &s, const QString &path);   // [libgo-618] isBusy() || busyUnsureFor(), on its thread
     std::shared_ptr<LookState> m_look = std::make_shared<LookState>();
     std::function<void(const QString &)> m_lookHook;   // tests: called on the look's thread before a file is looked at
+    std::function<void()> m_busyLookHook;               // [i77c-618] tests
+    std::function<void(const char *)> m_hashTaskHook;   // [libgo-618] tests
     std::function<qint64(const QString &, qint64)> m_listedHook;   // [rehash-617] tests: the listing's time of a file
     struct LookResult {
         QString path;
@@ -426,7 +545,6 @@ private:
     bool m_keptOutWait = false;                  // [unshared-617] round 2: waitForKeptOut()
     bool m_keptOutKnown = false;
     bool unshareNow(const QStringList &paths, bool evenIfUnwritten);   // unshareFiles(); keepOut() unshares even then
-    std::atomic<qint64> m_unsharedLooked{0};
     UnsharedRules unsharedRules() const;
     static QHash<QString, UnsharedInfo> lookUnshared(const QStringList &paths, const UnsharedRules &rules,
                                                      const std::atomic<bool> *cancel, std::atomic<qint64> *counter);
@@ -436,9 +554,27 @@ private:
     void forgetKeptOut(const QStringList &paths);
 
     std::shared_ptr<HashGate> m_gate = std::make_shared<HashGate>();   // [hash-1] before the pools: their threads use it until they end
-    QThreadPool m_scanPool;
-    QThreadPool m_hashPool;            // the shares: background priority
-    QThreadPool m_promptPool;          // [hash-1] requestHash(): somebody waits for these
+    // [i77c-618] review L7: let go of at the end when a task does not end in time (~Library)
+    std::unique_ptr<QThreadPool> m_scanPool = std::make_unique<QThreadPool>();
+    std::unique_ptr<QThreadPool> m_hashPool = std::make_unique<QThreadPool>();     // the shares: background priority
+    std::unique_ptr<QThreadPool> m_promptPool = std::make_unique<QThreadPool>();   // [hash-1] requestHash(): somebody waits for these
+    // [i77-618] setBusyPaths() asks the disk nothing on the window's thread: where each folder of a busy file really is (and
+    // where the shared folders really are) is asked on m_busyLookPool once and kept; until it is known only the path as
+    // given is busy (the other spellings follow when the answer is there)
+    std::unique_ptr<QThreadPool> m_busyLookPool = std::make_unique<QThreadPool>();
+    QHash<QString, QString> m_busyDirs;                 // folder -> where it really is ("" : nowhere)
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    QHash<QString, QHash<QString, QString>> m_busyNames;   // real folder -> its entries, by name in lower case
+#endif
+    QList<Root> m_busyRoots;
+    QStringList m_busyRootsKey;
+    bool m_busyLooking = false;
+    // [i77c-618] while the folder of a busy path (or the real place of a share) is not known yet, a shared file of the
+    // same name may be that file under another spelling: held as busy until it is known (a listed one is in m_busy
+    // meanwhile; one not listed yet is not hashed). The names (m_lock; folded as the system compares them)
+    QSet<QString> m_busyUnsureNames;   // ([libgo-618] a file not hashed for it: LookState::unsureRefused)
+    bool busyUnsureFor(const QString &path) const;
+    QSet<QString> m_busyIn, m_busyInDeleting;           // the last paths given
     HashGate::Load m_load = HashGate::Load::None;
     QHash<QString, std::shared_ptr<HashGate::Job>> m_running;   // read right now
     QMultiHash<QString, QString> m_spellings;   // shared path -> other spellings whose hashes were asked for
@@ -446,6 +582,18 @@ private:
     QHash<QString, int> m_changedTries;   // [net-612] read again later (queueChangedLater): the times it changed
     QSet<QString> m_busyStopped;       // [del-611] its read was stopped because it became busy (closed at once)
     QSet<QString> m_storedAside;       // in the hash cache, maybe not yet when the running scan read it
+    // [hashkeep-618] core/hash_keep.h: the recorded files whose time changed (not their folder's system's), not offered
+    // until their reading ends (offline for the networks meanwhile; under m_lock); new files that wait until they have
+    // been still for a moment; what this round decided (one line in the log when it ends)
+    QSet<QString> m_rereads;
+    QSet<QString> m_settling;
+    std::function<hashkeep::Volume(const QString &)> m_volumeOf;   // empty: QStorageInfo and storageRootOf
+    std::function<int()> m_utcOffsetNow;                          // empty: the computer's
+    int utcOffsetNow() const { return m_utcOffsetNow ? m_utcOffsetNow() : QDateTime::currentDateTime().offsetFromUtc(); }
+    QHash<QString, hashkeep::Volume> m_volumeNotes;   // shared folder -> its volume at the last complete scan (kv)
+    hashkeep::Counts m_keepRound;
+    void waitStill(const QString &path, qint64 mtimeMs);
+    void logKeepRound();
     int m_bulkRunning = 0, m_promptRunning = 0;
     QFutureWatcher<ScanResult *> m_scanWatcher;
     bool m_scanning = false;
@@ -466,10 +614,7 @@ private:
     mutable int m_countShared = 0, m_countHashed = 0;
     mutable int m_shownDone = 0, m_shownTotal = 0;   // what the status said last in this round of reading: never back
     QString m_current;
-    std::atomic<bool> m_cancel{false};
-    std::atomic<int> m_hashRuns{0};
     mutable std::atomic<qint64> m_listed{0};   // [iss-9] entriesListed()
-    std::atomic<int> m_hashingNow{0}, m_hashPeak{0};   // [set-1]
     bool m_started = false;
     bool m_stopped = false;
     std::atomic<bool> m_lastComplete{false};
@@ -485,7 +630,12 @@ private:
     QTimer m_rescanTimer;              // periodic
     QTimer m_watchDebounce;
     QElapsedTimer m_scanClock;         // [hash-1] how long a scan takes
-    QFileSystemWatcher *m_watcher = nullptr;
+    QObject *m_watchHome = nullptr;    // [i77-618] [winquit-618] on m_watchThread: the QFileSystemWatcher's parent, the
+                                       // watcher built, used and deleted there (never across threads)
+    std::shared_ptr<std::atomic<bool>> m_watchLive = std::make_shared<std::atomic<bool>>(false);   // its reports are taken
+    QThread *m_watchThread = nullptr;
+    QSet<QString> m_watched;           // [i77-618] what the watcher watches (or is asked to)
+    std::shared_ptr<std::atomic<int>> m_watchAsks = std::make_shared<std::atomic<int>>(0);   // [i77-618] changes the watcher's thread has not made yet (waitIdle)
     QStringList m_offlineRoots;        // [iss-47] B6 shared folders that were not there at the last look
     FolderNets m_nets;                 // [net-611] main thread; entries carry what it says for them
     QHash<QString, QString> m_netIds;  // [net-611] folder with choices -> its identity (to find it after a move outside)
@@ -496,6 +646,7 @@ private:
     bool m_offlineLooking = false;
     qint64 m_lastProgressMs = 0;
     bool m_suggestHome = true;
+    OnePass *m_onePass = nullptr;      // [onepass-618] the catch-up reads and the hand-over (a child of this object)
 };
 
 } // namespace mx

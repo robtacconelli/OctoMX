@@ -499,6 +499,12 @@ void TstEngineRenameReview2::pausedForRename()
     env.engineUp(e->be, e->plugin.get());
     struct Down { Env &x; ~Down() { x.engineDown(true); } } down{env};
     (void)QTest::qWaitFor([&] { return !e->be->snapshot(tid).renaming && e->be->snapshot(tid).finished; }, 60000);
+    // [crashlie-618] after a kill the start is not a proper one: a row completed within 6 s of the killed session's running
+    // mark is checked first (its torrent paused for the check, 2000 files): its run state is judged after that check
+    (void)QTest::qWaitFor([&] {
+        engine::Download *dl = env.engine ? env.engine->downloadObject(id) : nullptr;
+        return dl && !dl->checkFirst() && !dl->isVerifying();
+    }, 120000);
     QTest::qWait(6000);
     const TorrentSnapshot s = e->be->snapshot(tid);
     const TransferInfo t = env.info(id);
@@ -573,7 +579,15 @@ void TstEngineRenameReview2::linkFallbackTorrent()
     QCOMPARE(readFile(t.savePath), data);
     QVERIFY2(!(QFileInfo::exists(a) && QFileInfo::exists(b)), "two names of the torrent's file stay after the next start");
     QCOMPARE(readFile(b), data);   // the rename is finished: the new name
-    QVERIFY(!e.be->snapshot(tid).paused);
+    // [crashlie-618] the start after the kill is not a proper one and the row completed seconds before that session's running
+    // mark (the net of "completed after the mark's time" starts 6 s before it): it is checked first, its torrent paused for
+    // the check; found intact, it seeds again. Its run state is judged after that check
+    QVERIFY(QTest::qWaitFor([&] {
+        engine::Download *dl = env.engine ? env.engine->downloadObject(id) : nullptr;
+        return dl && !dl->checkFirst() && !dl->isVerifying();
+    }, 60000));
+    qInfo("after its check: %s", qPrintable(QString(env.info(id).statusText)));
+    QVERIFY(QTest::qWaitFor([&] { return !e.be->snapshot(tid).paused; }, 10000));
 }
 
 void TstEngineRenameReview2::placeholderFile()

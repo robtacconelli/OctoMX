@@ -45,6 +45,20 @@ class TstTransferModel : public QObject {
 private slots:
     void initTestCase() { fmt::setGroupSeparator(QLatin1Char(' ')); }
 
+    // [ghost-618] the guard takes "in the engine's list" for "a row in Transfers" (EngineHost::inList): the list shows a
+    // row for every download the engine gives (DownloadEngine::downloads(): its whole list), in every state, none hidden
+    void everyStateIsARow()
+    {
+        TransferModel m(nullptr, false);
+        const int last = int(TransferState::TimedOut);
+        for (int i = 0; i <= last; ++i)
+            m.addTransfer(dl(QStringLiteral("s%1").arg(i), TransferState(i), QString(), i * 10, 1000));
+        QCOMPARE(m.transferCount(), last + 1);
+        QCOMPARE(m.rowCount(), last + 1);
+        for (int i = 0; i <= last; ++i)
+            QVERIFY(m.rowOfId(QStringLiteral("s%1").arg(i)) >= 0);
+    }
+
     void rowsAndColours()
     {
         TransferModel m(nullptr, false);
@@ -126,6 +140,41 @@ private slots:
         QCOMPARE(m.index(0, UStatus).data(Qt::ForegroundRole).value<QColor>(), QColor(0xff, 0x00, 0x00));
         QVERIFY(m.index(0, UStatus).data(OverflowRole).toBool());
         QCOMPARE(m.headerData(1, Qt::Horizontal, Qt::DisplayRole).toString(), QStringLiteral("User"));
+    }
+
+    // [upspeed-618] issue 69: an upload row's Speed column (its sorting and Up Speed beside it) shows what the downloader
+    // took over about 5 s (shownUpBps) where the network gives it, else what was handed (rateUpBps: BitTorrent); the line
+    // under the list adds up rateUpBps, the true total of the last second, never the smoothed figures
+    void uploadSpeedShowsWhatWasTaken()
+    {
+        TransferModel m(nullptr, true);
+        auto up = [](const QString &id, int handed, int shown) {
+            TransferInfo t = dl(id, TransferState::Transferring, QStringLiteral("Uploading"), 100, 1000);
+            t.isUpload = true;
+            t.peer.name = id;
+            t.rateUpBps = handed;
+            t.shownUpBps = shown;
+            return t;
+        };
+        m.addTransfer(up(QStringLiteral("ed2k"), 85 * 1024, 15 * 1024));   // a 64 KiB batch went out this second
+        m.addTransfer(up(QStringLiteral("bt"), 40 * 1024, -1));            // not given: what libtorrent reports
+        m.addTransfer(up(QStringLiteral("gnut"), 0, 20 * 1024));           // nothing handed this second, the reader goes on
+        auto rowOf = [&](const QString &id) { return m.rowOfId(id); };
+        QCOMPARE(m.index(rowOf(QStringLiteral("ed2k")), URate).data().toString(), fmt::rate(15 * 1024));
+        QCOMPARE(m.index(rowOf(QStringLiteral("bt")), URate).data().toString(), fmt::rate(40 * 1024));
+        QCOMPARE(m.index(rowOf(QStringLiteral("gnut")), URate).data().toString(), fmt::rate(20 * 1024));
+        QCOMPARE(m.index(rowOf(QStringLiteral("ed2k")), DFileUp).data().toString(), fmt::rate(15 * 1024));
+        QCOMPARE(m.index(rowOf(QStringLiteral("gnut")), DFileUp).data().toString(), fmt::rate(20 * 1024));
+        m.sort(URate, Qt::DescendingOrder);
+        QCOMPARE(rowOf(QStringLiteral("bt")), 0);
+        QCOMPARE(rowOf(QStringLiteral("gnut")), 1);
+        QCOMPARE(rowOf(QStringLiteral("ed2k")), 2);
+        QVERIFY2(m.summaryText().endsWith(fmt::rateLong(125 * 1024) + QStringLiteral(" total")), qPrintable(m.summaryText()));
+        // a queued row shows no speed, whatever it carries
+        TransferInfo q = up(QStringLiteral("ed2k"), 0, 0);
+        q.state = TransferState::Queued;
+        m.updateTransfer(q);
+        QCOMPARE(m.index(rowOf(QStringLiteral("ed2k")), URate).data().toString(), QString());
     }
 };
 

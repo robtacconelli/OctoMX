@@ -902,6 +902,10 @@ private slots:
                 QCOMPARE(maptest::nodes(m_ring).size(), 4);
             }
         }
+        if (scale != 1.25) {                   // [kadfit-618] the low windows (maptest::lowWindowLies), at 100, 150 and 200 %
+            const QString low = maptest::lowWindowLies(m_app.mw, m_tab);
+            QVERIFY2(low.isEmpty(), qPrintable(low));
+        }
         setUiScale(1.0);
         m_app.stop();
         open();

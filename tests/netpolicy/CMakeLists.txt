@@ -4,7 +4,9 @@
 # and a second loopback address as the "chosen adapter" (see tst_netpolicy.cpp).
 if(TARGET mxcore AND TARGET mxnet_ed2k AND TARGET mxnet_gnutella AND TARGET mxnet_http AND TARGET mxnet_web AND TARGET mxnet_overlay)
     add_executable(tst_netpolicy tst_netpolicy.cpp net_test_servers.h ${CMAKE_SOURCE_DIR}/tests/core/fake_plugin.h)
-    target_include_directories(tst_netpolicy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/core ${CMAKE_SOURCE_DIR}/src)
+    target_include_directories(tst_netpolicy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/core ${CMAKE_SOURCE_DIR}/src
+                               ${CMAKE_SOURCE_DIR}/src/net/overlay ${CMAKE_SOURCE_DIR}/tests/overlay)   # [addr-618] FakePeer
+    target_compile_definitions(tst_netpolicy PRIVATE MX_TEST_TMP="${CMAKE_CURRENT_BINARY_DIR}/netpolicy-tmp")
     target_link_libraries(tst_netpolicy PRIVATE mxcore mxnet_ed2k mxnet_gnutella mxnet_http mxnet_web mxnet_overlay mxapi
                           ed2k_test_support Qt6::Test Qt6::Network)
     add_test(NAME netpolicy_unit COMMAND tst_netpolicy)

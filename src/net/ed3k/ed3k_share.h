@@ -19,6 +19,7 @@
 #include "ed3k_kad.h"
 #include "ed3k_node.h"
 #include "ed3k_tree.h"
+#include "mx/file_pass.h"
 #include "mx/hash_gate.h"
 #include "mx/plugin.h"
 
@@ -40,14 +41,21 @@ public:
     const SharedRoot *find(const QByteArray &root) const;
     std::shared_ptr<HashTree> tree(const QByteArray &root);     // null for a file of one block
     void forget(const QByteArray &root);                        // its data does not match any more
-    int waiting() const { return int(m_queue.size()) + (m_busy ? 1 : 0); }
+    int waiting() const { return int(m_queue.size()) + (m_busy ? 1 : 0) + int(m_waitPass.size()); }
     // [pubview] the root of a file shared now whose tree is done (empty: not done); whether it waits to be read
     QByteArray rootOf(const SharedFile &f) const;
     bool waitsForTree(const SharedFile &f) const;
     LibraryAccess *library() const { return m_lib; }
     QThreadPool *pool() { return &m_pool; }                     // disk reads; done before this object goes
-    int hashedFiles() const { return m_hashedNow; }             // files read for their root since the start
+    // files whose tree was made since the start: read here, or [onepass-618] taken from the library's read (takePass)
+    int hashedFiles() const { return m_hashedNow; }
+    // [onepass-618] the library's read of a shared file (mx/file_pass.h): its tree file and roots line, as next() writes
+    // them after a read of its own, keyed by content (keyOf); a file of the list waiting for it is shared with its root.
+    // Asked for (setFiles: LibraryAccess::askFilePass) or not (the library's own pass of a new file). Nothing of it is
+    // kept in memory
+    void takePass(const FilePass &pass);
     static inline std::atomic<int> s_reads{0};                  // tests: blocks read by the hashing
+    static inline std::atomic<int> s_diskReads{0};              // [pub-618] tests: reads from the disk (2 MiB each)
     // [audit-611] the trees of files that are not shared any more go (roots.txt, trees/, roots-seen.txt): a root that
     // was not listed for 24 h of running time after complete scans of the library (LibraryAccess::scanComplete), or,
     // while its file is away (LibraryAccess::awayFiles), 90 days after it was last listed. Every s_sweepEveryMs.
@@ -62,6 +70,13 @@ signals:
     void changed();
 private:
     void next();
+    // [onepass-618] next()'s end and a pass: the tree file (above one block) and the roots line of `key`; false: the tree
+    // could not be written (nothing kept). shareReady: the listed file f is shared with its root now
+    bool keepTree(const QByteArray &key, const QByteArray &root, const QByteArray &values);
+    void shareReady(const SharedFile &f, const QByteArray &root);
+    // [onepass-618] a listed file without its tree: asked of the library (it reads it once and answers with a pass),
+    // else read here (m_queue, next())
+    void needTree(const SharedFile &f);
     static QByteArray keyOf(const SharedFile &f);
     QString treeFile(const QByteArray &root) const;
     LibraryAccess *m_lib;
@@ -70,7 +85,15 @@ private:
     QHash<QByteArray, SharedRoot> m_files;                      // root -> file shared now
     QList<SharedFile> m_queue;
     QSet<QString> m_queuedPaths;                                // [net-612] the paths of m_queue (waitsForTree)
+    // [onepass-618] the paths asked of the library whose pass has not come (-> the key of the file asked), and of them
+    // the files of the last list that wait for it (waiting(), waitsForTree()); a path is asked once until its pass comes
+    QHash<QString, QByteArray> m_asked;
+    QHash<QString, SharedFile> m_waitPass;
     QHash<QByteArray, std::shared_ptr<HashTree>> m_trees;
+    // [i77c-618] roots whose tree file was seen on the disk or written by this run: a list (every 2 s while the library
+    // hashes, 48,000 files at a user's) asks the disk only for the others, on the window's thread
+    QSet<QByteArray> m_treeThere;
+    bool treeThere(const QByteArray &root);
     std::shared_ptr<std::atomic_bool> m_stop;
     // [ed3k-12] the library's own rules for reading the shares (mx/hash_gate.h): after the library has read
     // all of its own files (a "last" job, as torrents of the shared files), the user's pause and limit,

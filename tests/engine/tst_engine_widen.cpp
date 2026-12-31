@@ -141,7 +141,9 @@ SearchHit insideHit(const Fixture &f, int idx)
     h.key = QStringLiteral("file-%1").arg(idx);
     h.fileName = kFiles.at(idx);
     h.size = kSizes.at(idx);
-    h.hashes = hashesOf(f.data.at(idx), 3);
+    // no file hash (a name and a size, as an index row): a torrent only another party named runs only for such a row
+    // (tst_engine_merge indexTorrentNeverJudgesAnEd2kDownload); the eD2k copies below are found by their eD2k links
+    h.hashes = FileHashes();
     SearchSource s;
     s.net = Net::BitTorrent;
     s.uri = magnetOf(f) + QStringLiteral("&so=%1").arg(idx);
@@ -219,6 +221,20 @@ QString describe(Env &env, const Fixture &f)
                       QString(t.statusText), QString::number(t.files.size()), w.join(QLatin1Char(',')));
     }
     return l.join(QLatin1Char(' '));
+}
+
+// [flakes-618] what libtorrent of a node knows of the torrent's peers, for a wait that saw no data come: a seed in its list
+// but not connected (and no attempt failed) is one it will not dial yet
+QString peersOf(TorrentBackend *be, const QString &tid)
+{
+    const TorrentSnapshot sn = be->snapshot(tid);
+    const TorrentDiag d = be->torrentDiagnostics(tid);
+    return QStringLiteral("[libtorrent: %1 peers and %2 seeds connected, %3 known (%4 seeds), %5 attempts, failed %6 timed out %7 refused "
+                          "%8 handshake %9 other")
+               .arg(QString::number(sn.peers), QString::number(sn.seeds), QString::number(d.knownPeers), QString::number(d.knownSeeds),
+                    QString::number(d.connectAttempts), QString::number(d.failedTimeout), QString::number(d.failedRefused),
+                    QString::number(d.failedHandshake), QString::number(d.failedOther))
+           + (sn.finished ? QStringLiteral(", finished]") : QStringLiteral(", not finished]"));
 }
 
 // [widen-2] Waits for what libtorrent and the BitTorrent worker do on their own threads wait for that step, not for a
@@ -530,6 +546,7 @@ private slots:
     void insideThenOtherInside();
     void selectedThenWhole();
     void wholeThenInside();
+    void keptChangedOtherFileRefused();   // [btfix9-618]
     void selectedThenSame();
     void insideFinishedSharedAndSeeded();
     void selectAllInTransfers();
@@ -753,6 +770,71 @@ void TstEngineWiden::selectedThenWhole()
 
 // the whole torrent finished; one file of it from Search asks for nothing new: here already, no second row, nothing
 // fetched, the row stays complete
+// [btfix9-618] one file of the torrent finished, then changed while OctoMX did not run (same size: kept at its name, kept
+// as changed). A request for another file of the torrent meets that row and is refused with its reason: the row's id,
+// no second row, nothing widened, nothing fetched, nothing written into the changed file
+void TstEngineWiden::keptChangedOtherFileRefused()
+{
+    Env env(QStringLiteral("widen-kept"));
+    const Fixture f = makeFixture(env.root);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QString err;
+    QVERIFY(!a.be->addTorrent(QString(), f.tor, env.root + QStringLiteral("/seed"), false, {}, &err).isEmpty());
+    QVERIFY(QTest::qWaitFor([&] { return a.be->snapshot(f.tid).finished; }, 60000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    const QString id = env.engine->download(selectedRequest(f, {0}));
+    QVERIFY(QTest::qWaitFor([&] { return b->be->torrents().contains(f.tid); }, 30000));
+    b->ctl->addPeer(f.tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(describe(env, f)));
+    const QString file0 = env.root + QStringLiteral("/incoming/") + kTorrentName + QLatin1Char('/') + kFiles.at(0);
+    const QString file1 = env.root + QStringLiteral("/incoming/") + kTorrentName + QLatin1Char('/') + kFiles.at(1);
+    QCOMPARE(readFile(file0), f.data.at(0));
+    const QString recordFile = env.root + QStringLiteral("/nodeB/bt/torrents/") + f.tid + QStringLiteral(".json");
+    QVERIFY2(QTest::qWaitFor([&] {
+                 QFile rf(recordFile);
+                 return rf.open(QIODevice::ReadOnly) && rf.readAll().contains("\"origins\"");
+             }, 20000), "the file's origin was not noted");
+    env.engineDown(true);
+    b.reset();
+    {   // the user's change in the middle of file 0 (pieces of it alone), the size stays
+        QFile w(file0);
+        QVERIFY(w.open(QIODevice::ReadWrite) && w.seek(1000 * 1000));
+        QCOMPARE(w.write(QByteArray(20 * kPiece, 'u')), qint64(20 * kPiece));
+    }
+    const QByteArray changed = readFile(file0);
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return env.info(id).statusText.contains(QStringLiteral("a file was changed")); }, 30000),
+             qPrintable(env.info(id).statusText));
+    b->ctl->addPeer(f.tid, a.endpoint());
+    const qint64 sentBefore = a.be->snapshot(f.tid).uploadedSession;
+    const int rows = env.engine->downloads().size();
+    const QByteArray file1Before = readFile(file1);
+    QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+    const QString got = env.engine->downloadHit(insideHit(f, 1));
+    QCOMPARE(got, id);
+    const auto told = [&] {
+        for (const QList<QVariant> &n : std::as_const(notices))
+            if (n.at(0).toString() == id && n.at(1).toString().contains(QStringLiteral("Verify File repairs it and overwrites the change")))
+                return true;
+        return false;
+    };
+    QVERIFY2(QTest::qWaitFor(told, 5000), "the request was not refused with the row's reason");
+    QTest::qWait(6000);
+    QCOMPARE(env.engine->downloads().size(), rows);   // no second download
+    const TorrentSnapshot sn = b->be->snapshot(f.tid);
+    QVERIFY(sn.files.size() == 3 && sn.files.at(1).priority == 0);   // not widened
+    QCOMPARE(readFile(file1), file1Before);
+    QCOMPARE(a.be->snapshot(f.tid).uploadedSession - sentBefore, 0);
+    QCOMPARE(readFile(file0), changed);
+    QVERIFY(env.info(id).statusText.contains(QStringLiteral("a file was changed")));
+}
+
 void TstEngineWiden::wholeThenInside()
 {
     Rig r(QStringLiteral("widen-reverse"));
@@ -857,7 +939,9 @@ void TstEngineWiden::insideWithOtherNetworksThenWhole()
     c.stallAfterBytes = true;
     c.stallAt = 1024 * 1024;
     SearchHit h = insideHit(r.f, 0);
-    const QString edUri = QStringLiteral("ed2k://|file|%1|%2|%3|/").arg(kFiles.at(0)).arg(kSizes.at(0)).arg(QString::fromLatin1(h.hashes.ed2k.toHex()));
+    // an eD2k peer without an eD2k link: the row keeps no file hash (with one, the torrent would never take the row over:
+    // tst_engine_merge indexTorrentNeverJudgesAnEd2kDownload)
+    const QString edUri = QStringLiteral("ed2k-peer://198.51.100.9:4662");
     h.sources << r.ed->addSource(edUri, c, QStringLiteral("eMuleVisitor"))
               << r.gn->addSource(QStringLiteral("gnut://sample-f0"), c, QStringLiteral("198.51.100.8:6346"));
     const QString id1 = r.env.engine->downloadHit(h);
@@ -1093,7 +1177,7 @@ SearchHit fileWithOtherNetworks(Rig &r, int idx, int bytesPerSec, QString *edUri
     c.data = r.f.data.at(idx);
     c.bytesPerSec = bytesPerSec;
     SearchHit h = insideHit(r.f, idx);
-    *edUri = QStringLiteral("ed2k://|file|%1|%2|%3|/").arg(kFiles.at(idx)).arg(kSizes.at(idx)).arg(QString::fromLatin1(h.hashes.ed2k.toHex()));
+    *edUri = QStringLiteral("ed2k://|file|%1|%2|%3|/").arg(kFiles.at(idx)).arg(kSizes.at(idx)).arg(QString::fromLatin1(hashesOf(r.f.data.at(idx), 2).ed2k.toHex()));
     h.sources << r.ed->addSource(*edUri, c, QStringLiteral("eMuleVisitor"))
               << r.gn->addSource(QStringLiteral("gnut://sample-f%1").arg(idx), c, QStringLiteral("198.51.100.8:6346"));
     return h;
@@ -1486,7 +1570,7 @@ void TstEngineWiden::untickedFragmentsGo()
     }
     if (is("chosenSome")) {
         QVERIFY2(waitEvent(QStringLiteral("a part of file 0 arrived"), [&] { return r.b.be->snapshot(r.f.tid).files.value(0).done >= 4 * kPiece; }),
-                 qPrintable(describe(r.env, r.f)));
+                 qPrintable(describe(r.env, r.f) + QLatin1Char(' ') + peersOf(r.b.be, r.f.tid)));
         r.env.engine->setWantedFiles(id, {1});
         QVERIFY(waitPriority(r.b.be, r.f.tid, 0, false));
         QVERIFY(r.b.be->snapshot(r.f.tid).files.value(0).done < kSizes.at(0));   // [frag-611] the case: not complete
@@ -1511,12 +1595,12 @@ void TstEngineWiden::untickedFragmentsGo()
         QVERIFY2(r.env.waitDone(id, 120000), qPrintable(describe(r.env, r.f)));
     } else {
         QVERIFY2(waitEvent(QStringLiteral("a part of file 0 arrived"), [&] { return r.b.be->snapshot(r.f.tid).files.value(0).done >= 4 * kPiece; }),
-                 qPrintable(describe(r.env, r.f)));
+                 qPrintable(describe(r.env, r.f) + QLatin1Char(' ') + peersOf(r.b.be, r.f.tid)));
         r.env.engine->setWantedFiles(id, {1, 2});
         QVERIFY(waitPriority(r.b.be, r.f.tid, 0, false));
         QVERIFY(!r.b.be->snapshot(r.f.tid).have.testBit(kLacking0));   // [frag-611] the case: file 0 not complete
         r.b.ctl->setRateLimits(0, 0);
-        QVERIFY2(r.env.waitDone(id, 120000), qPrintable(describe(r.env, r.f)));
+        QVERIFY2(r.env.waitDone(id, 120000), qPrintable(describe(r.env, r.f) + QLatin1Char(' ') + peersOf(r.b.be, r.f.tid)));
     }
     const QString folder = r.inc + QLatin1Char('/') + kTorrentName;
     const QStringList onlyWanted = {kFiles.at(1) + QLatin1Char(' ') + QString::number(kSizes.at(1)), kFiles.at(2) + QLatin1Char(' ') + QString::number(kSizes.at(2))};
@@ -1695,11 +1779,12 @@ void TstEngineWiden::moreFilesAfterCompletion()
     r.env.engine->setWantedFiles(id, {});
     QVERIFY2(QTest::qWaitFor([&] { return r.env.engine->transfer(id).state != TransferState::Completed; }, 10000) || r.whole(0),
              qPrintable(describe(r.env, r.f)));
-    // [frag-611] finished, libtorrent closed its connection to the seed A and dials it again only 60 s later (what the
-    // seeds sent is counted for A and the fresh one)
-    QVERIFY(r.freshSeed());
-    QVERIFY2(QTest::qWaitFor([&] { return r.env.engine->transfer(id).state == TransferState::Completed && r.whole(0) && r.whole(2); }, 120000),
-             qPrintable(describe(r.env, r.f)));
+    // [frag-611] finished, libtorrent closed its connection to the seed A. [flakes-618] It dials A again at once now that the
+    // torrent downloads again (NamesWaitTorrent::wakeClosed): within 45 s, under libtorrent's 60 s wait for a peer it
+    // closed. No fresh seed beside it any more: with two seeds on the loopback libtorrent's end game asked both for the
+    // last pieces and A and the fresh one sent 0.2 to 1 MB twice, more than the bound below allows
+    QVERIFY2(QTest::qWaitFor([&] { return r.env.engine->transfer(id).state == TransferState::Completed && r.whole(0) && r.whole(2); }, 45000),
+             qPrintable(describe(r.env, r.f) + QLatin1Char(' ') + peersOf(r.b.be, r.f.tid)));
     const qint64 up = r.settledUploadByA() - upBefore;
     qInfo("A sent %lld bytes for files 0 and 2 (%lld bytes)", up, kSizes.at(0) + kSizes.at(2));
     QVERIFY(r.whole(1));
@@ -1811,7 +1896,7 @@ void TstEngineWiden::leftoversByContent()
         QVERIFY2(r.env.waitDone(id, 120000), qPrintable(describe(r.env, r.f)));
     } else {
         QVERIFY2(waitEvent(QStringLiteral("a part of file 0 arrived"), [&] { return r.b.be->snapshot(r.f.tid).files.value(0).done >= 4 * kPiece; }),
-                 qPrintable(describe(r.env, r.f)));
+                 qPrintable(describe(r.env, r.f) + QLatin1Char(' ') + peersOf(r.b.be, r.f.tid)));
         r.env.engine->setWantedFiles(id, {1, 2});
         QVERIFY(waitPriority(r.b.be, r.f.tid, 0, false));
         const int edge = int((kSizes.at(0) - 1) / kPiece);   // the piece file 0 shares with file 1: libtorrent writes it
@@ -2678,7 +2763,8 @@ void runningDropOtherNetsOnce(int attempt, bool *raced)
     c.stallAfterBytes = true;
     c.stallAt = 1024 * 1024;
     SearchHit h = insideHit(r.f, 1);
-    const QString edUri = QStringLiteral("ed2k://|file|%1|%2|%3|/").arg(kFiles.at(1)).arg(kSizes.at(1)).arg(QString::fromLatin1(h.hashes.ed2k.toHex()));
+    // an eD2k peer without an eD2k link: the row keeps no file hash (see insideWithOtherNetworksThenWhole)
+    const QString edUri = QStringLiteral("ed2k-peer://198.51.100.9:4662");
     h.sources << r.ed->addSource(edUri, c, QStringLiteral("eMuleVisitor"))
               << r.gn->addSource(QStringLiteral("gnut://sample-f1"), c, QStringLiteral("198.51.100.8:6346"));
     // BitTorrent slow (the metadata, a few KB, still comes at once): what file 1 holds first comes from eD2k and Gnutella

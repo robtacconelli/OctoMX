@@ -378,8 +378,9 @@ void GnutellaPlugin::onMessage(UltrapeerConnection *c, const Message &m)
         }
         for (const HostPort &x : p.ipp) if (isRoutableIp(x.ip)) m_hosts.add(x, QStringLiteral("pong"));
         for (const HostPort &x : p.ippTls) m_hosts.setTls(x, true);
+        int named = 0;   // at most 2 new caches from one pong: a peer cannot fill the list
         for (const QString &u : p.hostCaches)
-            if (gwcFromOutsideIsKept(u)) m_hosts.addGwc(u);   // [maps-618]
+            if (named < 2 && gwcFromOutsideIsKept(u) && m_hosts.addGwc(u)) ++named;   // [maps-618]
         return;
     }
     case MsgBye: {
@@ -468,8 +469,34 @@ void GnutellaPlugin::bootstrap()
 
 void GnutellaPlugin::queryGwc(const QString &url)
 {
-    QUrl u(url);
+    const QUrl u(url);
     if (!u.isValid() || (u.scheme() != QLatin1String("http") && u.scheme() != QLatin1String("https"))) return;
+    // a cache named by the network under a NAME (gwcFromOutsideIsKept classes a name by its text) is asked only when no
+    // address of the name is on this computer or its network, by the rule of a redirect of a link; one that leads here
+    // leaves the list. The built-in caches and the user's are asked as they are; a proxy that resolves names decides
+    bool own = false;
+    for (const CacheEntry &c : std::as_const(m_hosts.gwcs())) if (c.url == url) own = c.builtin;
+    QHostAddress literal;
+    if (own || literal.setAddress(u.host()) || mx::netpolicy::namesByProxy(m_ctx.settings)) {
+        sendGwcQuery(url);
+        return;
+    }
+    ++m_gwcInFlight;
+    mx::netpolicy::lookUpHop(u, this, [this, url](bool follow) {
+        --m_gwcInFlight;
+        if (!m_started) return;
+        if (follow) {
+            sendGwcQuery(url);
+            return;
+        }
+        m_hosts.gwcs().removeIf([&url](const CacheEntry &c) { return c.url == url && !c.builtin; });
+        m_hosts.touch();
+    });
+}
+
+void GnutellaPlugin::sendGwcQuery(const QString &url)
+{
+    QUrl u(url);
     if (!url.endsWith(QLatin1String("/list4"))) {
         QUrlQuery q(u);
         q.addQueryItem(QStringLiteral("get"), QStringLiteral("1"));
@@ -490,10 +517,8 @@ void GnutellaPlugin::queryGwc(const QString &url)
 
 void GnutellaPlugin::onGwcReply(QNetworkReply *r, const QString &url)
 {
-    CacheEntry *entry = nullptr;
-    for (CacheEntry &c : m_hosts.gwcs()) if (c.url == url) entry = &c;
-    const QByteArray body = r->read(256 * 1024);
-    int hosts = 0, caches = 0;
+    const QByteArray body = mx::netpolicy::replyBody(r, 256 * 1024);   // [pub-618] not after its timeout closed it
+    int hosts = 0, caches = 0, named = 0;   // named: caches the reply names (an answer even when all are known)
     if (r->error() == QNetworkReply::NoError) {
         const QList<QByteArray> lines = body.split('\n');
         for (QByteArray l : lines.mid(0, 1000)) {
@@ -505,7 +530,11 @@ void GnutellaPlugin::onGwcReply(QNetworkReply *r, const QString &url)
                 if (h.isValid() && isRoutableIp(h.ip) && m_hosts.add(h, QStringLiteral("gwc"))) ++hosts;
             } else if (s.startsWith(QLatin1String("U|"), Qt::CaseInsensitive)) {
                 const QString cu = s.section(QLatin1Char('|'), 1, 1);
-                if (cu.startsWith(QLatin1String("http://")) && cu.size() < 200 && gwcFromOutsideIsKept(cu, url)) { m_hosts.addGwc(cu); ++caches; }
+                if (cu.startsWith(QLatin1String("http"))) ++named;
+                // at most 8 new caches from one reply (the rest is ignored), none that is this cache by another spelling
+                if (caches < 8 && cu.startsWith(QLatin1String("http://")) && cu.size() < 200 && cacheKey(cu) != cacheKey(url)
+                    && gwcFromOutsideIsKept(cu, url) && m_hosts.addGwc(cu))
+                    ++caches;
             } else if (s.startsWith(QLatin1String("ERROR")) || s.startsWith(QLatin1String("i|"))) {
                 continue;
             } else {
@@ -515,11 +544,16 @@ void GnutellaPlugin::onGwcReply(QNetworkReply *r, const QString &url)
             }
         }
     }
-    const bool ok = r->error() == QNetworkReply::NoError && hosts + caches > 0;
+    const bool ok = r->error() == QNetworkReply::NoError && hosts + named > 0;
+    // the answering cache is looked up only now: each addGwc() above appends to the same list, which can move it
+    // in memory (a pointer taken before the reply was read would write into the list's old, freed storage)
+    CacheEntry *entry = nullptr;
+    for (CacheEntry &c : m_hosts.gwcs()) if (c.url == url) entry = &c;
     if (entry) {
         if (ok) { entry->successes++; entry->failures = 0; entry->lastSuccess = nowSecs(); }
         else entry->failures++;
     }
+    if (!ok) m_hosts.pruneCaches();   // a named cache that keeps failing leaves the list
     m_hosts.touch();
     if (ok) ++m_stats.gwcOk; else ++m_stats.gwcFail;
     log(QStringLiteral("GWebCache %1: %2 (%3 new hosts, %4 caches)").arg(userText(url), ok ? QStringLiteral("ok") : r->errorString().left(60))
@@ -543,8 +577,8 @@ void GnutellaPlugin::pingUhc(const QString &hostPort)
             // asked as well: the user entered it
             if (!isRoutableIp(ip) && !isPrivateIp(ip)) continue;
             Message m = Message::make(MsgPing, buildUhcPingPayload(), 1);
+            if (self->m_uhcPings.size() >= 64) self->m_uhcPings.erase(self->m_uhcPings.begin());   // before: not this ping
             self->m_uhcPings.insert(m.guid, hostPort);
-            if (self->m_uhcPings.size() > 64) self->m_uhcPings.erase(self->m_uhcPings.begin());
             const QByteArray dg = m.encode();
             if (self->m_udp->writeDatagram(dg, QHostAddress(ip), port) == dg.size() && self->m_ctx.limiter)   // [glue-3]
                 self->m_ctx.limiter->accountExempt(mx::RateLimiter::Up, mx::Net::Gnutella, dg.size(), 0);   // [bw-2] UDP: search

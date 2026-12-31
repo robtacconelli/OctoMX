@@ -130,7 +130,7 @@ public:
     void resumeTorrent(const QString &) override {}
     void setWantedFiles(const QString &, const QList<int> &) override {}
     void setTorrentPriority(const QString &, int) override {}
-    void recheck(const QString &) override {}
+    void recheck(const QString &, unsigned) override {}
     void reannounce(const QString &) override {}
     QStringList torrents() const override { return held.keys(); }
     TorrentSnapshot snapshot(const QString &id) const override { return held.value(id); }
@@ -139,6 +139,27 @@ public:
     void injectPiece(const QString &, int, const QByteArray &) override {}
     bool seedLocalFile(const QString &, QString *) override { return false; }
     QObject *torrentEvents() override { return events; }
+};
+// [i77-618] a backend that takes a magnet link (its torrent has its metadata at once) and counts the questions of a
+// delete's plan (fileOrigins: in the program a blocking call into the BitTorrent worker)
+class AskedBt : public CleanBt {
+    Q_OBJECT
+public:
+    int originAsks = 0;
+    QString addTorrent(const QString &uri, const QByteArray &, const QString &saveDir, bool, const QList<int> &, QString *) override
+    {
+        const QString id = uri.section(QStringLiteral("btih:"), 1).left(40);
+        hold(id, saveDir, {QStringLiteral("Sample Show/Sample Show 01.mkv")});
+        held[id].hasMetadata = true;
+        held[id].name = QStringLiteral("Sample Show");
+        held[id].totalSize = 1;
+        return id;
+    }
+    FileOrigins fileOrigins(const QString &) override
+    {
+        ++originAsks;
+        return {};
+    }
 };
 } // namespace
 
@@ -151,7 +172,19 @@ private slots:
     void previewsOnlyOwn();
     void ownCacheOfThisRun();
     void sharedAroundTheCaches();
+    void cleanAsksTheWorkerNothing();
+    void incompleteNotMadeAtTheStart();   // [i77b-618] r5
 };
+
+// [i77b-618] r5 (the update test's s15): the start makes no incomplete folder (at the place of a drive not mounted it was
+// taken for the incomplete folder, and the part files of the downloads there for deleted)
+void TstStreamClean::incompleteNotMadeAtTheStart()
+{
+    StreamEnv env(QStringLiteral("clean-no-incomplete"));
+    env.up();
+    QTest::qWait(1500);
+    QVERIFY2(!QFileInfo::exists(env.root + QStringLiteral("/incomplete")), "the start made the incomplete folder");
+}
 
 // the reviewer's proof: a folder and a file of the user's, a link at the top and a link inside a folder named like a
 // cache; and next to them caches that are provably OctoMX's (with its note, or of 6.10 with only a part file)
@@ -475,6 +508,28 @@ void TstStreamClean::sharedAroundTheCaches()
     QVERIFY(QFileInfo::exists(dB + QLatin1Char('/') + film));
     QVERIFY(QFileInfo::exists(dC + QLatin1Char('/') + film));
     QVERIFY(bt->removed.isEmpty());
+}
+
+// [i77-618] the clean of the stream caches at a start (the library's first scan, again 15 s later) asks the BitTorrent
+// worker nothing: before, it took a delete's plan of every row (DownloadEngine::diskInfo), which asked the worker for
+// each torrent with a blocking call, and the window's thread waited minutes when the worker waited for the disk
+void TstStreamClean::cleanAsksTheWorkerNothing()
+{
+    StreamEnv env(QStringLiteral("clean-asks"));
+    auto *bt = new AskedBt;
+    env.up({bt});
+    const QString id = env.core->engine()->downloadUri(QStringLiteral("magnet:?xt=urn:btih:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a&dn=Sample+Show"));
+    QVERIFY(!id.isEmpty());
+    QTest::qWait(500);
+    const int before = bt->originAsks;
+    QVERIFY2(!env.core->engine()->diskPaths(id).isEmpty(), "no paths for the row");
+    QCOMPARE(bt->originAsks, before);   // its paths: no question
+    // the second clean, 15 s after the first scan, sees the row
+    QTest::qWait(16000);
+    qInfo("questions to the worker during the start's cleans: %d", bt->originAsks - before);
+    QCOMPARE(bt->originAsks, before);
+    (void)env.core->engine()->diskInfo(id);   // the delete's plan still asks (the row proves the counter works)
+    QVERIFY(bt->originAsks > before);
 }
 
 QTEST_MAIN(TstStreamClean)

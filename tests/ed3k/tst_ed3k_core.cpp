@@ -530,6 +530,7 @@ private slots:
             vote(p, {Y, Y});
             QVERIFY2(switched(), qPrintable(notices->isEmpty() ? QString() : notices->first().at(1).toString()));
             QCOMPARE(env.info(id).hashes.blake3, r.hashes.blake3);
+            QVERIFY(env.info(id).hashes.sha1.isEmpty());   // another size: the root only (the SHA-1 named the link's file)
         } else if (row == "one for Y") {
             vote(p, {Y});
             QVERIFY(none(2000));
@@ -585,6 +586,9 @@ private slots:
             QCOMPARE(notices->size(), 2);
             QCOMPARE(env.info(id).size, X);
             QCOMPARE(env.info(id).hashes.blake3, r.hashes.blake3);
+            // the link's size: the user's own kinds back, nothing else (the switch is made without a click)
+            QCOMPARE(env.info(id).hashes.sha1, r.hashes.sha1);
+            QVERIFY(env.info(id).hashes.ed2k.isEmpty() && env.info(id).hashes.md5.isEmpty() && env.info(id).hashes.tth.isEmpty());
         } else if (row == "held is no proof" || row == "proven by the plugin") {
             // review of 1107f1a: a final block held is not a proof; the plugin's word that it checked one is
             vote(p, {Y, Y});

@@ -78,7 +78,7 @@ Other credits
 * ed3k: written from its public-domain specification (https://github.com/ed3k-protocol/ed3k-spec); no
   code of another client is used.
 * The ed3k node list built into the program (src/net/ed3k/res/nodes.ed3knod) is the node list eMuleQt
-  publishes with its releases (data/config/nodes.ed3knod of eMuleQt 0.8.17, commit 6a60a44): data, the
+  publishes with its releases (data/config/nodes.ed3knod of eMuleQt 0.8.31, commit 0f71836): data, the
   addresses of ed3k nodes signed by the node that wrote the list, refreshed before each OctoMX release
   (tools/release/refresh-ed3k-nodes.sh). eMuleQt's documentation was read to learn its defaults and limits;
   none of its code is used.

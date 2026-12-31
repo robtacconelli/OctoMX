@@ -376,6 +376,8 @@ public:
     qint64 received = 0, slowBps = 0, allowance = 0;
     bool head = false;
     QByteArray hdr, request;
+    QByteArray nextRequest;   // [stall-618] r2 DownOpts::firstFileBytes: asked once all of the first answer came
+    qint64 firstLeft = 0, firstBps = 0;   //    its bytes still to come, the rate it is read at
     QTimer slowTick;
     // [ed2kslots-617] r2 the answers it had (a 503 "Queued" is asked again after its Retry-After, on the same
     // connection, as the programs poll), the last status, whether the uploader closed the connection, and the ms after
@@ -393,13 +395,22 @@ public:
     // connection, a window opened at the loopback's 64 KiB segments first never opened again for a reader that took less),
     // and segments of an internet line (1400 bytes: on the loopback's 64 KiB its window opened again once in 16 KiB, and
     // a trickle of 1 KiB/s moved nothing for 20 s at a time)
-    bool open(quint16 uploaderPort, const QByteArray &sha1, qint64 size, const DownOpts &o, bool early = false)
+    static QByteArray get(const QByteArray &sha1, qint64 bytes)
+    {
+        return "GET /uri-res/N2R?urn:sha1:" + mx::hash::toBase32(sha1).toLatin1() + " HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: limit-test/1.0\r\n"
+               "Range: bytes=0-" + QByteArray::number(bytes - 1) + "\r\n\r\n";
+    }
+    bool open(quint16 uploaderPort, const QByteArray &sha1, qint64 size, const DownOpts &o, bool early = false, const QByteArray &nextSha1 = {})
     {
         port = uploaderPort;
         slowBps = o.slowBps;
         stopReadAfterMs = o.stopReadAfterMs;
-        request = "GET /uri-res/N2R?urn:sha1:" + mx::hash::toBase32(sha1).toLatin1() + " HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: limit-test/1.0\r\n"
-                  "Range: bytes=0-" + QByteArray::number(size - 1) + "\r\n\r\n";
+        request = get(sha1, o.firstFileBytes > 0 ? o.firstFileBytes : size);
+        if (o.firstFileBytes > 0 && !nextSha1.isEmpty()) {   // [stall-618] r2
+            firstLeft = o.firstFileBytes;
+            firstBps = o.firstFileBps;
+            nextRequest = get(nextSha1, size);
+        }
         if (o.exempt && !sock.bind(exemptAddress(), 0)) return false;
         if (early && slowBps > 0 && !o.exempt) {
             if (!sock.bind(QHostAddress::LocalHost, 0)) return false;
@@ -413,7 +424,8 @@ public:
         if (slowBps > 0) {
             sock.setReadBufferSize(4096);
             connect(&slowTick, &QTimer::timeout, this, [this] {
-                allowance = qMin(allowance + slowBps / 20, slowBps / 10);
+                const qint64 bps = firstLeft > 0 ? firstBps : slowBps;   // [stall-618] r2
+                allowance = qMin(allowance + bps / 20, bps / 10);
                 take();
             });
             slowTick.start(50);
@@ -454,13 +466,24 @@ public:
     {
         if (paused) return;
         QByteArray b;
-        if (slowBps > 0 && head) {
+        if (slowBps > 0 && head && (firstLeft <= 0 || firstBps > 0)) {
             const qint64 n = qMin<qint64>(allowance, sock.bytesAvailable());
             if (n <= 0) return;
             b = sock.read(n);
             allowance -= n;
         } else {
             b = sock.readAll();
+        }
+        if (head && firstLeft > 0) {   // [stall-618] r2 the first file: all of it, then the next on this connection
+            received += b.size();
+            firstLeft -= b.size();
+            if (firstLeft <= 0) {
+                head = false;
+                firstLeft = 0;
+                request = nextRequest;
+                sock.write(request);
+            }
+            return;
         }
         if (head) { received += b.size(); return; }
         hdr += b;
@@ -558,7 +581,8 @@ public:
     {
         downs.push_back(std::make_unique<HttpDown>());
         const mx::SharedFile &f = files.at(qsizetype(downs.size() - 1) % files.size());
-        if (!downs.back()->open(p->listenPort(), f.hashes.sha1, size, o, stallWindowMs > 0)) return nullptr;
+        // [stall-618] r2 DownOpts::firstFileBytes: the next file is the last one (no other download of the row asks it)
+        if (!downs.back()->open(p->listenPort(), f.hashes.sha1, size, o, stallWindowMs > 0, files.constLast().hashes.sha1)) return nullptr;
         return downs.back().get();
     }
 

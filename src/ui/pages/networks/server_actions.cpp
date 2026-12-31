@@ -9,7 +9,9 @@
 #include "ui/dialogs/simple_dialogs.h"
 #include "ui/kit/address_privacy.h"
 #include "ui/kit/plain_text.h"
+#include "ui/kit/quit_guard.h"
 #include "ui/pages/maps/map_words.h"
+#include "ui/pages/networks/local_indexes.h"
 #include "ui/pages/networks/server_source.h"
 #include "ui/pages/networks_page.h"
 
@@ -78,9 +80,24 @@ bool ServerActions::any(NetworkActions::Action a, const QList<NetRow> &rows)
 void ServerActions::connectRows(const QList<NetRow> &rows, bool on) const
 {
     NetworkService *s = m_page->core()->network();
+    // [localidx-618] Web: an index of the user's own network that waits for a yes (never answered, or answered no) is
+    // switched on only after the question, one for all of them; No leaves them off, the other rows are switched on
+    QSet<QString> leftOff;
+    if (quit::begun()) return;   // [localidx-618] review: nothing is switched during a quit
+    if (on) {
+        QList<ServerEntry> ask;
+        for (const NetRow &r : rows)
+            if (r.hasServer && r.server.net == Net::Web && r.server.localAsk != LocalAsk::None && rowCan(Net::Web, NetworkActions::ConnectRow, r.server))
+                ask << r.server;
+        if (!ask.isEmpty() && LocalIndexQuestion::askAndAnswer(m_page->window(), s, ask) != LocalIndexQuestion::Answer::Yes)
+            for (const ServerEntry &e : std::as_const(ask)) leftOff.insert(e.id);
+        if (quit::begun()) return;   // the question was closed by a quit: the other rows stay as they are too
+    }
     for (const NetRow &r : rows) {
         const Net n = r.server.net;
         if (!r.hasServer || !rowCan(n, on ? NetworkActions::ConnectRow : NetworkActions::DisconnectRow, r.server))
+            continue;
+        if (n == Net::Web && leftOff.contains(r.server.id))
             continue;
         if (on) s->connectServer(n, r.server.id);
         else s->disconnectServer(n, r.server.id);

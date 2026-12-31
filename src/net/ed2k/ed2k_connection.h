@@ -5,6 +5,7 @@
 
 #include "ed2k_crypto.h"
 #include "ed2k_packet.h"
+#include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QObject>
@@ -97,6 +98,9 @@ public:
     };
     UpWaits upWaits() const;
     qint64 socketBacklog() const { return m_sock ? m_sock->bytesToWrite() : 0; }   // [limit-616] r2 written, not yet sent
+    // [up0-618] the peer's receive window, bytes sent again and retransmission timeouts, as far as the system tells (the
+    // upload line of the log)
+    mx::LinkFigures linkFigures() const { return mx::linkFigures(m_sock); }
     // [ed2kslots-617] what the peer has not taken yet: our socket buffer and the system's send queue (not sent or not
     // acknowledged; on Windows the unacknowledged part; [upwin-617] where the system tells nothing, what the peer owes
     // a request for: systemUnsent()); and the bytes it took, of all we sent (as far as the system tells: unsentKnown())
@@ -109,6 +113,12 @@ public:
     void requestReceived();
     void setMoreAsked(bool more) { m_moreAsked = more; }
     qint64 unsentKnown() const;
+    // [upspeed-618] r3 the file data of the connection on the wire (packets of the data queue, with their headers), of
+    // all written; and of that what the peer has not taken yet (unsentKnown() less the other packets still in front of
+    // the peer: our own requests of a download from the same client, answers, the obfuscation's handshake). The Speed
+    // column's measure: other packets on the same connection make no steps of their own
+    qint64 dataOut() const { return m_bytesOut - m_controlOut; }
+    qint64 dataUnsentKnown() const;
     void refreshUpWait();   // [ed2kslots-617] once a second: nothing of ours queued, sent data still waiting for the peer
     qint64 inFlightAllowance() const;   // [ed2kslots-617] r2 what may wait for a peer that takes all (unacknowledged)
     bool limitExempt() const { return exemptPeer(); }   // [ed2kslots-617] the upload line: a peer the limit does not hold
@@ -162,7 +172,16 @@ private:
     QElapsedTimer m_upWaitSince;
     UpWaits m_upWaits;
     qint64 m_bytesIn = 0, m_bytesOut = 0;
+    // [upspeed-618] r3 dataUnsentKnown(): the bytes of other packets than file data written so far, and those of them the
+    // peer may not have taken yet: where each ends on the wire (m_bytesOut after it) and its size, oldest first
+    void noteControl(qint64 bytes);
+    qint64 m_controlOut = 0;
+    struct ControlRun {
+        qint64 end = 0, bytes = 0;
+    };
+    mutable QList<ControlRun> m_controlRuns;
     qint64 m_receiptOut = 0;   // [upwin-617] handed to the system before the peer's last request (requestReceived)
+    mutable mx::TakenMeter m_taken;   // [stall-618] bytesTaken(): never goes back (a Windows figure does)
     bool m_moreAsked = false;  // [upwin-617] setMoreAsked
     qint64 m_idleTimeoutMs = 60000;
     qint64 m_connectTimeoutMs = 30000;

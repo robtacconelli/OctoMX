@@ -21,10 +21,12 @@ QString chosen(const MapNode &n) { return withoutAddressesInName(n.name, {n.addr
 // a name of ours that names a peer by its ID ("OctoMX peer 1a2b3c4d"): hidden whole, as the ID
 QString ownWithId(const ServerEntry &e) { return shownAddress(coreText(e.name)); }
 
-// OctoMX: a user's name is the user's own; a peer without one is named by its ID
+// OctoMX: a user's name is the user's own; a peer without one is named by its ID; a bootstrap peer the user added (a
+// static row) by a name of ours that holds no ID ("Bootstrap peer"): translated, and it stays under Hide (as Kad's)
 QString octomx(const NetRow &r)
 {
     if (!r.hasServer) return chosen(r.node);
+    if (r.server.isStatic) return chosen(r.server);
     return r.server.ownName && !r.server.name.isEmpty() ? ownWithId(r.server) : chosen(r.server);
 }
 

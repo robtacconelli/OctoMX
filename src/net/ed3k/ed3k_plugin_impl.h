@@ -20,7 +20,7 @@ QString nodeLink(const Contact &c);
 QString peerUri(const PeerAddr &p);
 PeerAddr parsePeerUri(const QString &uri, bool namedNetwork);
 
-class Ed3kPlugin : public NetworkPlugin {
+class Ed3kPlugin : public NetworkPlugin, public FilePassSink {
     Q_OBJECT
 public:
     Ed3kPlugin(QObject *parent, const QString &network);
@@ -43,6 +43,10 @@ public:
     RangeSource *openSource(const QString &downloadId, const FileHashes &h, qint64 size, const SearchSource &src) override;
     void setSharedFiles(const QList<SharedFile> &files) override;
     PublishInfo publishInfo(const SharedFile &f) const override;   // [pubview]
+    // [onepass-618] the library's read of a shared file gives the BLAKE3 values of its tree (mx/file_pass.h): wanted
+    // while the network runs (it shares and keeps the trees then); taken by the ShareIndex
+    int filePassWants() const override;
+    void takeFilePass(const FilePass &pass) override;
     void cancelUpload(const QString &uploadId) override;
     PluginDiagnostics diagnostics() const override;
     void recheckConnectivity() override;

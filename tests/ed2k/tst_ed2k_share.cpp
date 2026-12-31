@@ -308,6 +308,7 @@ private slots:
     void aheadRequestsAnswered_data();  // r2 stall
     void aheadRequestsAnswered();       // r2 stall
     void silentSlotGivenBack();         // r2 stall
+    void sessionLimitAfterTheBlock();
     void sourcesAskedPerClient();       // r2 item 4
     void largePartFileServed();         // r2 read error above 4 GiB
     void aichRecoveryAnswered();        // [aich-615]
@@ -767,6 +768,69 @@ void TstEd2kShare::aheadRequestsAnswered()
     QCOMPARE(requests, blocks);   // one request, then one after every block but the last
     QVERIFY2(!a.logText().contains(QStringLiteral("upload ended")), qPrintable(a.logText()));
     if (compressed) QVERIFY(a.core()->uploads()->packedBlocks() > 0);
+}
+
+// A session that reaches its limit (about one part) while another client waits ends with OP_OUTOFPARTREQS after the
+// block that was being read: nothing of that block comes after it. The block's packets are queued one by one, and a
+// packet written at once can end the session (dataSent) while the rest of the block is still to be queued.
+void TstEd2kShare::sessionLimitAfterTheBlock()
+{
+    Node a;
+    a.settings.setValue(QStringLiteral("ed2k/uploadSlots"), 1);
+    a.start();
+    const qint64 size = 2 * kPart;
+    const QString path = makeFile(a.dir.filePath(QStringLiteral("debian-session.iso")), size, 84);
+    const mx::SharedFile f = a.lib.addFile(path);
+    a.plugin.setSharedFiles(a.lib.sharedFiles());
+    const QByteArray hash = f.hashes.ed2k;
+    Writer q;
+    q.hash16(hash);
+    RawPeer r('\x74');
+    QVERIFY(r.open(a.core()->tcpPort()));
+    r.send(PROT_EDONKEY, OP_STARTUPLOADREQ, q.data());
+    QVERIFY(r.waitPacket(PROT_EDONKEY, OP_ACCEPTUPLOADREQ, 5000));
+    RawPeer w('\x75');   // waits: the session limit holds only while others wait
+    QVERIFY(w.open(a.core()->tcpPort()));
+    w.send(PROT_EDONKEY, OP_STARTUPLOADREQ, q.data());
+    QVERIFY(waitFor([&] { return a.core()->uploads()->queueLength() == 1; }, 5000));
+    qint64 next = 0, received = 0;
+    auto ask = [&] {   // the next three blocks, once the ones asked before came
+        Writer x;
+        x.hash16(hash);
+        qint64 s[3], e[3];
+        for (int i = 0; i < 3; ++i) {
+            s[i] = next;
+            e[i] = qMin(size, next + EMBLOCKSIZE);
+            next = e[i];
+        }
+        for (qint64 v : s) x.u32(quint32(v));
+        for (qint64 v : e) x.u32(quint32(v));
+        r.send(PROT_EDONKEY, OP_REQUESTPARTS, x.data());
+    };
+    ask();
+    bool ended = false;
+    int afterEnd = 0;
+    auto drain = [&] {
+        while (!r.got.isEmpty()) {
+            const Pkt p = r.got.takeFirst();
+            if (p.proto == PROT_EDONKEY && p.opcode == OP_OUTOFPARTREQS) {
+                ended = true;
+                continue;
+            }
+            if (p.proto != PROT_EDONKEY || p.opcode != OP_SENDINGPART) continue;
+            if (ended) ++afterEnd;
+            Reader d(p.payload);
+            d.hash16();
+            const qint64 s = d.u32();
+            received += qint64(d.u32()) - s;
+            if (!ended && received == next && next < size) ask();
+        }
+    };
+    QVERIFY2(waitFor([&] { drain(); return ended; }, 60000), qPrintable(QString::number(received) + QLatin1Char('\n') + a.logText()));
+    QTest::qWait(1000);
+    drain();
+    QCOMPARE(afterEnd, 0);
+    QVERIFY2(received >= kPart && received < size, qPrintable(QString::number(received)));
 }
 
 // r2: a slot whose client got all it asked for and asks for nothing more is given back the eMule way: the log names

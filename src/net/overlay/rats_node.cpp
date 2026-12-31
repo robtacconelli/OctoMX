@@ -278,6 +278,8 @@ bool RatsNode::Shared::build(quint16 listenPort, QString *error)
     if (cfg.pex) {
         librats::PeerExchange::Config px;
         px.peer_target = static_cast<size_t>(qMax(0, cfg.peerTarget));
+        // [addr-618] the peers of its LAN, its loopback or a VPN's private range are not told to peers on the internet
+        px.public_only = cfg.pexPublicOnly;
         n.add_subsystem(std::make_unique<librats::PeerExchange>(px));
     }
     if (cfg.portMapping) n.add_subsystem(std::make_unique<librats::PortMappingService>());

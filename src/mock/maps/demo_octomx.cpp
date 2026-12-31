@@ -159,12 +159,14 @@ DemoNetwork demoOctomx()
     fresh.net = Net::Overlay;
     fresh.id = QString::fromLatin1(hashOf(kNewPeer).toHex());
     fresh.name = QStringLiteral("OctoMX peer %1").arg(kNewPeer);
+    fresh.ownName = true;                                // as the plugin: a text of ours with the peer's ID (hidden whole)
     fresh.address = QStringLiteral("203.0.113.201:50931");
     fresh.state = ConnState::Connecting;
     ServerEntry boot;                                    // added by the user, not linked now
     boot.net = Net::Overlay;
     boot.id = boot.address = QStringLiteral("198.51.100.240:6699");
     boot.name = QStringLiteral("Bootstrap peer");
+    boot.ownName = true;                                 // as the plugin: a text of ours, translated where it is shown
     boot.state = ConnState::Disconnected;
     boot.isStatic = true;
     d.servers << fresh << boot;

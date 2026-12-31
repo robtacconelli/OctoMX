@@ -5,6 +5,7 @@
 #pragma once
 
 #include "mx/plugin.h"
+#include "mx/shown_rate.h"
 #include "mx/upload_stall.h"
 
 #include <QtCore/QJsonArray>
@@ -114,7 +115,9 @@ struct UploadSession {
     quint64 serial = 0;
     qint64 bytesSent = 0;
     qint64 rateWindowBytes = 0, rateWindowStart = 0;
-    int rateBps = 0;
+    int rateBps = 0;         // handed to the link in the last second (rateUpBps: the totals)
+    qint64 framesHanded = 0; // [upspeed-618] its data frames handed to the link, headers included (UpLink::order)
+    mx::ShownRate shown;     // [upspeed-618] what the downloader took, over about 5 s: the Speed column (shownUpBps)
     qint64 lastReportMs = 0;
     int lastQueuePos = -1;
     QStringList hashSets;    // [engine-3] kinds we can answer hs_req with ("ed2k-parts")

@@ -9,6 +9,7 @@
 #include "gnut_http.h"
 #include "gnut_util.h"
 #include "mx/plugin.h"
+#include "mx/shown_rate.h"
 #include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
@@ -138,8 +139,9 @@ private:
     QByteArray m_uploadSha1;
     qint64 m_sentTotal = 0;
     qint64 m_rateBytes = 0;
-    int m_rateBps = 0;
+    int m_rateBps = 0;        // file bytes handed to the socket in the last second (rateUpBps: the totals)
     QElapsedTimer m_rateClock;
+    mx::ShownRate m_shown;    // [upspeed-618] what the downloader took of the connection, over about 5 s (shownUpBps)
     QString m_peerAgent;
     mx::TransferInfo m_info;
     bool m_done = false;
@@ -147,6 +149,13 @@ private:
     mx::StallWatch m_stall;  // [ed2kslots-617] r2
     mx::SlowWatch m_slow;    // [ed2kslots-617] r2 from the slot on
     mx::TakenRate m_rate;    // [ed2kslots-617] r3 what the downloader took in the last second (mx::inFlightAllowance)
+    // [stall-618] what it took as the rules read it: never goes back (a Windows figure does). [stall-618] r2 Of the
+    // connection, from all written to it (m_written: file data of every file, headers, small bodies), not of one file:
+    // m_sentTotal starts again at a new file on a kept-alive connection, and the writing ahead of the next file passed
+    // the old count before the next sample, so the meter kept the old figure and an honest downloader had to take that
+    // much of the new file before it moved again (a stall line at 2 KiB/s after a first file of 96 KiB)
+    mx::TakenMeter m_taken;
+    qint64 m_written = 0;
     // [ed2kslots-617] r3 how long it has held its slot without the downloader taking a byte (gaps of the clock left out)
     qint64 m_noTakeMs = 0, m_noTakeLastMs = -1, m_noTakeTaken = -1;
     QElapsedTimer m_clock;

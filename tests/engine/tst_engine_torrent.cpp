@@ -273,9 +273,7 @@ void TstEngineTorrent::promotionPartToTorrent()
     const QString id = env.engine->download(r);
     QTRY_VERIFY_WITH_TIMEOUT(env.info(id).done > 0 || env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 600 * 1024, 10000);
     QCOMPARE(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("part"));
-    FileHashes more;
-    more.btih = QByteArray::fromHex(tid.toLatin1());
-    ed->emitHashes(id, more);   // e.g. learned through a hash link
+    libraryNamesTorrent(env, id, tid);   // a link of this program's library names it
     QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("torrent"), 10000);
     QVERIFY(be.rechecks.contains(tid));
     // [own-612] the file moved there is its own (6.11: kept as not known)

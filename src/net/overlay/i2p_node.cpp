@@ -522,14 +522,14 @@ void I2pNode::subscribe(const QString &topic, Validator validator)
 {
     const bool fresh = !m_topics.contains(topic);
     m_topics.insert(topic, validator);
-    if (fresh)
-        for (const auto &l : std::as_const(m_peers)) frame(*l, 3, topic.toUtf8());
+    if (fresh)   // over a copy: a link whose queue is full is cut in frame(), which takes it out of m_peers at once
+        for (const auto &l : m_peers.values()) frame(*l, 3, topic.toUtf8());
 }
 
 void I2pNode::unsubscribe(const QString &topic)
 {
     if (m_topics.remove(topic))
-        for (const auto &l : std::as_const(m_peers)) frame(*l, 4, topic.toUtf8());
+        for (const auto &l : m_peers.values()) frame(*l, 4, topic.toUtf8());   // a copy, as in subscribe
 }
 
 void I2pNode::publish(const QString &topic, const QByteArray &data)

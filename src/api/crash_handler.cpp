@@ -918,6 +918,8 @@ void noteQtFatal()
 #endif
 }
 
+QByteArray programBuild() { return buildId(); }   // [i77-618]
+
 } // namespace mx::crash
 
 // [iss-11] L-d not in a sanitizer build: the sanitizer's own pthread_create must stay the one called

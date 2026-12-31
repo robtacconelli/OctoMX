@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [crash-1] see mx/problem_report.h
 #include "mx/problem_report.h"
+#include "mx/data_guard.h"
 #include "mx/net_policy.h"
 
 #include <QtCore/QDir>
@@ -81,6 +82,45 @@ QStringList tailOf(const QString &path)
     return l;
 }
 
+// [i77-618] a line of a stall report (src/api/stall_watch.cpp) as the watch writes it, kept whole: its thread names
+// (the program's and its libraries'), states, the kernel's names of the waits, system call numbers and frames
+// (module without a folder + hex offset) say nothing of the user. Only a line that has that form from its first to
+// its last character: any other is scrubbed as every line is
+bool stallLine(const QString &t, qsizetype *nameAt = nullptr, qsizetype *nameLength = nullptr)
+{
+    if (!t.startsWith(QLatin1String("octomx: stall: ")))
+        return false;
+    static const QRegularExpression build(QStringLiteral("^octomx: stall: build: [a-z]{1,12}-[a-z0-9_]{1,16} [0-9a-f-]{1,80}$"));
+    static const QRegularExpression thread(QStringLiteral(
+        "^octomx: stall: thread \"(?<name>[A-Za-z0-9_.:#~ -]{0,16})\" \\d{1,9}( \\(the window's thread\\))?: state [A-Za-z?], "
+        "wait [A-Za-z0-9_.]{0,64}, system call -?\\d{1,5}(?:: (?<frames>.*))?$"));
+    static const QRegularExpression other(QStringLiteral("^octomx: stall: (?:the window's thread: (?<frames>.*)|thread \\d{1,9}: not looked at \\(the look ended\\))$"));
+    static const QRegularExpression frame(QStringLiteral("^(?:[A-Za-z0-9_+-]{1,64}(?:\\.[A-Za-z0-9_+-]{1,32}){0,6}|\\?)\\+0x[0-9a-f]{1,16}$|^0x[0-9a-f]{1,16}$"));
+    if (build.match(t).hasMatch())
+        return true;
+    QRegularExpressionMatch m = thread.match(t);
+    if (!m.hasMatch())
+        m = other.match(t);
+    if (!m.hasMatch())
+        return false;
+    if (nameAt && m.capturedLength(QStringLiteral("name")) > 0) {   // a name of words: scrubbed as text (below)
+        *nameAt = m.capturedStart(QStringLiteral("name"));
+        *nameLength = m.capturedLength(QStringLiteral("name"));
+    }
+    const QString frames = m.captured(QStringLiteral("frames"));
+    if (frames.isEmpty() || frames == QLatin1String("(no answer: it waits in the system)"))
+        return true;
+    QString rest = frames;
+    if (rest.endsWith(QLatin1String(" (no frames in this build)")))
+        rest.chop(26);
+    else if (rest == QLatin1String("(no frames in this build)"))
+        return true;
+    for (const QString &f : rest.split(QLatin1Char(' ')))
+        if (!frame.match(f).hasMatch())
+            return false;
+    return true;
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ log lines
@@ -104,6 +144,17 @@ QString Scrubber::message(const QString &input)
 {
     struct Piece { QString text; QString kind; bool marked = false; };   // kind empty = kept as it is; marked: «...»
     QList<Piece> pieces;
+    qsizetype nameAt = -1, nameLength = 0;
+    if (input.size() <= 4 * kMaxLineLength && stallLine(input, &nameAt, &nameLength)) {   // [i77-618] its frames make it long
+        // a thread's name of one word (as the program and its libraries name them) stays; one of several words is
+        // scrubbed as any text is (a stall line is no way around the scrubber)
+        const QString name = nameAt >= 0 ? input.mid(nameAt, nameLength) : QString();
+        if (!name.contains(QLatin1Char(' ')))
+            return input;
+        QString out = input;
+        out.replace(nameAt, nameLength, message(name));
+        return out;
+    }
     QString t = input.left(kMaxLineLength);
     const bool cut = input.size() > t.size();
     // [iss-10] a line of 5.15 or older, before user text was marked, whose words of a file name went into a report
@@ -335,6 +386,10 @@ QString text(Core *core, const QString &crashFile, bool uncleanStop)
     // [iss-11] what the last session wrote about itself every minute and when heavy work started
     const QString record = (uncleanStop || !crash.isEmpty()) ? core->lastStopRecord().trimmed() : QString();
     if (!record.isEmpty()) out += QStringLiteral("What it wrote about itself shortly before:\n") + record + QLatin1Char('\n');
+    // [ghost-618] what ran or waited without a row in Transfers at this start (counts only)
+    if (const QString audit = core->startAudit(); !audit.isEmpty()) out += QStringLiteral("\n--- At this start ---\n") + audit + QLatin1Char('\n');
+    // [ghost-618] what the guard blocked in this run and the counts of the last 7 days (no names: ids and kinds)
+    if (const QString guard = dataguard::reportText(); !guard.isEmpty()) out += QStringLiteral("\n--- Data without a transfer ---\n") + guard;
     out += QStringLiteral("\n--- Networks now ---\n") + networksText(core->network());
     out += QStringLiteral("\n--- Changed settings ---\n") + settingsText(core->settings());
     return out;

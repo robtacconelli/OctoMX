@@ -5,6 +5,7 @@
 #include "mxhash/blake3.h"
 #include "mxhash/bt_pieces.h"
 #include "mxhash/ed2k.h"
+#include "mxhash/ed3k_blocks.h"
 #include "mxhash/hasher.h"
 #include "mxhash/tiger_tree.h"
 
@@ -35,6 +36,7 @@ void MultiHasher::reset()
     m_md5.reset((m_kinds & Md5) ? new CryptoHasher(QCryptographicHash::Md5) : nullptr);
     m_blake3.reset((m_kinds & Blake) ? new Blake3 : nullptr);
     m_bt.reset((m_kinds & BtPieces) ? new BtPieceHasher(m_btPieceLength) : nullptr);
+    m_ed3k.reset((m_kinds & Ed3kBlocks) ? new Ed3kBlockHasher : nullptr);   // [onepass-618]
 }
 
 void MultiHasher::update(const char *data, qint64 len)
@@ -49,6 +51,7 @@ void MultiHasher::update(const char *data, qint64 len)
     if (m_md5) m_md5->update(data, len);
     if (m_blake3) m_blake3->add(QByteArrayView(data, len));
     if (m_bt) m_bt->update(data, len);
+    if (m_ed3k) m_ed3k->update(data, len);
 }
 
 void MultiHasher::finish()
@@ -63,6 +66,7 @@ void MultiHasher::finish()
     if (m_md5) m_result.md5 = m_md5->finish();
     if (m_blake3) m_result.blake3 = m_blake3->finish();
     if (m_bt) m_bt->finish();
+    if (m_ed3k) m_ed3k->finish();
 }
 
 mx::FileHashes MultiHasher::hashes() const { return m_result; }
@@ -85,6 +89,16 @@ QList<QByteArray> MultiHasher::tthLevel(qint64 unitBytes) const
 QList<QByteArray> MultiHasher::btPieces() const
 {
     return m_bt ? m_bt->pieces() : QList<QByteArray>();
+}
+
+QByteArray MultiHasher::ed3kBlockValues() const
+{
+    return m_ed3k && m_finished ? m_ed3k->values() : QByteArray();
+}
+
+QByteArray MultiHasher::ed3kRoot() const
+{
+    return m_ed3k && m_finished ? m_ed3k->root() : QByteArray();
 }
 
 bool MultiHasher::hashFile(const QString &path, MultiHasher &h, const std::atomic<bool> *cancel,

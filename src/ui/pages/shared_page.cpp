@@ -138,7 +138,7 @@ SharedPage::SharedPage(mx::Core *core, MainWindow *mw, QWidget *parent)
     m_reloadTimer = new QTimer(this);
     m_reloadTimer->setSingleShot(true);
     m_reloadTimer->setInterval(300);
-    connect(m_reloadTimer, &QTimer::timeout, this, &SharedPage::reload);
+    connect(m_reloadTimer, &QTimer::timeout, this, &SharedPage::refresh);   // [hashview-618] in place when it can be
     connect(lib, &LibraryService::foldersChanged, this, &SharedPage::scheduleReload);
     connect(lib, &LibraryService::filesChanged, this, &SharedPage::scheduleReload);
     connect(lib, &LibraryService::scanProgress, this, [this](int done, int total, const QString &file) {
@@ -158,6 +158,8 @@ SharedPage::SharedPage(mx::Core *core, MainWindow *mw, QWidget *parent)
             if (const QString note = this->core()->library()->hashingNote(); !note.isEmpty())
                 m_scan += QStringLiteral(" (%1)").arg(coreText(note));
         }
+        // [hashview-618] its row says "Hashing" (the library names the file it reads, the last of a round none)
+        m_model->setHashingNow(m_hashing ? file : QString());
         updatePause();
         emit statusChanged();
     });
@@ -205,7 +207,54 @@ void SharedPage::showEvent(QShowEvent *e)
         reload();
 }
 
+std::function<SharedPage::Content()> SharedPage::s_contentHook;
+
+SharedPage::Content SharedPage::content() const
+{
+    if (s_contentHook)
+        return s_contentHook();
+    LibraryService *lib = core()->library();
+    return Content{lib->folders(), lib->files(), lib->unsharedPaths()};
+}
+
 void SharedPage::reload()
+{
+    rebuild(content());
+}
+
+// [hashview-618] hashing went on: the same files with new records are taken in place (SharedFilesModel::updateFiles):
+// under Hashed / Waiting a row moves in or out alone; the selection, the expanded folders and the row at the top of the
+// view stay where they are (a row that goes above it does not move what is seen). Anything else: rebuilt as before
+void SharedPage::refresh()
+{
+    if (!isVisible()) {   // (as scheduleReload: nobody sees it)
+        m_stale = true;
+        return;
+    }
+    QElapsedTimer clock;
+    clock.start();
+    const Content c = content();
+    const QPersistentModelIndex top(m_list->indexAt(QPoint(1, 1)));
+    const int topY = top.isValid() ? m_list->visualRect(top).top() : 0;
+    int changed = 0;
+    if (!m_model->updateFiles(c.roots, c.files, c.unshared, SharedFilesModel::Show(m_show), &changed)) {
+        rebuild(c);
+        return;
+    }
+    m_stale = false;
+    // the values of a column sorted by may have changed (a file's bitrate is known once it is read)
+    const int sorted = m_list->header()->sortIndicatorSection();
+    if (changed > 0 && (sorted == shared::Size || sorted == shared::Bitrate || sorted == shared::Time || sorted == shared::Freq))
+        m_proxy->sort(sorted, m_list->header()->sortIndicatorOrder());
+    if (top.isValid() && m_list->visualRect(top).top() != topY)
+        m_list->scrollTo(top, QAbstractItemView::PositionAtTop);
+    m_lastInPlace = true;
+    m_lastRefreshMs = clock.elapsed();
+    m_reloadTimer->setInterval(int(qBound(qint64(300), m_lastRefreshMs * 10, qint64(30000))));
+    emit statusChanged();
+}
+
+void SharedPage::rebuild(const Content &c)
 {
     QElapsedTimer clock;
     clock.start();
@@ -224,7 +273,7 @@ void SharedPage::reload()
     const int scroll = m_list->verticalScrollBar()->value();
 
     LibraryService *lib = core()->library();
-    m_model->setContent(lib->folders(), lib->files(), lib->unsharedPaths(), SharedFilesModel::Show(m_show));   // [unshared-617]
+    m_model->setContent(c.roots, c.files, c.unshared, SharedFilesModel::Show(m_show));   // [unshared-617]
     if (m_list->header()->sortIndicatorSection() >= 0)
         m_proxy->sort(m_list->header()->sortIndicatorSection(), m_list->header()->sortIndicatorOrder());
     if (m_list->header()->sortIndicatorSection() == shared::Published)
@@ -258,21 +307,33 @@ void SharedPage::reload()
     else if (!lib->isScanning() && m_scan == lib->scanStatus())
         m_scan.clear();
     // [hash-1] a list of 100 000 files takes half a second: the next one waits ten times as long
-    m_reloadTimer->setInterval(int(qBound(qint64(300), clock.elapsed() * 10, qint64(30000))));
+    m_lastInPlace = false;
+    m_lastRefreshMs = clock.elapsed();
+    m_reloadTimer->setInterval(int(qBound(qint64(300), m_lastRefreshMs * 10, qint64(30000))));
     emit statusChanged();
 }
 
 QStringList SharedPage::statusFields() const
 {
-    const int n = m_model->fileCount();
-    const qint64 megs = m_model->totalBytes() / (1024 * 1024);
+    int n = m_model->fileCount();
+    qint64 bytes = m_model->totalBytes();
+    // [libfix3-618] nothing listed yet (a start: the library takes in its stored hashes on its scan's thread, the list
+    // comes a moment later): the library's own figures, those of its last list until then, as Shared Files counts
+    bool fromLibrary = false;
+    if (n == 0 && (m_show == int(SharedFilesModel::Show::All) || m_show == int(SharedFilesModel::Show::Shared)))
+        if (const LibraryService *lib = core()->library(); lib && lib->fileCount() > 0) {
+            n = lib->fileCount();
+            bytes = lib->totalBytes();
+            fromLibrary = true;
+        }
+    const qint64 megs = bytes / (1024 * 1024);
     QStringList f;
     // [ui-e] "74 files shared (3.20 GB)"; classic with exact byte counts: "(3 277 megs)"
-    const QString amount = fmt::exactSizes() ? tr("%1 megs").arg(fmt::number(megs)) : fmt::size(m_model->totalBytes());
+    const QString amount = fmt::exactSizes() ? tr("%1 megs").arg(fmt::number(megs)) : fmt::size(bytes);
     f << tr("%n file(s) shared (%1)", nullptr, n).arg(amount);
     if (!m_scan.isEmpty())
         f << coreText(m_scan);   // [lang-1] the library's English status (its own texts are tr() already)
-    else if (n > 0 && m_model->hashedCount() < n)
+    else if (n > 0 && !fromLibrary && m_model->hashedCount() < n)
         f << tr("%1 of %n file(s) hashed", nullptr, n).arg(QString::number(m_model->hashedCount()));
     // [unshared-617] not every row shown (Show): said, so that a short list does not puzzle
     if (m_show == int(SharedFilesModel::Show::Shared))
@@ -284,12 +345,21 @@ QStringList SharedPage::statusFields() const
                   ? tr("Only files that are not shared are shown")
                   //: [unshared-617] the same, when the user has stopped sharing nothing (the list is empty)
                   : tr("Only files that are not shared are shown, and there are none"));
+    else if (m_show == int(SharedFilesModel::Show::Hashed))
+        //: [hashview-618] Shared Files, status bar while Show > Only Hashed Files is chosen in the list's context menu
+        f << tr("Only hashed files are shown");
+    else if (m_show == int(SharedFilesModel::Show::Waiting))
+        f << (m_model->hashedCount() < m_model->fileCount()
+                  //: [hashview-618] Shared Files, status bar while Show > Only Files Waiting To Be Hashed is chosen in the list's context menu
+                  ? tr("Only files waiting to be hashed are shown")
+                  //: [hashview-618] the same, when every shared file is hashed (the list is empty)
+                  : tr("Only files waiting to be hashed are shown, and there are none"));
     return f;
 }
 
 void SharedPage::setShow(int show)
 {
-    const auto s = SharedFilesModel::Show(qBound(0, show, int(SharedFilesModel::Show::Unshared)));
+    const auto s = SharedFilesModel::Show(qBound(0, show, int(SharedFilesModel::kLastShow)));
     core()->settings()->setValue(keys::ui::SharedShow, SharedFilesModel::showId(s));
     applyShow();
 }
@@ -303,7 +373,8 @@ void SharedPage::applyShow()
     reload();   // (keeps the expanded folders, the selection and the place)
 }
 
-// [unshared-617] Show: three entries, one checked; the same on rows and on the empty area
+// [unshared-617] Show: three entries, one checked; the same on rows and on the empty area. [hashview-618] two more after a
+// line: by the library's own pass
 void SharedPage::addShowMenu(QMenu *menu)
 {
     //: [unshared-617] Shared Files, context menu: the sub menu that chooses which rows the list shows
@@ -321,7 +392,13 @@ void SharedPage::addShowMenu(QMenu *menu)
         //: [unshared-617] Shared Files > Show: only the greyed rows, the files and folders the user stopped sharing
         {SharedFilesModel::Show::Unshared, QT_TR_NOOP("Only Files Not Shared"), "actShowUnshared"},
     };
-    for (const E &e : entries) {
+    const E byHash[] = {
+        //: [hashview-618] Shared Files > Show: only the files the library has read for their hashes (other users can get them)
+        {SharedFilesModel::Show::Hashed, QT_TR_NOOP("Only Hashed Files"), "actShowHashed"},
+        //: [hashview-618] Shared Files > Show: only the files not read for their hashes yet (the one being read now among them)
+        {SharedFilesModel::Show::Waiting, QT_TR_NOOP("Only Files Waiting To Be Hashed"), "actShowWaiting"},
+    };
+    auto add = [this, sub, group](const E &e) {
         const int v = int(e.show);
         QAction *a = sub->addAction(tr(e.text), this, [this, v] { setShow(v); });
         a->setObjectName(QString::fromLatin1(e.name));
@@ -329,7 +406,12 @@ void SharedPage::addShowMenu(QMenu *menu)
         a->setChecked(m_show == v);
         group->addAction(a);
         selmenu::notRows(a);
-    }
+    };
+    for (const E &e : entries)
+        add(e);
+    sub->addSeparator();
+    for (const E &e : byHash)
+        add(e);
 }
 
 // [pubview] every file's answer is fetched in steps (the model), then the rows are sorted by what is cached
@@ -579,7 +661,12 @@ void SharedPage::showContextMenu(const QModelIndex &vi, const QPoint &globalPos)
         const QModelIndex first = vi.sibling(vi.row(), 0);
         const bool exp = m_list->isExpanded(first);
         const QString key = m_model->folderKey(si);
-        QAction *e = menu->addAction(exp ? tr("Collapse") : tr("Expand"), this, [this, first, exp] { m_list->setExpanded(first, !exp); });
+        // persistent: the list may be filled again while the menu is open (a plain index would name freed rows)
+        const QPersistentModelIndex row(first);
+        QAction *e = menu->addAction(exp ? tr("Collapse") : tr("Expand"), this, [this, row, exp] {
+            if (row.isValid())
+                m_list->setExpanded(row, !exp);
+        });
         e->setEnabled(m_model->hasChildren(si));
         selmenu::oneRow(e, picked);
         if (picked == 1)
@@ -943,7 +1030,7 @@ QStringList SharedPage::shownSharedFiles(const QString &folderKey, bool first) c
 bool SharedPage::scriptCommand(const QString &verb, const QStringList &args, QString *error)
 {
     // share-folder <path> [norecurse] | unshare-folder <path> | rescan
-    // [unshared-617] unshare-file <path> | share-again <path> | shared-show all|shared|unshared
+    // [unshared-617] unshare-file <path> | share-again <path> | shared-show all|shared|unshared|hashed|waiting
     if (verb == QLatin1String("unshare-file") || verb == QLatin1String("share-again")) {
         if (args.isEmpty()) {
             *error = QStringLiteral("usage: %1 <path>").arg(verb);
@@ -960,7 +1047,7 @@ bool SharedPage::scriptCommand(const QString &verb, const QStringList &args, QSt
     if (verb == QLatin1String("shared-show")) {
         const QString id = args.value(0);
         if (id != SharedFilesModel::showId(SharedFilesModel::showFromId(id))) {
-            *error = QStringLiteral("usage: shared-show all|shared|unshared");
+            *error = QStringLiteral("usage: shared-show all|shared|unshared|hashed|waiting");
             return true;
         }
         setShow(int(SharedFilesModel::showFromId(id)));

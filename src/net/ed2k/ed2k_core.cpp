@@ -1018,6 +1018,13 @@ QList<DownloadCtx *> Ed2kCore::downloadsByHash(const QByteArray &ed2k)
     return out;
 }
 
+QStringList Ed2kCore::downloadIdsByHash(const QByteArray &ed2k)
+{
+    QStringList out;
+    for (const DownloadCtx *d : downloadsByHash(ed2k)) out << d->id;
+    return out;
+}
+
 bool Ed2kCore::hashsetKnown(const QByteArray &fileHash) const
 {
     for (const DownloadCtx &d : m_downloads)
@@ -1041,7 +1048,9 @@ void Ed2kCore::stopFindSources(const QString &id)
 
 void Ed2kCore::learnHashset(const QByteArray &fileHash, const QList<QByteArray> &parts)
 {
-    for (DownloadCtx *d : downloadsByHash(fileHash)) {
+    for (const QString &id : downloadIdsByHash(fileHash)) {   // found again by id: hashSetLearned's slots may change m_downloads
+        DownloadCtx *d = download(id);
+        if (!d) continue;
         if (d->partHashes.isEmpty()) d->partHashes = parts;
         if (d->hashsetKnown) continue;
         d->hashsetKnown = true;
@@ -1063,7 +1072,9 @@ void Ed2kCore::learnAich(const QByteArray &fileHash, const QByteArray &aich, qui
 {
     if (aich.size() != 20 || fromIp == 0) return;
     const quint32 net = fromIp & 0x00F0FFFFu;
-    for (DownloadCtx *d : downloadsByHash(fileHash)) {
+    for (const QString &id : downloadIdsByHash(fileHash)) {   // found again by id: hashesLearned's slots may change m_downloads
+        DownloadCtx *d = download(id);
+        if (!d) continue;
         if (!d->ownAich.isEmpty()) {
             if (aich != d->ownAich && !d->aichConflictLogged) {
                 d->aichConflictLogged = true;
@@ -1104,11 +1115,13 @@ void Ed2kCore::learnAich(const QByteArray &fileHash, const QByteArray &aich, qui
 
 void Ed2kCore::addSources(const QByteArray &fileHash, const QList<PeerDescriptor> &list, const QString &origin, mx::Net net)
 {
-    const QList<DownloadCtx *> dls = downloadsByHash(fileHash);
-    if (dls.isEmpty()) return;
+    const QStringList ids = downloadIdsByHash(fileHash);   // found again by id: sourcesFound's slots may change m_downloads
+    if (ids.isEmpty()) return;
     const bool weLow = lowId();
     int self = 0;
-    for (DownloadCtx *d : dls) {
+    for (const QString &id : ids) {
+        DownloadCtx *d = download(id);
+        if (!d) continue;
         QList<mx::SearchSource> out;
         for (PeerDescriptor p : list) {
             if (!p.isValid()) continue;
@@ -1148,7 +1161,12 @@ void Ed2kCore::addSources(const QByteArray &fileHash, const QList<PeerDescriptor
 // ---------------------------------------------------------------- shared files
 void Ed2kCore::setSharedFiles(const QList<mx::SharedFile> &files)
 {
+    // [i77c-618] the eD2k and the Kad plugin hand the core the same list (one list object when no folder is off for
+    // either): taken once (48,000 files: 120 ms of the window's thread each time)
+    if (!files.isEmpty() && files.isSharedWith(m_sharedList)) return;
+    m_sharedList = files;
     m_shared.clear();
+    m_shared.reserve(files.size());   // [i77c-618] (no rehash while 48,000 go in)
     for (const mx::SharedFile &f : files)
         if (f.hashes.ed2k.size() == 16 && f.size > 0) m_shared.insert(f.hashes.ed2k, f);
     if (m_servers) m_servers->publishFiles(m_shared.values());
@@ -1199,8 +1217,9 @@ QList<bool> Ed2kCore::availableParts(const QByteArray &ed2k, qint64 size)
         c.parts.append(!m_ctx.library->read(h, a, 1).isEmpty() && !m_ctx.library->read(h, b, 1).isEmpty());
     }
     c.atMs = nowMs();
+    const QList<bool> parts = c.parts;   // taken before the cache may be emptied below: `c` is in it
     if (m_partCache.size() > 64) m_partCache.clear();
-    return c.parts;
+    return parts;
 }
 
 // [share-ed2k] the eD2k parts that lie wholly inside the verified ranges [first, second)

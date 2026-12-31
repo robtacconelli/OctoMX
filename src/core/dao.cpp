@@ -450,6 +450,11 @@ static LibraryRecord readLibrary(const QSqlQuery &q)
     r.hashedAt = fromMs(v("hashed_at"));
     r.uploaded = v("uploaded").toLongLong();
     r.requests = v("requests").toInt();
+    // [hashkeep-618] the offset of this row's reading only (an older build that stored the row again left another one)
+    // (schema 1: no such columns, the migration left for a later start: not known)
+    const int offI = rec.indexOf(QLatin1String("utc_offset")), offAtI = rec.indexOf(QLatin1String("utc_offset_at"));
+    const QVariant off = offI >= 0 ? q.value(offI) : QVariant(), offAt = offAtI >= 0 ? q.value(offAtI) : QVariant();
+    if (!off.isNull() && !offAt.isNull() && offAt.toLongLong() == toMs(r.hashedAt)) r.utcOffsetS = off.toInt();
     return r;
 }
 
@@ -464,11 +469,23 @@ bool LibraryDao::lookup(const QString &path, qint64 size, qint64 mtimeMs, Librar
 
 void LibraryDao::store(const LibraryRecord &r)
 {
-    m_db->deferWrite([r](QSqlDatabase &db) {
+    // [hashkeep-618] the offset columns only where they are (schema 2: its migration may have been left for a later start)
+    const bool columns = m_db->libraryOffsets();
+    m_db->deferWrite([r, columns](QSqlDatabase &db) {
         QSqlQuery q(db);
-        q.prepare(QStringLiteral(
+        q.prepare(columns ? QStringLiteral(
             "INSERT INTO library_files (path,size,mtime,ed2k,aich,sha1,tth,sha256,md5,ed2k_parts,aich_parts,"
-            "duration,bitrate,samplerate,hashed_at,uploaded,requests) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            "duration,bitrate,samplerate,hashed_at,uploaded,requests,utc_offset,utc_offset_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, ed2k=excluded.ed2k,"
+            " aich=excluded.aich, sha1=excluded.sha1, tth=excluded.tth, sha256=excluded.sha256, md5=excluded.md5,"
+            " ed2k_parts=excluded.ed2k_parts, aich_parts=excluded.aich_parts, duration=excluded.duration,"
+            " bitrate=excluded.bitrate, samplerate=excluded.samplerate, hashed_at=excluded.hashed_at,"
+            " utc_offset=excluded.utc_offset, utc_offset_at=excluded.utc_offset_at")
+                          : QStringLiteral(
+            "INSERT INTO library_files (path,size,mtime,ed2k,aich,sha1,tth,sha256,md5,ed2k_parts,aich_parts,"
+            "duration,bitrate,samplerate,hashed_at,uploaded,requests)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, ed2k=excluded.ed2k,"
             " aich=excluded.aich, sha1=excluded.sha1, tth=excluded.tth, sha256=excluded.sha256, md5=excluded.md5,"
             " ed2k_parts=excluded.ed2k_parts, aich_parts=excluded.aich_parts, duration=excluded.duration,"
@@ -487,9 +504,15 @@ void LibraryDao::store(const LibraryRecord &r)
         q.addBindValue(r.durationSec);
         q.addBindValue(r.bitrateKbps);
         q.addBindValue(r.sampleRateHz);
-        q.addBindValue(toMs(r.hashedAt.isValid() ? r.hashedAt : QDateTime::currentDateTime()));
+        const qint64 hashedAt = toMs(r.hashedAt.isValid() ? r.hashedAt : QDateTime::currentDateTime());
+        q.addBindValue(hashedAt);
         q.addBindValue(r.uploaded);
         q.addBindValue(r.requests);
+        const bool offset = r.utcOffsetS != -2147483647 - 1;   // [hashkeep-618]
+        if (columns) {
+            q.addBindValue(offset ? QVariant(r.utcOffsetS) : QVariant(QMetaType(QMetaType::Int)));
+            q.addBindValue(offset ? QVariant(hashedAt) : QVariant(QMetaType(QMetaType::LongLong)));
+        }
         if (!q.exec()) qCWarning(lcDb) << "library store:" << q.lastError().text();
     });
 }
@@ -521,6 +544,26 @@ void LibraryDao::addUpload(const QString &path, qint64 bytes)
         q.addBindValue(path);
         q.exec();
     });
+}
+
+QList<LibraryRecord> LibraryDao::byHashes(const FileHashes &h, int limit) const
+{
+    QStringList where;
+    QVariantList binds;
+    const std::pair<const char *, const QByteArray *> kinds[] = {{"ed2k", &h.ed2k}, {"sha1", &h.sha1}, {"tth", &h.tth},
+                                                                 {"aich", &h.aich}, {"sha256", &h.sha256}};
+    for (const auto &k : kinds)
+        if (!k.second->isEmpty()) {
+            where << QStringLiteral("%1=?").arg(QLatin1String(k.first));
+            binds << *k.second;
+        }
+    QList<LibraryRecord> out;
+    if (where.isEmpty()) return out;
+    QSqlQuery q = m_db->exec(QStringLiteral("SELECT * FROM library_files WHERE %1 LIMIT %2").arg(where.join(QStringLiteral(" OR ")),
+                                                                                                QString::number(limit)),
+                             binds);
+    while (q.next()) out << readLibrary(q);
+    return out;
 }
 
 QList<LibraryRecord> LibraryDao::all() const

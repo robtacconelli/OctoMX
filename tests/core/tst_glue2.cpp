@@ -575,7 +575,10 @@ private slots:
         const SearchHit h = sm.hits(id).first();
         QCOMPARE(h.fileName, QStringLiteral("Big Buck Bunny.avi"));
         QCOMPARE(h.size, qint64(734003200));
-        QCOMPARE(h.hashes.sha1, more.sha1);
+        // the SHA-1 a remote party linked finds more sources (Gnutella asked again above); the row keeps the hash the user
+        // searched by as its identity, the learned kind stays out of it
+        QCOMPARE(h.hashes.ed2k, QByteArray::fromHex(hex.toLatin1()));
+        QVERIFY(h.hashes.sha1.isEmpty());
         for (const SearchSource &s : h.sources) QVERIFY(s.user.id != QLatin1String("stranger"));
         QVERIFY(changed.count() > 0);
         sm.stopSearch(id);

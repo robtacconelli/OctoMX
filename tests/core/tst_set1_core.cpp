@@ -247,6 +247,7 @@ private slots:
         settings.setValue(keys::library::ExcludePatterns, settings.sl(keys::library::ExcludePatterns) << QStringLiteral("done2*"));
         Library again(&settings, &db);
         again.start();
+        QTRY_VERIFY_WITH_TIMEOUT(again.cacheLoaded(), 10000);   // [i77c-618] read on the scan's thread
         QVERIFY(!names(again.sharedFiles()).contains(QStringLiteral("done2.mp3")));
         QVERIFY(names(again.sharedFiles()).contains(QStringLiteral("late3.mp3")));   // the cache is used
         QVERIFY(again.waitIdle(30000));

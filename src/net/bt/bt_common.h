@@ -100,6 +100,9 @@ struct Record {
     int priority = 0;       // -1 / 0 / 1
     QString seededPath;     // seedLocalFile(): the local file this torrent shares
     qint64 seededMtimeMs = 0;   // [seedkeep-617] that file's time (ms) when its torrent was made; 0: not known (before 6.17)
+    // [onepass-618] the library's key of that file's content when its torrent was made (its size, '-', the hex of its SHA-1,
+    // as ed3k's ShareIndex::keyOf); empty: not known (made by 6.17, or the library had no SHA-1 of it then)
+    QString contentKey;
     bool seedLimitReached = false;
     // [iss-47] the user let a torrent the seeding limit had stopped seed again: the limit counts from then (what it had
     // sent in all, and its seeding time, at that moment)
@@ -109,6 +112,9 @@ struct Record {
     // and then taken out of it (unshared folder, rule, type, removed from Shared Files) stops the
     // seeding (notShared) until every such file is shared again
     QStringList sharedFiles;
+    // [btfix11-618] which file of the torrent each of them is (index -> its path in sharedFiles): a file unshared stays
+    // unshared when its path changes (a rename, Change Destination), Worker::followShared()
+    QMap<int, QString> sharedAt;
     bool notShared = false;
     TorrentTrace trace;     // [iss-47] audit point 4: what proves it is announced and reached (saved with the record)
     // [iss-5] the user paused the seeding of this finished torrent: it stays paused (also over a restart, also without
@@ -171,10 +177,27 @@ struct Record {
     // [net-611] the drive of the folder it leaves (mx::storageRootOf): a later start takes the move as done only when that
     // drive is there and the files are gone from it (mx::fileFate Deleted); a drive that is away decides nothing
     QString movingFromRoot;
+    // [btaway-618] round 6: the drive of the folder it goes to (mx::storageRootOf), when that folder was there: a start that
+    // finds that drive away before the move began waits for it (settleCutMove), nothing is made at that place
+    QString movingToRoot;
     // [net-611] after a move a stop cut, settled at the new place: it counts as finished, seeds and is shared only after
     // a full check of its files there (cleared when that check ended)
     bool fullCheck = false;
+    // [btaway-618] review r6: a Change Destination on a held row whose files are not judged yet (Worker::takeHeldAt): a
+    // start before the judge answered holds it again and judges again; it is never added unjudged
+    bool takePending = false;
     QList<int> wantFiles;
+    // [btaway-618] round 6: the files wanted as last given to libtorrent (Worker::applyWanted), kept when the resume data
+    // has them too: a start without its resume data (deleted, a crash before the first one was written) adds it with
+    // this wish, not with every file wanted (libtorrent would write into a file at the name of an unwanted one).
+    // wishKnown false: none noted (a record before 6.18)
+    QList<int> wish;
+    bool wishKnown = false;
+    // [btaway-618] round 6 (the general rule): it finished (every file wanted whole) and its row has not asked for more
+    // since (Resume of what is missing, a file ticked it lacks): a check that finds it not whole does not make it fetch
+    // by itself. completeKnown false: a record before 6.18 (taken from its resume data at the start)
+    bool complete = false;
+    bool completeKnown = false;
     // [iss-12] Pause or Resume while its resume data waits (the names not decided, or held for them): 2 runs (auto
     // managed), 3 paused by the user, 0 none; given back at the start, cleared once a resume data of it is written
     int namesRun = 0;
@@ -184,6 +207,23 @@ struct Record {
     // first saw it on the disk, made by libtorrent. Only such a file can go by its known blocks (Download::dropReleased)
     QSet<int> absent;
     QMap<int, QVariantMap> origins;
+    // [btaway-618] unwanted files that took a free name at an add because a file the torrent did not make was under
+    // theirs (Worker::freeNamesForUnwanted): a later wish of one of them says in the log where it is downloaded
+    QSet<int> freeNamed;
+    // [btaway-618] round 5: unwanted files without an origin whose file under their name was found to be the torrent's
+    // own (Worker::freeNamesForUnwanted: nothing in it but zeros and pieces of the torrent that hash right; a file an
+    // earlier version left): its identity then (mx::FileIdentity::toVariant). The same file at the next starts is not
+    // read again; another file there is looked at again
+    QMap<int, QVariantMap> leftOwn;
+    // [btaway-618] round 8c: files of a finished torrent with a row that changed while OctoMX did not run, of the same size,
+    // kept at their names (judgeChangedAtStart): the identity they were read with (not read in full again while it is
+    // so). Nothing is written into them unless a check was asked for in that session (Worker::letFetch)
+    QMap<int, QVariantMap> changedKept;
+    // [btaway-618] the drive its data is on (mx::storageRootOf of dataDriveOf, its save path, when its data was written
+    // there, or at a start that found its files there): a start that finds that folder on another drive (a mount point
+    // of a drive not mounted, another stick at the same letter) without its files holds it (Worker::restoreRecord). A
+    // note for another folder (it was moved) counts as none
+    QString dataDrive, dataDriveOf;
     // [seed-611] without its row in Transfers: not a key of the record (6.10 writes records again with the keys it knows)
     // but its note in <torrents>/rowless.json (bt_norow.cpp)
     bool noRow = false;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/real_core.h"
+#include "mx/data_guard.h"
 #include "mx/disk_writer.h"
 #include "core/profile_sweep.h"
 #include "mx/net_policy.h"
@@ -27,6 +28,7 @@
 #include "mx/legacy_names.h"
 #include "mx/log_text.h"
 #include "mx/dht_counts.h"
+#include "mx/file_pass.h"
 #include "mx/library_seeds.h"
 #include "mx/offline_files.h"
 #include "mx/settings_keys.h"
@@ -58,6 +60,21 @@ bool RealCore::isolatedProfile(const QString &profileDir)
         && p == QDir::cleanPath(QDir(exeDir).filePath(QStringLiteral("profile"))))
         return false;
     return true;
+}
+
+QString databaseCannotOpen(const QString &profileDir, QString *reason)
+{
+    const QString file = legacy::databaseFile(QDir::cleanPath(QDir(profileDir).absolutePath()));
+    if (!QFileInfo::exists(file)) return QString();   // a new profile: created by the core
+    Database db;
+    QString why;
+    if (db.open(file, &why)) {
+        db.closeWithoutCopy();   // the core opens it again at once: no copy of it now
+        return QString();
+    }
+    qCCritical(lcCore) << "the database" << userText(file) << "cannot be opened:" << why;
+    if (reason) *reason = why;
+    return QDir::toNativeSeparators(file);
 }
 
 Core *createRealCore(const QString &profileDir, const QList<NetworkPlugin *> &plugins, QObject *parent)
@@ -153,10 +170,12 @@ RealCore::RealCore(const QString &profileDir, const QList<NetworkPlugin *> &plug
         if (auto *tb = dynamic_cast<TorrentBackend *>(p)) {
             ctx.torrents = tb;
             ctx.torrentPlugin = p;
+            tb->expectRows();   // [ghost-618] the engine tells it the rows: what no row names fetches nothing
             break;
         }
     }
     m_engine = new DownloadEngine(ctx, this);
+    dataguard::setProfileDir(m_profile);   // [ghost-618] the counts of what the guard blocked, for the problem report
     m_sweep = new ProfileSweep(m_db, m_library, m_engine, ctx.torrents, m_profile, this);   // [audit-611]
     // [diag-1] Connection Test + the shared port mapper
     m_diag = new DiagnosticsManager(m_settings, m_network, m_engine, m_limiter, m_profile, this);
@@ -171,7 +190,8 @@ RealCore::RealCore(const QString &profileDir, const QList<NetworkPlugin *> &plug
             m_streams->setDhtCounts(p->net(), d);
 
     // ---- wiring
-    connect(m_library, &Library::sharedFilesUpdated, m_network, &NetworkManager::setSharedFiles);
+    connect(m_library, &Library::sharedFilesUpdated, m_network,   // [onepass-618] r3 with its number
+            [this](const QList<SharedFile> &files) { m_network->setSharedFiles(files, m_library->listsMade()); });
     // [iss-47] B6 the files of shared folders that are offline, to the networks that keep something for them (BitTorrent),
     // before the list that leaves them out
     connect(m_library, &Library::offlineFilesChanged, this, [this](const QStringList &paths) {
@@ -192,6 +212,31 @@ RealCore::RealCore(const QString &profileDir, const QList<NetworkPlugin *> &plug
                     for (auto it = mine.begin(); it != mine.end();)
                         it = (m_library->netsOffAt(it.key()) & FolderNets::bit(p->net())) ? mine.erase(it) : std::next(it);
                 s->setLibrarySeeds(mine);
+            }
+    });
+    // [priv-618] the private torrents: no network keeps, answers or publishes a hash link that names one
+    connect(m_engine, &DownloadEngine::privateTorrentsChanged, this, [this](const QSet<QByteArray> &btihs) {
+        for (NetworkPlugin *p : m_network->plugins())
+            if (auto *s = dynamic_cast<LibrarySeedsSink *>(p)) s->setPrivateTorrents(btihs);
+    });
+    // [onepass-618] one read per shared file (mx/file_pass.h): what the networks want of the library's read of a file
+    // beyond its hashes (a network switched off for the file's folder wants nothing), and what a read gave, to them
+    m_library->setPassWants([this](const QString &path) {
+        const quint32 off = m_library->netsOffAt(path);
+        int kinds = 0;
+        for (NetworkPlugin *p : m_network->plugins())
+            if (const auto *s = dynamic_cast<const FilePassSink *>(p))
+                if (!(off & FolderNets::bit(p->net()))) kinds |= s->filePassWants();
+        return kinds;
+    });
+    connect(m_library, &Library::filePassed, this, [this](const FilePass &pass) {
+        const quint32 off = m_library->netsOffAt(pass.path);
+        for (NetworkPlugin *p : m_network->plugins())
+            if (auto *s = dynamic_cast<FilePassSink *>(p)) {
+                if (off & FolderNets::bit(p->net())) continue;
+                FilePass mine = pass;
+                mine.kinds &= s->filePassWants();
+                if (mine.kinds || mine.asked) s->takeFilePass(mine);
             }
     });
     m_network->setSourceCounter([this] { return m_engine->knownSourceCount(); });
@@ -283,8 +328,9 @@ void RealCore::start()
     if (const QString lim = ProcessMemory::raiseFileLimit(); !lim.isEmpty()) qCInfo(lcCore).noquote() << lim;
     // [iss-11] G-2 a test setting in the environment of the real program: said at once
     if (const QString lo = mx::netpolicy::loopbackOnlyNotice(); !lo.isEmpty()) qCWarning(lcCore).noquote() << lo;
-    if (!m_db->isOpen()) m_db->open(m_dbFile);
+    if (!m_db->isOpen()) m_db->open(m_dbFile, nullptr, 0);   // [hashkeep-618] once more, no second wait of 30 s for a lock
     m_network->setProfileClock(&m_db->clock());   // [audit-611]
+    m_streams->tellCacheFolder();   // [ghost-618] before the BitTorrent plugin reads its records
     m_network->initPlugins(m_profile, m_library, m_limiter);
     m_users->start();
     m_chat->start();
@@ -347,10 +393,11 @@ void RealCore::sessionOver()
 {
     if (!m_saved) return;   // not started, or not everything is saved yet
     m_saved = false;
-    QFile::remove(DownloadEngine::runningMarkPath(m_profile));
+    DownloadEngine::endRunningMark(m_profile);   // [crashlie-618] r2: it goes, unless it names a check a quit cut
 }
 
 StreamApiState RealCore::streamApiState() const { return m_streams->state(); }
+QString RealCore::startAudit() const { return m_engine->startAudit(); }   // [ghost-618]
 
 void RealCore::shutdown()
 {
@@ -361,27 +408,57 @@ void RealCore::shutdown()
     m_shutDown = true;
     QElapsedTimer t;
     t.start();
+    // [small-618] the ms of each stage, named in the line of a long shutdown (a stage that does not run: 0)
+    qint64 lapEnd = 0;
+    const auto lap = [&t, &lapEnd] {
+        const qint64 now = t.elapsed(), ms = now - lapEnd;
+        lapEnd = now;
+        return ms;
+    };
+    qint64 sweepMs = 0, streamsMs = 0, engineMs = 0, mappingsMs = 0, networksMs = 0, libraryMs = 0, bandwidthMs = 0, markMs = 0;
     if (m_memory) {   // [iss-11] the last line of this session
         m_memory->stop();
         m_memory->writeRecord(QStringLiteral("closing"));
     }
+    const qint64 memoryMs = lap();
     if (m_started) {
         m_sweep->stop();   // [audit-611] ends after its slice; goes on at the next start
+        sweepMs = lap();
         m_streams->shutdown();   // [str-1]
+        streamsMs = lap();
         m_engine->shutdown();
+        engineMs = lap();
         m_diag->shutdown(2000);   // [diag-1] remove the router mappings while the sockets still exist
+        mappingsMs = lap();
         m_network->stopAll();
+        networksMs = lap();
         m_library->stop(2500);
+        libraryMs = lap();
         m_bandwidth->shutdown();
+        bandwidthMs = lap();
     }
     m_settings->sync();
+    const qint64 settingsMs = lap();
+    dataguard::flush();   // [ghost-618] r2 the guard's counter file (written at most every 10 s meanwhile)
     diskwriter::flush();   // [freeze-611] every whole-file save asked for (the state record "closing")
+    const qint64 writerMs = lap();
     m_db->close();
+    const qint64 databaseMs = lap();
     if (m_started) {
         m_engine->sessionSaved();   // [ui-k] the mark goes when the program ends (sessionOver)
         m_saved = true;
+        markMs = lap();
     }
-    qCInfo(lcCore) << "core shut down in" << t.elapsed() << "ms";
+    if (const qint64 total = lapEnd; total < DownloadEngine::kShutdownStagesFromMs) {   // the end of the last stage
+        qCInfo(lcCore) << "core shut down in" << qint64(total) << "ms";
+    } else {
+        qCInfo(lcCore).nospace() << "core shut down in " << qint64(total) << " ms (memory record " << qint64(memoryMs) << ", profile sweep "
+                                 << qint64(sweepMs) << ", streams " << qint64(streamsMs) << ", engine " << qint64(engineMs)
+                                 << ", router mappings " << qint64(mappingsMs) << ", networks " << qint64(networksMs) << ", library "
+                                 << qint64(libraryMs) << ", bandwidth " << qint64(bandwidthMs) << ", settings " << qint64(settingsMs)
+                                 << ", disk writer " << qint64(writerMs) << ", database " << qint64(databaseMs) << ", running mark "
+                                 << qint64(markMs) << ")";
+    }
     QTimer::singleShot(0, this, &Core::shutdownFinished);
 }
 

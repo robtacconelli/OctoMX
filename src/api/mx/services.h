@@ -8,6 +8,7 @@
 // Owner: coordinator. Additive changes only.
 #pragma once
 
+#include <QtCore/QMap>
 #include <QtCore/QObject>
 #include <QtCore/QSet>
 #include <functional>
@@ -106,6 +107,15 @@ public:
     virtual void watchMaps(const QSet<MapId> &maps) { Q_UNUSED(maps) }
     virtual NetworkMap networkMap(MapId m) const { Q_UNUSED(m) return {}; }  // as last read; empty while not watched
     virtual MapHistory mapHistory(MapId m) const { Q_UNUSED(m) return {}; }  // the counters of the last hour
+    // [localidx-618] the user's answer to the question of the window about web search indexes that send their requests
+    // only to this computer or its network (ServerEntry::localAsk): keyById = each index's id and the localAskKey of the
+    // row that was asked about. Taken only for an index whose definition is still that one (a file changed meanwhile
+    // is asked again); remembered for it. Yes: the index is used (as its own on or off says); no: it stays off.
+    // Only the interface calls it, on the window's thread, after the user answered
+    virtual void answerLocalIndexes(Net n, const QMap<QString, QString> &keyById, bool allow)
+    {
+        Q_UNUSED(n) Q_UNUSED(keyById) Q_UNUSED(allow)
+    }
 signals:
     void networkMapChanged(mx::MapId m);                                     // [maps-1] at most once a second
     void mapRunsForgotten();                 // [maps-618] the search history was cleared: no map keeps a search (forgetMapRuns)
@@ -676,6 +686,8 @@ public:
     // free on the computer, open files, what was running, the last memory lines); empty = nothing known.
     // Read at start(), before this session writes its own.
     virtual QString lastStopRecord() const { return QString(); }
+    // [ghost-618] the start's audit of what runs or waits without a row in Transfers (counts by kind, no names); empty = none
+    virtual QString startAudit() const { return QString(); }
     // [ui-k] after shutdown(): the process may be ended by the system at any moment from here on (the
     // session ends, the console closes); that is no unclean stop. Else the core's destructor says so.
     virtual void sessionOver() {}
@@ -698,6 +710,12 @@ signals:
 // createMockCore is defined in src/mock (target mxmock).
 class NetworkPlugin;
 Core *createRealCore(const QString &profileDir, const QList<NetworkPlugin *> &plugins, QObject *parent = nullptr);
+// [hashkeep-618] before createRealCore: the profile's database file (native separators) when it cannot be opened for
+// writing and is not damaged (locked by another program for about 30 s, a read-only file, a full disk, an I/O error); empty
+// when it opens (or was damaged and taken care of: set aside, its last good copy or a new one). `reason`: SQLite's text.
+// The program then says so and ends: nothing of the profile is touched (an empty program would look as if everything
+// were lost, and would read files without storing them)
+QString databaseCannotOpen(const QString &profileDir, QString *reason = nullptr);
 Core *createMockCore(const QString &profileDir, QObject *parent = nullptr);
 
 } // namespace mx

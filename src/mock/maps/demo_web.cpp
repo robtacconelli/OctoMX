@@ -5,6 +5,9 @@
 #include "mock/maps/demo_maps.h"
 
 #include "mx/maps/web_map.h"
+#include "mx/ui_text.h"
+
+#include <QtCore/QUrl>
 
 namespace mx::mock {
 
@@ -123,6 +126,15 @@ DemoNetwork demoWeb()
         e.address = QString::fromLatin1(i.address);
         e.state = i.state == State::Off ? ConnState::Disconnected : i.state == State::Fails ? ConnState::Error : ConnState::Connected;
         e.pingMs = i.answerMs;
+        // [webtext-618] the state words of the row as WebSearchPlugin::servers() writes them: the index's host name, the
+        // count of its last search, why it fails (the words of webDemoMap); a text of ours with the host as an outside value
+        TypedText desc = TypedText::outside(QUrl(e.address).host());
+        if (i.lastCount >= 0) desc = MX_TT("%1, %2 last search").arg(desc).arg(typedNoun(i.lastCount, MX_TR("result")));
+        if (i.state == State::Fails)
+            desc = MX_TT("%1 (%2)").arg(desc).arg(i.asked >= 0 ? MX_TT("HTTP %1, refused by the site's bot protection").num(403)
+                                                               : MX_TT("timed out, not reachable from this connection"));
+        e.description = desc;
+        e.ownDescription = true;
         e.isStatic = e.id == QLatin1String("my-index");   // a definition the user installed
         // [maps-618] why Remove can take it or not, as the plugin says it: the built-in ones, one of them changed by a
         // file of the user, one in providers.json, one in a file of several indexes, and the installed one

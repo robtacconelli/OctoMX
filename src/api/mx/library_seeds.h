@@ -6,6 +6,7 @@
 
 #include <QtCore/QByteArray>
 #include <QtCore/QHash>
+#include <QtCore/QSet>
 #include <QtCore/QString>
 
 namespace mx {
@@ -16,6 +17,9 @@ public:
     // path of the shared file (as the library spells it) -> the 20-byte info-hash of its torrent. Only torrents that
     // run: library seeding on, not paused, the file shared and its folder there. Empty: none
     virtual void setLibrarySeeds(const QHash<QString, QByteArray> &seeds) = 0;
+    // [priv-618] the 20-byte info-hashes of the private torrents in the session now (their metadata known): a network
+    // never names one of them (no hash link to it kept, answered or published). Told whenever the set changes
+    virtual void setPrivateTorrents(const QSet<QByteArray> & /*btihs*/) {}
 };
 
 } // namespace mx

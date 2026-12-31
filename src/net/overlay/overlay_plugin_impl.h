@@ -9,6 +9,7 @@
 //   overlay_map.cpp       the network's map on the Networks page, messages by kind
 #pragma once
 
+#include "handed_order.h"
 #include "overlay_plugin.h"
 #include "ovl_crypto.h"
 #include "ovl_util.h"
@@ -17,11 +18,13 @@
 #include "mx/i2p.h"
 #include "mx/library_seeds.h"
 #include "mx/maps/octomx_map.h"
+#include "mx/net_policy.h"
 #include "mx/upload_slots.h"
 #include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
+#include <QtCore/QMap>
 #include <QtCore/QJsonArray>
 #include <QtCore/QPointer>
 #include <QtCore/QSet>
@@ -62,6 +65,7 @@ struct OverlayTimings {
     int pmRetryMs = 120000;        // [ovl-2] undelivered PM to a user who is online: try again this often
     int pmGiveUpMs = 3600000;      // [ovl-2] stop retrying an undelivered PM after this long
     int heartbeatMs = 30000;       // room member heartbeat
+    int filesAnnounceGapMs = 10000;   // [chatfiles-618] a changed file count is told again (room heartbeat, presence) at most this often
     int memberTimeoutMs = 95000;
     int directoryMs = 60000;       // room directory announcement
     int directoryTimeoutMs = 180000;
@@ -88,6 +92,9 @@ public:
 
     // [iss-47] round 3: the shared files seeded as torrents now; answers about them name the torrent ("bt")
     void setLibrarySeeds(const QHash<QString, QByteArray> &seeds) override;
+    // [priv-618] the private torrents of the session: no hash link that names one is kept, answered or published
+    void setPrivateTorrents(const QSet<QByteArray> &btihs) override;
+    bool isPrivateTorrent(const QByteArray &btih) const { return !btih.isEmpty() && m_privateBtihs.contains(btih); }
 
     // ---- NetworkPlugin
     Net net() const override { return Net::Overlay; }
@@ -161,8 +168,10 @@ public:
                                           // forwarded port); relayed circuits are still accepted
         QString protocol;                 // empty = kOverlayProtocol
         qint64 clockSkewMs = 0;           // [i2p-1] this computer's clock is off by this much (localNow())
+        bool loopbackMesh = true;         // [addr-618] every node on this computer: loopback addresses are told to the
+                                          // whole mesh as well (a program that sets no test options tells none)
     };
-    void setTestOptions(const TestOptions &o) { m_testOpts = o; }
+    void setTestOptions(const TestOptions &o) { m_testOpts = o; m_loopbackMesh = o.loopbackMesh; }
     // [ed2kslots-617] r3 (tests) of each upload with a slot: the time between the rule's samples since its slot, and how
     // much of it went to the link (mx::StallWatch)
     QList<std::pair<qint64, qint64>> linkBooking() const;
@@ -298,10 +307,15 @@ private:
     void tick();
     void updateStatus(bool force = false);
     void dialBootstrap();
-    QStringList ourAddresses() const;
+    // [addr-618] the own addresses that may be told `to` (netpolicy::addressesToTell): the whole mesh (presence, relay
+    // requests, searches, source and hash link lookups), one peer on a local-only address, or a link over I2P
+    QStringList ourAddresses(mx::netpolicy::TellTo to = mx::netpolicy::TellTo::Mesh) const;
+    mx::netpolicy::TellTo tellToPeer(const QString &nodeId) const;   // [addr-618] for a hello to that peer
+    mx::netpolicy::TellTo tellToEveryone() const;                    // [addr-618] for what is flooded to the whole mesh
 
     // overlay_chat.cpp
-    struct Member { QString name; int files = 0; QString conn; qint64 lastMs = 0; };
+    struct Member { QString name; int files = 0; QString conn; qint64 lastMs = 0;
+                    qint64 joinTs = 0; };   // [chatfiles-618] the signed time of the join of their session (0: none seen)
     struct Room {
         QString id;            // normalised name
         QString name;          // display name
@@ -320,6 +334,8 @@ private:
         int historyAsks = 0;
         bool historyDone = false;
         qint64 joinedMs = 0;
+        int toldFiles = -1;    // [chatfiles-618] the file count our last join / heartbeat here told
+        int joinsWaiting = 0;  // [chatfiles-618] our joins that wait for the mesh graft: no heartbeat goes out before
     };
     struct DirEntry { QString name; QString topic; int users = 0; qint64 lastMs = 0; };
     void chatInit();
@@ -333,6 +349,15 @@ private:
     QSet<QString> m_relayTopics;
     void roomHeartbeat(Room &r);
     void greetRoom(const QString &roomId);
+    // [chatfiles-618] the file count we tell (room join / heartbeat, presence, hello, our own rows): the list the
+    // network sees, or before the core handed it over (a moment after the start) the library's, as a browse
+    // of us lists it. A change is told again from tick(), at most once every filesAnnounceGapMs.
+    int filesToAnnounce() const;
+    void tellChangedFiles(qint64 now);
+    bool m_filesChanged = false;
+    mutable int m_libraryFiles = -1;   // the library's count before the list was handed over: asked once (useShared drops it)
+    int m_presenceFiles = -1;     // the count our last presence told
+    qint64 m_filesToldMs = 0;     // when a change was last told
     static QString cleanMotd(const QString &raw);
     void showRoomState(Room &r);
     void announceRooms();
@@ -410,12 +435,14 @@ private:
     void askSources();
     void loadHashLinks();
     void saveHashLinks();
-    void cacheHashLink(const FileHashes &h, qint64 size, const QString &name);
+    void cacheHashLink(const FileHashes &h, qint64 size, const QString &name, bool mine);
     QByteArray seedBtih(const SharedFile &f) const { return m_seedBtih.value(f.path); }   // [iss-47] round 3
     void addTorrentHint(SearchSource *out, const QJsonObject &o, const QString &name, qint64 size) const;
+    // a torrent named inside an answer's "h": the answerer's word, a hint as "bt" is (taken out of *h)
+    void torrentOfHashesAsHint(QList<SearchSource> *out, FileHashes *h, const QString &name, qint64 size) const;
     void sendHashLink(const FileHashes &all, qint64 size, const QString &name);   // [iss-47] B11
     void sendHeldHashLinks();                                                      // [iss-47] B11
-    bool lookupLocal(const FileHashes &h, qint64 size, FileHashes *all, qint64 *outSize, QString *name) const;
+    bool lookupLocal(const FileHashes &h, qint64 size, FileHashes *all, qint64 *outSize, QString *name, bool mineOnly) const;
 
     // overlay_probe.cpp [diag-1] "probe my ports": connect back to the requester's own address
     void onProbeRequest(const QString &nodeId, const QJsonObject &o);
@@ -448,6 +475,8 @@ private:
     void refreshPartial(UploadSession *s, bool force);                // [up-1] tell the downloader what grew
     QList<QByteArray> servableEd2kSet(const FileHashes &h, qint64 size) const;   // [up-1] verified sets only
     void uploadsTick();
+    void sampleShownRates(qint64 now);   // [upspeed-618] the Speed column of every upload with a slot, once a second
+    void noteHanded(const QString &nodeId, qint64 bytes);   // [upspeed-618] r2 bytes for a link that are no upload's
     // [ed2kslots-617] r2 the downloader of `s` takes too little and a queued download could have the slot: closed
     bool closeIfStalled(UploadSession *s, qint64 now);
     int queuedWanting(const UploadSession *s, int *fresh);   // [ed2kslots-617] r2 slotWanted(), the slow rule
@@ -462,6 +491,8 @@ private:
 
     PluginContext m_ctx;
     TestOptions m_testOpts;
+    bool m_loopbackMesh = false;   // [addr-618] TestOptions::loopbackMesh
+    QString m_boundAddress;   // [addr-618] what the node's sockets are bound to (netpolicy::bindAddressFor), for ourAddresses()
     OverlayTimings m_t;
     QString m_dataDir;
     Identity m_id;
@@ -517,7 +548,9 @@ private:
     SeenSet m_seen{8192};                     // envelope / message ids
 
     // chat
-    QHash<QString, Room> m_rooms;
+    // a map, not a hash: a Room stays where it is when another room is added. The code holds Room & across signals,
+    // and a slot can join a room (a message that answers a message); rooms are taken away only all at once (changeMode)
+    QMap<QString, Room> m_rooms;
     QHash<QString, DirEntry> m_directory;
 
     // users: requests in flight
@@ -547,9 +580,12 @@ private:
     QHash<QString, HlReq> m_hlReqs;           // qid → lookup
     // [iss-47] round 3 seed: the torrent named in it is one this node seeds of its library (seen in setLibrarySeeds); its
     // btih is told only while that torrent runs
-    struct HashLink { FileHashes h; qint64 size = 0; QString name; qint64 lastMs = 0; bool seed = false; };
+    // mine: we hold the file and computed the link (our engine's or library's publishHashLinks); a link heard from
+    // another user (an answer, an hl_pub) is that user's word: a hint for our own downloads, never answered to others
+    struct HashLink { FileHashes h; qint64 size = 0; QString name; qint64 lastMs = 0; bool seed = false; bool mine = false; };
     QHash<QString, QByteArray> m_seedBtih;    // [iss-47] round 3: path of a shared file -> its torrent, running now
     QSet<QByteArray> m_seedBtihs;
+    QSet<QByteArray> m_privateBtihs;          // [priv-618] setPrivateTorrents
     QList<HashLink> m_hashLinks;              // LRU, most recent last
     bool m_hashLinksDirty = false;
     // [iss-47] B11 own links published while nobody could hear them (not running, or no user met yet: the start of
@@ -576,8 +612,10 @@ private:
         mx::StallStrikes strikes;
         qint64 holdUntilMs = 0;
         qint64 slowAtMs = mx::kSlowNever;   // [ed2kslots-617] r2 its slot last went by the slow rule (no strike)
+        HandedOrder order;   // [upspeed-618] whose bytes it still holds (the Speed column: sampleShownRates())
     };
     QHash<QString, UpLink> m_upLinks;
+    qint64 m_shownAtMs = -1;   // [upspeed-618] sampleShownRates() last
     qint64 m_stallWakeMs = 0;                            // a held request may take a slot from then on
     mx::StallFreed m_stallFreed;
     mx::SlowGap m_slowGap;   // [ed2kslots-617] r2

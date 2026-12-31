@@ -31,9 +31,11 @@
 #include "ui/dialogs/remove_dialogs.h"
 #include "ui/dialogs/trackers_dialog.h"
 #include "ui/dialogs/user_windows.h"
+#include "ui/hotlist_pane.h"
 #include "ui/kit/list_view.h"
 #include "ui/kit/selection_menu.h"
 #include "ui/kit/widgets.h"
+#include "ui/models/hotlist_model.h"
 #include "ui/models/transfer_model.h"
 #include "ui/pages/chat_page.h"
 #include "ui/pages/shared_page.h"
@@ -115,6 +117,8 @@ class TstIss3 : public QObject {
     QStringList m_messages;
     int m_dirAsked = 0;
     QString m_dirStart;
+    QStringList m_asked;           // [btaway-618] round 6: the questions asked (title, text)
+    int m_answer = QMessageBox::Yes;
 
     TransfersPage *page() const { return m_app.mw->findChild<TransfersPage *>(); }
     MxListView *list(const char *name) const { return m_app.mw->findChild<MxListView *>(QLatin1String(name)); }
@@ -207,7 +211,10 @@ private slots:
             return int(RemoveDownloadDialog::Keep);
         };
         TransfersPage::s_messageHook = [this](const QString &why) { m_messages << why; };
-        TransfersPage::s_askHook = [](const QString &, const QString &) { return int(QMessageBox::Yes); };
+        TransfersPage::s_askHook = [this](const QString &title, const QString &text) {
+            m_asked << title + QLatin1Char('|') + text;
+            return m_answer;
+        };
         TransfersPage::s_dirHook = [this](QWidget *, const QString &start) {
             ++m_dirAsked;
             m_dirStart = start;
@@ -526,6 +533,106 @@ private slots:
         uib::closeMenus();
     }
 
+    // [btaway-618] round 6: Change Destination on a row that waits for its folder (its drive away), also a finished seed:
+    // the chooser asks where the files are now, a confirmation says that nothing is moved or copied; Cancel changes
+    // nothing, OK takes the folder as where its files are
+    void changeDestinationOfHeldRows()
+    {
+        m_app.mw->showPage(QStringLiteral("transfers"));
+        MxListView *l = list("downloadList");
+        l->collapseAll();
+        const auto rowOf = [&](const QString &id) {
+            for (int i = 0; i < l->visibleRowCount(); ++i)
+                if (page()->downloadModel()->transferFor(l->mapToSource(l->visibleRow(i))).id == id)
+                    return i;
+            return -1;
+        };
+        const auto destOf = [&](QMenu *m) -> QAction * {
+            for (QAction *x : m->actions())
+                if (plain(x).startsWith(QStringLiteral("Change Destination")))
+                    return x;
+            return nullptr;
+        };
+        // [btaway-618] 6.18: a torrent held for its folder (the seed d21) is not taken somewhere else: not offered, and its
+        // tip has no "choose Change Destination"
+        {
+            const int row = rowOf(QStringLiteral("d21"));
+            QVERIFY(row >= 0);
+            l->clearSelection();
+            QMenu *m = rightClick(l, l->visibleRow(row));
+            QAction *a = destOf(m);
+            QVERIFY(a);
+            QVERIFY2(!a->isEnabled(), "Change Destination offered for a torrent held for its folder");
+            uib::closeMenus();
+            TransferInfo t;
+            for (const TransferInfo &x : downloads())
+                if (x.id == QLatin1String("d21")) t = x;
+            QVERIFY(t.diagnosis.contains(QStringLiteral("Sharing goes on by itself when the folder is back.")));
+            QVERIFY(!t.diagnosis.contains(QStringLiteral("Change Destination")));
+        }
+        // [btaway-618] review item 7: a row that waits for its folder with one that does not: never one choice for both
+        {
+            const int held = rowOf(QStringLiteral("d20"));
+            int other = -1;
+            for (const TransferInfo &x : downloads())
+                if (other < 0 && x.waitingFolder.isEmpty() && x.state != TransferState::Completed && x.state != TransferState::Seeding && x.id != QLatin1String("d20") && rowOf(x.id) >= 0)
+                    other = rowOf(x.id);
+            QVERIFY(held >= 0 && other >= 0);
+            l->clearSelection();
+            l->selectionModel()->select(l->visibleRow(held), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            l->selectionModel()->select(l->visibleRow(other), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            QMenu *m = rightClick(l, l->visibleRow(held));
+            QAction *a = destOf(m);
+            QVERIFY(a);
+            QVERIFY2(!a->isEnabled(), "Change Destination offered for a row that waits for its folder together with one that does not");
+            uib::closeMenus();
+            l->clearSelection();
+        }
+        for (const QString &id : {QStringLiteral("d20")}) {
+            int row = -1;
+            for (int i = 0; i < l->visibleRowCount() && row < 0; ++i)
+                if (page()->downloadModel()->transferFor(l->mapToSource(l->visibleRow(i))).id == id)
+                    row = i;
+            QVERIFY2(row >= 0, qPrintable(id));
+            l->clearSelection();
+            QMenu *m = rightClick(l, l->visibleRow(row));
+            QAction *a = nullptr;
+            for (QAction *x : m->actions())
+                if (plain(x).startsWith(QStringLiteral("Change Destination")))
+                    a = x;
+            QVERIFY2(a && a->isEnabled(), qPrintable(id));
+            QCOMPARE(targetsOf(a), QSet<QString>{id});
+            m_asked.clear();
+            m_dirAsked = 0;
+            m_answer = QMessageBox::Cancel;
+            a->trigger();
+            uib::closeMenus();
+            QCOMPARE(m_dirAsked, 1);
+            QCOMPARE(TransfersPage::s_dirTitle, QStringLiteral("Where Are the Files Now?"));
+            QCOMPARE(m_asked.size(), 1);
+            QVERIFY2(m_asked.first().contains(QStringLiteral("looks at the files in")) && m_asked.first().contains(QStringLiteral("Nothing is moved or copied")),
+                     qPrintable(m_asked.first()));
+            TransferInfo t;
+            for (const TransferInfo &x : downloads())
+                if (x.id == id) t = x;
+            QVERIFY2(!t.waitingFolder.isEmpty(), "Cancel changed it");
+            m = rightClick(l, l->visibleRow(row));
+            a = nullptr;
+            for (QAction *x : m->actions())
+                if (plain(x).startsWith(QStringLiteral("Change Destination")))
+                    a = x;
+            m_answer = QMessageBox::Ok;
+            a->trigger();
+            uib::closeMenus();
+            for (const TransferInfo &x : downloads())
+                if (x.id == id) t = x;
+            QVERIFY2(t.waitingFolder.isEmpty(), qPrintable(id));
+            // (the mock writes its paths in native separators, also after a take)
+            QVERIFY2(t.savePath.startsWith(QDir::toNativeSeparators(m_dir.path() + QStringLiteral("/elsewhere"))), qPrintable(t.savePath));
+        }
+        m_answer = QMessageBox::Yes;
+    }
+
     void changeDestinationOnceForAll()
     {
         MxListView *l = list("downloadList");
@@ -714,6 +821,40 @@ private slots:
         const QStringList bad = walk(m, everyRow, all);
         QVERIFY2(bad.isEmpty(), qPrintable(bad.join(QStringLiteral("; "))));
         uib::closeMenus();
+    }
+
+    // Remove names its entries when the menu opens: a list filled again while the menu is open (a message from a new
+    // user puts a "Temporary" section on top, every row moves down) does not make it remove other entries
+    void hotlistRemoveAfterTheListMoved()
+    {
+        m_app.core->settings()->setValue(QStringLiteral("ui/hotlistConfirmRemove"), false);
+        m_app.mw->showPage(QStringLiteral("hotlist"));
+        auto *pane = m_app.mw->findChild<HotlistPane *>();
+        QVERIFY(pane);
+        MxListView *l = pane->list();
+        QTRY_VERIFY(l->isVisible());
+        HotlistModel *m = pane->model();
+        int row = -1;
+        for (int r = 0; r < m->rowCount() && row < 0; ++r)
+            if (m->kind(r) != HotlistModel::SectionRow && m->kind(r) != HotlistModel::TemporaryRow) row = r;
+        QVERIFY(row >= 0);
+        const mx::UserRef victim = m->user(row);
+        const int before = int(m_app.core->users()->hotlist().size());
+        l->selectionModel()->clearSelection();
+        pane->showContextMenu(row, l->viewport()->mapToGlobal(QPoint(4, 4)));
+        QMenu *menu = uib::openMenu();
+        QVERIFY(menu);
+        mx::UserRef stranger = victim;
+        stranger.id = QStringLiteral("stranger-1");
+        stranger.name = QStringLiteral("Stranger");
+        m->addTemporary(stranger);
+        QVERIFY(m->user(row).key() != victim.key());   // the rows moved under the open menu
+        find(menu, QStringLiteral("Remove"))->trigger();
+        uib::closeMenus();
+        const QList<HotlistEntry> after = m_app.core->users()->hotlist();
+        QCOMPARE(int(after.size()), before - 1);
+        for (const HotlistEntry &e : after) QVERIFY2(e.user.key() != victim.key(), qPrintable(victim.name));
+        m->removeTemporary(stranger);
     }
 
     void hotlistMenu()

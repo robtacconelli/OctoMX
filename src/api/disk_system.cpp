@@ -3,6 +3,7 @@
 // Everything here is read without rights; where a part is missing (an old kernel, counters turned off by a
 // policy, a file system on a network) it says so and the controller falls back to the read time.
 #include "mx/disk_load.h"
+#include "mx/pressure.h"
 
 #include <QtCore/QByteArray>
 #include <QtCore/QDir>
@@ -119,9 +120,9 @@ public:
         // the share of time some task waited for memory in the last 10 s, where the kernel counts it. Not the pages
         // waiting to be written: on a computer with much memory gigabytes of them are normal (4 GB measured here
         // beside builds), and others' writing shows in the disk's counters anyway
-        const QByteArray psi = readSmall("/proc/pressure/memory");
-        const int at = psi.indexOf("avg10=");
-        if (at >= 0) return psi.mid(at + 6, 8).split(' ').value(0).toDouble() > 10.0;
+        // [pub-618] the one reader of the pressure files (mx/pressure.h)
+        const pressure::Psi psi = pressure::system().memory;
+        if (psi.known) return psi.some.avg10 > 10.0;
         // a kernel without it (psi=0): less than 5 % of the memory is available
         qint64 total = 0, available = -1;
         for (const QByteArray &line : readSmall("/proc/meminfo").split('\n')) {

@@ -7,8 +7,10 @@
 //   * the unclean-stop mark: set while running, cleared by the safe quit; after an unclean stop the
 //     downloads with data are marked "check before trusting", torrents are rechecked first
 //   * the database: a damaged file is kept aside, the last good copy comes back
+//   * [small-618] the line of the quit: as before when it was quick, with the ms of its stages when it took long
 // The kills, power cuts and slow disks of a real process: tst_engine_crash.
 #include <QtCore/QCborValue>
+#include <QtCore/QRegularExpression>
 #include <QtTest/QTest>
 
 #include "core/dao.h"
@@ -41,6 +43,43 @@ DownloadRecord storedRecord(Database *db, const QString &id)
         if (r.id == id) return r;
     return {};
 }
+
+// [small-618] the engine's quit lines ("engine shut down in ...") written while one is alive
+QStringList g_quitLines;
+QtMessageHandler g_quitPrevious = nullptr;
+void quitLineHandler(QtMsgType type, const QMessageLogContext &context, const QString &text)
+{
+    if (text.startsWith(QLatin1String("engine shut down in"))) g_quitLines << text;
+    if (g_quitPrevious) g_quitPrevious(type, context, text);
+}
+struct QuitLines {
+    QuitLines()
+    {
+        g_quitLines.clear();
+        g_quitPrevious = qInstallMessageHandler(quitLineHandler);
+    }
+    ~QuitLines() { qInstallMessageHandler(g_quitPrevious); }
+};
+
+// a download that runs (a source of 4 MB/s, 64 MB): received data is still on its way to the disk when the quit comes
+QString startRunning(Env &env)
+{
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(64 * 1024 * 1024 + 321, 618);
+    ed->hashSetOnFind << qMakePair(qint64(hash::Ed2kHasher::PartSize), ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 4 << 20;
+    c.chunk = 256 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://quitline"), c, QStringLiteral("30.0.0.1:4662"));
+    env.engineUp();
+    DownloadRequest r;
+    r.name = QStringLiteral("quitline.bin");
+    r.size = data.size();
+    r.hashes = hashesOf(data, 2);
+    r.sources = {s};
+    return env.engine->download(r);
+}
 } // namespace
 
 class TstEngineSafe : public QObject {
@@ -58,6 +97,8 @@ private slots:
     void quitDuringCheck();
     void repairInPlaceCrash();
     void databaseTornWrite();
+    void quitLineShort();
+    void quitLineNamesSlowStage();
 };
 
 void TstEngineSafe::recordOnlyClaimsSyncedBytes()
@@ -583,6 +624,60 @@ void TstEngineSafe::databaseTornWrite()
     QVERIFY(DownloadsDao(&db).all().isEmpty());
     db.close();
     QDir(dir).removeRecursively();
+}
+
+// [small-618] a quick quit writes its line exactly as before (tests and users' logs look for it)
+void TstEngineSafe::quitLineShort()
+{
+    Env env(QStringLiteral("safe-quitline"));
+    const QString id = startRunning(env);
+    QVERIFY(QTest::qWaitFor([&] { return env.engine->debugInfo(id).value(QStringLiteral("writtenBytes")).toLongLong() >= (2 << 20); }, 30000));
+    QuitLines lines;
+    env.engineDown(true);
+    QCOMPARE(g_quitLines.size(), 1);
+    const QString line = g_quitLines.first();
+    qInfo("%s", qPrintable(line));
+    const QRegularExpressionMatch m = QRegularExpression(QStringLiteral("^engine shut down in (\\d+) ms")).match(line);
+    QVERIFY2(m.hasMatch(), qPrintable(line));
+    if (m.captured(1).toLongLong() >= DownloadEngine::kShutdownStagesFromMs)
+        QSKIP(qPrintable(QStringLiteral("the quit took %1 ms here (a busy machine): the long form, checked by quitLineNamesSlowStage").arg(m.captured(1))));
+    QVERIFY2(QRegularExpression(QStringLiteral("^engine shut down in \\d+ ms: every download is saved$")).match(line).hasMatch(), qPrintable(line));
+}
+
+// [small-618] a quit that takes long names its stages and their ms: here every sync of the disk takes 1.2 s
+// (MX_TEST_SLOW_SYNC_MS, durable_file.cpp), so the part file's last sync makes "saving downloads" the long stage
+void TstEngineSafe::quitLineNamesSlowStage()
+{
+    const int slowSyncMs = qEnvironmentVariableIntValue("MX_TEST_SLOW_SYNC_MS");
+    if (slowSyncMs < DownloadEngine::kShutdownStagesFromMs)
+        QSKIP("needs MX_TEST_SLOW_SYNC_MS=1200 (ctest engine_engine_safe_slow_sync)");
+    Env env(QStringLiteral("safe-quitline-slow"));
+    const QString id = startRunning(env);
+    QVERIFY(QTest::qWaitFor([&] { return env.engine->debugInfo(id).value(QStringLiteral("writtenBytes")).toLongLong() >= (2 << 20); }, 60000));
+    QVERIFY(env.info(id).state != TransferState::Completed);
+    QuitLines lines;
+    QElapsedTimer t;
+    t.start();
+    env.engine->shutdown();
+    const qint64 quitMs = t.elapsed();
+    QCOMPARE(g_quitLines.size(), 1);
+    const QString line = g_quitLines.first();
+    qInfo("the quit took %lld ms: %s", quitMs, qPrintable(line));
+    const QRegularExpressionMatch m = QRegularExpression(QStringLiteral(
+        "^engine shut down in (\\d+) ms \\(stopping transfers (\\d+), saving downloads (\\d+), deletes (\\d+), records (\\d+) "
+        "\\(delete list (\\d+), database (\\d+)\\)\\): every download is saved$")).match(line);
+    QVERIFY2(m.hasMatch(), qPrintable(line));
+    const qint64 total = m.captured(1).toLongLong(), saving = m.captured(3).toLongLong();
+    QVERIFY(total >= DownloadEngine::kShutdownStagesFromMs && total <= quitMs);
+    QCOMPARE(m.captured(2).toLongLong() + saving + m.captured(4).toLongLong() + m.captured(5).toLongLong(), total);   // nothing left out
+    // [small3-618] the records stage names its two syncs, a part of it
+    QVERIFY2(m.captured(6).toLongLong() + m.captured(7).toLongLong() <= m.captured(5).toLongLong(), qPrintable(line));
+    QVERIFY2(saving >= slowSyncMs, "the sync of the part file is not in its stage");
+    for (int i : {2, 4, 5}) QVERIFY2(m.captured(i).toLongLong() < saving, qPrintable(line));
+    env.engineDown(true);   // shut down already: no second line
+    QCOMPARE(g_quitLines.size(), 1);
+    env.engineUp();         // a clean stop
+    QVERIFY(!env.engine->uncleanStart());
 }
 
 QTEST_GUILESS_MAIN(TstEngineSafe)

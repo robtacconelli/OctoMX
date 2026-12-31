@@ -3,6 +3,7 @@
 // (no smoothing, no scaling: on an integer high-DPI scale factor they are pixel-doubled).
 #pragma once
 
+#include <QtCore/QDate>
 #include <QtGui/QIcon>
 #include <QtGui/QImage>
 #include <QtGui/QPixmap>
@@ -41,6 +42,19 @@ QPixmap iconPixmap(IconId id);
 QIcon icon(IconId id);
 // The multi-size application icon (16 ... 64 px, every size a title bar or a tray uses).
 QIcon appIcon();
+// [xmas-618] The program icon wears a Santa hat from 8 December to 6 January (both days included, the
+// local date, every year): appIcon(), trayIcon() without a theme's own, icon(IconId::App) and
+// iconImage(IconId::App) are the festive drawing on those days. There is no setting for it. The files
+// made by --export-icons are the plain logo on every day.
+bool logoFestive(QDate day);
+// the day the icon is drawn for: today's local date
+QDate logoDay();
+bool logoFestiveNow();
+// tests: the icon is drawn for `day` (an invalid date: for today again). Not reachable by a user.
+void setLogoDayForTest(QDate day);
+// the plain or the festive logo whatever the day; `bleed` adds that many transparent pixels on every
+// side, where a part of the drawing that the canvas would cut off shows (tests)
+QImage logoImage(int size, bool festive, int bleed = 0);
 // [ui-e] every icon id and its name ("networks", "help" ...), icon export / review
 QList<IconId> allIcons();
 QString iconName(IconId id);

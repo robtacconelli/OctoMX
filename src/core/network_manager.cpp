@@ -6,6 +6,7 @@
 #include "core/pinger.h"
 #include "core/server_list.h"
 
+#include "mx/file_pass.h"
 #include "mx/i2p.h"
 #include "mx/log_text.h"
 #include "mx/net_policy.h"
@@ -18,6 +19,8 @@
 #include <QtCore/QFile>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QRegularExpression>
+
+#include <utility>
 
 namespace mx {
 
@@ -209,7 +212,7 @@ void NetworkManager::initPlugins(const QString &profileDir, LibraryAccess *libra
     if (m_i2p->hasMap())   // [maps-1] I2P, a service and no Net, has a MapId of its own
         m_maps->addSource(MapId::I2p, {[this] { return m_i2p->status().state != I2pStatus::Off; }, {},
                                        [this] { return i2pMap(); }, [this] { return m_i2p->mapCounters(); }});
-    if (m_haveShared) setSharedFiles(m_lastShared);
+    if (m_haveShared) setSharedFiles(m_lastShared, m_lastSharedNo);
     // [ovl-2] existing profiles: the stored name had a random suffix, the OctoMX network announced the
     // key-derived one; from now on both are the same
     const QString c = canonicalScreenName(screenName());
@@ -257,6 +260,7 @@ void NetworkManager::startNetworks(bool force)
 
 void NetworkManager::stopAll()
 {
+    m_ending = true;   // [i77-618] the end: every network's stop() as it is, its saves waited for
     for (NetworkPlugin *p : std::as_const(m_plugins)) stopPlugin(p);
     if (m_i2p) m_i2p->setActive(false);
     m_online = false;
@@ -286,13 +290,44 @@ QList<NetworkPlugin *> NetworkManager::activePlugins(int capability) const
     return out;
 }
 
-void NetworkManager::setSharedFiles(const QList<SharedFile> &files)
+void NetworkManager::setSharedFiles(const QList<SharedFile> &files, quint64 number)
 {
     m_lastShared = files;
+    m_lastSharedNo = number;
     m_haveShared = true;
     if (!m_inited) return;
-    for (NetworkPlugin *p : std::as_const(m_plugins))
-        if (p->capabilities() & NetworkPlugin::CanServe) p->setSharedFiles(filesFor(p->net(), files));   // [net-611] G1
+    // [i77d-618] review LOW 5: a round that runs goes on with this list, and one more round follows for the networks it
+    // passed (a new round at every list starved the last networks of a fast series: an unshared file stayed offered there)
+    if (m_sharing) {
+        m_shareAgain = true;
+        return;
+    }
+    m_sharing = true;
+    shareTo(0);
+}
+
+// [i77c-618] the first network now, each next one at the next turn of the event loop (in the order of m_plugins), with
+// the newest list; [i77d-618] a network that has it already is passed over
+void NetworkManager::shareTo(qsizetype at)
+{
+    for (; at < m_plugins.size(); ++at) {
+        NetworkPlugin *p = m_plugins.at(at);
+        if (!(p->capabilities() & NetworkPlugin::CanServe)) continue;
+        const QList<SharedFile> list = filesFor(p->net(), m_lastShared);   // [net-611] G1
+        QList<SharedFile> &given = m_sharedGiven[p];
+        auto *sink = dynamic_cast<FilePassSink *>(p);   // [onepass-618] r3 the list's number first
+        const bool wanted = sink && sink->takeListNumber(m_lastSharedNo);
+        if (!list.isEmpty() && list.isSharedWith(given) && !wanted) continue;
+        given = list;
+        p->setSharedFiles(list);
+        QTimer::singleShot(0, this, [this, next = at + 1] { shareTo(next); });
+        return;
+    }
+    if (std::exchange(m_shareAgain, false)) {
+        QTimer::singleShot(0, this, [this] { shareTo(0); });
+        return;
+    }
+    m_sharing = false;
 }
 
 // [net-611] gate G1: a network never holds a file of a folder switched off for it. Without such a folder (the common
@@ -346,7 +381,11 @@ void NetworkManager::stopPlugin(NetworkPlugin *p)
     if (!m_running.value(p)) return;
     qCInfo(lcNet) << "stopping" << netName(p->net());
     m_running[p] = false;
-    p->stop();
+    if (m_ending) {
+        p->stop();
+    } else {
+        p->stopSoon();   // [i77-618] during the session: what it saves follows, the window does not wait for it
+    }
     emit networkChanged(status(p->net()));
 }
 
@@ -563,6 +602,11 @@ void NetworkManager::addServer(Net n, const QString &address, const QString &nam
 void NetworkManager::removeServer(Net n, const QString &id)
 {
     if (NetworkPlugin *p = plugin(n)) p->removeServer(id);
+}
+
+void NetworkManager::answerLocalIndexes(Net n, const QMap<QString, QString> &keyById, bool allow)
+{
+    if (NetworkPlugin *p = plugin(n)) p->answerLocalIndexes(keyById, allow);   // [localidx-618]
 }
 
 void NetworkManager::connectServer(Net n, const QString &id)

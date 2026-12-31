@@ -41,7 +41,7 @@ bool KadIndex::addKeyword(const KadId &keyword, const KadId &file, quint32 ip, c
     const bool existed = files.contains(file);
     KeyEntry &cur = files[file];
     if (!existed) {
-        cur = std::move(e);
+        cur = e;   // a copy: e's name and AICH root are counted below
         ++m_keywordTotal;
     } else {
         if (cur.size == e.size) { cur.tags = e.tags; if (!e.name.isEmpty()) cur.name = e.name; }

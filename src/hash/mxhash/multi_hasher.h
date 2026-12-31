@@ -19,11 +19,13 @@ class TigerTree;
 class BtPieceHasher;
 class CryptoHasher;
 class Blake3;
+class Ed3kBlockHasher;
 
 class MultiHasher {
 public:
     enum Kind { Ed2k = 0x01, Aich = 0x02, Sha1 = 0x04, Tth = 0x08, Sha256 = 0x10, Md5 = 0x20, BtPieces = 0x40,
                 Blake = 0x80,   // [ed3k-1] BLAKE3, only where a file is known by it
+                Ed3kBlocks = 0x100,   // [onepass-618] ed3k: BLAKE3 value of every 256 KiB block and the root
                 Default = Ed2k | Aich | Sha1 | Tth | Sha256 };   // what the library computes
     explicit MultiHasher(int kinds = Default, qint64 btPieceLength = 0);
     ~MultiHasher();
@@ -41,6 +43,11 @@ public:
     QList<QByteArray> aichPartHashes() const;
     QList<QByteArray> tthLevel(qint64 unitBytes) const;
     QList<QByteArray> btPieces() const;
+    // [onepass-618] Ed3kBlocks, after finish(): above 256 KiB the value of every 256 KiB block (32 bytes each,
+    // Blake3::subtreeCv(block, offset / 1024), as ed3k's ShareIndex makes them), else empty; and the root: the BLAKE3 of
+    // the whole file (= ed3k::HashTree(values).root() above one block)
+    QByteArray ed3kBlockValues() const;
+    QByteArray ed3kRoot() const;
     qint64 bytesHashed() const { return m_bytes; }
 
     // One-pass hash of a whole file with a 2 MiB read buffer. cancel may be null; progress(bytesDone)
@@ -59,6 +66,7 @@ private:
     std::unique_ptr<CryptoHasher> m_sha1, m_sha256, m_md5;
     std::unique_ptr<BtPieceHasher> m_bt;
     std::unique_ptr<Blake3> m_blake3;
+    std::unique_ptr<Ed3kBlockHasher> m_ed3k;   // [onepass-618]
     mx::FileHashes m_result;
 };
 

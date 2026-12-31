@@ -134,13 +134,19 @@ void BtPlugin::makeHiddenSide()
     connect(from, &TorrentEvents::torrentRenamed, to, &TorrentEvents::torrentRenamed);   // [iss-12]
     PluginContext ctx = m_ctx;
     ctx.dataDir = m_dataDir + QStringLiteral("/i2p");
+    m_hidden->setStreamCacheDir(m_streamDir);   // [ghost-618] before its records are read (its worker gets it in init())
+    if (m_expectRows)
+        m_hidden->expectRows();   // [ghost-618]
+    if (m_rowsTold) {   // [ghost-618] r2 the last tell of the rows: the engine tells again only when they change
+        m_hidden->m_lastRowIds = m_lastRowIds;
+        m_hidden->m_rowsTold = true;
+    }
     m_hidden->init(ctx);
-    m_hidden->setStreamCacheDir(m_streamDir);
     if (!m_lastAway.isEmpty())   // [seedkeep-617]
         m_hidden->setAwayFiles(m_lastAway);
     if (!m_lastOffline.isEmpty())   // [net-611] the same list and folders as this session
         m_hidden->setOfflineFiles(m_lastOffline);
-    if (m_haveShared)
+    if (m_haveShared || m_listWaits)   // [i77-618] or one that waits for its paths
         m_hidden->setSharedFiles(m_lastShared);
     if (m_started) m_hidden->start();
 }
@@ -220,8 +226,35 @@ bool BtPlugin::setTorrentI2pMode(const QString &id, I2pMode mode)
         lt::parse_magnet_uri(uri.toStdString(), atp, ec);
     }
     if (ec) return false;
-    Record rec;
-    rec.uri = old.uri;
+    if (!old.movingTo.isEmpty() || !old.drop.isEmpty()) return false;   // a move or a drop of its files runs: not now
+    // [btfix10-618] held for its folder (on another drive, its files not proven or being proven, a take not judged): the
+    // other session's add would check and fill the files there as its own (the look runs only at a start). Not now
+    if (!sn.folderWaiting.isEmpty() || old.takePending) return false;
+    // [btfix11-618] (L) nor while it is held for the shared list (holdUnsure): its snapshot shows it as before the hold
+    // (running), the other session would add it running and serve a file that may have left the list. Not now
+    if (sn.unsureHeld) return false;
+    // [btfix9-618] the record is copied: what a restart would carry goes along (finished, its files' origins and the files
+    // of the user's it left alone, the files kept after a change, the free names, the drive of its data, the wish, the
+    // shared state). In the other session it is held as at a start (Worker::persistAdd): a finished torrent never fetches
+    // by itself there either. Only what belongs to one session or one add is made anew below or by the add
+    Record rec = old;
+    rec.id.clear();
+    rec.addKey.clear();
+    rec.resumeForeign = false;
+    rec.trace = {};   // what proved it announced and reached: the other session's own
+    rec.takeNothing = false;
+    rec.notRun = false;   // (the add notes it for this session)
+    // the shared state starts anew there, as before: a move to "only" takes its files out of the shared list itself
+    // (Download::unshareHidden), which must not stop its seeding over I2P
+    // [btfix11-618] but one that was stopped already because a file of it is unshared (its snapshot from before this call: what
+    // unshareHidden did a moment ago is not in it) stays stopped there, until the list has that file again
+    if (!sn.notShared) {
+        rec.sharedFiles.clear();
+        rec.sharedAt.clear();
+    }
+    rec.notShared = sn.notShared;
+    rec.heldRun = 0;
+    rec.afterRename = 0;
     rec.name = sn.origName.isEmpty() ? sn.name : sn.origName;   // [iss-12] the torrent's own name
     rec.savePath = sn.savePath;
     rec.seedPaused = sn.seedPaused;   // [i2p-2] the user paused its seeding: also there (the facade has it at once)
@@ -255,7 +288,11 @@ bool BtPlugin::setTorrentI2pMode(const QString &id, I2pMode mode)
     if (all) wanted.clear();
     atp.flags = sn.paused ? (lt::torrent_flags::default_flags | lt::torrent_flags::paused) & ~lt::torrent_flags::auto_managed
                           : (lt::torrent_flags::default_flags | lt::torrent_flags::auto_managed) & ~lt::torrent_flags::paused;
-    if (sn.finished && all && atp.ti) atp.flags |= lt::torrent_flags::seed_mode;   // complete: not read again as a whole
+    // complete: not read again as a whole ([btfix9-618] not one that is to be checked in full, nor one with a file kept
+    // after a change: what it holds is counted)
+    // [btfix10-618] nor a record from before 6.18 (completeKnown false: whether it is whole was never noted)
+    if (sn.finished && all && atp.ti && !old.fullCheck && old.changedKept.isEmpty() && old.completeKnown)
+        atp.flags |= lt::torrent_flags::seed_mode;
     if (!hidden) {   // the hidden record is on the disk before the open one goes: after a crash the open session finds it and keeps away
         Record first = rec;
         first.id = id;

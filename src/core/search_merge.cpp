@@ -248,6 +248,25 @@ SearchHit SearchMerger::normalise(const SearchHit &h) const
     return n;
 }
 
+// An OctoMX user's answer: its hashes are that user's word (computed from its own copy, or claimed for another file)
+// The identity a row of OctoMX answers only may have: the one kind its key is made of (eD2k, else SHA-1). The other kinds
+// an answer names are that user's word: kept on its source as a hint ("hashes"), never the file the user chooses when
+// clicking the row before a result of another network came (a wrong SHA-1 named beside the real eD2k hash would then
+// fail the genuine file)
+static FileHashes answerIdentity(const FileHashes &h)
+{
+    FileHashes id;
+    if (!h.ed2k.isEmpty()) id.ed2k = h.ed2k;
+    else if (!h.sha1.isEmpty()) id.sha1 = h.sha1;
+    else id = h;
+    return id;
+}
+
+static bool fromOverlay(const SearchHit &h)
+{
+    return !h.sources.isEmpty() && h.sources.first().net == Net::Overlay;
+}
+
 // [slsk-1] a file of a network that names no hashes at all
 static bool noHashNet(const SearchHit &h)
 {
@@ -516,6 +535,12 @@ int SearchMerger::addInternal(const SearchHit &h, bool allowNew, const QString &
     SearchHit n = h;
     for (SearchSource &s : n.sources) s.extra.remove(QStringLiteral("candidate"));
     n.innerMatches.clear();
+    if (fromOverlay(h)) {   // a row of an OctoMX answer: its key's kind is the identity, the rest a hint on its source
+        for (SearchSource &s : n.sources)
+            if (s.net == Net::Overlay && !h.hashes.isEmpty() && !s.extra.contains(QStringLiteral("hashes")))
+                s.extra.insert(QStringLiteral("hashes"), h.hashes.toVariant());
+        n.hashes = answerIdentity(h.hashes);
+    }
     const QString key = (!preferKey.isEmpty() && !m_keys.contains(preferKey)) ? preferKey : uniqueKey(baseKey(n));
     n.key = key;
     const int idx = m_hits.size();
@@ -538,6 +563,9 @@ void SearchMerger::mergeInto(int idx, const SearchHit &h, bool candidate)
 {
     SearchHit &m = m_hits[idx];
     for (SearchSource s : h.sources) {
+        // what an OctoMX user said about the file stays its claim (checked against the finished file)
+        if (!candidate && s.net == Net::Overlay && !h.hashes.isEmpty() && !s.extra.contains(QStringLiteral("hashes")))
+            s.extra.insert(QStringLiteral("hashes"), h.hashes.toVariant());
         if (candidate) {
             s.extra.insert(QStringLiteral("candidate"), true);
             if (!h.hashes.isEmpty()) s.extra.insert(QStringLiteral("hashes"), h.hashes.toVariant());
@@ -560,11 +588,17 @@ void SearchMerger::mergeInto(int idx, const SearchHit &h, bool candidate)
                 if (!s.connection.isEmpty()) e.connection = s.connection;
                 if (e.uri.isEmpty()) e.uri = s.uri;
                 const bool keep = e.net == Net::Soulseek && e.extra.contains(QStringLiteral("path"));   // [slsk-1] one file of that user
+                // a source of the row keeps what its own hit said (an OctoMX answer's, a Gnutella hit's hashes); a
+                // candidate's claim does not replace it
+                const QVariant said = !wasCandidate && candidate ? e.extra.value(QStringLiteral("hashes")) : QVariant();
                 for (auto it = s.extra.constBegin(); it != s.extra.constEnd(); ++it)
                     if (!keep || (it.key() != QLatin1String("path") && it.key() != QLatin1String("latin1"))) e.extra.insert(it.key(), it.value());
                 if (!wasCandidate) {
                     e.extra.remove(QStringLiteral("candidate"));
-                    e.extra.remove(QStringLiteral("hashes"));
+                    if (candidate) {
+                        if (said.isValid()) e.extra.insert(QStringLiteral("hashes"), said);
+                        else e.extra.remove(QStringLiteral("hashes"));
+                    }
                 }
                 replaced = true;
                 break;
@@ -575,7 +609,25 @@ void SearchMerger::mergeInto(int idx, const SearchHit &h, bool candidate)
     SearchHit part = h;
     for (SearchSource &s : part.sources) s.extra.remove(QStringLiteral("candidate"));
     m_parts[idx] << Part{part, candidate};
-    if (!candidate) m.hashes.mergeFrom(h.hashes);
+    if (!candidate) {
+        // A row with a result of another network has that network's identity: the kinds an OctoMX answer adds to it are
+        // the answering user's word, not the row's (one answer with a file's real hash and other hashes of its choosing
+        // joined them to the genuine row). Rows of OctoMX answers only keep what they said.
+        bool other = false;
+        for (const Part &p : std::as_const(m_parts[idx])) if (!p.candidate && !fromOverlay(p.hit)) { other = true; break; }
+        if (!fromOverlay(h)) m.hashes.mergeFrom(h.hashes);
+        else if (!other) m.hashes.mergeFrom(answerIdentity(h.hashes));
+        if (other && !fromOverlay(h)) {
+            bool fromAnswers = false;   // kinds an answer brought before this result came: out of the identity again
+            for (const Part &p : std::as_const(m_parts[idx])) if (!p.candidate && fromOverlay(p.hit)) { fromAnswers = true; break; }
+            if (fromAnswers) {
+                FileHashes id;
+                for (const Part &p : std::as_const(m_parts[idx])) if (!p.candidate && !fromOverlay(p.hit)) id.mergeFrom(p.hit.hashes);
+                m.hashes = id;
+                rebuildIndexes();
+            }
+        }
+    }
     if (h.fileName.size() > m.fileName.size() && !(candidate && h.isBundle && !m.isBundle)) m.fileName = h.fileName;
     if (m.path.isEmpty()) m.path = h.path;
     if (m.size <= 0) m.size = h.size;

@@ -462,3 +462,7 @@ src/ui/pages/maps/network_view.cpp	NetworkView::keepSplitter
 src/ui/pages/maps/network_view.cpp	a kept splitter needs its name
 src/ui/pages/maps/run_list_model.cpp	RunListModel::setRuns
 src/ui/pages/maps/run_list_model.cpp	two runs with one id
+# view_web.cpp: the two words of a web index of the user's own network that is off (the plugin's texts, translated in the
+# CoreText context where web_plugin.cpp has them; shown through coreText())
+src/ui/pages/maps/view_web.cpp	not allowed by you
+src/ui/pages/maps/view_web.cpp	waits for your answer

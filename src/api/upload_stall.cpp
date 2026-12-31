@@ -11,7 +11,10 @@
 #include <cstddef>
 #elif defined(Q_OS_LINUX)
 #include <linux/sockios.h>
+#include <netinet/in.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <cstddef>
 #elif defined(Q_OS_MACOS)
 #include <sys/socket.h>
 #endif
@@ -107,6 +110,57 @@ struct TcpInfoV0 {
 };
 static_assert(offsetof(TcpInfoV0, BytesInFlight) == 28 && sizeof(TcpInfoV0) == 88, "TCP_INFO_v0 as documented");
 std::atomic<bool> s_noTcpInfo{false};
+
+// SIO_TCP_INFO of a connected socket into *info; false where it is not told (refused: not asked again, unless the
+// connection ended meanwhile)
+bool tcpInfo(qintptr fd, TcpInfoV0 *info)
+{
+    if (s_noTcpInfo.load(std::memory_order_relaxed)) return false;
+    DWORD version = 0, got = 0;
+    *info = {};
+    if (::WSAIoctl(SOCKET(fd), SIO_TCP_INFO, &version, sizeof(version), info, sizeof(*info), &got, nullptr, nullptr) != 0) {
+        // refused (an older Windows: WSAEINVAL; a layer that does not know it): not asked again. Not for a connection
+        // that ended meanwhile
+        const int e = ::WSAGetLastError();
+        if (e != WSAENOTCONN && e != WSAENOTSOCK && e != WSAECONNRESET && e != WSAECONNABORTED) s_noTcpInfo.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    return got >= sizeof(*info);
+}
+} // namespace
+#elif defined(Q_OS_LINUX)
+namespace {
+// [up0-618] struct tcp_info of <linux/tcp.h> as of Linux 6.7, a copy so that older headers build it too: the kernel only
+// ever appends to it and fills as much as it has and was asked for (getsockopt's length says how much)
+#ifndef TCP_INFO
+#define TCP_INFO 11
+#endif
+struct TcpInfoLinux {
+    quint8 state, caState, retransmits, probes, backoff, options, wscale, flags;
+    quint32 rto, ato, sndMss, rcvMss;
+    quint32 unacked, sacked, lost, retrans, fackets;
+    quint32 lastDataSent, lastAckSent, lastDataRecv, lastAckRecv;
+    quint32 pmtu, rcvSsthresh, rtt, rttvar, sndSsthresh, sndCwnd, advmss, reordering;
+    quint32 rcvRtt, rcvSpace;
+    quint32 totalRetrans;
+    quint64 pacingRate, maxPacingRate, bytesAcked, bytesReceived;
+    quint32 segsOut, segsIn;
+    quint32 notsentBytes, minRtt, dataSegsIn, dataSegsOut;
+    quint64 deliveryRate;
+    quint64 busyTime, rwndLimited, sndbufLimited;
+    quint32 delivered, deliveredCe;
+    quint64 bytesSent, bytesRetrans;   // tcpi_bytes_retrans: Linux 4.19
+    quint32 dsackDups, reordSeen;
+    quint32 rcvOoopack;
+    quint32 sndWnd;                     // tcpi_snd_wnd: the peer's advertised receive window after scaling, Linux 5.4
+    quint32 rcvWnd;
+    quint32 rehash;
+    quint16 totalRto, totalRtoRecoveries;   // tcpi_total_rto: Linux 6.7
+    quint32 totalRtoTime;
+};
+static_assert(offsetof(TcpInfoLinux, bytesRetrans) == 208 && offsetof(TcpInfoLinux, sndWnd) == 228
+                  && offsetof(TcpInfoLinux, totalRto) == 240 && sizeof(TcpInfoLinux) == 248,
+              "struct tcp_info as in <linux/tcp.h>");
 } // namespace
 #endif
 
@@ -115,6 +169,14 @@ std::atomic<bool> s_unsentHiddenForTests{false};   // [upwin-617]
 }
 
 void setSystemUnsentHiddenForTests(bool hidden) { s_unsentHiddenForTests.store(hidden, std::memory_order_relaxed); }
+
+#ifdef MX_UNSENT_TEST_HOOKS
+namespace {
+std::function<qint64(const QAbstractSocket *, qint64)> s_unsentModel;   // [stall-618]
+}
+
+void setSystemUnsentModelForTests(std::function<qint64(const QAbstractSocket *, qint64)> model) { s_unsentModel = std::move(model); }
+#endif
 
 bool systemTellsNothing()
 {
@@ -128,10 +190,10 @@ bool systemTellsNothing()
 #endif
 }
 
-qint64 systemUnsent(const QAbstractSocket *s)
+namespace {
+// the system's own answer for a connected socket (systemUnsent), 0 where it tells nothing
+qint64 systemQueued(const QAbstractSocket *s)
 {
-    if (!s || s->state() != QAbstractSocket::ConnectedState) return 0;
-    if (s_unsentHiddenForTests.load(std::memory_order_relaxed)) return 0;   // [upwin-617] as a system that tells nothing
     const qintptr fd = s->socketDescriptor();
     if (fd < 0) return 0;
 #if defined(Q_OS_LINUX)
@@ -142,20 +204,61 @@ qint64 systemUnsent(const QAbstractSocket *s)
     socklen_t len = sizeof(n);
     return ::getsockopt(int(fd), SOL_SOCKET, SO_NWRITE, &n, &len) == 0 ? qMax(0, n) : 0;
 #elif defined(Q_OS_WIN)
-    if (s_noTcpInfo.load(std::memory_order_relaxed)) return 0;
-    DWORD version = 0, got = 0;
-    TcpInfoV0 info = {};
-    if (::WSAIoctl(SOCKET(fd), SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &got, nullptr, nullptr) != 0) {
-        // refused (an older Windows: WSAEINVAL; a layer that does not know it): not asked again. Not for a connection
-        // that ended meanwhile
-        const int e = ::WSAGetLastError();
-        if (e != WSAENOTCONN && e != WSAENOTSOCK && e != WSAECONNRESET && e != WSAECONNABORTED) s_noTcpInfo.store(true, std::memory_order_relaxed);
-        return 0;
-    }
-    return got >= sizeof(info) ? qint64(info.BytesInFlight) : 0;
+    TcpInfoV0 info;
+    return tcpInfo(fd, &info) ? qint64(info.BytesInFlight) : 0;
 #else
+    Q_UNUSED(fd)
     return 0;
 #endif
+}
+} // namespace
+
+qint64 systemUnsent(const QAbstractSocket *s)
+{
+    if (!s || s->state() != QAbstractSocket::ConnectedState) return 0;
+    if (s_unsentHiddenForTests.load(std::memory_order_relaxed)) return 0;   // [upwin-617] as a system that tells nothing
+    const qint64 told = systemQueued(s);
+#ifdef MX_UNSENT_TEST_HOOKS
+    if (s_unsentModel && told > 0) return s_unsentModel(s, told);   // [stall-618]
+#endif
+    return told;
+}
+
+LinkFigures linkFigures(const QAbstractSocket *s)
+{
+    LinkFigures out;
+    if (!s || s->state() != QAbstractSocket::ConnectedState) return out;
+    const qintptr fd = s->socketDescriptor();
+    if (fd < 0) return out;
+#if defined(Q_OS_WIN)
+    TcpInfoV0 info;
+    if (!tcpInfo(fd, &info)) return out;
+    out.peerWindow = qint64(info.SndWnd);
+    out.retransmitted = qint64(info.BytesRetrans);
+    out.timeouts = qint64(info.TimeoutEpisodes);
+#elif defined(Q_OS_LINUX)
+    TcpInfoLinux info = {};
+    socklen_t len = sizeof(info);
+    if (::getsockopt(int(fd), IPPROTO_TCP, TCP_INFO, &info, &len) != 0) return out;
+    const auto has = [len](std::size_t offset, std::size_t size) { return std::size_t(len) >= offset + size; };
+    if (has(offsetof(TcpInfoLinux, sndWnd), sizeof(info.sndWnd))) out.peerWindow = qint64(info.sndWnd);
+    if (has(offsetof(TcpInfoLinux, bytesRetrans), sizeof(info.bytesRetrans))) out.retransmitted = qint64(info.bytesRetrans);
+    if (has(offsetof(TcpInfoLinux, totalRto), sizeof(info.totalRto))) out.timeouts = qint64(info.totalRto);
+#else
+    Q_UNUSED(fd)
+#endif
+    return out;
+}
+
+QString linkFiguresText(const LinkFigures &now, const LinkFigures &last)
+{
+    // a count since the line before; less than then (another connection at the same address): all of it
+    const auto since = [](qint64 n, qint64 before) { return before >= 0 && before <= n ? n - before : n; };
+    QString out;
+    if (now.peerWindow >= 0) out += QStringLiteral(", its window %1 KiB").arg(QString::number(now.peerWindow / 1024));
+    if (now.retransmitted >= 0) out += QStringLiteral(", sent again %1 KiB").arg(QString::number(since(now.retransmitted, last.retransmitted) / 1024));
+    if (now.timeouts >= 0) out += QStringLiteral(", retransmission timeouts %1").arg(QString::number(since(now.timeouts, last.timeouts)));
+    return out;
 }
 
 } // namespace mx

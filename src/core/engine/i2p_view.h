@@ -29,6 +29,8 @@ public:
     TorrentBackend *realBackend() const { return m_real->backend(); }
 
     // ---- EngineHost: the open side
+    bool inList(const Download *d) const override { return m_real->inList(d); }   // [ghost-618]
+    void torrentKnown(const Download *d) override { m_real->torrentKnown(d); }   // [ghost-618] r2
     QList<NetworkPlugin *> plugins() const override { return hidden ? QList<NetworkPlugin *>() : m_real->plugins(); }
     bool pluginUsable(NetworkPlugin *p) const override { return !hidden && m_real->pluginUsable(p); }
     NetworkPlugin *pluginFor(Net n) const override { return hidden ? nullptr : m_real->pluginFor(n); }
@@ -55,6 +57,9 @@ public:
         return hidden ? QHash<QString, OwnClaim>() : m_real->ownClaims(tid, save, pending);
     }
     void completedFile(Download *d) override { m_real->completedFile(d); }
+    void noteFinishing(Download *d) override { m_real->noteFinishing(d); }   // [crashlie-618]
+    bool noteSynced(const Download *d) const override { return m_real->noteSynced(d); }   // [crashlie-618] r2
+    void checkedAfterUnclean(Download *d) override { m_real->checkedAfterUnclean(d); }   // [crashlie-618] r2
     void notice(Download *d, const QString &text) override { m_real->notice(d, text); }
     void sharingChanged() override { m_real->sharingChanged(); }
     // [iss-10] issue #41: a hidden download has no library (its file is offered over I2P only)
@@ -108,6 +113,13 @@ private:
     // [readd-617] r6: the names the row has of a torrent it sees (the snapshot said namesUntold)
     void torrentNamesTaken(const QString &id, const QMap<int, QString> &names) override { if (sees(id)) be()->torrentNamesTaken(id, names); }
     QList<int> foreignFiles(const QString &id, const QList<int> &indexes) override { return sees(id) ? be()->foreignFiles(id, indexes) : indexes; }
+    void askForeignFiles(const QString &id, const QList<int> &indexes, QObject *context, std::function<void(const QList<int> &)> done) override
+    {
+        if (sees(id))
+            be()->askForeignFiles(id, indexes, context, std::move(done));
+        else
+            done(indexes);   // [i77-618]
+    }
     FileOrigins fileOrigins(const QString &id) override { return sees(id) ? be()->fileOrigins(id) : FileOrigins(); }   // [own2-612]
     bool holdsTorrent(const QString &id) const override { return sees(id) && be()->holdsTorrent(id); }
     bool hasNamesGate() const override { return be()->hasNamesGate(); }   // [ask-612]
@@ -119,7 +131,7 @@ private:
     bool setSeedingPaused(const QString &id, bool p) override { return sees(id) && be()->setSeedingPaused(id, p); }   // [iss-5]
     void setWantedFiles(const QString &id, const QList<int> &i) override { if (sees(id)) be()->setWantedFiles(id, i); }
     void setTorrentPriority(const QString &id, int p) override { if (sees(id)) be()->setTorrentPriority(id, p); }
-    void recheck(const QString &id) override { if (sees(id)) be()->recheck(id); }
+    void recheck(const QString &id, unsigned how = RecheckFresh) override { if (sees(id)) be()->recheck(id, how); }   // [crashlie-618] r2m
     void dropFiles(const QString &id, const QList<int> &f) override { if (sees(id)) be()->dropFiles(id, f); }   // [after-files]
     void dropFilesDone(const QString &id, bool removed) override { if (sees(id)) be()->dropFilesDone(id, removed); }
     void cutMoveSettled(const QString &id) override { if (sees(id)) be()->cutMoveSettled(id); }   // [net-611]
@@ -129,6 +141,7 @@ private:
     bool seedLocalFile(const QString &path, QString *error) override { return !hidden && be()->seedLocalFile(path, error); }
     QObject *torrentEvents() override { return be()->torrentEvents(); }
     bool moveStorage(const QString &id, const QString &dir) override { return sees(id) && be()->moveStorage(id, dir); }
+    bool takeHeldAt(const QString &id, const QString &dir) override { return sees(id) && be()->takeHeldAt(id, dir); }   // [btaway-618] not reachable in 6.18: see docs/status
     bool setDownloadOrder(const QString &id, bool seq, bool fl) override { return sees(id) && be()->setDownloadOrder(id, seq, fl); }
     bool setStreamPieces(const QString &id, const QList<QPair<int, int>> &p, bool restrict, int m) override { return sees(id) && be()->setStreamPieces(id, p, restrict, m); }
     void setStreamCacheDir(const QString &dir) override { be()->setStreamCacheDir(dir); }

@@ -466,27 +466,45 @@ void Ed3kView::paintTable(QPainter &p, const QRect &r, QList<MapHit> &hits) cons
         if (tableOf(n) != m::TableState::NotInTable) buckets[mapdraw::sharedBits(n.place)] << &n;
     const QFontMetrics fm(p.font());
     const int columns = qMax(14, buckets.isEmpty() ? 0 : buckets.lastKey() + 1);
-    const int left = r.left() + S(8) + fm.horizontalAdvance(QString::number(kBucket)), bottom = r.bottom() - S(3) - fm.height();
+    const int left = r.left() + S(8) + fm.horizontalAdvance(QString::number(kBucket));
+    int bottom = r.bottom() - S(3) - fm.height();
     // [maps-618] F-13 the titles of the axes: across, the bits shared, is in the caption of the pane ("Routing table, by
     // bits shared"); up, the nodes of one distance, gets a line at the top where the picture has room for it (8 lines)
     const bool titled = r.height() >= 8 * fm.height();
     const int top = r.top() + (titled ? fm.height() + S(2) : 0);
-    const double w = double(r.right() - S(6) - left) / columns, h = double(bottom - top - S(6)) / kBucket;
-    if (w < 2 || h < 2) return;
+    const double w = double(r.right() - S(6) - left) / columns;
+    double h = double(bottom - top - S(6)) / kBucket;
+    // [kadfit-618] r2: a canvas too low for ten rows of 2 px (150 % on a laptop) shows nothing no more: the line of numbers
+    // under the columns goes first, then rows of a line and a pixel from the bottom under a "..." (as the Kad table)
+    int rows = kBucket;
+    const bool numbers = h >= 2;
+    if (!numbers) {
+        bottom = r.bottom() - S(1);
+        h = double(bottom - top - S(6)) / kBucket;
+    }
+    if (h < 2) {
+        h = uiLine() + 1;
+        rows = int((bottom - top - S(6)) / h);
+    }
+    if (w < 2 || rows < 1 || r.height() < fm.height()) return;
     if (titled) {
         p.setPen(color(colors::GraphText));
         //: Networks page, ed3k, the routing table: the title of the axis up (how many nodes of one distance)
         draw::text(&p, QRect(r.left() + S(4), r.top() + S(1), r.width() - S(8), fm.height()), Qt::AlignLeft, tr("nodes"));
     }
-    const double gapX = w >= S(6) ? S(2) : 0, gapY = h >= S(5) ? S(2) : uiLine();
+    const double gapX = w >= S(6) ? S(2) : 0, gapUp = h >= S(5) ? S(2) : uiLine();
+    const double gapY = numbers ? gapUp : qMin(gapUp, qMax(1.0, h - uiLine()));   // [kadfit-618] a cell of a line at the least
     const QColor text = color(colors::GraphText), grid = mapdraw::gridColor();
     p.setPen(text);
     const auto number = [&](int n, const QRect &at, int align) { draw::text(&p, at, align, QString::number(n)); };
-    number(kBucket, QRect(r.left(), int(bottom - kBucket * h), left - r.left() - S(4), int(qMax<double>(h, fm.height()))), Qt::AlignRight);
-    number(1, QRect(r.left(), int(bottom - qMax<double>(h, fm.height())), left - r.left() - S(4), int(qMax<double>(h, fm.height()))), Qt::AlignRight);
+    const QRect upper(r.left(), qBound(r.top(), int(bottom - rows * h), r.bottom() + 1 - fm.height()), left - r.left() - S(4), int(qMax<double>(h, fm.height())));
+    const QRect lower(r.left(), int(bottom - qMax<double>(h, fm.height())), left - r.left() - S(4), int(qMax<double>(h, fm.height())));
+    if (rows < kBucket) draw::text(&p, upper, Qt::AlignRight, QStringLiteral("..."));
+    else number(kBucket, QRect(r.left(), int(bottom - kBucket * h), left - r.left() - S(4), int(qMax<double>(h, fm.height()))), Qt::AlignRight);
+    if (rows == kBucket || !lower.intersects(upper)) number(1, lower, Qt::AlignRight);
     const int every = qMax(1, int(std::ceil((fm.horizontalAdvance(QStringLiteral("00")) + S(3)) / w)));
     for (int c = 0; c < columns; ++c) {
-        if (c % every == 0) {
+        if (c % every == 0 && numbers) {
             p.setPen(text);
             number(c, QRect(int(left + c * w - w), bottom + S(1), int(3 * w), fm.height()), Qt::AlignHCenter);
         }
@@ -494,8 +512,8 @@ void Ed3kView::paintTable(QPainter &p, const QRect &r, QList<MapHit> &hits) cons
         std::sort(l.begin(), l.end(), [at = now()](const MapNode *a, const MapNode *b) { return tableOf(*a, at) != tableOf(*b, at) ? tableOf(*a, at) < tableOf(*b, at) : a->id < b->id; });
         // [maps-3] the picture has room for kBucket a distance; the plugin keeps no more, and if it did, the cell at the
         // top says how many more there are
-        const int beyond = int(l.size()) - kBucket;
-        for (int k = 0; k < kBucket; ++k) {
+        const int beyond = int(l.size()) - rows;
+        for (int k = 0; k < rows; ++k) {
             const QRectF cell(left + c * w + gapX / 2, bottom - (k + 1) * h + gapY / 2, w - gapX, h - gapY);
             if (k >= l.size()) {
                 p.setBrush(Qt::NoBrush);
@@ -504,7 +522,7 @@ void Ed3kView::paintTable(QPainter &p, const QRect &r, QList<MapHit> &hits) cons
                 continue;
             }
             const MapNode &n = *l.at(k);
-            const int more = k == kBucket - 1 ? qMax(0, beyond) : 0;
+            const int more = k == rows - 1 ? qMax(0, beyond) : 0;
             // only open connections have a row
             mapdraw::cell(&p, hits, cell, slotOf(tableOf(n, now())), nodeHasRow(n) ? n.id : QString(), [this, n = n, more] {
                 //: Networks page, ed3k, the routing table: contacts of one distance the picture has no room for

@@ -85,7 +85,10 @@ void VerifyJob::next()
     const Block b = m_blocks.at(m_index++);
     const QString path = m_path;
     auto cancel = m_cancel;
-    m_io.run([this, b, path, cancel, gate = m_gate, job = m_job] {
+    // [libgo-618] the read may outlive this (~VerifyJob waits 2 s and its queue 3 s for a drive that does not answer):
+    // it holds a guard made here and names this only in what it posts to the main thread
+    const QPointer<VerifyJob> self(this);
+    m_io.run([self, b, path, cancel, gate = m_gate, job = m_job] {
         bool readable = false, ok = false;
         if (!*cancel) {
             std::unique_ptr<hash::Hasher> h;
@@ -98,14 +101,15 @@ void VerifyJob::next()
             ok = readable && h->finish() == b.expect;
         }
         if (*cancel) return;
-        IoQueue::post(this, [this, b, ok, readable] {
-            if (!m_running || *m_cancel) return;
-            m_done += b.end - b.start;
-            emit blockChecked(b.start, b.end, ok, readable);
-            emit progress(m_done, m_total);
-            if (!m_running) return;   // stopped by a slot
-            if (m_pauseMs > 0) QTimer::singleShot(m_pauseMs, this, [this] { next(); });
-            else next();
+        IoQueue::postGuarded(self, [self, b, ok, readable] {
+            VerifyJob *const v = self.data();
+            if (!v->m_running || *v->m_cancel) return;
+            v->m_done += b.end - b.start;
+            emit v->blockChecked(b.start, b.end, ok, readable);
+            emit v->progress(v->m_done, v->m_total);
+            if (!self || !v->m_running) return;   // stopped (or deleted) by a slot
+            if (v->m_pauseMs > 0) QTimer::singleShot(v->m_pauseMs, v, [v] { v->next(); });
+            else v->next();
         });
     });
 }
@@ -117,17 +121,19 @@ void VerifyJob::checkWhole(const FileHashes &expect, qint64 tthUnit)
     m_total = QFile(m_path).size();
     const QString path = m_path;
     auto cancel = m_cancel;
-    m_io.run([this, path, cancel, expect, tthUnit, gate = m_gate, job = m_job] {
+    const QPointer<VerifyJob> self(this);   // [libgo-618] as next()
+    m_io.run([self, path, cancel, expect, tthUnit, gate = m_gate, job = m_job] {
         Whole w;
         hash::MultiHasher h(hash::MultiHasher::Default | hash::MultiHasher::Md5
                             | (expect.blake3.isEmpty() ? 0 : int(hash::MultiHasher::Blake)));   // [ed3k-1]
         // progress is posted at most every 8 MiB
         qint64 done = 0, told = 0;
-        auto prog = [this](qint64 n) {
-            IoQueue::post(this, [this, n] {
-                if (!m_running) return;
-                m_done = n;
-                emit progress(m_done, m_total);
+        auto prog = [&self, &cancel](qint64 n) {
+            if (cancel->load()) return;
+            IoQueue::postGuarded(self, [self, n] {
+                if (!self->m_running) return;
+                self->m_done = n;
+                emit self->progress(self->m_done, self->m_total);
             });
         };
         const qint64 got = readRange(path, 0, -1, gate.get(), *job, *cancel, [&](const char *d, qint64 n) {
@@ -159,12 +165,13 @@ void VerifyJob::checkWhole(const FileHashes &expect, qint64 tthUnit)
             cmp(expect.tth, w.hashes.tth, "tth");
             cmp(expect.aich, w.hashes.aich, "aich");
         }
-        IoQueue::post(this, [this, w] {
-            if (!m_running) return;
-            m_running = false;
-            m_done = m_total;
-            emit wholeChecked(w);
-            emit finished(false);
+        IoQueue::postGuarded(self, [self, w] {
+            VerifyJob *const v = self.data();
+            if (!v->m_running) return;
+            v->m_running = false;
+            v->m_done = v->m_total;
+            emit v->wholeChecked(w);
+            if (self) emit v->finished(false);
         });
     });
 }

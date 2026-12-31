@@ -13,7 +13,9 @@
 #include "mx/settings_keys.h"
 #include "mx/file_identity.h"
 #include "mx/trash.h"
+#include "core/engine/own_note.h"   // [i77b-618] dropPreviewAfterClose
 #include "mx/log_text.h"
+#include "mx/data_guard.h"
 #include "mx/file_names.h"   // [iss-12]
 #include "mx/ui_text.h"
 #include "mxhash/aich.h"   // [aich-616]
@@ -22,8 +24,10 @@
 #include "mxhash/links.h"
 #include "mxhash/tiger_tree.h"
 
+#include <QtCore/QCborMap>
 #include <QtCore/QCborValue>
 #include <QtCore/QCoreApplication>
+#include <QtCore/QStorageInfo>
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDir>
 #include <QtCore/QDirIterator>
@@ -157,6 +161,8 @@ Download::Download(EngineHost *host, const DownloadRecord &rec, QObject *parent)
     : QObject(parent), m_view(std::make_unique<HostView>(host)), m_host(m_view.get()), m_rec(rec)
 {
     m_rec.hashes = sanitized(m_rec.hashes);
+    m_started = fileKinds(m_rec.hashes);   // the file the user chose (a record before 6.18: what it knew then)
+    m_ownKinds = m_rec.hashes;   // the user's request, its torrent included (a restored record: restore() says)
     const TransferState st = TransferState(m_rec.state);
     m_userPaused = st == TransferState::Paused;
     m_errorState = st == TransferState::Error;
@@ -174,6 +180,8 @@ Download::Download(EngineHost *host, const DownloadRecord &rec, QObject *parent)
 Download::~Download()
 {
     *m_cutProofStop = true;   // [net-611] a read of cut copies ends
+    *m_startedStop = true;    // the check of a finished file against the chosen identity ends
+    noteClaimsAt(QString());   // [i77b-618] r5
     for (auto &s : m_slots) {
         if (s->rs) {
             QObject::disconnect(s->rs, nullptr, this, nullptr);
@@ -195,7 +203,8 @@ bool Download::wantsToRun() const
     return !isFinished() && !m_userPaused && !m_errorState && !m_verify.running && !m_restartPending
            && !m_checkFirst   // [safe-1] checked first after an unclean stop
            && m_askFiles != 2    // [ask-files] it waits for the user's choice of its files: no place in the queue
-           && m_existStage != 2;   // [ask-612] it waits for the answer about the files in its folder
+           && m_existStage != 2   // [ask-612] it waits for the answer about the files in its folder
+           && folderWaitingFor().isEmpty();   // [btaway-618] its folder is not there: no place in the queue
 }
 
 QString Download::partPath() const
@@ -226,6 +235,11 @@ void Download::restoreState(const QByteArray &blob)
     if (tid.size() == 40) m_torrentId = tid;
     m_pendingTorrentUrl = m.value(QStringLiteral("pendingUrl")).toString();
     m_partPath = m.value(QStringLiteral("partPath")).toString();
+    m_partDrive = m.value(QStringLiteral("partDrive")).toString();   // [btaway-618]
+    m_partDriveOf = m.value(QStringLiteral("partDriveOf")).toString();
+    m_targetDrive = m.value(QStringLiteral("targetDrive")).toString();   // [i77b-618] r5
+    m_targetDriveOf = m.value(QStringLiteral("targetDriveOf")).toString();
+    if (!m_restoreHeld.isEmpty()) noteClaimsAt(partPath());   // [i77b-618] r5: its part file proves its folder (PartStore::open)
     m_fallbackTorrent = m.value(QStringLiteral("fallbackTorrent")).toString();
     m_askFiles = qBound(0, m.value(QStringLiteral("askFiles")).toInt(), 3);   // [ask-files]
     restoreExist(m.value(QStringLiteral("exist")).toMap());   // [ask-612]
@@ -242,6 +256,22 @@ void Download::restoreState(const QByteArray &blob)
         if (v.toByteArray().size() == 24) m_tthLeaves << v.toByteArray();
     if (m_tthLeaves.isEmpty()) m_tthUnit = 0;
     m_hinted = sanitized(FileHashes::fromVariant(m.value(QStringLiteral("hinted")).toMap()));
+    if (m.contains(QStringLiteral("startId"))) m_started = fileKinds(sanitized(FileHashes::fromVariant(m.value(QStringLiteral("startId")).toMap())));
+    m_tthClaimLooked = m.contains(QStringLiteral("tthClaim"));
+    m_tthClaim = m.value(QStringLiteral("tthClaim")).toBool();
+    m_banMarksKnown = m.contains(QStringLiteral("bannedUnderTorrent"));
+    for (const QVariant &v : m.value(QStringLiteral("bannedUnderTorrent")).toList())
+        if (m_bannedUnderTorrent.size() < 4096) m_bannedUnderTorrent.insert(v.toString());
+    m_keptFromTorrent = m.value(QStringLiteral("keptFromTorrent")).toBool();
+    m_claimTreeDropped = m.value(QStringLiteral("claimTreeDropped")).toBool();
+    m_freeRoundGiven = m_claimTreeDropped || m.value(QStringLiteral("freeRoundGiven")).toBool();
+    m_linksWaitFlag = FileHashes::fromVariant(m.value(QStringLiteral("linksWaitFlag")).toMap());
+    if (const QByteArray pb = hash::fromHex(m.value(QStringLiteral("promoteBlocked")).toString()); pb.size() == 20) m_promoteBlocked = pb;
+    {
+        const QVariantMap pv = m.value(QStringLiteral("privacy")).toMap();   // [priv-618]
+        for (auto it = pv.constBegin(); it != pv.constEnd() && m_privacy.size() < 64; ++it)
+            if (const QByteArray b = QByteArray::fromHex(it.key().toLatin1()); b.size() == 20) m_privacy.insert(b, it.value().toBool());
+    }
     for (const QVariant &v : m.value(QStringLiteral("rejected")).toList())
         m_rejected << FileHashes::fromVariant(v.toMap());
     const QVariantMap strikes = m.value(QStringLiteral("strikes")).toMap();
@@ -409,6 +439,8 @@ void Download::restoreState(const QByteArray &blob)
     // [ver-1] a finished file repaired in place, a damaged one, one without any checksum, a restart
     m_repairPath = m.value(QStringLiteral("repairPath")).toString();
     m_damaged = m.value(QStringLiteral("damaged")).toBool();
+    m_keptChanged = m.value(QStringLiteral("keptChanged")).toBool();   // [crashlie-618] r2n
+    m_noteMissing = m.value(QStringLiteral("noteMissing")).toBool();   // [crashlie-618] r2m
     m_noChecksum = m.value(QStringLiteral("noSum")).toBool();
     // [del-611] 6.11 writes 2: a plain true was written by 6.10, whose restart promised the trash where there was one
     const QVariant restart = m.value(QStringLiteral("restartPending"));
@@ -435,6 +467,41 @@ void Download::restoreState(const QByteArray &blob)
     m_confirmedClaims = sanitized(FileHashes::fromVariant(m.value(QStringLiteral("confirmedClaims")).toMap()));
     const QVariantMap cf = m.value(QStringLiteral("confirmedFrom")).toMap();
     for (auto it = cf.constBegin(); it != cf.constEnd(); ++it) m_confirmedFrom.insert(it.key(), it.value().toInt());
+    if (!m.contains(QStringLiteral("startId"))) {
+        // a record before 6.18: what a copy matched by name and size brought was not chosen. A kind confirmed by the roles
+        // change of a torrent that took the download over (family -1; a confirmed copy writes its network's number) is
+        // the identity the download started with: it stays chosen
+        const QList<QPair<QByteArray FileHashes::*, QString>> kinds = {
+            {&FileHashes::ed2k, QStringLiteral("ed2k")}, {&FileHashes::aich, QStringLiteral("aich")}, {&FileHashes::sha1, QStringLiteral("sha1")},
+            {&FileHashes::tth, QStringLiteral("tth")}, {&FileHashes::sha256, QStringLiteral("sha256")}, {&FileHashes::md5, QStringLiteral("md5")},
+            {&FileHashes::blake3, QStringLiteral("blake3")}};
+        for (const auto &k : kinds)
+            if (!(m_confirmedClaims.*k.first).isEmpty() && m_started.*k.first == m_confirmedClaims.*k.first && m_confirmedFrom.value(k.second, 0) != -1)
+                (m_started.*k.first).clear();
+    }
+    // the kinds of the user's own request (hashesForOthers); a record without them: what it started from
+    if (m.contains(QStringLiteral("ownKinds"))) {
+        m_ownKinds = sanitized(FileHashes::fromVariant(m.value(QStringLiteral("ownKinds")).toMap()));
+    } else {   // a record before: what it started from, and the torrent when that was all it had
+        m_ownKinds = m_started;
+        if (fileKinds(m_started).isEmpty()) {
+            m_ownKinds.btih = m_rec.hashes.btih;
+            m_ownKinds.btFileIndex = m_rec.hashes.btFileIndex;
+        }
+    }
+    // what the finished file's read computed (a record of an earlier 6.18 test build has only a flag: not taken, nothing
+    // learned on the way is offered on its word)
+    m_proven = sanitized(FileHashes::fromVariant(m.value(QStringLiteral("proven")).toMap()));
+    m_repairProven = sanitized(FileHashes::fromVariant(m.value(QStringLiteral("repairProven")).toMap()));
+    // a record of an earlier version (6.17 preferred any trusted eD2k set as the judge) whose part hash set is of a root
+    // that is not the user's own: the set judges provisionally from now on. The parts it verified stay verified for the
+    // download's own use; nothing is offered under them before the whole file is proved (serveView). A record without
+    // "ownKinds" counts what it started from as the user's own (the pre-6.18 fix-up above leaves out a copy's kinds)
+    if (!m_ed2kParts.isEmpty() && !m_ed2kProvisional && !ownKind(&FileHashes::ed2k)) {
+        m_ed2kProvisional = true;
+        m_provisionalRoot = m_rec.hashes.ed2k;
+        qCInfo(lcEngine) << m_rec.id << "its eD2k part hash set is of a hash learned on the way: it judges provisionally";
+    }
     m_completionNote = m.value(QStringLiteral("completionNote")).toString();
     m_stalledSwap = m.value(QStringLiteral("stalledSwap")).toBool();
     m_candidateHints = sanitized(FileHashes::fromVariant(m.value(QStringLiteral("candidateHints")).toMap()));
@@ -445,6 +512,10 @@ void Download::restoreState(const QByteArray &blob)
     for (auto it = sw.constBegin(); it != sw.constEnd(); ++it) m_btSwarm.insert(QByteArray::fromHex(it.key().toLatin1()), it.value().toInt());
     const QVariantMap bn = m.value(QStringLiteral("btNames")).toMap();
     for (auto it = bn.constBegin(); it != bn.constEnd(); ++it) m_btNames.insert(QByteArray::fromHex(it.key().toLatin1()), it.value().toString());
+    // a torrent nobody proved took it over before the rule (6.17's roles change, a held piece that matched): it is set
+    // aside before it runs again (ensureStore)
+    m_unprovenAtStart = !m_torrentId.isEmpty() && !isFinished() && !m_rec.isBundle && !fileKinds(m_started).isEmpty() && unprovenTorrentRuns()
+                        && !m_host->tuning().hintTorrentTakesOver;
     const QString pt = m.value(QStringLiteral("promoteTorrent")).toString();
     if (pt.size() == 40) {
         m_restorePromote = pt;
@@ -461,7 +532,54 @@ void Download::restoreState(const QByteArray &blob)
                 for (const QString &p : QStringList(m_awaitHashPaths.cbegin(), m_awaitHashPaths.cend())) lib->requestHash(p);
         });
     // [up-615] a finished torrent the backend restored before this start reports nothing new: looked at once now
-    if (isFinished() && !m_torrentId.isEmpty()) QTimer::singleShot(0, this, [this] { torrentBack(); });
+    if (!m_torrentId.isEmpty()) QTimer::singleShot(0, this, [this] { seedFolderWaitNow(); if (isFinished()) torrentBack(); });   // [btaway-618] round 6
+}
+
+void Download::dropPreviewAfterClose(const QString &partFile)
+{
+    if (m_previewPath.isEmpty()) return;
+    const QString dir = QFileInfo(m_previewPath).absolutePath(), base = QFileInfo(m_previewPath).fileName();
+    PartStore::afterPathFree(partFile, nullptr, [dir, base] {
+        ownnote::removeOwn(dir, [&base](const trash::TreeEntry &e) { return !e.dir && e.rel == base; });
+    });
+}
+
+void Download::setWrittenClaims(const RangeSet &held, const RangeSet &verified, quint64 closeOf)
+{
+    m_earlierClose = closeOf;
+    if (m_part) {
+        m_part->restoreWritten(held, verified);
+        PartStore::noteGiven(closeOf, m_part.get(), held);
+        return;
+    }
+    m_writtenHeld = held;
+    m_writtenVerified = verified;
+}
+
+void Download::earlierCloseDone(quint64 closeOf, const PartStore::Closed &closed)
+{
+    if (closeOf == 0 || closeOf != m_earlierClose) return;
+    m_earlierClose = 0;
+    // (a store that got those bytes hears it itself: PartStore::earlierCloseDone, also when it is let go of meanwhile)
+    if (!m_part && !m_writtenHeld.isEmpty()) {   // taken up paused: no store yet
+        if (!closed.failed) {
+            m_restoreHeld.add(closed.held);
+            m_restoreVerified.add(closed.verified);
+        }
+        m_writtenHeld = m_writtenVerified = RangeSet();   // claimed now, or fetched again
+        persist(true);
+    }
+}
+
+QByteArray Download::stateWithClaims(const QByteArray &state, const RangeSet &held, const RangeSet &verified)
+{
+    QCborParserError err;
+    const QCborValue v = QCborValue::fromCbor(state, &err);
+    if (err.error != QCborError::NoError || !v.isMap()) return state;
+    QCborMap m = v.toMap();
+    m.insert(QStringLiteral("held"), QCborValue::fromVariant(held.toVariant()));
+    m.insert(QStringLiteral("verified"), QCborValue::fromVariant(verified.toVariant()));
+    return QCborValue(m).toCbor();
 }
 
 QByteArray Download::saveState() const
@@ -476,6 +594,14 @@ QByteArray Download::saveState() const
     if (!m_torrentId.isEmpty()) m.insert(QStringLiteral("torrentId"), m_torrentId);
     if (!m_pendingTorrentUrl.isEmpty()) m.insert(QStringLiteral("pendingUrl"), m_pendingTorrentUrl);
     if (!m_partPath.isEmpty()) m.insert(QStringLiteral("partPath"), m_partPath);
+    if (!m_partDrive.isEmpty()) {   // [btaway-618]
+        m.insert(QStringLiteral("partDrive"), m_partDrive);
+        m.insert(QStringLiteral("partDriveOf"), m_partDriveOf);
+    }
+    if (!m_targetDrive.isEmpty()) {   // [i77b-618] r5
+        m.insert(QStringLiteral("targetDrive"), m_targetDrive);
+        m.insert(QStringLiteral("targetDriveOf"), m_targetDriveOf);
+    }
     if (!m_fallbackTorrent.isEmpty()) m.insert(QStringLiteral("fallbackTorrent"), m_fallbackTorrent);
     if (m_askFiles) m.insert(QStringLiteral("askFiles"), m_askFiles);   // [ask-files]
     if (const QVariantMap e = existState(); !e.isEmpty()) m.insert(QStringLiteral("exist"), e);   // [ask-612]
@@ -495,6 +621,26 @@ QByteArray Download::saveState() const
         m.insert(QStringLiteral("tthLeaves"), leaves);
     }
     if (!m_hinted.isEmpty()) m.insert(QStringLiteral("hinted"), m_hinted.toVariant());
+    m.insert(QStringLiteral("startId"), m_started.toVariant());   // also when empty: a record without it is from before 6.18
+    m.insert(QStringLiteral("ownKinds"), m_ownKinds.toVariant());
+    if (!m_proven.isEmpty()) m.insert(QStringLiteral("proven"), m_proven.toVariant());
+    if (!m_repairProven.isEmpty()) m.insert(QStringLiteral("repairProven"), m_repairProven.toVariant());
+    if (m_tthClaimLooked) m.insert(QStringLiteral("tthClaim"), m_tthClaim);
+    {
+        QVariantList bu;   // also empty: a record of this version marks what a torrent banned
+        for (const QString &k : std::as_const(m_bannedUnderTorrent)) bu << k;
+        if (m_banMarksKnown) m.insert(QStringLiteral("bannedUnderTorrent"), bu);
+    }
+    if (m_keptFromTorrent) m.insert(QStringLiteral("keptFromTorrent"), true);
+    if (m_claimTreeDropped) m.insert(QStringLiteral("claimTreeDropped"), true);
+    if (m_freeRoundGiven) m.insert(QStringLiteral("freeRoundGiven"), true);
+    if (!m_linksWaitFlag.isEmpty()) m.insert(QStringLiteral("linksWaitFlag"), m_linksWaitFlag.toVariant());
+    if (m_promoteBlocked.size() == 20) m.insert(QStringLiteral("promoteBlocked"), hexId(m_promoteBlocked));
+    if (!m_privacy.isEmpty()) {   // [priv-618] what the file lists said: a restart asks nothing before its file list comes
+        QVariantMap pv;
+        for (auto it = m_privacy.constBegin(); it != m_privacy.constEnd(); ++it) pv.insert(QString::fromLatin1(it.key().toHex()), it.value());
+        m.insert(QStringLiteral("privacy"), pv);
+    }
     QVariantList rej;
     for (const FileHashes &h : m_rejected) rej << h.toVariant();
     if (!rej.isEmpty()) m.insert(QStringLiteral("rejected"), rej);
@@ -649,6 +795,8 @@ QByteArray Download::saveState() const
     if (m_view->mode == I2pMode::Only && !m_view->hidden) m.insert(QStringLiteral("i2pFile"), true);
     if (!m_repairPath.isEmpty()) m.insert(QStringLiteral("repairPath"), m_repairPath);   // [ver-1]
     if (m_damaged) m.insert(QStringLiteral("damaged"), true);
+    if (m_damaged && m_keptChanged) m.insert(QStringLiteral("keptChanged"), true);   // [crashlie-618] r2n
+    if (m_noteMissing) m.insert(QStringLiteral("noteMissing"), true);   // [crashlie-618] r2m
     if (m_noChecksum) m.insert(QStringLiteral("noSum"), true);
     if (m_restartPending) m.insert(QStringLiteral("restartPending"), m_restartFrom610 ? QVariant(true) : QVariant(2));   // [del-611]
     if (m_restartPending && m_restartNote.size() == 2) m.insert(QStringLiteral("restartNote"), m_restartNote);
@@ -757,6 +905,22 @@ void Download::ensureStore()
         createPartStore();
         return;
     }
+    if (m_unprovenAtStart && m_host->backend()) {
+        // [btaway-618] its torrent held for its folder (the drive away): nothing is unwound, renamed or deleted now; the
+        // row waits for the folder to come back (Change Destination takes no torrent in 6.18: takeHeldAt), then this runs
+        // with the file there. A torrent added upload-only (a damaged record) neither delays this nor is lifted by it: it
+        // is taken out of the session here, never resumed
+        if (!m_torrent && !m_torrentId.isEmpty() && !m_host->backend()->snapshot(m_torrentId).folderWaiting.isEmpty()) {
+            qCInfo(lcEngine) << m_rec.id << "the torrent to set aside waits for its folder: set aside when the folder is there";
+            seedFolderWaitNow();
+            deactivate();   // no store, no source: its place in the queue goes until the folder is there
+            m_host->finished(this);
+            return;
+        }
+        m_unprovenAtStart = false;
+        dropUnprovenTorrent(QStringLiteral("it was taken over before 6.18 by a torrent nobody proved holds the file the user chose"));
+        persist(true);   // a stop before the next save would leave the part file it made with no record
+    }
     if (!m_fallbackTorrent.isEmpty() && m_host->backend()) {
         // restored while running as a part file next to a torrent that had no metadata yet
         m_promoteTorrent = m_fallbackTorrent;
@@ -813,6 +977,11 @@ void Download::ensureStore()
         m_restorePromote.clear();
         bool rejected = false;
         for (const FileHashes &r : std::as_const(m_rejected)) if (r.btih == hash::fromHex(pt)) rejected = true;
+        // a torrent nobody proved, asked for before the rule: not taken for a download with a chosen file hash
+        if (!m_restorePromoteTrusted && !fileKinds(m_started).isEmpty() && !m_host->tuning().hintTorrentTakesOver) {
+            rejected = true;
+            if (be->torrents().contains(pt)) be->removeTorrent(pt, false);
+        }
         if (!rejected && be->torrents().contains(pt)) {
             m_promoteTorrent = pt;
             m_promoteTrusted = m_restorePromoteTrusted;
@@ -833,8 +1002,57 @@ void Download::createPartStore()
 {
     const bool prealloc = !m_streamOn && m_host->settings() && m_host->settings()->b(keys::transfers::Preallocate);   // [str-1] a cache is sparse
     m_partPath = partPath();   // fixed from now on (a later incompleteDir change does not orphan it)
-    m_part = std::make_unique<PartStore>(m_host->pool(), m_partPath, m_rec.size > 0 ? m_rec.size : -1, prealloc);
+    // [i77b-618] the store before it (if any) is let go of after this one is made: of the same file, this one runs nothing
+    // before that one's last task has ended (PartStore's path gate)
+    m_part = PartStore::Ptr(new PartStore(m_host->pool(), m_partPath, m_rec.size > 0 ? m_rec.size : -1, prealloc));
     m_part->restore(m_restoreHeld, m_restoreVerified);
+    // [btaway-618] its folder not there: it waits (no place in the queue, nothing made there), the part file is opened
+    // again every 10 s (the look is on the store's thread) and it goes on when the folder is back
+    connect(m_part.get(), &PartStore::folderAwayNow, this, [this](const QString &folder) {
+        qCWarning(lcEngine).noquote() << m_rec.id << "the folder of its partial file is not there:" << userText(QDir::toNativeSeparators(folder))
+                            << "; it waits for it, nothing is made there";
+        m_folderAway = QDir::cleanPath(folder);
+        if (!m_folderLook) {
+            m_folderLook = new QTimer(this);
+            m_folderLook->setInterval(10000);
+            connect(m_folderLook, &QTimer::timeout, this, [this] {
+                if (m_part && m_part->folderAway()) m_part->open();
+            });
+        }
+        m_folderLook->start();
+        folderWaitChanged(false);
+    });
+    // [btaway-618] the drive of its part file's folder (mx::storageRootOf), noted when it holds its data there: a later
+    // start that finds that folder on another drive without the file waits as for a folder not there
+    const QString partFolder = QDir::cleanPath(QFileInfo(m_partPath).absolutePath());
+    if (m_partDriveOf == partFolder) m_part->setNotedDrive(m_partDrive);
+    connect(m_part.get(), &PartStore::driveNoted, this, [this, partFolder](const QString &drive) {
+        m_partDrive = drive;
+        m_partDriveOf = partFolder;
+        markDirty(true);
+    });
+    connect(m_part.get(), &PartStore::folderBack, this, [this] {
+        qCInfo(lcEngine).noquote() << m_rec.id << "the folder of its partial file is back: it goes on";
+        m_folderAway.clear();
+        if (m_folderLook) m_folderLook->stop();
+        folderWaitChanged(true);
+    });
+    if (!m_writtenHeld.isEmpty()) {   // [i77b-618]
+        m_part->restoreWritten(m_writtenHeld, m_writtenVerified);
+        PartStore::noteGiven(m_earlierClose, m_part.get(), m_writtenHeld);
+        m_writtenHeld = m_writtenVerified = RangeSet();
+    }
+    if (std::exchange(m_takeNext, false)) m_part->setRecheckOnOpen(true);   // [btaway-618] round 6; [i77b-618] r5: before its open
+    {   // [i77b-618] r5: the folder its finished file goes to, with the drive noted for it (an open notes it while it is there)
+        const QString target = QDir::cleanPath(m_rec.saveDir.isEmpty() ? m_host->incomingDir() : m_rec.saveDir);
+        m_part->setTargetFolder(target, m_targetDriveOf == target ? m_targetDrive : QString());
+    }
+    connect(m_part.get(), &PartStore::targetDriveNoted, this, [this](const QString &dir, const QString &drive) {
+        m_targetDrive = drive;
+        m_targetDriveOf = dir;
+        markDirty(true);
+    });
+    connect(m_part.get(), &PartStore::targetAway, this, &Download::onTargetAway);
     m_part->open();
     attachStore(m_part.get());
     applyHashSets();
@@ -908,6 +1126,7 @@ bool Download::startTorrent(QString *error)
     // [seed-611] the same torrent added again while it goes on without its row (addTorrent gave the id of the one in the
     // session): this row's torrent from now on, taken before the row reaches it. The row takes it as it is: its folder
     // (its files are there) and the files it seeds stay wanted beside the ones the row asks for
+    bool askedNow = false;   // [i77c-618] review L4: the question on its files went out below (not asked twice)
     if (const TorrentSnapshot was = be->snapshot(id); was.noRow && be->takeRowBack(id)) {
         QStringList notices;
         if (!was.savePath.isEmpty() && QDir::cleanPath(was.savePath) != QDir::cleanPath(saveDir)) {
@@ -919,7 +1138,7 @@ bool Download::startTorrent(QString *error)
                                 outsideText(QDir::toNativeSeparators(QDir::cleanPath(saveDir))));
         }
         if (was.hasMetadata && !askHolds()) {
-            QList<int> real, want, fresh;
+            QList<int> real, want, unsure;
             for (int i = 0; i < was.files.size(); ++i)
                 if (!TorrentStore::padPath(QDir::fromNativeSeparators(was.files.at(i).path))) real << i;
             for (int i : std::as_const(real)) {
@@ -927,35 +1146,54 @@ bool Download::startTorrent(QString *error)
                 if (m_rec.wantedFiles.isEmpty() || m_rec.wantedFiles.contains(i) || seeded) want << i;
                 // a file the torrent did not want that is on the disk in its folder: a file of the user's, or one this
                 // torrent made earlier (frag-611's origin). Never written into: the backend tells which are not its own
-                if (!seeded && want.contains(i)
-                    && QFileInfo::exists(QDir(was.savePath).filePath(QDir::fromNativeSeparators(was.files.at(i).path))))
-                    fresh << i;
+                if (!seeded && want.contains(i)) unsure << i;
             }
-            const QList<int> foreign = fresh.isEmpty() ? QList<int>() : be->foreignFiles(id, fresh);
-            if (!foreign.isEmpty()) {
-                QStringList names;
-                for (int i : foreign) {
-                    want.removeAll(i);
-                    names << QFileInfo(QDir::fromNativeSeparators(was.files.at(i).path)).fileName();
-                }
-                qCWarning(lcEngine) << m_rec.id << "takes up the torrent" << id.left(8) << "without the files" << foreign
-                                    << ": a file that is not the torrent's lies under each name in its folder";
-                notices << MX_TR("%1 of \"%2\" is not downloaded: a file that this torrent did not make has its name in %3, and it stays "
-                                 "as it is.")
-                               .arg(outsideText(names.join(QStringLiteral(", "))), outsideText(m_rec.name),
-                                    outsideText(QDir::toNativeSeparators(QDir::cleanPath(was.savePath))));
+            // [i77-618] the backend's thread looks at those files and answers later (askForeignFiles: no look at the disk
+            // here, no wait for that thread, which may be waiting for the disk). Until then they are not given to the
+            // torrent, nor noted as wanted in its record: nothing is written into a file of the user's meanwhile, and a stop
+            // before the answer leaves them unticked
+            // (none sure, as a torrent that wants nothing of its own: it stays as it is until the answer, an empty list
+            // would want every file)
+            QList<int> now = want;
+            for (int i : std::as_const(unsure)) now.removeAll(i);
+            if (!now.isEmpty()) {
+                m_rec.wantedFiles = now.size() == real.size() ? QList<int>() : now;
+                noteEverWanted(now);   // [after2]
+                be->setWantedFiles(id, now);
             }
-            m_rec.wantedFiles = want.size() == real.size() ? QList<int>() : want;
-            noteEverWanted(want);   // [after2]
-            be->setWantedFiles(id, want);
-            qCInfo(lcEngine) << m_rec.id << "takes up the torrent" << id.left(8) << "that went on without its row: files" << want;
+            qCInfo(lcEngine) << m_rec.id << "takes up the torrent" << id.left(8) << "that went on without its row: files" << now;
+            if (!unsure.isEmpty()) {
+                m_unsureAsked = true;
+                m_unsureId = id;
+                const QList<int> setNow = m_rec.wantedFiles;
+                const QString savePath = was.savePath;
+                QStringList paths;
+                for (int i = 0; i < was.files.size(); ++i) paths << was.files.at(i).path;
+                m_unsureAgain = [this, id, unsure, real, now, setNow, savePath, paths] {
+                    if (TorrentBackend *b = m_host->backend())
+                        b->askForeignFiles(id, unsure, this, [this, id, unsure, real, now, setNow, savePath, paths](const QList<int> &foreign) {
+                            takeUnsureFiles(id, unsure, foreign, real, now, setNow, savePath, paths);
+                        });
+                };
+                m_unsureAgain();
+                askedNow = true;
+            }
         }
         if (!notices.isEmpty())   // [seed-611] what the user did not choose, said where they see it
             QTimer::singleShot(0, this, [this, notices] {
                 for (const QString &n : notices) m_host->notice(this, n);
             });
     }
+    // [i77c-618] a question on the files of the torrent it took up is still out (a pause and a resume, a stop of the
+    // session meanwhile): asked again, and the row is not complete before an answer; another torrent: not this one's
+    if (m_unsureAsked && m_unsureId != id) {
+        m_unsureAsked = false;
+        m_unsureAgain = nullptr;
+    } else if (m_unsureAsked && m_unsureId == id && m_torrentId == id && m_unsureAgain && !askedNow) {
+        m_unsureAgain();
+    }
     m_torrentId = id;
+    m_host->torrentKnown(this);   // [ghost-618] r2
     giveTrackerEdit(id);   // [trk-1] changed before the torrent was known
     const QByteArray raw = hash::fromHex(id);
     if (raw.size() == 20 && m_rec.hashes.btih.isEmpty()) m_rec.hashes.btih = raw;
@@ -970,9 +1208,82 @@ bool Download::startTorrent(QString *error)
     if (m_rec.priority) be->setTorrentPriority(id, m_rec.priority);
     takeCutMove();   // [del-611] before anything may complete it
     onTorrentChanged();
-    if (m_torrent->hasMetadata()) onTorrentMetadata();
+    if (m_torrent && m_torrent->hasMetadata()) onTorrentMetadata();   // the report may have let the store go
     persist(true);
     return true;
+}
+
+// [i77-618] the backend's answer on the files a row that took up a rowless torrent wanted and that were on the disk
+// (startTorrent): the ones the torrent made are wanted from now on; under each other name lies a file of somebody else's,
+// never written into. A row that changed its files meanwhile keeps its own choice
+void Download::takeUnsureFiles(const QString &id, const QList<int> &unsure, const QList<int> &foreign, const QList<int> &real,
+                               const QList<int> &now, const QList<int> &setNow, const QString &savePath, const QStringList &paths)
+{
+    TorrentBackend *be = m_host->backend();
+    // [i77c-618] the first answer is taken (a later start asked again); none of another torrent
+    if (m_torrentId != id || !m_unsureAsked || m_unsureId != id) return;
+    m_unsureAsked = false;
+    m_unsureAgain = nullptr;
+    QTimer::singleShot(0, this, [this] { maybeComplete(); });   // (none it wants after all: complete now)
+    if (!be) return;
+    QStringList names;
+    for (int i : foreign) names << QFileInfo(QDir::fromNativeSeparators(paths.value(i))).fileName();
+    if (!foreign.isEmpty()) {
+        qCWarning(lcEngine) << m_rec.id << "takes up the torrent" << id.left(8) << "without the files" << foreign
+                            << ": a file that is not the torrent's lies under each name in its folder";
+        sayNotDownloaded(names, savePath);
+    }
+    if (m_rec.wantedFiles != setNow) {
+        qCInfo(lcEngine) << m_rec.id << "the files of the torrent" << id.left(8) << "were chosen meanwhile: that choice stays";
+        return;
+    }
+    QList<int> want = now;
+    for (int i : unsure)
+        if (!foreign.contains(i) && !want.contains(i)) want << i;
+    std::sort(want.begin(), want.end());
+    if (want == now || want.isEmpty()) return;
+    m_rec.wantedFiles = want.size() == real.size() ? QList<int>() : want;
+    noteEverWanted(want);   // [after2]
+    be->setWantedFiles(id, want);
+    qCInfo(lcEngine) << m_rec.id << "takes up the torrent" << id.left(8) << "files" << want << "(the others under their names are not its own)";
+    persist(true);
+}
+
+void Download::sayNotDownloaded(const QStringList &names, const QString &savePath)
+{
+    m_host->notice(this, MX_TR("%1 of \"%2\" is not downloaded: a file that this torrent did not make has its name in %3, and it stays "
+                               "as it is.")
+                             .arg(outsideText(names.join(QStringLiteral(", "))), outsideText(m_rec.name),
+                                  outsideText(QDir::toNativeSeparators(QDir::cleanPath(savePath)))));
+}
+
+// [btfix11-618] files ticked that the backend did not take (TorrentSnapshot::refusedFiles): out of the row's choice again
+void Download::refusedNow(const TorrentSnapshot &sn)
+{
+    TorrentBackend *be = m_host->backend();
+    QList<int> want = wantedNow();
+    QStringList names;
+    bool any = false;
+    for (int i : sn.refusedFiles) {   // with the files that stand in the way
+        any |= want.removeOne(i);
+        names << QFileInfo(QDir::fromNativeSeparators(sn.files.value(i).path)).fileName();
+    }
+    if (!be || !any || m_refusedAll) return;
+    for (int i = 0; want.isEmpty() && i < sn.files.size(); ++i)
+        if (sn.files.at(i).priority > 0) want << i;
+    sayNotDownloaded(names, sn.savePath);
+    if (want.isEmpty()) {   // nothing is left to download: it keeps its choice and is paused; Resume asks for it again
+        m_refusedAll = true;
+        QTimer::singleShot(0, this, [this] {
+            setUserPaused(true);
+            emit needsSchedule();
+        });
+        return;
+    }
+    m_rec.wantedFiles = want;
+    for (BundleFile &f : m_rec.files) f.wanted = want.contains(f.index);
+    be->setWantedFiles(m_torrentId, want);
+    persist(true);
 }
 
 void Download::attachStore(Store *s)
@@ -988,16 +1299,32 @@ void Download::attachStore(Store *s)
 void Download::applyHashSets()
 {
     if (!m_part) return;
-    if (!m_ed2kParts.isEmpty()) {
+    // the judge of the blocks is the tree of a kind of the user's own (ownKind) whenever there is one: a set of a kind
+    // learned on the way never replaces it. Without one, a learned set judges provisionally (m_ed2kProvisional; a
+    // claimed tiger tree: m_tthClaim): nothing it passed is offered, nobody is struck on its word alone
+    const bool ownEd2kSet = !m_ed2kParts.isEmpty() && !m_ed2kProvisional && ownKind(&FileHashes::ed2k);
+    const bool ownTree = !m_tthLeaves.isEmpty() && m_tthUnit > 0 && ownKind(&FileHashes::tth);
+    if (ownEd2kSet) {
         m_part->setEd2kParts(m_ed2kParts);
-    } else if (!m_repairPath.isEmpty() && !m_tthLeaves.isEmpty() && m_tthUnit > 0 && m_tthUnit < PartStore::Ed2kPart) {
+    } else if (!m_repairPath.isEmpty() && ownTree && m_tthUnit < PartStore::Ed2kPart) {
         // [ver-1] a file repaired in place is checked by its finer block hashes: a block the check did
         // not reach is judged alone (the disk's damage), never together with what sources sent again
         m_part->setTthLeaves(m_tthUnit, m_tthLeaves);
-    } else if (!m_rec.hashes.ed2k.isEmpty() && m_rec.size > 0 && m_rec.size < PartStore::Ed2kPart) {
+    } else if (ownKind(&FileHashes::ed2k) && m_rec.size > 0 && m_rec.size < PartStore::Ed2kPart) {
         m_part->setEd2kParts({m_rec.hashes.ed2k});   // single-part file: the file hash is the part hash
-    } else if (!m_tthLeaves.isEmpty() && m_tthUnit > 0) {
+    } else if (ownTree) {
         m_part->setTthLeaves(m_tthUnit, m_tthLeaves);
+    } else if (!m_ed2kParts.isEmpty()) {
+        // provisional (a root learned on the way, or none); a set taken as trusted whose root is no longer the user's own
+        // (it lost what made it so) judges provisionally from now on too, never with a trusted set's powers
+        if (!m_ed2kProvisional) {
+            m_ed2kProvisional = true;
+            m_provisionalRoot = m_rec.hashes.ed2k;
+            qCInfo(lcEngine) << m_rec.id << "its eD2k part hash set is of a hash that is not the user's own: it judges provisionally";
+        }
+        m_part->setEd2kParts(m_ed2kParts);
+    } else if (!m_tthLeaves.isEmpty() && m_tthUnit > 0) {
+        m_part->setTthLeaves(m_tthUnit, m_tthLeaves);   // a claimed root's tree (m_tthClaim)
     }
 }
 
@@ -1082,6 +1409,8 @@ void Download::setUserPaused(bool paused)
         m_rec.errorText.clear();
         m_errorState = false;
         resetBrokenStore();
+        // [btfix11-618] every file it wants was refused: asked for again
+        if (std::exchange(m_refusedAll, false) && m_host->backend()) m_host->backend()->setWantedFiles(m_torrentId, wantedNow());
         // [iss-12] a running torrent that waits (its names step failed: the row says why): Resume tries it again
         if (hadError && m_active && m_torrent && m_host->backend()) m_host->backend()->resumeTorrent(m_torrentId);
     }
@@ -1100,6 +1429,14 @@ bool Download::canPauseSharing(QString *why) const
         return false;
     };
     if (!isFinished() || TransferState(m_rec.state) == TransferState::Cancelled) return no(MX_TR("It is not finished."));
+    // [crashlie-618] r2n: a finished one known damaged (giveUpRepair) or changed after it finished (keepChanged) is not
+    // shared or seeded: nothing here runs its torrent (it would fetch over the file); Verify File, Restart Download, Remove
+    if (m_damaged) {
+        if (keptChangedState()) return no(keptChangedText());
+        //: [crashlie-618] Transfers, why a finished torrent's seeding cannot be paused or resumed: it is damaged and the damage
+        //: could not be repaired
+        return no(MX_TR("It is damaged and cannot be repaired, so it is not shared: Restart Download fetches it again."));
+    }
     if (!torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId))
         return no(MX_TR("Its file is offered from Shared Files (eD2k, Gnutella, OctoMX and Soulseek share what is there); only the "
                                  "seeding of a finished torrent is paused here."));
@@ -1124,7 +1461,8 @@ bool Download::seedLimitStopped() const
 int Download::sharing() const
 {
     if (!isFinished() || !torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) return -1;
-    if (m_sharePaused || seedLimitStopped()) return 0;   // [iss-47] Resume is offered for both
+    if (m_damaged) return -1;   // [crashlie-618] r2n: neither Pause nor Resume of its seeding (canPauseSharing says why)
+    if (m_sharePaused || seedLimitStopped() || m_filesMissing) return 0;   // [iss-47] Resume is offered for both; [btaway-618] round 6
     return canPauseSharing(nullptr) ? 1 : -1;
 }
 
@@ -1209,7 +1547,14 @@ bool Download::refreshOffered()
 
 void Download::setSharePaused(bool paused)
 {
-    if (paused == m_sharePaused && (paused || !seedLimitStopped())) return;   // [iss-47] or the limit stopped it
+    if (paused == m_sharePaused && (paused || (!seedLimitStopped() && !m_filesMissing))) return;   // [iss-47] or the limit stopped it; [btaway-618] round 6
+    if (!paused && isFinished() && m_damaged) {   // [crashlie-618] r2n: its torrent is not run (see canPauseSharing)
+        QString why;
+        canPauseSharing(&why);
+        qCInfo(lcEngine) << m_rec.id << "seeding not resumed: the file is damaged or was changed after it finished";
+        m_host->notice(this, why);
+        return;
+    }
     if (paused && !canPauseSharing(nullptr)) return;
     m_sharePaused = paused;
     if (TorrentBackend *be = m_host->backend()) {
@@ -1253,12 +1598,10 @@ void Download::resetBrokenStore()
     m_restoreHeld = m_part->persistable();
     m_restoreVerified = m_part->persistableVerified();
     disconnect(m_part.get(), nullptr, this, nullptr);
-    m_part->abandon();
+    // [i77b-618] closed (removed) on its queue, behind the task that runs, never here; a new store of the same file waits
+    if (m_restoreHeld.isEmpty()) m_part->removeFile();
     m_part.reset();
-    if (m_restoreHeld.isEmpty()) {
-        QFile::remove(partPath());
-        m_partPath.clear();   // nothing kept: may move to the (new) incomplete dir
-    }
+    if (m_restoreHeld.isEmpty()) m_partPath.clear();   // nothing kept: may move to the (new) incomplete dir
 }
 
 void Download::retry()
@@ -1307,7 +1650,8 @@ void Download::cancel(bool deleteData)
         if (deleteData && !isFinished()) m_part->removeFile();
         else m_part->abandon();
     } else if (deleteData && !isFinished()) {
-        QFile::remove(partPath());
+        const QString p = partPath();
+        PartStore::afterPathFree(p, nullptr, [p] { QFile::remove(p); });   // [i77b-618] after a store that still closes it
     }
     dropPreview();   // [dl-1] again: on Windows the link goes only once the part file is closed
 }
@@ -1588,11 +1932,12 @@ bool Download::pendingRemoval(FileRemoval *mode, bool *keepIfFinished) const
 
 void Download::cancelFinalCheck(int waitMs)
 {
+    Q_UNUSED(waitMs)
     m_removing = true;
-    if (m_part) {
-        m_part->abandon();        // the check polls the cancel flag (and writes not started yet are dropped: unclaimed)
-        m_part->drain(waitMs);
-    }
+    // the check polls the cancel flag (and writes not started yet are dropped: unclaimed). [i77b-618] not waited for here
+    // (it waited up to waitMs on the main thread, and the check's sync of the file is not cut): the removal's close comes
+    // behind it on the queue, and its result is dropped (m_removing; the store is let go of)
+    if (m_part) m_part->abandon();
     m_completing = false;
     m_finishPhase = Finishing::None;
     qCInfo(lcEngine) << m_rec.id << "removed during its final check: the check is cancelled, it is removed as a partial download";
@@ -1606,7 +1951,7 @@ void Download::stopFinishing()
     m_finishPhase = Finishing::None;
 }
 
-void Download::stopForRemoval(bool keepData, bool torrentStays)
+void Download::stopForRemoval(bool keepData, bool torrentStays, QObject *ctx, KeptState keptState)
 {
     m_active = false;
     if (m_verifyJob) m_verifyJob->stop();   // [ver-1]
@@ -1619,12 +1964,21 @@ void Download::stopForRemoval(bool keepData, bool torrentStays)
     if (be && !torrentStays && !m_torrentId.isEmpty() && be->torrents().contains(m_torrentId)) be->removeTorrent(m_torrentId, false);
     if (be && !m_promoteTorrent.isEmpty() && m_promoteTorrent != (torrentStays ? m_torrentId : QString())) be->removeTorrent(m_promoteTorrent, false);
     if (m_part) {
+        // [i77b-618] the record claims what is synced now; keep: what is held reaches the disk, synced, on the part file's
+        // queue (before: syncNow(60000) waited for it here), then keptState says what the kept record may claim
+        disconnect(m_part.get(), nullptr, this, nullptr);
+        dropPreviewAfterClose(m_part->path());
+        m_restoreHeld = m_part->persistable();
+        m_restoreVerified = m_part->persistableVerified();
         if (keepData) {
-            m_part->syncNow(60000);   // [safe-1] what is held reaches the disk, synced, then the kept record
-            m_restoreHeld = m_part->persistable();
-            m_restoreVerified = m_part->persistableVerified();
+            m_writtenHeld = m_part->written();
+            m_writtenVerified = m_part->verified().intersected(m_writtenHeld);
         }
-        m_part->close();
+        if (keepData && keptState)
+            m_part->close(PartStore::Pending::Write, ctx, keptState);
+        else
+            m_part->close(keepData ? PartStore::Pending::Write : PartStore::Pending::Drop);
+        m_part.reset();
     }
     dropPreview();   // again: on Windows the link goes only once the part file is closed
     // [up-615] the engine deletes its record next and the object a turn of the event loop later: what was posted before
@@ -1644,6 +1998,14 @@ void Download::setPriority(int p)
 void Download::setWantedFiles(const QList<int> &idxIn)
 {
     if (takeChoice(idxIn)) return;   // [ask-files] the user's choice of the files of a download that waits for it
+    // [btaway-618] round 8d: kept as changed with a changed file at its name: its files are not changed (a file ticked would
+    // run the torrent, which writes into the changed file; a file unticked would drop and write back shared pieces)
+    if (keptChangedNoRestart()) {
+        qCInfo(lcEngine) << m_rec.id << "Select Files: refused, a file of it was changed after it finished";
+        m_host->notice(this, keptChangedText());
+        markDirty(true);
+        return;
+    }
     // [bundle-1] an empty list is every file (Select Files with all ticked): the backend is given them one by one (an
     // empty list there wants nothing)
     QList<int> idx = idxIn;
@@ -1667,6 +2029,7 @@ void Download::setWantedFiles(const QList<int> &idxIn)
         std::sort(want.begin(), want.end());
         if (wantedNow() == want) return;
     }
+    m_refusedAll = false;   // [btfix11-618]
     m_rec.wantedFiles = idxIn.isEmpty() ? QList<int>() : idx;
     for (BundleFile &f : m_rec.files) f.wanted = idxIn.isEmpty() || idx.contains(f.index);   // [int-604] what Select Files ticks before the torrent is in the session
     if (m_torrent) {
@@ -1690,6 +2053,7 @@ bool Download::canWiden() const
 {
     TorrentBackend *be = m_host->backend();
     if (!be || m_torrentId.isEmpty() || hidden() || streamRestricts() || askHolds()) return false;   // [ask-files] it asks
+    if (keptChangedNoRestart()) return false;   // [btaway-618] round 8d: it would run and write into the changed file
     if (m_promoting || !m_promoteTorrent.isEmpty() || m_completing || m_removing || m_verify.running || m_restartPending
         || !m_movingTo.isEmpty() || isRenaming())
         return false;
@@ -1754,6 +2118,15 @@ QList<int> Download::missingFiles(const QList<int> &want) const
         if (i >= 0 && i < sn.files.size() && !padPath(slashed(sn.files.at(i).path)) && !now.contains(i) && !out.contains(i)) out << i;
     std::sort(out.begin(), out.end());
     return out;
+}
+
+bool Download::hasAsked(const QList<int> &asked) const
+{
+    TorrentBackend *be = m_host->backend();
+    if (!be || m_torrentId.isEmpty()) return false;
+    const TorrentSnapshot sn = m_torrent ? m_torrent->snap() : be->snapshot(m_torrentId);
+    if (!sn.files.isEmpty()) return missingFiles(asked).isEmpty();
+    return !m_rec.isBundle && m_rec.hashes.btFileIndex >= 0 && asked == QList<int>{m_rec.hashes.btFileIndex};
 }
 
 int Download::torrentFileIndex(const QString &bundlePath) const
@@ -1894,6 +2267,7 @@ void Download::setCheckFirst(bool on)
     m_checkFirst = on;
     m_checkFirstSinceMs = on ? nowMs() : 0;
     if (!on) m_checkFirstRun = false;
+    if (!on) m_noteMissing = false;   // [crashlie-618] r2m: its check ended (stored by the caller's persist)
     if (on) m_suspect = m_part ? m_part->held() : m_restoreHeld;
     qCInfo(lcEngine) << m_rec.id << (on ? "to be checked before its data is trusted (the last session ended unexpectedly)"
                                         : "checked: its data is trusted again");
@@ -1908,19 +2282,63 @@ const char *Download::checkFirstWhy() const
                           : "check after an unclean stop:";
 }
 
+// [crashlie-618] r2: see download.h. A note that never gets to the disk (a hung or failing profile disk) holds the finished
+// download 5 s, not for ever: then it goes on (the start after a stop then checks what completed after the mark's time)
+bool Download::waitForNote(std::function<void()> then)
+{
+    if (m_noteWaitSinceMs < 0 || m_host->noteSynced(this)) return false;
+    if (!m_noteWaitSinceMs) m_noteWaitSinceMs = nowMs();
+    if (nowMs() - m_noteWaitSinceMs >= 5000) {
+        qCWarning(lcEngine) << m_rec.id << "its note in the running mark is not on the disk after 5 s: it completes without it (checked at the next start)";
+        m_noteWaitSinceMs = -1;
+        m_noteMissing = true;   // [crashlie-618] r2m: in the record that says Complete (the same write)
+        return false;
+    }
+    QTimer::singleShot(20, this, [this, then = std::move(then)] {
+        if (!waitForNote(then)) then();
+    });
+    return true;
+}
+
+bool Download::changedSinceComplete(const QFileInfo &fi) const
+{
+    // the cut of a power failure cannot move a file's time forward: zeros a lying disk left keep the old time. 5 s: the
+    // completion's time is taken after the last write (and stored to the second), FAT keeps times to 2 s
+    return m_checkFirstRun && isFinished() && m_rec.completed.isValid() && fi.lastModified() > m_rec.completed.addSecs(5);
+}
+
+void Download::endCheckFirstHere(const QString &text)
+{
+    m_checkFirstRun = false;
+    setCheckFirst(false);
+    qCInfo(lcEngine).noquote() << m_rec.id << checkFirstWhy() << valuesMarked(m_rec, m_partPath, text);
+    persist(true);
+    m_host->notice(this, text);
+    m_host->sharingChanged();
+    m_host->finished(this);
+    markDirty(true);
+}
+
 bool Download::startCheckFirst()
 {
     if (!m_checkFirst || m_verify.running || m_quitting) return false;
-    if (isFinished()) {
-        setCheckFirst(false);
-        return false;
-    }
+    // [crashlie-618] a finished one is checked too (Verify File of the finished file or torrent): it became complete in
+    // the session that was not closed properly (DownloadEngine::start); a cancelled one has nothing to check (canVerify).
+    // Its folder is away (held, "Waiting for its folder"): nothing of it can be read, so the check waits for the folder
+    // (the engine's tick asks again), it is neither ended nor judged
+    if (!folderWaitingFor().isEmpty()) return false;
     QString why;
     if (!canVerify(&why)) {
         // busy for a moment (finishing, a promotion, a move, BitTorrent checking its resume data, the
         // backend still restoring the torrent at start): later; else there is nothing to check
         const bool torrentish = torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId);
-        const bool soon = m_completing || m_promoting || !m_movingTo.isEmpty() || m_restartPending
+        // [crashlie-618] r2: BitTorrent checks it now (its own check at the add): waited for as long as it runs, the check
+        // asked after it counts from its end (a finished one is never let go unchecked after a minute)
+        TorrentBackend *be = torrentish ? m_host->backend() : nullptr;
+        const TorrentSnapshot bsn = be && be->torrents().contains(m_torrentId) ? (m_torrent ? m_torrent->snap() : be->snapshot(m_torrentId))
+                                                                                : TorrentSnapshot();
+        const bool backendChecks = (bsn.state == TransferState::Verifying && !bsn.paused) || !bsn.folderWaiting.isEmpty();   // r2m: or held for its folder
+        const bool soon = m_completing || m_promoting || !m_movingTo.isEmpty() || m_restartPending || backendChecks
                           || (torrentish && m_rec.done > 0 && nowMs() - m_checkFirstSinceMs < 60000);
         if (soon) return false;
         qCInfo(lcEngine).noquote() << m_rec.id << checkFirstWhy() << "nothing to check (" << why << ")";   // [small-611]
@@ -1960,7 +2378,14 @@ void Download::resolveInterruptedMove()
 
 void Download::mergeRequest(const DownloadRequest &req)
 {
+    // a joined request made from a result row carries what hits said: a tiger root in it is a claim (learnHashes),
+    // never the user's own knowledge
     learnHashes(req.hashes, true, QStringLiteral("joined request"));
+    // what the identity started from (Retry, the saved record) takes no kind proven wrong and no claimed root
+    FileHashes chosen = fileKinds(withoutRejected(sanitized(req.hashes)));
+    if (m_tthClaim || chosen.tth != m_rec.hashes.tth) chosen.tth.clear();
+    if (!chosen.isEmpty() && !m_rec.hashes.conflicts(chosen))
+        m_started.mergeFrom(chosen);   // the user chose it too
     if (m_rec.size <= 0 && req.size > 0) {
         m_rec.size = req.size;
         if (m_part) m_part->setSize(req.size);
@@ -1973,12 +2398,37 @@ void Download::mergeRequest(const DownloadRequest &req)
 
 // ============================================================================ identities
 
+// what a list of hashes holds once every value proven wrong before is taken out, kind by kind (a rejected tiger root
+// stays rejected also when the same list names the download's own SHA-1)
+FileHashes Download::withoutRejected(const FileHashes &in) const
+{
+    FileHashes out = in;
+    for (const FileHashes &r : std::as_const(m_rejected)) {
+        if (!r.ed2k.isEmpty() && r.ed2k == out.ed2k) out.ed2k.clear();
+        if (!r.sha1.isEmpty() && r.sha1 == out.sha1) out.sha1.clear();
+        if (!r.tth.isEmpty() && r.tth == out.tth) out.tth.clear();
+        if (!r.aich.isEmpty() && r.aich == out.aich) out.aich.clear();
+        if (!r.sha256.isEmpty() && r.sha256 == out.sha256) out.sha256.clear();
+        if (!r.md5.isEmpty() && r.md5 == out.md5) out.md5.clear();
+        if (!r.blake3.isEmpty() && r.blake3 == out.blake3) out.blake3.clear();
+        if (!r.btih.isEmpty() && r.btih == out.btih) {
+            out.btih.clear();
+            out.btFileIndex = -1;
+            out.btFileRoot.clear();
+        }
+    }
+    return out;
+}
+
+// The one rule for where a tiger tree root may come from as trusted, by ORIGIN: (a) the user's own request with no
+// Gnutella hit behind it (decided once in addSources, at the start), or (b) a link of this program's library. A root
+// learned any other way, at any time, by any road (a joined request, a source's magnet, a confirmed candidate's claim,
+// a network's answer) is a claim, decided by the root of the finished file; a root proven wrong before
+// (m_rejected, saved) is never learned again
 void Download::learnHashes(const FileHashes &moreIn, bool trusted, const QString &why)
 {
-    const FileHashes more = sanitized(moreIn);
+    const FileHashes more = withoutRejected(sanitized(moreIn));   // proven wrong before, kind by kind
     if (more.isEmpty()) return;
-    for (const FileHashes &r : std::as_const(m_rejected))
-        if (r.matches(more) && !m_rec.hashes.matches(more)) return;   // proven wrong before
     if (m_rec.hashes.conflicts(more)) {
         qCWarning(lcEngine) << m_rec.id << "rejecting conflicting hashes from" << why;
         return;
@@ -2001,6 +2451,16 @@ void Download::learnHashes(const FileHashes &moreIn, bool trusted, const QString
     const FileHashes fresh = newKinds(m_rec.hashes, more);
     if (fresh.isEmpty()) return;
     m_rec.hashes.mergeFrom(fresh);
+    if (!fresh.tth.isEmpty() && !m_tthClaim && !libraryVouchesTth()) {
+        // a root that did not come in the user's own request (that one is decided in addSources) is someone else's word,
+        // whatever the road, also when no other whole-file kind can check it (a torrent's download: the end drops a root
+        // the finished file does not have): a claim (blame, serving and links as for any claim; one free round)
+        m_tthClaim = true;
+        m_tthClaimFailures = 0;
+        m_tthClaimFailedBy.clear();
+        m_tthClaimHeld.clear();
+        qCInfo(lcEngine) << m_rec.id << "a tiger tree root learned from" << why << ": a claim until the whole file decides it";
+    }
     // a hint that became trusted
     FileHashes h2;
     if (!m_hinted.isEmpty()) {
@@ -2016,8 +2476,11 @@ void Download::learnHashes(const FileHashes &moreIn, bool trusted, const QString
     qCInfo(lcEngine) << m_rec.id << "learned" << fresh.toVariant().keys() << "from" << why;
     if (m_ed2kProvisional && !fresh.ed2k.isEmpty()) {
         if (fresh.ed2k == m_provisionalRoot) {
-            m_ed2kProvisional = false;
-            qCInfo(lcEngine) << m_rec.id << "provisional ed2k hash set confirmed by the trusted ed2k hash";
+            // a root learned on the way does not make its set a judge of what is offered (ownKind): it stays provisional
+            if (ownKind(&FileHashes::ed2k)) {
+                m_ed2kProvisional = false;
+                qCInfo(lcEngine) << m_rec.id << "provisional ed2k hash set confirmed by the trusted ed2k hash";
+            }
         } else {
             dropProvisionalSet(QStringLiteral("its part hash set does not match the trusted ed2k hash"));
         }
@@ -2055,8 +2518,15 @@ void Download::checkClaimsAgainst(const FileHashes &verified)
     }
     for (auto &sp : m_slots) {
         const FileHashes claim = sanitized(FileHashes::fromVariant(sp->desc.extra.value(QStringLiteral("hashes")).toMap()));
-        if (!claim.isEmpty() && claim.conflicts(verified))
-            ban(sp.get(), MX_TT("claimed hashes the file does not have"));
+        if (claim.isEmpty() || !claim.conflicts(verified)) continue;
+        if (sp->desc.extra.value(QStringLiteral("hashesOurs")).toBool()) continue;   // what a hash search looked for, not its word
+        if (sp->desc.net == Net::Gnutella) {
+            // a query hit declares its servent's id and address itself: anyone can make a hit name an honest servent with
+            // a wrong hash. Naming is not punished, bytes are
+            qCInfo(lcEngine) << m_rec.id << userText(sp->key) << "a hit for it named hashes the file does not have: not held against it";
+            continue;
+        }
+        ban(sp.get(), MX_TT("claimed hashes the file does not have"));
     }
 }
 
@@ -2075,7 +2545,9 @@ void Download::learnHashSet(const QString &kind, qint64 unit, const QList<QByteA
             qCWarning(lcEngine) << m_rec.id << "ed2k hash set does not match the file hash, ignored";
             return;
         }
-        if (!adoptEd2kSet(hashes.mid(0, data), QString(), true)) return;
+        const bool own = ownKind(&FileHashes::ed2k);   // a root learned on the way: its set judges only provisionally
+        if (!adoptEd2kSet(hashes.mid(0, data), QString(), own)) return;
+        if (!own) m_provisionalRoot = m_rec.hashes.ed2k;
     } else if (kind == QLatin1String("tth-leaves")) {
         if (m_rec.hashes.tth.isEmpty() && !m_hinted.tth.isEmpty() && m_tthLeaves.isEmpty() && hashes.size() <= 2000000
             && hash::TigerTree::rootFromLevel(hashes) == m_hinted.tth) {
@@ -2145,6 +2617,7 @@ void Download::banKey(const QString &key, const QString &why)
     if (SourceSlot *s = slotFor(key)) { ban(s, TypedText::either(why)); return; }
     if (m_banned.contains(key)) return;
     m_banned.insert(key);
+    if (unprovenTorrentRuns()) m_bannedUnderTorrent.insert(key);
     qCInfo(lcEngine) << m_rec.id << "banned source" << userText(key) << ":" << why;
     m_dirtyBlob = true;
 }
@@ -2168,6 +2641,8 @@ void Download::dropProvisionalSet(const QString &why)
     if (!m_ed2kProvisional) return;
     qCWarning(lcEngine) << m_rec.id << "dropping the provisional ed2k hash set from" << userText(m_ed2kSetProvider) << ":" << why;
     rejectHashSetOf(m_ed2kSetProvider, why);
+    // its root learned on the way goes with it (a root of the user's own is never provisional)
+    const bool learnedRoot = !m_provisionalRoot.isEmpty() && m_provisionalRoot == m_rec.hashes.ed2k && !ownKind(&FileHashes::ed2k);
     m_provisionalFailures = 0;
     m_provisionalCorroborated = false;
     m_deferredBlackBox.clear();
@@ -2194,6 +2669,20 @@ void Download::dropProvisionalSet(const QString &why)
     m_failsNoVerdict.clear();
     applyHashSets();
     markDirty(true);
+    if (!learnedRoot) return;
+    const QByteArray root = m_rec.hashes.ed2k;
+    forgetKinds({QStringLiteral("ed2k")});
+    // the sources found by that root alone (their network knows the file by no other kind kept) have the other file
+    FileHashes other;
+    other.ed2k = root;
+    for (auto &sp : m_slots) {
+        SourceSlot *s = sp.get();
+        if (s->banned || netUsesHashOf(s->desc.net, m_rec.hashes)) continue;
+        if (netFamily(s->desc.net) != int(Net::ED2K)) continue;
+        s->trusted = false;
+        s->claimed = other;
+        ban(s, MX_TT("File Mismatch: found by a hash that proved to be another file's"));
+    }
 }
 
 void Download::onSourceHashSet(SourceSlot *s, const QString &kind, qint64 unit, const QList<QByteArray> &hashes)
@@ -2226,7 +2715,10 @@ void Download::onSourceHashSet(SourceSlot *s, const QString &kind, qint64 unit, 
             return;
         }
         if (!m_ed2kParts.isEmpty() && !m_ed2kProvisional) return;   // already have it
-        if (!adoptEd2kSet(data, s->key, true)) return;
+        const bool own = ownKind(&FileHashes::ed2k);   // a root learned on the way: its set judges only provisionally
+        if (!own && !m_ed2kParts.isEmpty()) return;   // a provisional one already
+        if (!adoptEd2kSet(data, s->key, own)) return;
+        if (!own) m_provisionalRoot = root;
     } else {
         for (const FileHashes &r : std::as_const(m_rejected))
             if (!r.ed2k.isEmpty() && r.ed2k == root) { rejectHashSetOf(s->key, QStringLiteral("it sent a part hash set proven wrong before")); return; }
@@ -2881,6 +3373,10 @@ void Download::addSources(const QList<SearchSource> &sources, NetworkPlugin *fro
     if (hidden()) return;   // [i2p-1]
     QList<SearchSource> toStore;
     bool hintsGrew = false;
+    bool gnutellaInRequest = false;   // the request's tiger tree root came with a Gnutella hit
+    if (fromRequest)
+        for (const SearchSource &src : sources)
+            if (src.net == Net::Gnutella) { gnutellaInRequest = true; break; }
     int n = 0;
     for (const SearchSource &src : sources) {
         if (++n > 1000) break;
@@ -2914,8 +3410,11 @@ void Download::addSources(const QList<SearchSource> &sources, NetworkPlugin *fro
                 const hash::ParsedLink l = hash::parseMagnet(uri);
                 if (l.isValid()) {
                     bool newTr = false;
-                    for (const QString &t : l.trackers)
-                        if (!m_trackers.contains(t) && m_trackers.size() < 50) { m_trackers << t; newTr = true; }
+                    // the trackers of a magnet another party named (a candidate, an OctoMX user's hint) are never ours to
+                    // announce to: our address would go to trackers a stranger picked
+                    if (!candidate)
+                        for (const QString &t : l.trackers)
+                            if (!m_trackers.contains(t) && m_trackers.size() < 50) { m_trackers << t; newTr = true; }
                     if (candidate && !l.hashes.btih.isEmpty() && tu.startsWith(QLatin1String("http"), Qt::CaseInsensitive))
                         m_btTorrentUrls.insert(l.hashes.btih, tu);   // [merge-1] metadata without peers
                     bool rejectedBt = false;
@@ -2937,7 +3436,14 @@ void Download::addSources(const QList<SearchSource> &sources, NetworkPlugin *fro
                         if (candidate && (!m_rec.hashes.btih.isEmpty() || (!m_hinted.btih.isEmpty() && m_hinted.btih != l.hashes.btih))) {
                             addBtCandidate(l.hashes.btih);
                         } else if (m_rec.hashes.btih.isEmpty()) {
-                            learnHashes(l.hashes, !candidate, candidate ? QStringLiteral("candidate magnet") : QStringLiteral("BitTorrent source"));
+                            // the magnet's hashes are the word of whoever gave the source (an index, another user):
+                            // a hint, judged by the download's own identity (a torrent the user named is in the
+                            // request's hashes already: this branch is not taken). Trusted only when the download has
+                            // no file identity at all: the torrent is then all that was chosen (a tiger root in it is
+                            // still a claim when another whole-file kind came with it: learnHashes)
+                            const bool usersOwn = !candidate && fileKinds(m_rec.hashes).isEmpty();
+                            learnHashes(l.hashes, usersOwn, candidate ? QStringLiteral("candidate magnet")
+                                                          : usersOwn ? QStringLiteral("BitTorrent source") : QStringLiteral("BitTorrent source's magnet"));
                         }
                     }
                     if (newTr && m_torrent && l.hashes.btih == m_rec.hashes.btih) {
@@ -3039,6 +3545,20 @@ void Download::addSources(const QList<SearchSource> &sources, NetworkPlugin *fro
         toStore << src;
     }
     if (!toStore.isEmpty() && recordDao()) recordDao()->addSources(m_rec.id, toStore);   // [str-1]
+    // a tiger tree root that came with a SHA-1 from Gnutella hits is the servents' claim, however many name it (a hit
+    // declares its servent's id itself): for the whole download it bans nobody, strikes nobody, makes nothing servable
+    // and confirms no candidate; it only points at the block to fetch again. The whole file matching the SHA-1 lifts it
+    // (finalizePart). Trusted from the start only by another road: the user's own link (no Gnutella hit in the
+    // request) or a link of this program's library
+    if (fromRequest && !m_tthClaimLooked && !m_rec.hashes.tth.isEmpty()) {
+        m_tthClaimLooked = true;
+        // decided from the request's own root; a claim made earlier in this call (a root learned from a source) stays one
+        const bool own = m_ownKinds.tth == m_rec.hashes.tth;
+        const bool claimNow = !m_tthClaim && (own ? gnutellaInRequest : true) && !libraryVouchesTth();
+        m_tthClaim = m_tthClaim || claimNow;
+        if (claimNow) qCInfo(lcEngine) << m_rec.id << "its tiger tree root came from Gnutella hits: a claim until the whole file decides it";
+        m_dirtyBlob = true;
+    }
     if (hintsGrew && m_active) findSources(true);
     if (!toStore.isEmpty() && m_deadEnd && m_errorState) {
         qCInfo(lcEngine) << m_rec.id << "new sources after giving up, trying again";
@@ -3152,6 +3672,7 @@ int Download::knownSources() const
 
 void Download::openMoreSources()
 {
+    if (!m_host->inList(this)) return;   // [ghost-618] r2 quiet (goQuiet)
     if (!m_active || isFinished() || m_completing || m_quitting || !store() || askHolds()) return;   // [ask-files]
     if (m_streamIdle && streamRestricts()) return;   // [str-1] no player: the sources are let go
     if (m_part && !m_part->acceptingData()) return;
@@ -3458,6 +3979,7 @@ void Download::ban(SourceSlot *s, const TypedText &why)
 {
     if (s->banned) return;
     s->banned = true;
+    if (unprovenTorrentRuns()) m_bannedUnderTorrent.insert(s->key);   // the torrent's word: lifted if it is set aside
     s->lastError = why;
     m_banned.insert(s->key);
     qCInfo(lcEngine) << m_rec.id << "banned source" << userText(s->key) << ":" << why.logged();
@@ -3465,10 +3987,44 @@ void Download::ban(SourceSlot *s, const TypedText &why)
     m_dirtyBlob = true;
 }
 
+// [ghost-618] issue 73: what the guard says of a download the engine's list does not hold (mx/data_guard.h)
+static void sayNotInList(const QString &id, const SourceSlot *s, const QString &saveDir, const QString &incoming, bool finished, const QString &action)
+{
+    dataguard::Block b;
+    b.network = netName(s->desc.net);
+    b.kind = QStringLiteral("part file without a row");
+    b.id = id;
+    b.origin = QStringLiteral("not known");
+    b.bytes = s->bytes;
+    b.action = action;
+    b.state = QStringLiteral("complete ") + (finished ? QStringLiteral("yes") : QStringLiteral("no")) + QStringLiteral(", folder: ")
+              + dataguard::folderKind(saveDir.isEmpty() ? incoming : saveDir, QString(), incoming, QString());
+    dataguard::blocked(b);
+}
+
+// [ghost-618] r2 not in the engine's list: it goes quiet. Every source connection is closed as a pause closes them (the
+// uploader is told "dropped", no text of ours: a peer left with our requests would go on sending), nothing is asked
+// and nothing opened (openMoreSources), no schedule comes back (closeAllSources emits nothing; the engine's tick runs
+// only what is in its list). Said once a time it goes quiet (the guard's line, limited per item)
+void Download::goQuiet(SourceSlot *s, const QString &action)
+{
+    if (!s)
+        for (auto &x : m_slots)
+            if (x->rs || !x->reqs.isEmpty()) { s = x.get(); break; }
+    if (m_quiet && !s) return;
+    if (s) sayNotInList(m_rec.id, s, m_rec.saveDir, m_host->incomingDir(), isFinished(), action);
+    m_quiet = true;
+    closeAllSources(QStringLiteral("dropped"));
+}
+
 void Download::onSourceData(SourceSlot *s, qint64 fileOff, const QByteArray &bytes)
 {
     Store *st = store();
     if (!st || bytes.isEmpty()) return;
+    if (!m_host->inList(this)) {   // [ghost-618] no row in Transfers: what arrives is not written, its requests go
+        goQuiet(s, QStringLiteral("the data dropped, its sources let go, nothing written"));
+        return;
+    }
     const qint64 now = nowMs();
     if (fileOff < 0 || fileOff > (qint64(1) << 52)) {
         strike(s, MX_TT("data at an invalid offset"));
@@ -3649,6 +4205,13 @@ RangeSet Download::slotAvailability(const SourceSlot *s) const
 void Download::schedule()
 {
     m_lastScheduleMs = nowMs();
+    // [ghost-618] r2 a download the engine's list does not hold asks nothing: here once for every ask (issue() is the last
+    // line), and it goes quiet: its sources are let go, nothing scheduled again until it is in the list
+    if (!m_host->inList(this)) {
+        goQuiet(nullptr, QStringLiteral("nothing asked of its sources, they are let go"));
+        return;
+    }
+    m_quiet = false;
     Store *st = store();
     if (!m_active || !st || !st->acceptingData() || m_completing || m_promoting) return;
     if (m_host->bufferedGlobal() > m_host->tuning().maxBufferedBytes) return;
@@ -3701,7 +4264,7 @@ void Download::schedule()
         while (s->reqs.size() < maxReq) {
             Request r;
             if (!pickChunk(s, freeSet, inflight, endgame, &r)) break;
-            issue(s, r);
+            if (!issue(s, r)) return;   // [ghost-618] r2 nothing asked: the same range again would never end the loop
             if (!s->rs) break;   // the source died inside request()
             freeSet.remove(r.off, r.end());
             inflight.add(r.off, r.end());
@@ -4052,8 +4615,9 @@ void Download::newPart()
     // a file the user had it continue, or that waits among the kept ones, stays as it is
     if (ownPartFile(m_part->path()) && !m_host->keptPart(m_part->path())) m_part->removeFile();
     else m_part->close();
-    m_part.release()->deleteLater();   // (it may be the sender)
+    m_part.reset();   // (it may be the sender: [i77b-618] let go of, freed once its queue has ended)
     m_partPath = freshPartPath();
+    noteClaimsAt(QString());   // [i77b-618] r5: what it claimed went with the old file
     m_partFresh = true;
     m_partNoSum = false;
     m_copyKey.clear();
@@ -4214,8 +4778,12 @@ bool Download::chooseCopy(QList<SourceSlot *> &ready)
     return !drop;
 }
 
-void Download::issue(SourceSlot *s, const Request &rIn)
+bool Download::issue(SourceSlot *s, const Request &rIn)
 {
+    if (!m_host->inList(this)) {   // [ghost-618] no row in Transfers: nothing is asked of a source (schedule() looked first)
+        goQuiet(s, QStringLiteral("nothing asked of its sources, they are let go"));
+        return false;
+    }
     Request r = rIn;
     r.startMs = r.lastDataMs = nowMs();
     if (Store *st = store()) {
@@ -4235,6 +4803,7 @@ void Download::issue(SourceSlot *s, const Request &rIn)
     if (s->slowSinceMs == 0) s->slowSinceMs = r.startMs;
     RangeSource *rs = s->rs;
     rs->request(r.off - s->base, r.len);
+    return true;
 }
 
 // [aich-617] r3 a source gives up the isolated units it owns (a request timed out, or it answered "range not available"
@@ -4362,6 +4931,7 @@ void Download::onUnitVerified(qint64 s, qint64 e)
 {
     if (m_suspect.intersects(s, e)) {   // [safe-1] proven now
         m_suspect.remove(s, e);
+        m_keptFromTorrent = false;   // some of the data kept from a torrent set aside is this file's: no "dropped" note
         m_dirtyBlob = true;
     }
     const QHash<QString, int> struck = m_struck.take(s);   // [aich-616] r4 only those struck are forgiven ([aich-617] r2 as often)
@@ -4388,7 +4958,7 @@ void Download::onUnitVerified(qint64 s, qint64 e)
                 if (sp->key != m_ed2kSetProvider) providerOnly = false;
             }
         if (!any) providerOnly = false;
-        if (!providerOnly && !m_provisionalCorroborated) {
+        if (!providerOnly && !m_provisionalCorroborated && !learnedSetJudges()) {
             m_provisionalCorroborated = true;
             qCInfo(lcEngine) << m_rec.id << "the provisional hash set is corroborated: data of other sources matches it";
             const QList<qint64> deferred = m_deferredBlackBox;   // their good data is on disk: judge them now
@@ -4397,7 +4967,8 @@ void Download::onUnitVerified(qint64 s, qint64 e)
         }
     }
     const bool blackBox = m_blackBox.contains(s);   // it decides about the earlier contributors
-    if (blackBox && providerOnly && !m_provisionalCorroborated) m_deferredBlackBox << s;
+    // a set of a root learned on the way decides nothing about the senders, however many of them match it
+    if (blackBox && ((providerOnly && !m_provisionalCorroborated) || learnedSetJudges())) m_deferredBlackBox << s;
     else if (blackBox) checkBlackBox(s, struck);
     for (auto &sp : m_slots) {
         SourceSlot *src = sp.get();
@@ -4411,7 +4982,11 @@ void Download::onUnitVerified(qint64 s, qint64 e)
         src->verifiedBytes += n;
         m_verifiedByNet[int(src->desc.net)] += n;
         src->failures = 0;
-        if (!src->trusted) candidateConfirmed(src);
+        // a tree only Gnutella servents name confirms no copy
+        // nor a provisional part hash set (a root learned on the way, or none): only a judge of the user's own confirms
+        if (!src->trusted && !(m_tthClaim && m_part && m_part->scheme() == PartStore::TthLeaves)
+            && !(m_ed2kProvisional && m_part && m_part->scheme() == PartStore::Ed2kParts))
+            candidateConfirmed(src);
     }
     m_dirtyBlob = true;
     markDirty();
@@ -4453,7 +5028,9 @@ void Download::onUnitFailed(qint64 s, qint64 e)
     // [aich-617] every eD2k part (the black box judges it block by block, with or without a root)
     const bool proofOnly = boxed && !m_ed2kProvisional && m_part->scheme() == PartStore::Ed2kParts;
     const int failsNoVerdict = ++m_failsNoVerdict[s];
-    if (m_part && !m_torrent && !contributors.isEmpty() && untrusted.isEmpty()) recordBlackBox(s, e, contributors);
+    // a tree only Gnutella servents name proves nothing about who sent a failed block (its own copy passes its own tree)
+    const bool claimedTree = m_tthClaim && m_part && m_part->scheme() == PartStore::TthLeaves;
+    if (m_part && !m_torrent && !contributors.isEmpty() && untrusted.isEmpty() && !claimedTree) recordBlackBox(s, e, contributors);
     for (SourceSlot *c : std::as_const(contributors)) c->contributed.remove(s, e);
     qCInfo(lcEngine) << m_rec.id << "unit" << s << "-" << e << "failed verification;" << contributors.size() << "contributors";
     if (m_suspect.intersects(s, e)) {
@@ -4461,6 +5038,7 @@ void Download::onUnitFailed(qint64 s, qint64 e)
         // them (a sync it did not do); nobody is blamed, the unit is fetched again
         qCInfo(lcEngine) << m_rec.id << "the unit held bytes from before the unclean stop: nobody is blamed";
         m_suspect.remove(s, e);
+        if (m_suspect.isEmpty()) noteKeptDiscarded();   // only when everything kept from a torrent set aside went
         m_unitOwner.remove(s);
         m_dirtyBlob = true;
         markDirty();
@@ -4475,13 +5053,52 @@ void Download::onUnitFailed(qint64 s, qint64 e)
         emit needsSchedule();
         return;
     }
-    if (m_ed2kProvisional && !m_provisionalCorroborated && m_part && m_part->scheme() == PartStore::Ed2kParts) {
+    if (m_ed2kProvisional && (!m_provisionalCorroborated || learnedSetJudges()) && m_part && m_part->scheme() == PartStore::Ed2kParts) {
         // [up-1] judged by a set nobody vouches for: the set may be the liar, not the senders. No
         // strikes; the second failure drops the set (its sender's sets are not used again) and the
         // data is checked at the next level (trusted hashes, the whole file)
         ++m_provisionalFailures;
         qCInfo(lcEngine) << m_rec.id << "unit failed against the provisional hash set (" << m_provisionalFailures << "): no strikes";
         if (m_provisionalFailures >= 2) dropProvisionalSet(QStringLiteral("parts of other sources do not match it"));
+        m_unitOwner.remove(s);
+        m_dirtyBlob = true;
+        markDirty();
+        emit needsSchedule();
+        return;
+    }
+    if (claimedTree) {
+        // judged by a tiger tree only Gnutella servents named: the tree may be the liar. It is a hint: nobody is struck or
+        // banned, the block is fetched again from another source first. A sender whose own blocks failed it three times
+        // is kept out a while (a bad sender under a true tree, or the genuine one under a false tree: either way the
+        // other side shows). The tree is dropped (the whole file is checked at the end) when nothing ever passed it
+        // (made up), or when blocks of two senders, each alone on its block, failed it (a true tree fails a bad sender's)
+        ++m_tthClaimFailures;
+        for (SourceSlot *c : std::as_const(contributors)) m_failedBy[s].insert(c->key);
+        qCInfo(lcEngine) << m_rec.id << "block failed against a tiger tree only Gnutella servents name (" << m_tthClaimFailures << "): no strikes";
+        if (contributors.size() == 1) {
+            SourceSlot *c = contributors.first();
+            const int n = ++m_tthClaimFailedBy[c->key];
+            bool other = false;
+            for (const auto &sp : m_slots)
+                if (sp.get() != c && !sp->banned && slotUsable(sp.get()) && !m_tthClaimHeld.contains(sp->key)) { other = true; break; }
+            if (n >= 3 && other && !c->banned) {
+                qCInfo(lcEngine) << m_rec.id << userText(c->key) << "kept out a while: its blocks failed the claimed tiger tree" << n << "times";
+                m_tthClaimHeld.insert(c->key);
+                if (c->rs) closeSlot(c, false, MX_TT("File Mismatch (002/004)"));
+                c->retryAtMs = nowMs() + 10 * 60 * 1000;
+            }
+        }
+        int failing = 0;
+        for (auto it = m_tthClaimFailedBy.cbegin(); it != m_tthClaimFailedBy.cend(); ++it) failing += it.value() > 0 ? 1 : 0;
+        if ((m_tthClaimFailures >= 2 && m_part->verifiedBytes() == 0) || failing >= 2) {
+            m_part->clearUnits();
+            m_tthLeaves.clear();
+            m_tthUnit = 0;
+            m_blackBox.clear();
+            releaseClaimHolds();
+            giveFreeRound();
+            qCWarning(lcEngine) << m_rec.id << "the tiger tree only Gnutella servents name is dropped: the whole file is checked at the end";
+        }
         m_unitOwner.remove(s);
         m_dirtyBlob = true;
         markDirty();
@@ -4581,13 +5198,67 @@ void Download::onUnitAbandoned(qint64 s, qint64 e)
     emit needsSchedule();
 }
 
+// [btaway-618] it waits for its folder, or goes on: its place in the queue is decided again (Download::wantsToRun). A torrent
+// the backend added only now gets the run state of its row
+void Download::folderWaitChanged(bool back)
+{
+    // a finished row is never active (wantsToRun() is false for it): its seeding is its own (sharing, Pause Seeding), the
+    // backend added it as it was; only a download that is not finished gets the run state of its row
+    if (back && !isFinished() && m_torrent && m_host->backend() && !m_torrentId.isEmpty()) {
+        if (m_active && wantsToRun()) m_host->backend()->resumeTorrent(m_torrentId);
+        else m_host->backend()->pauseTorrent(m_torrentId);
+    }
+    updateStatus();
+    markDirty(true);
+    m_host->finished(this);
+}
+
 void Download::onStoreError(const QString &text, bool diskFull)
 {
+    if (!m_folderAway.isEmpty()) {   // [btaway-618] a write that came before the wait began: it waits, not in error
+        qCInfo(lcEngine).noquote() << m_rec.id << "store error while its folder is away (it waits):" << valuesMarked(m_rec, m_partPath, text);
+        return;
+    }
     qCWarning(lcEngine).noquote() << m_rec.id << "store error:" << valuesMarked(m_rec, m_partPath, text);
     setError(diskFull ? MX_TT("Disk full") : TypedText::either(text), true);
 }
 
 // ============================================================================ discovery
+
+// [priv-618] a private torrent names its own trackers and peers only (BEP 27): the flag of the torrent it runs, or of the
+// one a promotion fetches, as the backend's snapshot says once the metadata is there
+bool Download::privateTorrent() const
+{
+    if (m_privateSeen) return true;
+    if (m_torrent && m_torrent->snap().isPrivate) return m_privateSeen = true;
+    TorrentBackend *be = m_host->backend();
+    for (const QString &id : {m_torrentId, m_promoteTorrent, hexId(m_rec.hashes.btih)}) {
+        if (id.size() != 40) continue;
+        const QByteArray b = hash::fromHex(id);
+        if (be && !m_privacy.contains(b)) {   // the flag is part of the file list: known once, it never changes
+            TorrentSnapshot sn = (m_torrent && id == m_torrentId) ? m_torrent->snap() : TorrentSnapshot();
+            if (!sn.hasMetadata) sn = be->snapshot(id);   // the session's own report (the copy can be a moment late)
+            if (sn.hasMetadata || sn.isPrivate) m_privacy.insert(b, sn.isPrivate);
+        }
+        if (m_privacy.value(b)) return m_privateSeen = true;   // also as saved: a restart asks nothing before the file list
+    }
+    return false;
+}
+
+bool Download::privacyUnknown() const
+{
+    if (privateTorrent()) return false;
+    for (const QString &id : {m_torrentId, m_promoteTorrent, hexId(m_rec.hashes.btih)})
+        if (id.size() == 40 && !m_privacy.contains(hash::fromHex(id))) return true;
+    return false;
+}
+
+bool Download::otherNetsWait() const
+{
+    const bool wait = privateTorrent() || (privacyUnknown() && fileKinds(m_rec.hashes).isEmpty());
+    if (wait) m_otherNetsHeld = true;
+    return wait;
+}
 
 void Download::findSources(bool force)
 {
@@ -4611,9 +5282,25 @@ void Download::findSources(bool force)
     m_lastFindKey = key;
     if (!force) ++m_findRound;
     const qint64 size = m_rec.isBundle ? 0 : m_rec.size;
+    const bool priv = otherNetsWait();   // [priv-618] its own swarm only (also while the flag of its torrent is not known)
+    FileHashes noBt = h;   // [priv-618] a torrent whose flag is not known is not named on the other networks
+    const bool unknownPrivacy = privacyUnknown();
+    if (unknownPrivacy) {
+        m_otherNetsHeld = true;   // asked again with the btih and the name once its flag shows a public torrent
+        noBt.btih.clear();
+        noBt.btFileIndex = -1;
+        noBt.btFileRoot.clear();
+    }
     for (NetworkPlugin *p : m_host->plugins()) {
         if (!(p->capabilities() & NetworkPlugin::CanFindSources) || !m_host->pluginUsable(p)) continue;
-        p->findSources(m_rec.id, h, size, networkName());   // [iss-12] the name the networks know
+        if (priv && p->net() != Net::BitTorrent) {
+            m_lastFindKey.clear();   // the other networks were not asked: the next ask is not a repeat
+            continue;
+        }
+        // [iss-12] the name the networks know; [priv-618] none to the other networks while the flag of its torrent is not
+        // known (the name may be the torrent's title): they are asked by the chosen file hashes only
+        const QString nm = p->net() == Net::BitTorrent ? networkName() : nameForOthers();
+        p->findSources(m_rec.id, p->net() == Net::BitTorrent ? h : noBt, size, nm);
         if (netUsesHashOf(p->net(), h) && p->net() != Net::Http) m_askedNets.insert(int(p->net()));
     }
     markDirty();
@@ -4622,8 +5309,14 @@ void Download::findSources(bool force)
 void Download::networkCameUp(NetworkPlugin *p)
 {
     if (!m_active || isFinished() || !p || !m_host->pluginUsable(p) || askHolds()) return;   // [ask-files]
+    if (otherNetsWait() && p->net() != Net::BitTorrent) return;   // [priv-618] its own swarm only
     FileHashes h = m_rec.hashes;
     h.mergeFrom(m_hinted);
+    if (p->net() != Net::BitTorrent && privacyUnknown()) {   // [priv-618] a torrent whose flag is not known is not named
+        h.btih.clear();
+        h.btFileIndex = -1;
+        h.btFileRoot.clear();
+    }
     if (m_rec.hashes.aich.isEmpty()) h.aich.clear();   // [aich-615] r2 no unconfirmed AICH root (see openSource)
     if ((p->capabilities() & NetworkPlugin::CanSearch) && !m_nameSearchRunning && m_nameSearches > 0 && m_nameSearches < 6
         && !m_nameSearchNets.contains(p->net())) {
@@ -4636,11 +5329,11 @@ void Download::networkCameUp(NetworkPlugin *p)
         m_lastReannounceMs = nowMs();
     }
     if (p->capabilities() & NetworkPlugin::CanFindSources) {
-        p->findSources(m_rec.id, h, m_rec.isBundle ? 0 : m_rec.size, networkName());
+        p->findSources(m_rec.id, h, m_rec.isBundle ? 0 : m_rec.size, p->net() == Net::BitTorrent ? networkName() : nameForOthers());
         if (netUsesHashOf(p->net(), h) && p->net() != Net::Http) m_askedNets.insert(int(p->net()));
         m_lastAskMs = nowMs();
     }
-    if ((p->capabilities() & NetworkPlugin::CanHashLinks) && !m_rec.hashes.isEmpty()) p->lookupHashLinks(m_rec.hashes, m_rec.size);
+    if ((p->capabilities() & NetworkPlugin::CanHashLinks) && !m_rec.hashes.isEmpty() && !privacyUnknown()) p->lookupHashLinks(m_rec.hashes, m_rec.size);
 }
 
 void Download::stopFindSources()
@@ -4652,9 +5345,16 @@ void Download::stopFindSources()
 void Download::lookupHashLinks()
 {
     if (m_rec.hashes.isEmpty() || askHolds()) return;   // [ask-files]
+    if (privateTorrent()) return;   // [priv-618] its info-hash is asked about nowhere but in its own swarm
+    if (privacyUnknown()) {   // [priv-618] nor before its flag is known (asked when its file list comes)
+        m_otherNetsHeld = true;
+        return;
+    }
     if (HashLinksDao *links = m_host->links()) {
         for (const HashLinkRecord &r : links->find(m_rec.hashes, m_rec.isBundle ? -1 : (m_rec.size > 0 ? m_rec.size : -1))) {
-            const bool ours = r.origin == QLatin1String("library") || r.origin == QLatin1String("download");
+            // a link of this program's library (it hashed the file, it made the torrent) is proved; one a download left is
+            // a hint: before 6.18 a download wrote the hashes it had been told (a torrent nobody proved among them)
+            const bool ours = r.origin == QLatin1String("library");
             learnHashes(r.hashes, ours, QStringLiteral("local hash link (%1)").arg(r.origin));
         }
     }
@@ -4663,17 +5363,163 @@ void Download::lookupHashLinks()
             p->lookupHashLinks(m_rec.hashes, m_rec.size);
 }
 
-void Download::publishLinks(const FileHashes &all)
+void Download::publishLinks(const FileHashes &given)
 {
+    FileHashes all = onlyForOthers(given);
+    const bool unknown = privacyUnknown();
+    if (unknown) {   // [priv-618] a torrent whose flag is not known (a hybrid link's, no file list yet) is linked nowhere
+        all.btih.clear();
+        all.btFileIndex = -1;
+        all.btFileRoot.clear();
+    }
     if (kindCount(all) < 2) return;
-    const QString key = QString::fromLatin1(QCborValue::fromVariant(all.toVariant()).toCbor().toHex());
+    if (privateTorrent()) return;   // [priv-618] no link to a private torrent, kept or published
+    // [priv-618] the name goes with a link only when the torrent's flag is known public (or there is no torrent): the
+    // links between the user's own chosen file hashes carry nothing of the torrent until then. Published once more,
+    // with the name and the info-hash, when the flag shows a public torrent (onTorrentMetadata); never for a private one
+    const QString nm = nameForOthers();
+    if (unknown && !given.btih.isEmpty() && m_linksWaitFlag.toVariant() != given.toVariant()) {
+        m_linksWaitFlag = given;
+        m_dirtyBlob = true;   // in the record (and the list writer's snapshot of it)
+        markDirty(true);
+    }
+    const QString key = QString::fromLatin1(QCborValue::fromVariant(all.toVariant()).toCbor().toHex()) + (nm.isEmpty() ? QStringLiteral("-") : QString());
     if (m_publishedLinks.contains(key)) return;
     m_publishedLinks.insert(key);
-    if (HashLinksDao *links = m_host->links()) links->upsert(all, m_rec.isBundle ? -1 : m_rec.size, networkName(), QStringLiteral("download"));
+    if (HashLinksDao *links = m_host->links()) links->upsert(all, m_rec.isBundle ? -1 : m_rec.size, nm, QStringLiteral("download"));
     const quint32 off = folderNetsOff();   // [net-611] G5: not on a network switched off for its folder
     for (NetworkPlugin *p : m_host->plugins())
         if ((p->capabilities() & NetworkPlugin::CanHashLinks) && m_host->pluginUsable(p) && !(off & FolderNets::bit(p->net())))
-            p->publishHashLinks(all, m_rec.size, networkName());
+            p->publishHashLinks(all, m_rec.size, nm);
+}
+
+// The ONLY source of a download's hashes that leave this program (the partial file offered on the networks, the links
+// published or kept, serveView): the kinds of the user's own request, and once the whole file was read the kinds that
+// read computed (m_proven). Nothing learned on the way (a candidate's declared kinds, a joined row's, a source's or a
+// network's answer, a tiger root that is a claim) goes out before the whole file proved it: a false one would be
+// spread under the parts the download verified. The torrent is offered under its info-hash only when it is what the
+// user chose (no file kind) or its finished file was compared with that choice
+FileHashes Download::hashesForOthers() const
+{
+    if (namesNothing()) return FileHashes();
+    const FileHashes &h = m_rec.hashes;
+    FileHashes out = fileKinds(withoutRejected(m_ownKinds));
+    // and what the finished file's read computed (m_proven): never a kind learned on the way that nothing computed
+    for (const auto k : {&FileHashes::ed2k, &FileHashes::aich, &FileHashes::sha1, &FileHashes::tth, &FileHashes::sha256,
+                         &FileHashes::md5, &FileHashes::blake3})
+        if (!(m_proven.*k).isEmpty()) out.*k = m_proven.*k;
+    // a kind the download dropped since (a root disproved, a kind forgotten) is not offered either
+    for (const auto k : {&FileHashes::ed2k, &FileHashes::aich, &FileHashes::sha1, &FileHashes::tth, &FileHashes::sha256,
+                         &FileHashes::md5, &FileHashes::blake3})
+        if (out.*k != h.*k) (out.*k).clear();
+    if (fileKinds(m_started).isEmpty() || m_startedChecked || (!m_proven.btih.isEmpty() && m_proven.btih == h.btih)) {
+        out.btih = h.btih;
+        out.btFileIndex = h.btFileIndex;
+        out.btFileRoot = h.btFileRoot;
+    }
+    if (m_tthClaim) out.tth.clear();
+    return out;
+}
+
+// A kind of the user's own: in the user's request (m_ownKinds) and still the download's, or proved by a whole read: the
+// finished file's (m_proven), or this program's library's of a file with a kind of the user's own (a link of origin
+// "library": the library hashed that file, it made the torrent of it). A tiger root also by the library's link with the
+// download's SHA-1 (libraryVouchesTth: the only road by which a root not in the request is trusted, see learnHashes, so a
+// root that is no claim is always own). A claimed tiger root is not. The ONE predicate for what judges the blocks that are offered (applyHashSets, the
+// adoption of a part hash set as trusted, serveView): a kind learned on the way judges provisionally at most
+bool Download::ownKind(QByteArray FileHashes::*k) const
+{
+    const QByteArray &v = m_rec.hashes.*k;
+    if (v.isEmpty()) return false;
+    if (k == &FileHashes::tth && m_tthClaim) return false;
+    const FileHashes own = withoutRejected(m_ownKinds);
+    if (m_proven.*k == v || m_repairProven.*k == v || own.*k == v) return true;
+    // asked of the links once per value and request, not at every look
+    QByteArray key = v;
+    for (const auto o : {&FileHashes::ed2k, &FileHashes::aich, &FileHashes::sha1, &FileHashes::tth, &FileHashes::sha256,
+                         &FileHashes::md5, &FileHashes::blake3})
+        key += own.*o;
+    if (k == &FileHashes::tth) key += m_rec.hashes.sha1;
+    if (const auto it = m_vouched.constFind(key); it != m_vouched.constEnd()) return it.value();
+    bool yes = k == &FileHashes::tth && libraryVouchesTth();
+    if (!yes) {
+        if (HashLinksDao *links = m_host->links())
+            for (const HashLinkRecord &r : links->find(m_rec.hashes, m_rec.size > 0 && !m_rec.isBundle ? m_rec.size : -1)) {
+                if (r.origin != QLatin1String("library") || r.hashes.*k != v) continue;
+                for (const auto o : {&FileHashes::ed2k, &FileHashes::sha1, &FileHashes::sha256, &FileHashes::md5, &FileHashes::blake3})
+                    if (o != k && !(own.*o).isEmpty() && own.*o == m_rec.hashes.*o && r.hashes.*o == own.*o) yes = true;
+                if (yes) break;
+            }
+    }
+    m_vouched.insert(key, yes);
+    return yes;
+}
+
+// the blocks are judged by the part hash set of an eD2k hash learned on the way (provisional): it strikes nobody, confirms
+// no copy and offers nothing, whatever data matches it
+bool Download::learnedSetJudges() const
+{
+    return m_ed2kProvisional && m_part && m_part->scheme() == PartStore::Ed2kParts && !m_provisionalRoot.isEmpty()
+           && m_provisionalRoot == m_rec.hashes.ed2k && !ownKind(&FileHashes::ed2k);
+}
+
+// a finished row whose file was found damaged or changed (m_damaged: giveUpRepair, keepChanged), or that waits for its
+// check after an unclean stop (checkFirst: the bytes on the disk may not be what was proved before the stop): no hash of
+// it goes to another party, its m_proven is not made from a read now
+bool Download::namesNothing() const
+{
+    return isFinished() && (m_damaged || m_checkFirst);
+}
+
+// THE one road of a new record made from this one (Restart Download, ed3k's size tried again without a click: engine
+// restart() takes restartRecord() and restartBlob(), both from here): the kinds of the user's own request (its torrent
+// included), none proven wrong since nor dropped since. On another size than the link's (an ed3k trial) the link's own
+// kinds as they were when the trial began (m_linkHashes, made here at the first switch, kept for the way back)
+FileHashes Download::ownForRestart() const
+{
+    if (!m_linkHashes.isEmpty()) return withoutRejected(m_linkHashes);
+    FileHashes h = withoutRejected(m_ownKinds);
+    const FileHashes &now = m_rec.hashes;
+    for (const auto k : {&FileHashes::ed2k, &FileHashes::aich, &FileHashes::sha1, &FileHashes::tth, &FileHashes::sha256,
+                         &FileHashes::md5, &FileHashes::blake3, &FileHashes::btih})
+        if (h.*k != now.*k) (h.*k).clear();
+    if (h.btih.isEmpty()) {
+        h.btFileIndex = -1;
+        h.btFileRoot.clear();
+    }
+    return h;
+}
+
+// `given` cut to what hashesForOthers() allows, kind by kind (a value that differs goes too)
+FileHashes Download::onlyForOthers(const FileHashes &given) const
+{
+    FileHashes out = given;
+    if (m_rec.isBundle) {   // a folder torrent's inner file: hashed from the finished file only (never offered partly)
+        if (m_proven.isEmpty() || namesNothing()) return FileHashes();
+        for (const auto k : {&FileHashes::ed2k, &FileHashes::aich, &FileHashes::sha1, &FileHashes::tth, &FileHashes::sha256,
+                             &FileHashes::md5, &FileHashes::blake3, &FileHashes::btih})
+            if (out.*k != m_proven.*k) (out.*k).clear();
+        if (m_tthClaim) out.tth.clear();
+        return out;
+    }
+    const FileHashes ok = hashesForOthers();
+    for (const auto k : {&FileHashes::ed2k, &FileHashes::aich, &FileHashes::sha1, &FileHashes::tth, &FileHashes::sha256,
+                         &FileHashes::md5, &FileHashes::blake3, &FileHashes::btih})
+        if (out.*k != ok.*k) (out.*k).clear();
+    if (out.btih.isEmpty()) {
+        out.btFileIndex = -1;
+        out.btFileRoot.clear();
+    }
+    return out;
+}
+
+// [priv-618] the only name of this download that goes to another party (a network, the overlay's links, a name search):
+// none while the flag of its torrent is not known (the name may be a private torrent's title) or for a private torrent.
+// Its own swarm gets the torrent's name from the BitTorrent session itself
+QString Download::nameForOthers() const
+{
+    if (privacyUnknown() || privateTorrent()) return QString();
+    return networkName();
 }
 
 // [net-611] the networks switched off for the folder this download is saved into (Shared Files)
@@ -4696,6 +5542,9 @@ void Download::maybeComplete()
     if (m_torrent) {
         if (!m_torrent->hasMetadata() || !m_torrent->snap().finished || m_torrent->reservedCount() != 0) return;
         if (m_checkFirst) return;   // [safe-1] the recheck decides first
+        // [i77-618] a row that took up a rowless torrent waits for the backend's answer on the files it wants that lie on
+        // the disk (startTorrent): it is not complete with only the files the torrent had
+        if (m_unsureAsked) return;
         // [del-611] its files are being moved (Change Destination): it completes where they are when the move is done (the
         // row, the library, the sharing and the record would get the folder they leave); a move is not started once the
         // completion began (setTarget)
@@ -4723,7 +5572,7 @@ void Download::maybeComplete()
         emit needsSchedule();
         return;
     }
-    if (m_part->fullyVerified()) {
+    if (m_part->fullyVerified()) {   // (finalizePart: and every byte held)
         finalizePart();
         return;
     }
@@ -4735,6 +5584,8 @@ void Download::maybeComplete()
 
 void Download::finalizePart()
 {
+    // [i77b-618] review r3: a second guard where a wrong answer becomes a finished file: every byte is held
+    if (!m_part->fullyHeld()) return;   // (maybeComplete asks again when bytes come)
     m_completing = true;
     closeAllSources(QStringLiteral("done"));
     stopFindSources();
@@ -4759,17 +5610,61 @@ void Download::finalizePart()
         QStringList mismatch, foreign;
         const FileHashes &t = m_rec.hashes;
         const FileHashes &cc = m_confirmedClaims;
-        auto cmp = [&](const QByteArray &a, const QByteArray &b, const QByteArray &claimed, const char *n) {
+        const FileHashes &chosen = m_started;
+        // a kind of the file the user chose is never "the other copy's" (a copy that judged in its place proves nothing
+        // about it)
+        auto cmp = [&](const QByteArray &a, const QByteArray &b, const QByteArray &claimed, const QByteArray &own, const char *n) {
             if (a.isEmpty() || b.isEmpty() || a == b) return;
-            (!claimed.isEmpty() && claimed == a ? foreign : mismatch) << QLatin1String(n);
+            (!claimed.isEmpty() && claimed == a && own != a ? foreign : mismatch) << QLatin1String(n);
         };
-        cmp(t.ed2k, r.hashes.ed2k, cc.ed2k, "ed2k");
-        cmp(t.sha1, r.hashes.sha1, cc.sha1, "sha1");
-        cmp(t.sha256, r.hashes.sha256, cc.sha256, "sha256");
-        cmp(t.md5, r.hashes.md5, cc.md5, "md5");
-        cmp(t.blake3, r.hashes.blake3, cc.blake3, "blake3");
-        cmp(t.tth, r.hashes.tth, cc.tth, "tth");
-        cmp(t.aich, r.hashes.aich, cc.aich, "aich");
+        cmp(t.ed2k, r.hashes.ed2k, cc.ed2k, chosen.ed2k, "ed2k");
+        cmp(t.sha1, r.hashes.sha1, cc.sha1, chosen.sha1, "sha1");
+        cmp(t.sha256, r.hashes.sha256, cc.sha256, chosen.sha256, "sha256");
+        cmp(t.md5, r.hashes.md5, cc.md5, chosen.md5, "md5");
+        cmp(t.blake3, r.hashes.blake3, cc.blake3, chosen.blake3, "blake3");
+        cmp(t.tth, r.hashes.tth, cc.tth, chosen.tth, "tth");
+        cmp(t.aich, r.hashes.aich, cc.aich, chosen.aich, "aich");
+        // a tiger tree root Gnutella servents claimed, against a SHA-1 the whole file matches: the root was the lie, it is
+        // dropped (naming a root is never punished: bytes are); the same root matching the file: the claim is lifted, the
+        // tree describes the file and the lone senders of blocks that failed it are struck
+        const QStringList wholeKinds{QStringLiteral("ed2k"), QStringLiteral("sha1"), QStringLiteral("sha256"), QStringLiteral("md5"), QStringLiteral("blake3")};
+        bool otherAgrees = false;   // a whole-file kind other than the root, checked and matching, none differing
+        for (const auto &pr : {qMakePair(t.ed2k, r.hashes.ed2k), qMakePair(t.sha1, r.hashes.sha1), qMakePair(t.sha256, r.hashes.sha256),
+                               qMakePair(t.md5, r.hashes.md5), qMakePair(t.blake3, r.hashes.blake3)})
+            otherAgrees |= !pr.first.isEmpty() && pr.first == pr.second;
+        bool otherMismatch = false;
+        for (const QString &k : wholeKinds) otherMismatch |= mismatch.contains(k);
+        otherAgrees &= !otherMismatch;
+        // decided by the root computed from the file against the claim (a confirmed copy's root is filed as "foreign" by
+        // cmp, never as a mismatch): with another kind differing the file itself is wrong, which the failure below handles
+        if (m_tthClaim && !t.tth.isEmpty() && !r.hashes.tth.isEmpty() && !otherMismatch) {
+            mismatch.removeAll(QLatin1String("tth"));
+            foreign.removeAll(QLatin1String("tth"));
+            if (t.tth != r.hashes.tth) {
+                foreign << QStringLiteral("tth");
+                m_started.tth.clear();
+                m_ownKinds.tth.clear();
+                // nobody is struck: the bytes were right, and a hit can name any servent (its id and address are the
+                // hit's own word); the senders kept out for the false tree are free again
+                qCInfo(lcEngine) << m_rec.id << "the whole file does not have the claimed tiger tree root: the root is dropped, nobody blamed";
+                releaseClaimHolds();
+            } else if (otherAgrees) {
+                // the tree is the file's: the blocks that failed it were wrong, their lone senders are struck now
+                qCInfo(lcEngine) << m_rec.id << "the whole file matches its other hashes and the claimed tiger tree root: the tree is the file's";
+                for (auto it = m_tthClaimFailedBy.cbegin(); it != m_tthClaimFailedBy.cend(); ++it)
+                    if (SourceSlot *p = slotFor(it.key()); p && !p->banned)
+                        for (int i = 0; i < qMin(it.value(), m_host->tuning().strikesToBan); ++i) strike(p, MX_TT("File Mismatch (002/004)"));
+            } else {
+                // the file has the root, and no other hash of it says the file is the one chosen: the claim goes, nobody is
+                // blamed for what the tree failed
+                qCInfo(lcEngine) << m_rec.id << "the whole file has the claimed tiger tree root and no other hash to check it by: the claim is lifted, nobody blamed";
+                releaseClaimHolds();
+            }
+            m_tthClaimFailedBy.clear();
+            m_tthClaimHeld.clear();
+            m_tthClaim = false;
+            m_dirtyBlob = true;
+        }
         // the judge's kinds all agree: a disagreeing kind of another network is that copy's fault
         if (mismatch.isEmpty() && !foreign.isEmpty()) {
             m_completionNote = disagreementNote(foreign);
@@ -4792,8 +5687,19 @@ void Download::finalizePart()
                 // [up-1] its own data matched its own set and makes another file: that is the data's fault
                 if (SourceSlot *p = slotFor(m_ed2kSetProvider); p && p->verifiedBytes > 0)
                     ban(p, MX_TT("File Mismatch: the parts it sent and its part hash set describe another file"));
+                // a set of a root learned on the way chose whose parts got in: this round blames nobody else (one free
+                // round per download, as for a claimed tiger tree)
+                if (!m_provisionalRoot.isEmpty() && m_provisionalRoot == m_rec.hashes.ed2k && !ownKind(&FileHashes::ed2k)) giveFreeRound();
                 dropProvisionalSet(QStringLiteral("its part hash set does not describe the wanted file"));
                 wholeFileFailed(mismatch);
+                return;
+            }
+            if (fine && m_tthClaim && m_part->scheme() == PartStore::TthLeaves) {
+                // every block matched a tiger tree only Gnutella servents named, the file does not match the SHA-1: the tree is
+                // another file's. Nobody is blamed for naming it; the senders of the bytes in the file answer as for any
+                // whole-file failure, the tree and its root are dropped
+                qCWarning(lcEngine) << m_rec.id << "all blocks matched the tiger tree only Gnutella servents name, the file hashes differ:" << mismatch;
+                wholeFileFailed(mismatch);   // drops the tree and its root (m_tthClaim), fetches what it passed again
                 return;
             }
             if (fine) {
@@ -4803,6 +5709,14 @@ void Download::finalizePart()
                 return;
             }
             wholeFileFailed(mismatch);
+            return;
+        }
+        if (!m_part->fullyHeld()) {   // [i77b-618] review r3: bytes dropped while the check ran: fetched first
+            qCWarning(lcEngine) << m_rec.id << "not finished: the part file no longer holds every byte";
+            m_completing = false;
+            updateStatus();
+            openMoreSources();
+            emit needsSchedule();
             return;
         }
         if (!fine) creditWholeFile();   // [engine-4] no units: the whole file verified at once
@@ -4831,6 +5745,7 @@ void Download::wholeFileFailed(const QStringList &mismatch)
         qCInfo(lcEngine) << m_rec.id << "the file held bytes from before the unclean stop: nobody is blamed";
         --m_wholeFileFailures;
         m_suspect.clear();
+        noteKeptDiscarded();
         for (auto &sp : m_slots) sp->contributed.clear();
         m_part->discardUnverified();
         persist(true);
@@ -4841,6 +5756,27 @@ void Download::wholeFileFailed(const QStringList &mismatch)
     }
     QList<SourceSlot *> contributors;
     for (auto &sp : m_slots) if (!sp->contributed.isEmpty()) contributors << sp.get();
+    if (m_tthClaim && m_part) {
+        // the tiger tree root only Gnutella servents named: it is dropped with its tree (blocks it passed prove
+        // nothing), the senders it kept out are free again with no mark, and the download goes on without a tree until
+        // the whole file decides. Blame follows the bytes in the file only, never the naming of a root
+        dropClaimedTree(QStringLiteral("the whole file does not match the identity"));
+    }
+    if (m_claimTreeDropped && m_part) {
+        // the first whole-file failure after a claimed tree was dropped: the tree chose whose bytes got in (it refused the
+        // blocks of some and took those of others), so this round's blame is no evidence. Nobody is struck or banned, the
+        // bytes go, the download goes on without the tree; from the next failure on the rules below apply
+        qCWarning(lcEngine) << m_rec.id << "the file was put together under a claimed tiger tree or a learned part hash set that was dropped: nobody is blamed for this round";
+        m_claimTreeDropped = false;
+        --m_wholeFileFailures;
+        for (SourceSlot *c : std::as_const(contributors)) c->contributed.clear();
+        m_part->discardUnverified();
+        persist(true);
+        updateStatus();
+        openMoreSources();
+        emit needsSchedule();
+        return;
+    }
     // [engine-4] candidates used provisionally are the suspects: ban them, reject their claim and
     // start over without them (their bytes cannot be told apart from the others' without units)
     QList<SourceSlot *> untrusted;
@@ -4897,14 +5833,18 @@ void Download::wholeFileFailed(const QStringList &mismatch)
 void Download::finishPart(const FileHashes &all, const QList<QByteArray> &ed2kParts, const QList<QByteArray> &aichParts, bool haveAll)
 {
     if (m_removing) return;   // [api-2] removed while it waited for a preview player (the retry timer)
+    m_host->noteFinishing(this);   // [crashlie-618] r2: also when no state of "Moving..." comes (its folder away)
     m_finishPhase = Finishing::Moving;
     const QString dir = m_rec.saveDir.isEmpty() ? m_host->incomingDir() : m_rec.saveDir;
     // [dl-1] a preview player may hold the file: drop our link first; if the player still has it
     // open without delete sharing (Windows), the rename fails and we wait for it instead of copying
     const bool previewed = !m_previewPath.isEmpty() || m_moveRetries > 0;
     dropPreview();
-    if (!m_moveRetries) setState(TransferState::Verifying, MX_TT("Moving..."));
+    if (!m_moveRetries && m_targetAway.isEmpty()) setState(TransferState::Verifying, MX_TT("Moving..."));
     auto done = [this, all, haveAll, ed2kParts, aichParts, previewed](bool ok, const QString &path, const QString &err) {
+        m_moveAsked = false;   // [i77b-618] r5
+        m_targetAway.clear();
+        if (m_targetLook) m_targetLook->stop();
         // [api-2] a removal waited for this outcome: it runs once the outcome is applied (moved: the
         // download is finished; not moved: it is removed as a partial one, the part file is its data)
         const auto removal = [this] {
@@ -4931,14 +5871,67 @@ void Download::finishPart(const FileHashes &all, const QList<QByteArray> &ed2kPa
             setError(MX_TT("Cannot move to the incoming folder: %1").maybe(err), true);
             return;
         }
-        completeAt(path, all, ed2kParts, aichParts, haveAll);
-        removal();
+        // [crashlie-618] r2: the record says Complete once its note is in the running mark on the disk
+        auto complete = [this, path, all, ed2kParts, aichParts, haveAll, removal] {
+            completeAt(path, all, ed2kParts, aichParts, haveAll);
+            removal();
+        };
+        if (!waitForNote([this, complete] {
+                if (!isFinished()) complete();
+            }))
+            complete();
     };
     // [ver-1] a finished file repaired in place stays where it is (no move, no "name (1)" copy)
     if (!m_repairPath.isEmpty() && QFileInfo(m_part->path()).absoluteFilePath() == QFileInfo(m_repairPath).absoluteFilePath())
         m_part->finishInPlace(done);
-    else
+    else {
+        // [i77b-618] r5: its folder with the drive noted for it: not made at the place of a drive not mounted (targetAway)
+        const QString target = QDir::cleanPath(dir);
+        m_part->setTargetFolder(target, m_targetDriveOf == target ? m_targetDrive : QString());
+        m_finishAgain = [this, all, ed2kParts, aichParts, haveAll] { finishPart(all, ed2kParts, aichParts, haveAll); };
+        m_moveAsked = true;
         m_part->moveTo(dir, safeFileName(m_rec.name), done, !previewed, m_host->torrentNamesIn(this, dir));   // [iss-12] not a torrent's file
+    }
+}
+
+// [i77b-618] r5: the folder its finished file goes to is away (PartStore::targetAway): nothing was moved or made. It waits
+// as a download waits for its folder (the status, the tip, Change Destination gives another folder) and asks again every
+// 10 s; a quit leaves it unfinished (the next start checks it and moves it then)
+void Download::onTargetAway(const QString &dir)
+{
+    m_moveAsked = false;
+    if (!m_completing || m_removing || m_quitting || !m_part) return;
+    const QString now = QDir::cleanPath(m_rec.saveDir.isEmpty() ? m_host->incomingDir() : m_rec.saveDir);
+    if (now != dir) {   // Change Destination meanwhile: that folder now
+        QTimer::singleShot(0, this, [this] {
+            if (m_completing && !m_removing && !m_moveAsked && m_finishAgain) m_finishAgain();
+        });
+        return;
+    }
+    if (m_targetAway.isEmpty())
+        qCWarning(lcEngine).noquote() << m_rec.id << "the folder for its finished file is not there:" << userText(QDir::toNativeSeparators(dir))
+                                      << "; it waits for it, nothing is made there";
+    m_targetAway = dir;
+    m_finishPhase = Finishing::RetryWait;
+    setFolderWaitState();
+    if (!m_targetLook) {
+        m_targetLook = new QTimer(this);
+        m_targetLook->setSingleShot(true);
+        m_targetLook->setInterval(10000);
+        connect(m_targetLook, &QTimer::timeout, this, [this] {
+            if (m_completing && !m_removing && !m_moveAsked && !m_targetAway.isEmpty() && m_finishAgain) m_finishAgain();
+        });
+    }
+    m_targetLook->start();
+    markDirty(true);
+}
+
+void Download::noteClaimsAt(const QString &path)
+{
+    if (path == m_claimsAt) return;
+    PartStore::noteClaims(m_claimsAt, false);
+    m_claimsAt = path;
+    PartStore::noteClaims(m_claimsAt, true);
 }
 
 // [safe-1] the finished file is at `path` (synced before the rename or copy)
@@ -4950,17 +5943,23 @@ void Download::completeAt(const QString &path, const FileHashes &all, const QLis
         FileHashes h = all;
         h.btih.clear();
         h.btFileIndex = -1;
+        h.btFileRoot.clear();
+        // what the final read computed (md5 and blake3 only where it computed them): the kinds offered from now on with
+        // the user's own (hashesForOthers). A learned kind it contradicts failed the check or was dropped there (finalCheck)
+        m_proven = fileKinds(h);
+        m_repairProven = FileHashes();
         checkClaimsAgainst(h);   // [core-5]
         if (!m_rec.hashes.conflicts(h)) m_rec.hashes.mergeFrom(h);
     }
     m_rec.completed = QDateTime::currentDateTime();
+    m_noteWaitSinceMs = 0;   // [crashlie-618] r2
     m_rec.errorText.clear();
     m_active = false;
     setState(TransferState::Completed, m_completionNote.isEmpty() ? transferStateTyped(TransferState::Completed)
                                                                   : MX_TT("%1, but %2").arg(transferStateTyped(TransferState::Completed)).ours(m_completionNote));
     qCInfo(lcEngine) << m_rec.id << "complete:" << userText(path);
     logShares();
-    if (haveAll) publishLinks(m_rec.hashes);
+    if (haveAll) publishLinks(hashesForOthers());   // what this pass computed and the user's own: a torrent named for it is not proven by it
     if (Library *lib = m_host->library()) {
         m_awaitHashPaths.insert(QFileInfo(path).absoluteFilePath());
         // our final pass already produced every hash: the library must not read the file again
@@ -4986,6 +5985,7 @@ void Download::completeAt(const QString &path, const FileHashes &all, const QLis
 void Download::completeTorrent()
 {
     m_completing = true;
+    m_host->noteFinishing(this);   // [crashlie-618] before its files are synced and its record says Complete
     m_finishPhase = Finishing::None;   // [api-2] a torrent's files stay where they are: nothing to wait for
     closeAllSources(QStringLiteral("done"));
     stopFindSources();
@@ -5073,6 +6073,7 @@ void Download::onTorrentFlushed()
 void Download::completeTorrentSynced()
 {
     if (!m_torrent || isFinished() || m_quitting) return;
+    if (waitForNote([this] { completeTorrentSynced(); })) return;   // [crashlie-618] r2
     const TorrentSnapshot &sn = m_torrent->snap();
     QStringList paths;
     for (int i = 0; i < sn.files.size(); ++i) {
@@ -5080,11 +6081,56 @@ void Download::completeTorrentSynced()
         if (m_torrent->isPadFile(i) || f.priority <= 0) continue;
         paths << QDir(sn.savePath).filePath(f.path);
     }
+    // the torrent's pieces proved the torrent, not the file the user chose: a single file finished so has every hash of
+    // that choice before it is complete (one pass off the window's thread; its hashes go to the library below). Another
+    // file: the download fails, the torrent is paused (not seeded) and the file is neither hashed nor shared. A folder of
+    // several files was chosen as the torrent itself: nothing else to compare
+    const FileHashes chosen = fileKinds(m_started);
+    if (!m_rec.isBundle && paths.size() == 1 && !chosen.isEmpty() && !m_startedChecked) {
+        setState(TransferState::Verifying, MX_TT("Verifying..."));
+        const QString path = paths.first();
+        // nothing of it is served to the swarm while it is compared: the torrent waits paused
+        if (TorrentBackend *be = m_host->backend()) be->pauseTorrent(m_torrentId);
+        checkFile(m_host->pool(), this, path, !chosen.blake3.isEmpty(), m_startedStop, [this](const FileCheck &r) {
+            if (m_quitting || isFinished() || !m_torrent || !m_completing) return;   // the next start completes it again
+            TorrentBackend *be = m_host->backend();
+            if (!r.ok) {
+                m_completing = false;
+                setError(r.error.isEmpty() ? MX_TT("Cannot read the downloaded file") : TypedText::either(r.error), true);
+                return;
+            }
+            const QStringList bad = mismatched(fileKinds(m_started), r.hashes);
+            if (!bad.isEmpty()) {
+                // not the file the user chose (a torrent the user's own link named beside a file hash: one of the two is
+                // wrong): the file is kept where it is, not shared, not seeded (the torrent stays paused), the download
+                // stops with the mismatch; nothing is deleted, no other source is asked by itself. Resume checks the
+                // same file again
+                m_completing = false;
+                const QString tid = m_torrentId;
+                qCWarning(lcEngine) << m_rec.id << "the file of torrent" << tid.left(8) << "does not have the hashes of the file"
+                                    << "the download was started for (" << bad.join(QLatin1Char(',')) << "): kept, not shared, stopped";
+                if (be) be->pauseTorrent(tid);
+                setError(MX_TT("File Mismatch: the torrent's file does not match the file you asked for"), true);
+                persist(true);
+                markDirty(true);
+                return;
+            }
+            if (be && m_active) be->resumeTorrent(m_torrentId);
+            m_startedChecked = true;
+            m_startedCheck = r;
+            completeTorrentSynced();
+        });
+        return;
+    }
     m_rec.completed = QDateTime::currentDateTime();
+    m_noteWaitSinceMs = 0;   // [crashlie-618] r2
     m_active = false;
     m_widenKept.clear();   // [bundle-1]
     if (m_rec.isBundle && sn.totalSize > 0) m_rec.size = sn.totalSize;   // [bundle-1] what it wants now (a widening changed it)
     setState(TransferState::Completed, transferStateTyped(TransferState::Completed));
+    // [btfix10-618] (6) what was noted of its files while it was finished before (Verify File's repair of a file kept as
+    // changed, Resume of one whose files were not all there) is not this end's: judged again from the torrent now
+    filesMissingNow(sn);
     qCInfo(lcEngine) << m_rec.id << "torrent complete:" << userText(m_rec.savePath) << "injected" << m_torrent->injectedCount()
                      << "pieces /" << m_torrent->injectedBytes() << "bytes from other networks";
     logShares();
@@ -5093,8 +6139,11 @@ void Download::completeTorrentSynced()
     } else if (Library *lib = m_host->library()) {
         for (const QString &p : std::as_const(paths)) {
             m_awaitHashPaths.insert(QFileInfo(p).absoluteFilePath());
-            lib->requestHash(p);
+            // the check above read the file whole: the library takes its hashes and does not read it again
+            if (m_startedChecked && paths.size() == 1) lib->addHashed(p, m_startedCheck.hashes, m_startedCheck.ed2kParts, m_startedCheck.aichParts);
+            else lib->requestHash(p);
         }
+        m_startedCheck = FileCheck();
     }
     m_completing = false;
     persist(true);
@@ -5116,11 +6165,20 @@ bool Download::canSetI2pMode() const
     // [net-612] a move of its files runs, or its session put it off: the other session would not carry it out (or run it on
     // files it uses meanwhile)
     if (torrentMoveRunning()) return false;
+    if (keptChangedState()) return false;   // [btfix9-618] kept as changed: it stays where it is until Verify File
+    if (!folderWaitingFor().isEmpty()) return false;   // [btfix10-618] held for its folder: its files are not proven its own
+    return usesI2pMode();
+}
+
+bool Download::usesI2pMode() const
+{
     if (m_torrent || hidden()) return true;
+    if (m_torrentId.isEmpty()) return false;
     TorrentBackend *be = m_view->realBackend();
-    if (!be || m_torrentId.isEmpty()) return false;
-    const TorrentSnapshot sn = be->snapshot(m_torrentId);
-    return !sn.id.isEmpty() && sn.seededPath.isEmpty();   // (not a shared file that is seeded as a torrent)
+    const TorrentSnapshot sn = be ? be->snapshot(m_torrentId) : TorrentSnapshot();
+    if (!sn.id.isEmpty()) return sn.seededPath.isEmpty();   // (not a shared file that is seeded as a torrent)
+    // [uifix-618] kept as changed or held for its folder: a torrent also while the backend does not have it
+    return (keptChangedState() || !folderWaitingFor().isEmpty()) && torrentData(false, m_part != nullptr, m_partPath, m_torrentId);
 }
 
 // [i2p-1] Whether the torrent never ran openly: what it showed there (its pieces, what it had left) could tie it to the
@@ -5224,6 +6282,11 @@ bool Download::setI2pMode(I2pMode mode)
 {
     if (mode == i2pMode()) return true;
     TorrentBackend *be = m_view->realBackend();
+    if (keptChangedState()) {   // [btfix9-618] its file changed after it finished: a move to the other session is refused
+        qCInfo(lcEngine) << m_rec.id << "I2P mode: refused, a file of it was changed after it finished";
+        m_host->notice(this, keptChangedText());
+        return false;
+    }
     if (!canSetI2pMode() || !be) return false;   // [i2p-616] issue #70: one that ran openly too (asked first)
     const I2pMode before = m_view->mode;
     // [i2p-616] what is written first is the stricter side ("only"), so that a crash between the two writes leaves the
@@ -5291,11 +6354,29 @@ void Download::onFileHashed(const SharedFile &f)
     if (!torrentRow) {
         m_awaitHashPaths.remove(p);
         if (m_rec.hashes.conflicts(all)) {
-            qCWarning(lcEngine) << m_rec.id << "library hashes of the completed file differ from the download identity!";
-            return;
+            // a kind learned on the way that the file's read contradicts is dropped (it was another copy's word); a kind of
+            // the user's own that it contradicts: the file is not the one chosen, nothing of it goes out
+            const QStringList bad = mismatched(fileKinds(m_rec.hashes), all);
+            const QStringList ownBad = mismatched(fileKinds(withoutRejected(m_ownKinds)), all);
+            if (!ownBad.isEmpty() || bad.isEmpty()) {
+                qCWarning(lcEngine) << m_rec.id << "library hashes of the completed file differ from the download identity!";
+                return;
+            }
+            m_completionNote = disagreementNote(bad);
+            qCWarning(lcEngine).noquote() << m_rec.id << "complete, but" << m_completionNote;
+            forgetKinds(bad);
+            for (const QString &k : std::as_const(bad)) m_confirmedFrom.remove(k);
+            if (isFinished())
+                setState(TransferState(m_rec.state), MX_TT("%1, but %2").arg(transferStateTyped(TransferState::Completed)).ours(m_completionNote));
         }
         m_rec.hashes.mergeFrom(all);
-        publishLinks(m_rec.hashes);
+        // what the library's read computed (md5 not; blake3 only when a network asks for it); not for a file found damaged
+        // or changed, nor before the check after an unclean stop has read it (namesNothing)
+        if (!namesNothing()) {
+            m_proven = fileKinds(all);
+            m_repairProven = FileHashes();
+        }
+        publishLinks(hashesForOthers());   // the library hashed the file, not a torrent named for it
         persist(true);
         markDirty();
         return;
@@ -5406,6 +6487,20 @@ bool Download::takeHashed(const SharedFile &f, const HashedFiles &t)   // [up-61
     all.btFileIndex = t.real == 1 ? -1 : index;   // single-file torrent: the torrent IS the file
     if (!m_rec.isBundle) {
         FileHashes h = all;
+        if (m_tthClaim && !h.tth.isEmpty()) {   // a claimed root, decided by the finished file (its pieces judged every byte)
+            const bool same = h.tth == m_rec.hashes.tth;
+            qCInfo(lcEngine) << m_rec.id << (same ? "the torrent's finished file has the claimed tiger tree root: the claim is lifted"
+                                                  : "the torrent's finished file does not have the claimed tiger tree root: the root is dropped, nobody blamed");
+            if (!same) {
+                m_started.tth.clear();
+                m_ownKinds.tth.clear();
+            }
+            releaseClaimHolds();
+            m_tthClaimFailedBy.clear();
+            m_tthClaimHeld.clear();
+            m_tthClaim = false;
+            m_dirtyBlob = true;
+        }
         if (m_rec.hashes.conflicts(h)) {
             // [merge-1] the torrent's pieces are the judge and they verified every byte: a kind
             // another network brought that differs means that copy was not the same file
@@ -5420,6 +6515,18 @@ bool Download::takeHashed(const SharedFile &f, const HashedFiles &t)   // [up-61
             diff(m_rec.hashes.sha256, h.sha256, "sha256");
             diff(m_rec.hashes.md5, h.md5, "md5");
             diff(m_rec.hashes.blake3, h.blake3, "blake3");
+            // a kind of the file the user chose is never dropped for what the torrent brought (a record completed before
+            // 6.18 was not checked against it): it stays, and nothing of this file is published
+            const QStringList chosenBad = mismatched(fileKinds(m_started), h);
+            QStringList chosenKept;
+            for (const QString &k : std::as_const(kinds))
+                if (chosenBad.contains(k)) chosenKept << k;
+            for (const QString &k : std::as_const(chosenKept)) kinds.removeAll(k);
+            if (!chosenKept.isEmpty()) {
+                qCWarning(lcEngine).noquote() << m_rec.id << "the torrent's file does not have the hashes of the file the download was started for:"
+                                              << chosenKept.join(QLatin1Char(',')) << "; nothing of it is published";
+                return true;
+            }
             m_completionNote = disagreementNote(kinds);
             qCWarning(lcEngine).noquote() << m_rec.id << "torrent complete, but" << m_completionNote;
             forgetKinds(kinds);
@@ -5429,11 +6536,12 @@ bool Download::takeHashed(const SharedFile &f, const HashedFiles &t)   // [up-61
         }
         if (!m_rec.hashes.conflicts(h)) m_rec.hashes.mergeFrom(h);
     }
-    FileHashes pub = all;
-    if (!pub.btih.isEmpty()) {
-        if (!m_rec.isBundle) pub.mergeFrom(m_rec.hashes);
-        publishLinks(pub);
+    // what the read of the torrent's finished file computed, and the torrent whose pieces judged every byte of it
+    if (!namesNothing()) {   // not for a file found damaged or changed, nor before its check after an unclean stop
+        m_proven = all;
+        m_repairProven = FileHashes();
     }
+    if (!all.btih.isEmpty()) publishLinks(m_rec.isBundle ? all : hashesForOthers());
     return true;
 }
 
@@ -5524,6 +6632,7 @@ void Download::fallBackToPart()
     disconnect(m_torrent.get(), nullptr, this, nullptr);
     m_torrent->releaseAll();
     m_torrent.reset();
+    m_torrentFolderWait.clear(); m_torrentFolderDrive.clear(); m_torrentTakeJudging = false;   // [btaway-618] what the store's torrent waited for goes with it
     m_torrentId.clear();
     m_fallbackTorrent = id;
     m_promoteTorrent = id;
@@ -5582,9 +6691,21 @@ void Download::considerPromotion()
     TorrentBackend *be = m_host->backend();
     if (!be || !m_part || m_promoting || !m_promoteTorrent.isEmpty() || !m_promoteUrl.isEmpty() || m_completing || isFinished()) return;
     QByteArray btih = m_rec.hashes.btih;
-    bool trusted = true;
+    // its pieces would judge every byte: trusted only as a kind of the user's own (ownKind), never one learned on the way
+    bool trusted = ownKind(&FileHashes::btih);
     if (btih.isEmpty()) { btih = m_hinted.btih; trusted = false; }
     if (btih.size() != 20 || m_rec.size <= 0) return;
+    // a torrent only a remote party linked to the file (a hint: an answer, a hash link, a match by name and size) never
+    // runs for a download with a chosen file hash: its pieces would judge every other source, its bytes would be served
+    // on as the chosen file's, and only the whole file could show at the end that it is another file. Downloads of no
+    // file hash (a name and a size only) still take such a torrent (checked against a held piece)
+    if (!trusted && !fileKinds(m_started).isEmpty() && !m_host->tuning().hintTorrentTakesOver) {
+        if (m_promoteBlocked != btih)
+            qCInfo(lcEngine) << m_rec.id << "torrent" << hexId(btih).left(8) << "is only a hint: the download keeps its own judge"
+                             << m_started.toVariant().keys();
+        m_promoteBlocked = btih;
+        return;
+    }
     const QString id = hexId(btih);
     for (const FileHashes &r : std::as_const(m_rejected)) if (r.btih == btih) return;
     if (m_promoteBlocked == btih) return;   // [merge-1] asked before (the tick retries)
@@ -5642,6 +6763,171 @@ void Download::considerPromotion()
                      << m_trackers.size() << "trackers," << m_btCandidates.size() << "other candidate torrents)";
     markDirty(true);
     if (be->snapshot(got).hasMetadata) tryPromote();
+}
+
+// the marks a torrent nobody proved left when it took the download over: the roles change wrote the identity the download
+// started with as claims confirmed "by no network" (family -1), a held piece that matched confirmed BitTorrent as a copy
+bool Download::unprovenTorrentRuns() const
+{
+    for (auto it = m_confirmedFrom.constBegin(); it != m_confirmedFrom.constEnd(); ++it)
+        if (it.value() == -1) return true;
+    return m_candNets.value(int(Net::BitTorrent)).confirmed;
+}
+
+// A torrent nobody proved ran for a download with a chosen file hash (a record of an earlier version, or a torrent whose
+// finished file is not the chosen file): it is set aside for good (never tried again, also not on Retry), the download
+// goes back to the identity it was started with and to that identity's sources (the ones the torrent's pieces judged are
+// trusted again, the bans of that time lifted). The torrent's file goes only where this download made it, never a file
+// that was there before; what the chosen identity checks unit by unit (eD2k parts, a tiger tree) is kept as held and
+// unverified and checked when its hashes are there, nothing else is kept
+void Download::dropUnprovenTorrent(const QString &why)
+{
+    TorrentBackend *be = m_host->backend();
+    const QString id = m_torrentId;
+    const QByteArray btih = hash::fromHex(id);
+    const QString file = m_rec.savePath;
+    // its own: a file a promotion moved there (m_made), or one the torrent wrote where nothing was before it (noteOwnership)
+    bool ours = false;
+    for (const QString &mf : std::as_const(m_made))
+        if (!file.isEmpty() && QFileInfo(mf).fileName() == QFileInfo(file).fileName()) ours = true;
+    if (!ours && m_ownKnown && !file.isEmpty()) {
+        const TorrentSnapshot sn = m_torrent ? m_torrent->snap() : (be && !id.isEmpty() ? be->snapshot(id) : TorrentSnapshot());
+        for (const TorrentFile &f : sn.files)
+            if (QDir::cleanPath(QDir(sn.savePath).filePath(f.path)) == QDir::cleanPath(file) && !m_preexisting.contains(f.path)) ours = true;
+    }
+    if (m_torrent) {
+        disconnect(m_torrent.get(), nullptr, this, nullptr);
+        m_torrent->releaseAll();
+        m_torrent.reset();
+    }
+    m_torrentFolderWait.clear();
+    m_torrentFolderDrive.clear();
+    m_torrentId.clear();
+    m_fallbackTorrent.clear();
+    m_promoteTorrent.clear();
+    m_promoting = false;
+    m_promoteFile = -1;
+    bool known = false;
+    for (const FileHashes &r : std::as_const(m_rejected)) known |= r.btih == btih;
+    if (!known && btih.size() == 20) {
+        FileHashes r;
+        r.btih = btih;
+        m_rejected << r;
+    }
+    m_promoteBlocked = btih;
+    m_btCandidates.removeAll(btih);
+    if (m_hinted.btih == btih) {
+        m_hinted.btih.clear();
+        m_hinted.btFileIndex = -1;
+    }
+    m_candNets[int(Net::BitTorrent)].confirmed = false;   // its row says "Not used" (btPartStatus), or what the end check found
+    // the identity it was started with judges again; the claims the roles change confirmed for it go
+    QVariantMap claims = m_confirmedClaims.toVariant();
+    for (auto it = m_confirmedFrom.begin(); it != m_confirmedFrom.end();) {
+        if (it.value() == -1) {
+            claims.remove(it.key());
+            it = m_confirmedFrom.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    m_confirmedClaims = FileHashes::fromVariant(claims);
+    m_rec.hashes = m_started;
+    m_rec.hashes.btFileIndex = -1;
+    m_proven = FileHashes();
+    // the bans made while the torrent judged go (marked as they were made); a record of an earlier version has no marks:
+    // every ban but the user's own removals is lifted, once. Bans the chosen identity made itself stay
+    QSet<QString> lift;
+    if (m_banMarksKnown) {
+        lift = m_bannedUnderTorrent;
+    } else {
+        lift = m_banned;
+        for (const auto &sp : m_slots)
+            if (sp->banned && !sp->desc.extra.value(QStringLiteral("isTorrentFile")).toBool()) lift.insert(sp->key);
+    }
+    lift.subtract(m_userRemoved);
+    int back = 0, unbanned = 0;
+    for (auto &sp : m_slots) {
+        SourceSlot *x = sp.get();
+        if (x->desc.net == Net::BitTorrent) continue;
+        if (x->wasCandidate && !x->claimed.isEmpty() && x->claimed.matches(m_started)) {
+            x->trusted = true;
+            x->wasCandidate = false;
+            x->claimed = FileHashes();
+            ++back;
+        }
+        if (x->banned && lift.contains(x->key)) {
+            x->banned = false;
+            x->strikes = 0;
+            m_strikes.remove(x->key);
+            if (!m_banned.contains(x->key)) ++unbanned;   // counted below otherwise
+        }
+    }
+    for (const QString &k : std::as_const(lift))
+        if (m_banned.remove(k)) ++unbanned;
+    m_bannedUnderTorrent.clear();
+    m_banMarksKnown = true;
+    m_rec.wantedFiles.clear();
+    m_rec.savePath.clear();
+    m_made.clear();
+    m_preexisting.clear();
+    m_topExisted = false;
+    m_ownKnown = false;
+    m_restoreHeld = RangeSet();
+    m_restoreVerified = RangeSet();
+    m_partPath.clear();
+    if (be && !id.isEmpty() && be->torrents().contains(id)) be->removeTorrent(id, false);
+    // its file (made by this download) becomes the partial file, held and unverified, for every identity: nothing of it
+    // is served, a failure over it blames no source (m_suspect), the download's own hashes decide. Only a rename on the
+    // same volume (no copy on the window's thread); otherwise, or if the rename fails, the file stays where it is and the
+    // download starts from its own sources. Nothing is deleted here
+    QString kept = QStringLiteral("no file of it");
+    const QFileInfo fi(file);
+    if (ours && fi.isFile()) {
+        const QString part = partPath();
+        const QString partDir = QFileInfo(part).absolutePath();
+        // the folder of the partial files is not made here: one that is not there (its drive away) takes nothing
+        const bool partDirThere = QFileInfo(partDir).isDir();
+        const QStorageInfo from(fi.absolutePath()), to(partDirThere ? partDir : fi.absolutePath());
+        const bool sameVolume = partDirThere && from.isValid() && to.isValid() && from.device() == to.device();
+        const qint64 sz = fi.size();
+        if (m_rec.size > 0 && sz > 0 && sz <= m_rec.size && !QFileInfo::exists(part) && sameVolume && QDir().rename(fi.absoluteFilePath(), part)) {
+            // held, nothing verified (the part store's rule: verified within held)
+            m_restoreHeld = RangeSet(0, sz);
+            m_restoreVerified = RangeSet();
+            m_suspect = m_restoreHeld;
+            m_keptFromTorrent = true;
+            noteClaimsAt(part);   // [i77b-618] r5: a part file with held bytes proves its folder (a later drive away waits)
+            kept = QStringLiteral("its data kept unverified, checked by the download's own hashes");
+        } else {
+            kept = !partDirThere ? QStringLiteral("its file stays where it is (the folder of the partial files is not there)")
+                   : sameVolume  ? QStringLiteral("its file stays where it is (it could not become the partial file)")
+                                 : QStringLiteral("its file stays where it is (another volume than the partial files)");
+            qCWarning(lcEngine) << m_rec.id << "the file of the torrent set aside stays at" << userText(QDir::toNativeSeparators(fi.absoluteFilePath()));
+        }
+    } else if (fi.isFile()) {
+        kept = QStringLiteral("its file was there before the download and stays");
+    }
+    qCWarning(lcEngine).noquote() << m_rec.id << "torrent" << id.left(8) << "set aside for good:" << why << "; the download goes back to"
+                                  << "its own hashes (" << m_started.toVariant().keys().join(QLatin1Char(',')) << ")," << back
+                                  << "source(s) trusted again," << unbanned << "ban(s) lifted;" << kept;
+    m_dirtyBlob = true;
+}
+
+// the bytes kept from a torrent set aside were not the file (a unit or the whole file failed over them): its row says so
+// once, the download goes on from its own sources
+void Download::noteKeptDiscarded()
+{
+    if (!m_keptFromTorrent) return;
+    m_keptFromTorrent = false;
+    const QByteArray b = m_promoteBlocked;
+    const QString btName = m_btNames.value(b);
+    const TypedText why = MX_TT("File Mismatch: the torrent's file does not match the file you asked for");
+    m_btNoteShort.clear();
+    m_btNote = btName.isEmpty() ? MX_TT("The file of torrent %1 does not match (%2), dropped").user(hexId(b).left(8)).ours(why)
+                                : MX_TT("The file of \"%1\" does not match (%2), dropped").user(btName).ours(why);
+    qCInfo(lcEngine) << m_rec.id << "the data kept from the torrent set aside was not this file: fetched again from its own sources";
+    m_dirtyBlob = true;
 }
 
 void Download::tryPromote()
@@ -5718,6 +7004,29 @@ void Download::tryPromote()
     m_promoteFile = idx;
     auto doPromote = [this, be, sn, f, idx, roleSwap]() {
         const QString target = QDir(sn.savePath).filePath(f.path);
+        // [btaway-618] a file of the torrent that shares a piece with this one is on the disk at its place and this download
+        // did not make it (the user's, another program's): libtorrent writes that piece's part into an unwanted file that is
+        // there. The torrent is not taken: the download goes on from its other networks
+        {
+            const OnDiskNow there = onDiskNow(sn);
+            const qint64 L = sn.pieceLength;
+            const qint64 lo = (f.offset / L) * L, hi = ((f.offset + qMax<qint64>(1, f.size) - 1) / L + 1) * L;
+            for (int i = 0; i < sn.files.size(); ++i) {
+                const TorrentFile &g = sn.files.at(i);
+                if (i == idx || g.size <= 0 || g.offset >= hi || g.offset + g.size <= lo || !there.files.contains(g.path)) continue;
+                qCWarning(lcEngine).noquote() << m_rec.id << "promotion to torrent" << m_promoteTorrent.left(8) << "not taken: a file at the place of its file" << i
+                                              << userText(QFileInfo(g.path).fileName()) << "shares a piece with this one and was not made by this download;"
+                                              << "it goes on without the torrent";
+                m_promoting = false;
+                m_promoteFile = -1;
+                m_promoteBlocked = hash::fromHex(m_promoteTorrent);
+                be->removeTorrent(m_promoteTorrent, false);
+                m_promoteTorrent.clear();
+                m_fallbackTorrent.clear();
+                emit needsSchedule();
+                return;
+            }
+        }
         for (auto &s : m_slots) cancelSlotRequests(s.get(), QStringLiteral("promotion"));
         setState(TransferState::Verifying, MX_TT("Verifying..."));
         // [own-612] what of the torrent is on the disk before the move and before libtorrent may write: its own file comes by
@@ -5784,6 +7093,7 @@ void Download::tryPromote()
             m_rec.hashes.btFileIndex = idx;
             m_hinted.btih.clear();
             m_torrentId = id;
+            m_host->torrentKnown(this);   // [ghost-618] r2
             m_promoteTorrent.clear();
             m_fallbackTorrent.clear();
             m_existArmed = false;   // [mine-612] the session decided its names (it was added for its metadata): no look comes
@@ -5800,7 +7110,8 @@ void Download::tryPromote()
             if (m_active) be->resumeTorrent(id); else be->pauseTorrent(id);
             m_promoting = false;
             mapSourcesToFiles();
-            publishLinks(m_rec.hashes);
+            // no hash link yet: one piece does not prove the torrent's file is this file (the completion publishes what
+            // it proved)
             keepNameInTorrent(idx);   // [iss-12] a renamed download keeps its name in the torrent
             persist(true);
             markDirty(true);
@@ -5879,7 +7190,7 @@ void Download::checkTorrentAgainstFile(const TorrentSnapshot &sn, int idx, const
             if (TorrentBackend *b = d->m_host->backend()) b->removeTorrent(id, false);
             d->m_promoteTorrent.clear();
             d->m_fallbackTorrent.clear();
-            d->publishLinks(d->m_rec.hashes);
+            // not published as a hash link: one piece does not prove that the torrent's file is this file
             d->m_dirtyBlob = true;
             d->persist(true);
             d->markDirty(true);
@@ -5892,6 +7203,20 @@ void Download::checkTorrentAgainstFile(const TorrentSnapshot &sn, int idx, const
 void Download::onTorrentMetadata()
 {
     m_offerKey.clear();   // [iss-47] the backend has (other) metadata
+    // [priv-618] the flag of its torrent is known now: what waited for it is asked (a public torrent), or never (private)
+    if (m_otherNetsHeld && !privacyUnknown()) {
+        m_otherNetsHeld = false;
+        markDirty(true);
+        if (!privateTorrent()) QTimer::singleShot(0, this, [this] {
+            findSources(true);
+            lookupHashLinks();
+        });
+    }
+    if (!m_linksWaitFlag.isEmpty() && !privacyUnknown()) {   // [priv-618] links published without the name and the btih
+        const FileHashes l = std::exchange(m_linksWaitFlag, FileHashes());
+        m_dirtyBlob = true;
+        if (!privateTorrent()) QTimer::singleShot(0, this, [this, l] { publishLinks(l); });
+    }
     if (!m_torrent) {
         torrentBack();   // [up-615]
         tryPromote();
@@ -5954,23 +7279,124 @@ void Download::onTorrentMetadata()
     markDirty(true);
 }
 
+// [btaway-618] round 6: a torrent held for its folder whose row has no torrent store (a finished seed, a paused download
+// not run in this session): the wait as the backend tells it (TorrentSnapshot::folderWaiting), for its Status, its tip
+// and Change Destination. At the restore too: the backend may have told it before this row was there
+void Download::seedFolderWaitNow()
+{
+    TorrentBackend *be = m_host->backend();
+    if (!be || m_torrent || m_torrentId.isEmpty()) return;
+    const TorrentSnapshot sn = be->snapshot(m_torrentId);
+    filesMissingNow(sn);   // round 6 (the general rule)
+    changedKeptNow(sn);    // round 8c
+    folderProofNow(sn);    // round 8
+    const QString w = sn.folderWaiting.isEmpty() ? QString() : QDir::cleanPath(sn.folderWaiting);
+    if (w == m_torrentFolderWait && sn.takeJudging == m_torrentTakeJudging) return;
+    if (w == m_torrentFolderWait) {   // [btaway-618] review r6 re-check: its files being judged, or no more
+        m_torrentTakeJudging = sn.takeJudging;
+        markDirty(true);
+        return;
+    }
+    m_torrentTakeJudging = sn.takeJudging;
+    qCInfo(lcEngine).noquote() << m_rec.id << (w.isEmpty() ? "its torrent's folder is back (a row without a torrent store)" : "its torrent waits for its folder (a row without a torrent store)");
+    const bool back = !m_torrentFolderWait.isEmpty() && w.isEmpty();
+    m_torrentFolderWait = w;
+    m_torrentFolderDrive = sn.folderDrive;
+    if (back && m_checkFirst) be->pauseTorrent(m_torrentId);   // [crashlie-618] nothing of it seeded before its check
+    if (isFinished()) markDirty(true);
+    else folderWaitChanged(back);   // a download not finished: the queue looks at it again (its place there)
+}
+
+// [btaway-618] round 6 (the general rule): its finished torrent's files are not all there: it fetches nothing until the
+// user resumes it (Resume: setSharePaused(false)); the row says so
+void Download::filesMissingNow(const TorrentSnapshot &sn)
+{
+    const bool missing = isFinished() && sn.filesMissing;
+    const bool seeds = missing && !sn.paused && sn.have.count(true) > 0;
+    if (missing == m_filesMissing && seeds == m_missingSeeds) return;
+    if (missing != m_filesMissing)
+        qCInfo(lcEngine).noquote() << m_rec.id << (missing ? "its torrent is finished and its files are not all in its folder: it fetches nothing until Resume"
+                                                           : "its torrent's files are all there again (or Resume)");
+    m_filesMissing = missing;
+    m_missingSeeds = seeds;
+    markDirty(true);
+}
+
+// [btaway-618] round 8c: a file of its finished torrent changed while OctoMX did not run, at the same size: the backend
+// kept its name, checked it in full and holds it (TorrentSnapshot::filesChangedKept). Kept as changed, as keepChanged does
+// (m_damaged, stored: not shared, its files busy, neither Pause nor Resume): Verify File repairs it, or Remove (Restart Download is refused: canRestart).
+// Not while a check of it is due or runs (that check decides); the same at every start (nothing new once it is so)
+void Download::changedKeptNow(const TorrentSnapshot &sn)
+{
+    // a row kept as changed or damaged whose torrent runs at a start (its resume data, which held the pause, was lost):
+    // paused, as keepChanged left it (once in a session; Verify File runs it again)
+    if (isFinished() && m_damaged && !m_checkFirst && !m_verify.running && !sn.id.isEmpty() && !sn.paused && !m_damagedPauseAsked) {
+        m_damagedPauseAsked = true;
+        if (TorrentBackend *be = m_host->backend()) {
+            qCInfo(lcEngine).noquote() << m_rec.id << "kept as changed or damaged and its torrent runs: it is paused";
+            be->pauseTorrent(m_torrentId);
+        }
+    }
+    if (!sn.filesChangedKept || !isFinished() || m_damaged || m_checkFirst || m_verify.running) return;
+    qCInfo(lcEngine).noquote() << m_rec.id << "a file of its finished torrent changed while OctoMX did not run: kept as changed (not shared; Verify File repairs it)";
+    markKeptChanged();
+    if (!sn.paused && !std::exchange(m_damagedPauseAsked, true))
+        if (TorrentBackend *be = m_host->backend()) be->pauseTorrent(m_torrentId);   // as keepChanged does
+    setState(TransferState(m_rec.state), MX_TT("%1, but %2: Verify File repairs it").arg(transferStateTyped(TransferState::Completed)).arg(MX_TT("a file was changed")));
+    persist(true);
+    markDirty(true);
+}
+
+// [btaway-618] round 8: held with its folder there: its files are being proven its own, or did not prove it (its tip)
+void Download::folderProofNow(const TorrentSnapshot &sn)
+{
+    const bool proving = !sn.folderWaiting.isEmpty() && sn.folderProving, notProven = !sn.folderWaiting.isEmpty() && sn.folderNotProven;
+    if (proving == m_folderProving && notProven == m_folderNotProven) return;
+    m_folderProving = proving;
+    m_folderNotProven = notProven;
+    markDirty(true);
+}
+
 void Download::onTorrentChanged()
 {
     syncTorrentNames();   // [iss-12] also a finished seed (no store): the names the backend has
     if (!m_cutMoveTo.isEmpty()) takeCutMove();   // [net-611] its report came with this snapshot
     if (!m_torrent) {
+        seedFolderWaitNow();   // [btaway-618] round 6
         torrentBack();   // [up-615] a finished seed (no store) reported again
         return;
     }
     const bool had = m_torrent->hasMetadata();
     m_torrent->refresh();
     if (!had && m_torrent->hasMetadata()) onTorrentMetadata();
+    if (!m_torrent) return;   // (a pause or resume in there can bring a report of its own, and with it the end of a check)
     const TorrentSnapshot &sn = m_torrent->snap();
+    if (!sn.refusedFiles.isEmpty()) refusedNow(sn);   // [btfix11-618]
+    filesMissingNow(sn);   // [btaway-618] round 6
+    changedKeptNow(sn);    // [btaway-618] round 8c
+    folderProofNow(sn);    // [btaway-618] round 8
+    if (sn.takeJudging != m_torrentTakeJudging && QDir::cleanPath(sn.folderWaiting) == m_torrentFolderWait && !m_torrentFolderWait.isEmpty()) {
+        m_torrentTakeJudging = sn.takeJudging;   // [btaway-618] review r6 re-check: its row says it is checked, or waits again
+        markDirty(true);
+    }
+    if (sn.folderWaiting != m_torrentFolderWait) {   // [btaway-618] the backend holds it for its folder, or added it now
+        m_torrentTakeJudging = sn.takeJudging;
+        const bool back = !m_torrentFolderWait.isEmpty() && sn.folderWaiting.isEmpty();
+        m_torrentFolderWait = QDir::cleanPath(sn.folderWaiting);
+        if (sn.folderWaiting.isEmpty()) m_torrentFolderWait.clear();
+        m_torrentFolderDrive = sn.folderDrive;
+        qCInfo(lcEngine).noquote() << m_rec.id << (back ? "its torrent's folder is back: it goes on" : "its torrent waits for its folder");
+        folderWaitChanged(back);
+        if (!m_torrent) return;   // (as above: `sn` is a reference into the torrent's store)
+    }
     if (m_btBytesAtStart < 0 && sn.hasMetadata) m_btBytesAtStart = sn.totalDone;
     if (sn.rateDownBps > 0) m_lastDataMs = nowMs();
     markDirty();
+    // (read before the poll: the end of a check of a torrent taken back only for Verify File lets the torrent's store go
+    // there, and `sn` is a reference into it)
+    const bool finished = sn.finished;
     if (m_verify.running && m_verify.torrent) pollTorrentVerify();   // [ver-1]
-    if (sn.finished) QTimer::singleShot(0, this, [this] { maybeComplete(); });
+    if (finished) QTimer::singleShot(0, this, [this] { maybeComplete(); });
 }
 
 void Download::onTorrentPieceFinished(int piece)
@@ -6011,6 +7437,7 @@ void Download::torrentReAdd()
     if (m_torrent) {
         disconnect(m_torrent.get(), nullptr, this, nullptr);
         m_torrent.reset();
+        m_torrentFolderWait.clear(); m_torrentFolderDrive.clear(); m_torrentTakeJudging = false;   // [btaway-618] what the store's torrent waited for goes with it
     }
     qCInfo(lcEngine) << m_rec.id << "the torrent of the earlier removal is gone: adding it again";
     if (m_active) {
@@ -6030,6 +7457,7 @@ void Download::onTorrentRemoved()
     if (!m_torrent) return;
     qCWarning(lcEngine) << m_rec.id << "torrent removed from the backend behind our back";
     m_torrent.reset();
+    m_torrentFolderWait.clear(); m_torrentFolderDrive.clear(); m_torrentTakeJudging = false;   // [btaway-618] what the store's torrent waited for goes with it
     if (!isFinished()) setError(MX_TT("Torrent removed"), true);
 }
 
@@ -6063,6 +7491,7 @@ void Download::onUrlTorrentAdded(const QString &url, const QString &id)
         return;
     }
     m_torrentId = id;
+    m_host->torrentKnown(this);   // [ghost-618] r2 the backend fetched its .torrent and added it: its row is told at once
     QString err;
     if (!startTorrent(&err)) setError(err.isEmpty() ? MX_TT("cannot add torrent") : TypedText::either(err), false);
     if (m_active) {
@@ -6268,6 +7697,9 @@ void Download::tick(qint64 now)
 void Download::setState(TransferState st, const TypedText &text)
 {
     const bool changed = int(st) != m_rec.state || text.english() != m_rec.statusText;
+    // [crashlie-618] its completion begins (a part file's final check) or its record says Complete now: named for a start
+    // after a stop without the close (EngineHost::noteFinishing), before the record below can say it
+    if (!isFinished() && (m_completing || st == TransferState::Completed || st == TransferState::Seeding)) m_host->noteFinishing(this);
     m_rec.state = int(st);
     m_rec.statusText = text;
     if (changed) {
@@ -6299,6 +7731,13 @@ void Download::setError(const TypedText &text, bool pauseIt)
     m_host->finished(this);   // frees the queue slot
 }
 
+void Download::setFolderWaitState()
+{
+    //: Transfers, Status column: a download whose folder is not there now (a drive that is not connected); it goes on
+    //: by itself when the folder is back
+    setState(TransferState::Queued, MX_TT("Waiting for its folder"));
+}
+
 void Download::updateStatus()
 {
     if (isFinished() || m_completing) return;
@@ -6314,6 +7753,16 @@ void Download::updateStatus()
     }
     if (m_errorState) {
         setState(TransferState::Error, m_rec.errorText.isEmpty() ? transferStateTyped(TransferState::Error) : m_rec.errorText.toTyped());
+        return;
+    }
+    if (!folderWaitingFor().isEmpty() && m_torrentTakeJudging && m_folderAway.isEmpty()) {
+        // [btaway-618] review r6 re-check: taken by Change Destination, its files there being judged: checked (the text of a
+        // check, no new one)
+        setState(TransferState::Queued, transferStateTyped(TransferState::Verifying));
+        return;
+    }
+    if (!folderWaitingFor().isEmpty()) {   // [btaway-618] the reason is in the tip (toInfo)
+        setFolderWaitState();
         return;
     }
     if (m_askFiles == 2) {   // [ask-files] the user is to choose its files (double click or Select Files...)
@@ -6610,6 +8059,7 @@ TransferInfo Download::info() const
             QByteArray cur = hash::fromHex(m_promoteTorrent);
             if (cur.isEmpty() && !m_promoteExpect.isEmpty() && !m_promoteUrl.isEmpty()) cur = m_promoteExpect;
             if (cur.isEmpty()) cur = !m_hinted.btih.isEmpty() ? m_hinted.btih : m_rec.hashes.btih;
+            if (cur.isEmpty()) cur = m_promoteBlocked;   // the torrent it does not use
             const QString n = m_btNames.value(cur);
             r.user.name = cur.isEmpty() ? QStringLiteral("BitTorrent") : n.isEmpty() ? MX_TR("Torrent #%1").arg(outsideText(hexId(cur).left(8))) : MX_TR("Torrent \"%1\"").arg(outsideText(n));
             // no connection text: the Network column says "BT", not "BT BitTorrent"
@@ -6622,9 +8072,10 @@ TransferInfo Download::info() const
     t.autoFindSourcesMin = effectiveAfs();   // [engine-4]
     t.autoEnterQueue = effectiveAeq();
     t.sequential = m_seq;                // [dl-1]
-    t.i2pMode = canSetI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
-    t.i2pOnlyClosed = t.i2pMode >= 0 && !onlyAllowed();
-    t.i2pNow = t.i2pMode > 0 && m_host->i2pReady();   // [iss-10] issue #41
+    t.i2pMode = usesI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
+    t.i2pLocked = t.i2pMode >= 0 && !canSetI2pMode();   // [uifix-618]
+    t.i2pOnlyClosed = t.i2pMode >= 0 && !t.i2pLocked && !onlyAllowed();
+    t.i2pNow = t.i2pMode > 0 && !t.i2pLocked && m_host->i2pReady();   // [iss-10] issue #41
     t.firstLastFirst = m_firstLast;
     t.orderFollowedBy = orderFollowers();
     // [core-5] the Network column of the parent row: the networks feeding the download now plus
@@ -6679,10 +8130,83 @@ TransferInfo Download::info() const
     if (!isFinished()) {   // [diag-1]
         t.diagnosis = m_diagnosis;
         t.diagnosisLevel = m_diagnosisLevel;
+    } else if (keptChangedState() && !m_verify.running) {
+        // [btfix10-618] (2a) kept as changed: its Status tip says why it is not shared and what Verify File does (the
+        // sentence of keptChangedText, the one translation); (2b) (3) the interface asks before Verify File and greys
+        // Select Files... with it
+        //: [btaway-618] Transfers, why a finished download's seeding cannot be paused or resumed, nor files of its torrent added:
+        //: a file of it was changed after it finished (found at a start or by the check after OctoMX was not closed properly).
+        //: Verify File writes the download's data over the change; Restart Download is not offered for it
+        t.keptChanged = MX_TT("A file of it was changed after it finished, so it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.");
+        t.diagnosis = t.keptChanged;
     }
-    if (isFinished() && torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) {   // [iss-5] its seeding
+    t.waitingFolder = folderShownWaiting();   // [btaway-618] round 6; [i77b-618] r5: also a finished file's folder
+    t.waitingTakeable = !t.waitingFolder.isEmpty() && heldTakeable();   // [btaway-618] 6.18: not a torrent held by the backend
+    if (!folderWaitingFor().isEmpty() && m_torrentTakeJudging && m_folderAway.isEmpty()) {
+        // [btaway-618] review r6 re-check: its files in the folder taken are judged: the status of a check, no tip
+        t.statusText = transferStateTyped(TransferState::Verifying);
+    } else if (!folderShownWaiting().isEmpty()) {   // [btaway-618] round 6: also a finished seed held for its folder
+        const TypedText away = (m_folderNotProven || m_folderProving) && !folderWaitingFor().isEmpty()
+                                   ? (m_folderNotProven
+                                          //: Transfers, the tip of the Status column of a download (also a finished one that shares)
+                                          //: held for its folder: the folder is there, but its files were read and did not prove to be
+                                          //: this download's (another drive than before, or one that cannot be recognised). %1 the
+                                          //: folder. "Verify File" is the entry of the Transfers menu
+                                          ? MX_TT("%1 is there, but OctoMX could not confirm that the files in it belong to this download, so it does not write into them. If they do, choose Verify File to check them again.")
+                                          //: Transfers, the tip of the Status column of a download (also a finished one that shares)
+                                          //: held for its folder: the folder is there, on another drive than before or one that cannot
+                                          //: be recognised; its files wait to be read, or are being read, before anything is written. %1
+                                          //: the folder
+                                          : MX_TT("%1 is there, but on another drive than before, or on one OctoMX cannot recognise. Its files are checked first, and the download goes on when they prove to be its own."))
+                                         .user(QDir::toNativeSeparators(folderShownWaiting()))
+                               : !(isFinished() && !folderWaitingFor().isEmpty())
+                                   //: Transfers, the tip of the Status column of a download that waits for its folder. %1 the folder
+                                   ? MX_TT("%1 is not there now (a drive that is not connected?). The download goes on by itself when the folder is back.")
+                                         .user(QDir::toNativeSeparators(folderShownWaiting()))
+                                   //: Transfers, the tip of the Status column of a finished torrent (it shares) that waits for its
+                                   //: folder. %1 the folder
+                                   : MX_TT("%1 is not there now (a drive that is not connected?). Sharing goes on by itself when the folder is back.")
+                                         .user(QDir::toNativeSeparators(folderShownWaiting()));
+        //: Transfers, the tip of a download that waits for its folder, the sentence after "... goes on by itself when the
+        //: folder is back.": the way out when the files are on another drive or in another folder now. PROVISIONAL
+        const TypedText out = MX_TT("If the files are somewhere else now, choose Change Destination.");
+        // [btaway-618] 6.18: the way out only where Change Destination can take its files (a part file, a finished file's
+        // move); a torrent held by the backend waits for its folder (no take of a torrent in this version: docs/status)
+        if (t.waitingTakeable) {
+            //: Transfers, a tip of two sentences: %1 the first, %2 the second
+            t.diagnosis = MX_TT("%1 %2").arg(away).arg(out);
+        } else {
+            t.diagnosis = away;
+        }
+        if (isFinished()) {
+            //: Transfers, Status column: a download whose folder is not there now (a drive that is not connected); it goes on
+            //: by itself when the folder is back
+            t.statusText = MX_TT("Waiting for its folder");
+        }
+        // [btfix10-618] (5) its files waiting to be read or being read to prove them its own: the status of a check (the tip
+        // above says why)
+        if (m_folderProving && !folderWaitingFor().isEmpty())
+            t.statusText = transferStateTyped(TransferState::Verifying);
+        else if (m_folderNotProven && !folderWaitingFor().isEmpty())
+            //: [btfix10-618] Transfers, Status column: a download (also a finished one that shares) held for its folder: the
+            //: folder is there, but its files were read and did not prove to be this download's, so nothing is written into
+            //: them (the tip says more; Verify File checks them again). Beside "Waiting: choose its files"
+            t.statusText = MX_TT("Waiting: its files are not confirmed");
+    }
+    if (isFinished() && folderWaitingFor().isEmpty() && torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) {   // [iss-5] its seeding
         t.sharing = sharing();
-        if (m_sharePaused) {
+        if (m_damaged) {
+            // [btaway-618] round 8c: kept as changed or damaged (its status says so: Restart Download, Verify File), not the
+            // text of files that are missing (whose way is Resume)
+        } else if (m_filesMissing) {   // [btaway-618] round 6 (the general rule): before its pause (Resume fetches what is missing)
+            //: Transfers, why a finished torrent does not download by itself (after "Complete, not seeding: " or "Complete,
+            //: seeding what it has: "): files of it were deleted, shortened or changed; Resume downloads the rest. PROVISIONAL
+            const TypedText why = MX_TT("its files are not all in its folder (Resume downloads what is missing)");
+            //: Transfers, the Status of a finished torrent whose files are not all there and that uploads the whole pieces
+            //: it still has. %1 is "Complete", %2 says why (beside "%1, not seeding: %2"). PROVISIONAL
+            t.statusText = m_missingSeeds ? MX_TT("%1, seeding what it has: %2").arg(mx::transferStateTyped(TransferState::Completed)).arg(why)
+                                          : MX_TT("%1, not seeding: %2").arg(mx::transferStateTyped(TransferState::Completed)).arg(why);
+        } else if (m_sharePaused) {
             t.statusText = MX_TT("%1, paused").arg(mx::transferStateTyped(TransferState::Completed));
         } else if (TorrentBackend *be = m_host->backend()) {
             const QString why = be->snapshot(m_torrentId).notSeeding;
@@ -6717,7 +8241,8 @@ TransferInfo Download::info() const
         t.statusText = isFinished() ? MX_TT("%1, waiting to verify").arg(transferStateTyped(TransferState::Completed))
                                     : MX_TT("Waiting to verify (%1)").arg(t.statusText.toTyped());   // [lang-1] review 3: typed
     }
-    if (m_checkFirst && !isFinished())   // [safe-1]
+    if (m_checkFirst && isFinished() && !m_verify.running) t.state = TransferState::Verifying;   // [crashlie-618] not Complete yet
+    if (m_checkFirst && folderWaitingFor().isEmpty())   // [safe-1] [crashlie-618] a finished one too; one held says why
         t.statusText = m_verify.running ? MX_TT("%1 (OctoMX was not closed properly)").arg(t.statusText.toTyped())
                                         : (m_userPaused ? MX_TT("Paused, waiting to be checked (OctoMX was not closed properly)")
                                                         : MX_TT("Waiting to be checked (OctoMX was not closed properly)"));
@@ -6841,9 +8366,10 @@ TransferInfo Download::briefInfo() const
     t.savePath = m_rec.savePath;
     t.rateDownBps = (m_active && !isFinished() && !m_verify.running) ? int(m_rateEma) : 0;   // [ui-l]
     t.sequential = m_seq;                // [dl-1]
-    t.i2pMode = canSetI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
-    t.i2pOnlyClosed = t.i2pMode >= 0 && !onlyAllowed();
-    t.i2pNow = t.i2pMode > 0 && m_host->i2pReady();   // [iss-10] issue #41
+    t.i2pMode = usesI2pMode() ? int(i2pMode()) : -1;   // [i2p-1]
+    t.i2pLocked = t.i2pMode >= 0 && !canSetI2pMode();   // [uifix-618]
+    t.i2pOnlyClosed = t.i2pMode >= 0 && !t.i2pLocked && !onlyAllowed();
+    t.i2pNow = t.i2pMode > 0 && !t.i2pLocked && m_host->i2pReady();   // [iss-10] issue #41
     t.firstLastFirst = m_firstLast;
     if (m_verify.running) {              // [ver-1]
         t.state = TransferState::Verifying;
@@ -6917,6 +8443,8 @@ QVariantMap Download::debugInfo() const
     m.insert(QStringLiteral("strikes"), strikes);
     m.insert(QStringLiteral("singleSource"), m_singleSource);
     m.insert(QStringLiteral("wholeFileFailures"), m_wholeFileFailures);
+    m.insert(QStringLiteral("tthClaim"), m_tthClaim);
+    m.insert(QStringLiteral("claimTreeDropped"), m_claimTreeDropped);
     m.insert(QStringLiteral("unitFailures"), m_unitFailures);
     if (!m_movingTo.isEmpty()) m.insert(QStringLiteral("movingTo"), m_movingTo);
     if (!m_moveError.isEmpty()) m.insert(QStringLiteral("moveError"), m_moveError);
@@ -6946,6 +8474,9 @@ QVariantMap Download::debugInfo() const
     m.insert(QStringLiteral("hinted"), m_hinted.toVariant());
     // [merge-1] the judge and the networks matched only by name and size
     m.insert(QStringLiteral("judge"), judgeText());
+    m.insert(QStringLiteral("proven"), m_proven.toVariant());   // what the finished file's read computed
+    m.insert(QStringLiteral("forOthers"), hashesForOthers().toVariant());   // what may be named to another party now
+    m.insert(QStringLiteral("trackers"), m_trackers);
     QVariantMap cn;
     for (auto it = m_candNets.constBegin(); it != m_candNets.constEnd(); ++it) {
         QVariantMap c;
@@ -7417,6 +8948,7 @@ bool Download::setTarget(const QString &dir, const QString &name)
 {
     if (!m_repairPath.isEmpty() || m_verify.running) return false;   // [ver-1] repaired where it is
     if (isRenaming()) return false;   // [iss-12] its files are moving
+    if (!folderShownWaiting().isEmpty() && name.trimmed().isEmpty()) return takeHeldAt(dir);   // [btaway-618] round 6 (also a finished seed); [i77b-618] r5
     if (isFinished() || m_completing) return false;
     if (m_cutWaiting) {   // [net-611] its files are on a drive that is away: nothing is moved until a start settles that
         qCInfo(lcEngine) << m_rec.id << "Change Destination refused: a move a stop cut waits for the drive it left";
@@ -7459,6 +8991,87 @@ bool Download::setTarget(const QString &dir, const QString &name)
     if (!n.isEmpty()) m_rec.name = n;
     qCInfo(lcEngine) << m_rec.id << "new target:" << userText(m_rec.saveDir) << userText(m_rec.name);
     persist(true);
+    markDirty(true);
+    return true;
+}
+
+// [btaway-618] round 6: Change Destination on a row that waits for its folder (its drive away) means "the files are here
+// now": the folder chosen is where they are (also the very folder it waits for, on the drive there now: the user who
+// retired the drive and copied its folder to the same place). Nothing is moved or copied, nothing there is written before
+// it is checked: a torrent goes to the backend (TorrentBackend::takeHeldAt: its files judged, checked in full there); a
+// part file is looked for there under its own name (the download's id: a file of that name is its own or a copy of it),
+// opened there and its verified units checked again; one not there: it starts there from nothing. The drive of that
+// folder is noted. The folder of before is not touched if it comes back, and a later delete acts in the new one
+bool Download::heldTakeable() const
+{
+    if (!m_torrentFolderWait.isEmpty()) return !mx::kTorrentTakeOff;
+    return (!m_folderAway.isEmpty() && m_part) || (!m_targetAway.isEmpty() && m_completing && m_finishAgain);
+}
+
+bool Download::takeHeldAt(const QString &dirIn)
+{
+    const QString d = dirIn.trimmed().isEmpty() ? QString() : QDir::cleanPath(QDir(dirIn.trimmed()).absolutePath());
+    // [i77b-618] r5: no look at the folder here for a part file or a finished file (a sleeping disk would hold the window):
+    // their stores look on their own thread (a folder not there: it waits for it)
+    if (d.isEmpty()) return false;
+    const QString was = folderShownWaiting();   // [i77b-618] r5: also the folder its finished file waits for
+    if (!m_torrentFolderWait.isEmpty()) {   // its torrent held by the backend (also a finished seed: seedFolderWaitNow)
+        // [btaway-618] not reachable in 6.18: see docs/status. A take of a torrent's files where the user says they are
+        // (TorrentBackend::takeHeldAt, the judge) is not in this version: its rule could take a user's file for the
+        // torrent's and write into it. Refused; the menu does not offer it (TransferInfo::waitingTakeable)
+        qCWarning(lcEngine).noquote() << m_rec.id << "Change Destination while it waits for its folder: not available for a torrent in this version";
+        if (mx::kTorrentTakeOff) return false;
+        if (!QFileInfo(d).isDir()) return false;
+        TorrentBackend *be = m_host->backend();
+        if (!be || !be->takeHeldAt(m_torrentId, d)) return false;
+        const QString before = QDir::cleanPath(was);   // its torrent's save path
+        m_rec.saveDir = d;
+        // [del-611] the row's path goes along (it was taken from the folder it waited for)
+        const QString sp = QDir::cleanPath(m_rec.savePath);
+        if (!before.isEmpty() && !sp.isEmpty() && engine::pathKey(sp).startsWith(engine::pathKey(before) + QLatin1Char('/')))
+            m_rec.savePath = d + sp.mid(before.size());
+        m_torrentFolderWait = d;   // until the backend adds it (its snapshot): held, now for the new folder and its drive
+        m_torrentFolderDrive = mx::storageRootOf(d + QStringLiteral("/."));
+        m_torrentTakeJudging = true;   // [btaway-618] review r6 re-check: its files there are judged now (the row: checked)
+    } else if (!m_folderAway.isEmpty() && m_part) {
+        for (auto &s : m_slots) cancelSlotRequests(s.get(), QStringLiteral("its files are taken somewhere else"));
+        dropPreview();
+        m_restoreHeld = m_part->written();
+        m_restoreVerified = m_part->verified();
+        disconnect(m_part.get(), nullptr, this, nullptr);
+        m_part->close();
+        m_part.reset();   // [i77b-618] let go of, freed once its queue has ended
+        m_partPath = QDir(d).filePath(QFileInfo(m_partPath).fileName());
+        // [i77b-618] r5 (the review's decision): a take changes only where the part file is; the finished file goes where
+        // it went (its folder away at the finish: the move waits, PartStore::targetAway)
+        // [i77b-618] r5: its drive is noted by its open there (a take notes the folder chosen), not looked at here: the
+        // window's thread does not wait for a drive (a share that does not answer)
+        m_partDrive.clear();
+        m_partDriveOf = d;
+        m_folderAway.clear();
+        if (m_folderLook) m_folderLook->stop();
+        if (!m_restoreHeld.isEmpty()) noteClaimsAt(m_partPath);   // [i77b-618] r5
+        m_takeNext = true;   // [i77b-618] r5: PartStore::setRecheckOnOpen before its open
+        createPartStore();
+        folderWaitChanged(true);
+    } else if (!m_targetAway.isEmpty() && m_completing && m_finishAgain) {
+        // [i77b-618] r5: its finished file waited for its folder: it goes to the folder chosen (the move is asked now)
+        m_rec.saveDir = d;
+        m_targetAway.clear();
+        if (m_targetLook) m_targetLook->stop();
+        // (a move asked before is answered first: its folder is not this one any more, it is asked again then)
+        if (!m_moveAsked)
+            QTimer::singleShot(0, this, [this] {
+                if (m_completing && !m_removing && !m_moveAsked && m_finishAgain) m_finishAgain();
+            });
+    } else {
+        return false;
+    }
+    qCWarning(lcEngine).noquote() << m_rec.id << "Change Destination while it waits for its folder: its files are taken in" << userText(QDir::toNativeSeparators(d))
+                                  << "(it waited for" << userText(QDir::toNativeSeparators(was)) << "; nothing there is touched if it comes back)";
+    persist(true);
+    m_host->sharingChanged();
+    updateStatus();
     markDirty(true);
     return true;
 }
@@ -7644,17 +9257,30 @@ void Download::candidateConfirmed(SourceSlot *src)
         qCInfo(lcEngine).noquote() << m_rec.id << QStringLiteral("the %1 copy is the same file: confirmed by a verified unit (%2)")
                                                       .arg(netName(Net(fam)), judgeText());
     }
-    const FileHashes claim = src->claimed;
+    FileHashes claim = src->claimed;
     src->claimed = FileHashes();
     // a bundle's inner file has its own identity: never the download's
     if (m_rec.isBundle || claim.isEmpty() || m_rec.hashes.conflicts(claim)) return;
+    // a torrent the copy names is its word, never trusted (a swarm a stranger chose, announced to with our address): it
+    // stays a hint (the round-2 rule in considerPromotion keeps it from running for a download with a chosen file hash)
+    if (!claim.btih.isEmpty()) {
+        FileHashes bt;
+        bt.btih = claim.btih;
+        bt.btFileIndex = claim.btFileIndex;
+        bt.btFileRoot = claim.btFileRoot;
+        claim.btih.clear();
+        claim.btFileIndex = -1;
+        claim.btFileRoot.clear();
+        if (m_rec.hashes.btih.isEmpty()) learnHashes(bt, false, QStringLiteral("confirmed link's torrent"));
+    }
+    if (claim.isEmpty()) return;
     const FileHashes fresh = newKinds(m_rec.hashes, claim);
     if (!fresh.isEmpty()) {
         m_confirmedClaims.mergeFrom(fresh);
         for (const QString &k : fresh.toVariant().keys()) if (k != QLatin1String("btFileIndex")) m_confirmedFrom.insert(k, fam);
     }
     learnHashes(claim, true, QStringLiteral("confirmed link"));
-    publishLinks(m_rec.hashes);
+    publishLinks(hashesForOthers());
 }
 
 void Download::candidateFailed(SourceSlot *c, const TypedText &why)
@@ -7786,6 +9412,65 @@ void Download::forgetKinds(const QStringList &kinds)
     }
 }
 
+// the senders kept out for blocks that failed a claimed tiger tree may be asked again (the tree is gone or proven), and
+// those blocks no longer keep them away: a failure against a tree nobody proved is no mark
+void Download::releaseClaimHolds()
+{
+    const qint64 now = nowMs();
+    for (const QString &k : std::as_const(m_tthClaimHeld))
+        if (SourceSlot *p = slotFor(k); p && !p->banned) p->retryAtMs = qMin(p->retryAtMs, now);
+    m_tthClaimHeld.clear();
+    for (auto it = m_tthClaimFailedBy.cbegin(); it != m_tthClaimFailedBy.cend(); ++it)
+        for (auto f = m_failedBy.begin(); f != m_failedBy.end();) {
+            f->remove(it.key());
+            if (f->isEmpty()) f = m_failedBy.erase(f);
+            else ++f;
+        }
+}
+
+// a claimed tree was dropped: the next whole-file failure blames nobody, once per download (a later claim gets none)
+void Download::giveFreeRound()
+{
+    if (m_freeRoundGiven) return;
+    m_freeRoundGiven = true;
+    m_claimTreeDropped = true;
+    m_dirtyBlob = true;
+}
+
+// a link of this program's library names the identity's tiger tree root with its SHA-1 (the library hashed that file)
+bool Download::libraryVouchesTth() const
+{
+    HashLinksDao *links = m_host->links();
+    if (!links) return false;
+    for (const HashLinkRecord &r : links->find(m_rec.hashes, m_rec.size > 0 ? m_rec.size : -1))
+        if (r.origin == QLatin1String("library") && r.hashes.tth == m_rec.hashes.tth && r.hashes.sha1 == m_rec.hashes.sha1) return true;
+    return false;
+}
+
+// The tiger tree root only Gnutella servents named, and the tree that came for it, are dropped for good: the root is
+// rejected, the blocks it passed are held but no longer verified, the SHA-1 judges the whole file
+void Download::dropClaimedTree(const QString &why)
+{
+    if (!m_tthClaim) return;
+    qCWarning(lcEngine).noquote() << m_rec.id << "the tiger tree root only Gnutella servents named is dropped:" << why;
+    m_tthClaim = false;
+    m_tthClaimLooked = true;
+    giveFreeRound();
+    if (!m_rec.hashes.tth.isEmpty()) forgetKinds({QStringLiteral("tth")});
+    m_started.tth.clear();
+    m_ownKinds.tth.clear();
+    m_confirmedClaims.tth.clear();
+    m_confirmedFrom.remove(QStringLiteral("tth"));
+    m_tthLeaves.clear();
+    m_tthUnit = 0;
+    m_blackBox.clear();
+    if (m_part && m_part->scheme() == PartStore::TthLeaves) m_part->clearUnits();
+    releaseClaimHolds();
+    m_tthClaimFailedBy.clear();
+    m_dirtyBlob = true;
+    markDirty(true);
+}
+
 void Download::nextTorrentCandidate()
 {
     const qint64 now = nowMs();
@@ -7870,7 +9555,8 @@ bool Download::btCandidateKnown() const
 {
     if (m_candNets.value(int(Net::BitTorrent)).dropped && m_rec.hashes.btih.isEmpty()) return false;
     return !m_promoteTorrent.isEmpty() || !m_promoteUrl.isEmpty() || m_promoting || !m_hinted.btih.isEmpty()
-           || !m_rec.hashes.btih.isEmpty() || !m_btCandidates.isEmpty();
+           || !m_rec.hashes.btih.isEmpty() || !m_btCandidates.isEmpty()
+           || (m_promoteBlocked.size() == 20 && !fileKinds(m_started).isEmpty());   // a torrent it does not use: why
 }
 
 void Download::setAsideTorrent(qint64 now, const QString &why)
@@ -8030,7 +9716,8 @@ void Download::addHitSources(const SearchHit &hit)
 {
     if (isFinished() || hidden()) return;
     if (m_rec.isBundle && !hit.isBundle) return;   // [bundle-1] one file of its torrent: its sources came mapped to that file
-    if (!hit.hashes.isEmpty() && !m_rec.hashes.conflicts(hit.hashes)) learnHashes(hit.hashes, true, QStringLiteral("search hit"));
+    // kinds a later hit of the row brings are its answerer's word: hints (the download was started with the row's identity)
+    if (!hit.hashes.isEmpty() && !m_rec.hashes.conflicts(hit.hashes)) learnHashes(hit.hashes, false, QStringLiteral("search hit"));
     if (m_rec.size <= 0 && hit.size > 0 && !hit.isBundle) {
         m_rec.size = hit.size;
         if (m_part) m_part->setSize(hit.size);
@@ -8058,8 +9745,9 @@ QList<Download::NameSubject> Download::nameSubjects() const
     const qint64 minSize = 1 << 20;
     // a torrent without its file list: what it holds (one file or a folder) is not known yet
     if (m_torrent && !m_torrent->hasMetadata()) return out;
+    if (privacyUnknown() || privateTorrent()) return out;   // [priv-618] no name of it goes out (nameForOthers)
     if (!m_rec.isBundle) {
-        const QString n = networkName();   // [iss-12] a renamed download is searched for under the name others have
+        const QString n = nameForOthers();   // [iss-12] a renamed download is searched for under the name others have
         if (m_rec.size >= minSize && !n.isEmpty() && !SearchMerger::nameWords(n).isEmpty()
             && !SearchMerger::probableExtension(n).isEmpty())
             out << NameSubject{-1, n, QString(), m_rec.size};
@@ -8108,6 +9796,7 @@ bool Download::lacksSources(qint64 now) const
 bool Download::wantsNameSearch(qint64 now) const
 {
     if (!m_active || isFinished() || m_completing || m_promoting || m_nameSearchRunning || hidden() || askHolds()) return false;   // [ask-files]
+    if (otherNetsWait() || privacyUnknown()) return false;   // [priv-618] its names are not searched for on other networks
     if (m_nameSearches >= qMax(1, m_host->tuning().nameSearchMax) || now - m_activatedMs < m_host->tuning().nameSearchDelayMs) return false;
     if (nameSubjects().isEmpty()) return false;
     if (m_nextNameSearchMs != 0 && now < m_nextNameSearchMs) return false;
@@ -8589,9 +10278,13 @@ TypedText Download::btPartStatus(qint64 now) const
                                   : MX_TT("%1; %2").ours(m_btNoteShort.isEmpty() ? m_btNote : m_btNoteShort).ours(again);
     }
     if (!m_btNote.isEmpty()) return m_btNote;
-    const QByteArray cur = !m_hinted.btih.isEmpty() ? m_hinted.btih : m_rec.hashes.btih;
-    if (!cur.isEmpty() && cur == m_promoteBlocked)
+    QByteArray cur = !m_hinted.btih.isEmpty() ? m_hinted.btih : m_rec.hashes.btih;
+    if (cur.isEmpty()) cur = m_promoteBlocked;
+    if (!cur.isEmpty() && cur == m_promoteBlocked) {
+        if (m_rec.hashes.btih.isEmpty() && !fileKinds(m_started).isEmpty())   // considerPromotion: a torrent only another party named
+            return MX_TT("Not used: nothing proves this torrent holds the file you asked for");
         return MX_TT("This torrent is another transfer already; it is not joined");
+    }
     return MX_TT("Waiting to ask for the torrent's file list");
 }
 
@@ -8818,20 +10511,27 @@ Download::ServeView Download::serveView() const
 {
     ServeView v;
     if (hidden() || isFinished() || m_completing || m_promoting || m_rec.isBundle || m_rec.size <= 0 || m_rec.hashes.isEmpty()) return v;
+    if (privateTorrent()) return v;   // [priv-618] a private torrent's pieces go to its own swarm only
+    if (privacyUnknown()) return v;   // [priv-618] nor before its flag is known: the shared record would carry its name and btih
     if (m_checkFirst) return v;   // [safe-1] nothing of it is served before its check after an unclean stop
     if (m_part) {
         // only units checked against trusted hashes: a provisional eD2k set (from a source nobody
         // vouches for) does not make data servable
-        if (m_part->scheme() == PartStore::NoUnits) return v;
-        if (m_part->scheme() == PartStore::Ed2kParts && m_ed2kProvisional) return v;
+        // only while the judge of its blocks is the tree of a kind of the user's own (ownKind): a set learned on the way
+        // (provisional) or a claimed tiger tree passes blocks for the download's own use only
+        const PartStore::Scheme sc = m_part->scheme();
+        const bool ownJudge = (sc == PartStore::Ed2kParts && !m_ed2kProvisional && ownKind(&FileHashes::ed2k))
+                              || (sc == PartStore::TthLeaves && ownKind(&FileHashes::tth));
+        if (!ownJudge) return v;
         v.verified = m_part->verified();
         if (v.verified.isEmpty() || m_part->extent() != m_rec.size) return v;
-        v.hashes = m_rec.hashes;
+        v.hashes = hashesForOthers();
+        if (v.hashes.isEmpty()) return v;
         v.size = m_rec.size;
         v.name = m_rec.name;
         v.path = m_part->path();
         v.reader = m_part->verifiedReader();
-        if (!m_ed2kProvisional && !m_ed2kParts.isEmpty() && !m_rec.hashes.ed2k.isEmpty()
+        if (!m_ed2kProvisional && !m_ed2kParts.isEmpty() && !v.hashes.ed2k.isEmpty()
             && m_ed2kParts.size() == hash::Ed2kHasher::dataPartCount(m_rec.size)) {
             QList<QByteArray> full = m_ed2kParts;
             if (full.size() != hash::Ed2kHasher::partCount(m_rec.size)) full << hash::Ed2kHasher::fileHashFromParts({});   // MD4 of nothing
@@ -8861,7 +10561,15 @@ Download::ServeView Download::serveView() const
             if (b > a) v.verified.add(a, b);
         }
         if (v.verified.isEmpty()) return v;
-        v.hashes = m_rec.hashes;
+        v.hashes = hashesForOthers();
+        // the pieces prove the torrent, not the file the user chose: until the finished file is compared with that
+        // choice, they are offered as the torrent's file only, never under the chosen file's hashes
+        if (!fileKinds(m_started).isEmpty() && !m_startedChecked) {
+            v.hashes = FileHashes();
+            v.hashes.btih = m_rec.hashes.btih;
+            v.hashes.btFileIndex = idx;
+        }
+        if (v.hashes.btih.size() != 20 && fileKinds(v.hashes).isEmpty()) return v;
         v.size = f.size;
         v.name = m_rec.name;
         v.path = QDir(sn.savePath).filePath(f.path);
@@ -8940,7 +10648,8 @@ bool Download::ownsTorrent(const QString &id) const
 QStringList Download::busyPaths() const
 {
     // [ver-1] a finished file found damaged is not shared as a complete file (nor while it is repaired)
-    const bool damagedNow = m_damaged || (m_verify.running && m_verify.finishedFile && m_verify.badUnits > 0);
+    // [crashlie-618] nor before its check after an unclean stop (checkFirst)
+    const bool damagedNow = m_damaged || m_checkFirst || (m_verify.running && m_verify.finishedFile && m_verify.badUnits > 0);
     if (isFinished()) {
         // [frag-611] while a drop of its unwanted files runs, the shared pieces are written again into the wanted files
         // too (the same bytes, a new time): the library hashes them when it has ended, not in the middle
@@ -8953,9 +10662,11 @@ QStringList Download::busyPaths() const
         if (!damagedNow) return incompleteTorrentFiles() + m_disposing + dropping;   // [hot-603b] [after-files]
         QStringList out = incompleteTorrentFiles() + m_disposing;
         if (!m_rec.savePath.isEmpty()) out << m_rec.savePath;
-        if (m_verify.torrent && m_torrent && m_torrent->hasMetadata()) {
+        if ((m_verify.torrent || m_damaged) && m_torrent && m_torrent->hasMetadata()) {   // [crashlie-618] r2m: or one kept as changed
             const TorrentSnapshot &sn = m_torrent->snap();
             for (const TorrentFile &f : sn.files) out << QDir(sn.savePath).filePath(f.path);
+        } else if (m_damaged && !m_torrent && torrentData(false, m_part != nullptr, m_partPath, m_torrentId)) {
+            out << finishedTorrentPaths();   // [crashlie-618] r2n: restored at a start (no store): every file of it, not its folder only
         }
         return out;
     }
@@ -9433,7 +11144,15 @@ bool Download::canVerify(QString *why) const
         }
         const TorrentSnapshot sn = m_torrent ? m_torrent->snap() : be->snapshot(m_torrentId);
         if (!sn.hasMetadata) return no(MX_TR("Its file list (with the piece hashes) has not arrived yet."));
-        if (sn.state == TransferState::Verifying) return no(MX_TR("BitTorrent is checking it now."));
+        // [crashlie-618] r2m: held for its folder (not in the session): nothing of it can be read, a check would wait until
+        // the drive is back (one held for good: for ever), and a Stop of it would take Complete away from a file not read
+        // [btaway-618] round 8c (the merge): refused only when the folder is not there. There, with its files waiting to be
+        // read or read and not proven its own (folderProving, folderNotProven: its tip says "choose Verify File"), Verify
+        // File reads them again (startVerify: the backend's proof)
+        if ((!sn.folderWaiting.isEmpty() || !folderWaitingFor().isEmpty()) && !(sn.folderProving || sn.folderNotProven))
+            return no(MX_TR("Its folder is not there (%1): nothing of it can be read now.").arg(QDir::toNativeSeparators(!sn.folderWaiting.isEmpty() ? sn.folderWaiting : folderWaitingFor())));
+        // [crashlie-618] r2: one planned but paused (it runs only when the torrent runs) is not waited for: the recheck joins it
+        if (sn.state == TransferState::Verifying && !sn.paused) return no(MX_TR("BitTorrent is checking it now."));
         return true;
     }
     if (isFinished()) {
@@ -9517,6 +11236,20 @@ bool Download::startVerify()
         markDirty(true);
         return true;
     };
+    // [btaway-618] round 8: held for its folder, the folder there, its files read and not proven its own (or waiting to be
+    // read): the backend reads them again (TorrentBackend::recheck on a held torrent: the proof). Nothing of the engine's
+    // check runs: the torrent is not in the session; its row's tip follows the proof (folderProving)
+    if (!m_checkFirstRun && !folderWaitingFor().isEmpty() && (m_folderProving || m_folderNotProven)) {
+        if (TorrentBackend *be = m_host->backend()) be->recheck(m_torrentId);
+        qCInfo(lcEngine) << m_rec.id << "Verify File: held for its folder, the folder is there: the backend reads its files again";
+        markDirty(true);
+        return true;
+    }
+    // [btaway-618] it waits for its folder (a drive not connected): nothing of it can be read, so nothing is judged and
+    // nothing changes (a unit that cannot be read is not a damaged one)
+    if (!isFinished() && !folderWaitingFor().isEmpty())
+        return answer(MX_TR("Cannot verify %1: the file cannot be read (%2). Nothing was changed.").arg(n, maybeProgramText(unreadableWhy())),
+                      QString());
     if (torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId)) {
         TorrentBackend *be = m_host->backend();
         if (be && be->torrents().contains(m_torrentId)) return startTorrentVerify();
@@ -9534,6 +11267,10 @@ bool Download::startVerify()
             return answer(MX_TR("Cannot verify %1: the finished file is no longer at %2 (moved, renamed or deleted). Nothing was "
                                          "changed; Restart Download fetches it again.").arg(n, QDir::toNativeSeparators(path)),
                           MX_TR("%1, but the file is gone: Restart Download fetches it again").arg(transferStateText(TransferState::Completed)));
+        if (m_rec.size > 0 && fi.size() != m_rec.size && keptChangedNoRestart() && !m_checkFirstRun) {   // [btaway-618] round 8c (as above)
+            setState(TransferState(m_rec.state), MX_TT("%1, but %2").arg(transferStateTyped(TransferState::Completed)).arg(MX_TT("a file was changed")));
+            return answer(restartWouldWriteText(), QString());
+        }
         if (m_rec.size > 0 && fi.size() != m_rec.size)
             return answer(MX_TR("Cannot verify %1: the file at %2 was changed (it has %3, the download %4). Nothing was changed; "
                                          "Restart Download fetches it again.")
@@ -9541,7 +11278,9 @@ bool Download::startVerify()
                           MX_TR("%1, but the file was changed: Restart Download fetches it again").arg(transferStateText(TransferState::Completed)));
         m_verify.running = true;
         m_verify.finishedFile = true;
-        qCInfo(lcEngine) << m_rec.id << "Verify File: the finished file" << userText(path);
+        // [crashlie-618] r2m: the file is read whatever its time says; the time decides only what damage means (keepChanged)
+        m_verify.changedLater = changedSinceComplete(fi);
+        qCInfo(lcEngine) << m_rec.id << "Verify File: the finished file" << userText(path) << (m_verify.changedLater ? "(its time is later than its completion)" : "");
         beginFileCheck();
         markDirty(true);
         return true;
@@ -9636,10 +11375,22 @@ void Download::beginFileCheck()
     }
 }
 
+// [btaway-618] why the part file (or the folder it waits for) cannot be read, in the system's words
+QString Download::unreadableWhy() const
+{
+    QFile f(m_part ? m_part->path() : (!folderWaitingFor().isEmpty() ? folderWaitingFor() : m_partPath));
+    if (f.open(QIODevice::ReadOnly)) return QString();
+    return f.errorString();
+}
+
 void Download::beginPartCheck()
 {
     if (!m_part) return;
     const QString n = quotedName(m_rec.name);
+    if (m_part->folderAway()) {   // [btaway-618] its folder went away before the check began: nothing is judged
+        endVerify(MX_TR("Cannot verify %1: the file cannot be read (%2). Nothing was changed.").arg(n, maybeProgramText(unreadableWhy())), QString());
+        return;
+    }
     if (m_part->scheme() == PartStore::NoUnits || (m_part->scheme() == PartStore::Ed2kParts && m_ed2kProvisional)) {
         const QString what = m_part->scheme() == PartStore::NoUnits ? MX_TR("only a checksum of the whole file is known")
                                                                     : MX_TR("only a block hash set nobody vouches for is known");
@@ -9708,6 +11459,17 @@ void Download::onVerifyBlock(qint64 s, qint64 e, bool ok, bool readable)
         (good ? m_verify.good : m_verify.bad).add(s, e);
         if (!good && m_verify.badUnits == 1) m_host->sharingChanged();   // not shared as a complete file from now on
     } else if (m_part) {
+        // [btaway-618] a block that cannot be read because the part file or its folder is not there (a drive pulled, a
+        // share gone during the check, the file deleted): nothing is judged and no claim changes; the check ends
+        if (!readable && (m_part->folderAway() || !QFileInfo::exists(m_part->path()))) {
+            m_verify.badUnits = 0;
+            m_verify.badBytes = 0;
+            if (m_verifyJob) m_verifyJob->stop();
+            qCWarning(lcEngine).noquote() << m_rec.id << "Verify File: the partial file is not there any more: the check ends, nothing was changed";
+            endVerify(MX_TR("Cannot verify %1: the file cannot be read (%2). Nothing was changed.").arg(quotedName(m_rec.name), maybeProgramText(unreadableWhy())),
+                      QString());
+            return;
+        }
         // what was read has its new status at once (a Pause or a crash keeps it): a damaged block is
         // no longer held, so it is fetched again; nobody is blamed, the damage is the disk's
         m_part->recheckResult(s, e, good);
@@ -9745,6 +11507,10 @@ void Download::onVerifyFinished(bool stopped)
         const RangeSet bad = m_verify.bad, good = m_verify.good;
         const QString found = MX_TR("%1 (%2)").arg((inBlocks ? countNoun(m_verify.badUnits, MX_TR("block")) : countNoun(m_verify.badUnits, MX_TR("part"))), humanBytes(m_verify.badBytes));
         // [plural-1] one text whatever the count (only the counted noun follows it: Russian has three forms)
+        if (m_verify.changedLater) {   // [crashlie-618] r2m
+            keepChanged(found);
+            return;
+        }
         const QString text = stop ? MX_TR("Verification of %1 stopped: damage found in %2; the damaged data will be downloaded again when you resume it.").arg(n, programText(found))
                                   : MX_TR("Verified: damage found in %1; the damaged data is being downloaded again.").arg(programText(damage));
         enterRepair(bad, good, stop, false);
@@ -9790,6 +11556,11 @@ void Download::onVerifyWhole(const VerifyJob::Whole &w)
         endVerify(MX_TR("Verified: %1 is intact.").arg(n), MX_TR("%1, verified intact").arg(transferStateText(TransferState::Completed)));
         return;
     }
+    if (m_verify.changedLater) {   // [crashlie-618] r2m
+        m_verify.badUnits = 1;
+        keepChanged(outsideText(w.mismatch.join(QStringLiteral(", "))));
+        return;
+    }
     qCWarning(lcEngine) << m_rec.id << "Verify File: the whole file is damaged (" << w.mismatch << "), no block hashes: asking the networks";
     m_verify.badUnits = 1;
     enterRepair(RangeSet(), RangeSet(), false, true);
@@ -9798,6 +11569,36 @@ void Download::onVerifyWhole(const VerifyJob::Whole &w)
                              "download only the damaged parts again; if none can be had, Restart Download fetches it again.")
                   .arg(n, outsideText(w.mismatch.join(QStringLiteral(", ")))),
               QString());
+}
+
+// [crashlie-618] r2m: the check after an unclean stop read the finished file and found damage, and its time is later than
+// its completion: changed after it finished (by the user, or by a clock that reads it so: a file server's clock ahead, a
+// FAT drive after the change of summer time). Nothing is repaired, written or fetched; it is not shared, and its torrent
+// stays paused (upload only: recheck's RecheckNothingFetched), until the user's Verify File (which repairs), Restart
+// Download or Remove (m_damaged, stored)
+// [btaway-618] round 8c: the state itself, the same from the check (keepChanged) and from a start (changedKeptNow)
+void Download::markKeptChanged()
+{
+    m_damaged = true;
+    m_keptChanged = true;   // r2n
+    // not the file that read proved any more: nothing is named for it (hashesForOthers); what that read computed still
+    // judges a repair the user asks for (Verify File: its kept block hashes are of the bytes it proved)
+    if (!m_proven.isEmpty()) m_repairProven = fileKinds(m_proven);
+    m_proven = FileHashes();
+}
+
+void Download::keepChanged(const QString &found)
+{
+    markKeptChanged();
+    if (m_verify.torrent && m_host->backend()) m_host->backend()->pauseTorrent(m_torrentId);
+    // [btaway-618] round 8c: Restart Download is not offered for it (canRestart: it would write into the changed file)
+    //: [btaway-618] Notice after Verify File or the check after OctoMX was not closed properly: %1 the download's name, %2
+    //: what differs (pieces and bytes). Verify File writes the download's data over the change; Restart Download is not offered
+    endVerify(MX_TR("Verified: %1 differs (%2), and its file was changed after it finished: nothing was repaired and it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.")
+                  .arg(quotedName(m_rec.name), programText(found)),
+              //: [btaway-618] Transfers, Status column: a finished download whose file was changed after it finished (beside
+              //: "%1, but %2"; %1 is "Complete", %2 "a file was changed")
+              MX_TT("%1, but %2: Verify File repairs it").arg(transferStateTyped(TransferState::Completed)).arg(MX_TT("a file was changed")));
 }
 
 void Download::endVerify(const QString &text, const QString &status)
@@ -9826,6 +11627,18 @@ void Download::endVerify(const QString &text, const TypedText &status)
     const bool firstRun = m_checkFirstRun;
     m_checkFirstRun = false;
     if (firstRun && !m_verify.stopped) setCheckFirst(false);
+    // [crashlie-618] a finished torrent found intact: DownloadEngine::start paused it for the check, it seeds again (as
+    // its completion leaves it: unless seeding is off or the user paused it). r2: and not one that does not seed for a
+    // reason of the backend's (its seed limit reached, a file no longer shared): the backend's own word, which holds also
+    // when the pause for the check outlived a stop (the pause is in its resume data, the reason in its record)
+    // r2m: not one kept as changed (m_damaged: keepChanged); one that was, found intact by Verify File, seeds again too
+    if ((firstRun || m_verify.wasKept) && !m_verify.stopped && m_verify.torrent && !m_verify.readded && isFinished() && !m_damaged && !m_sharePaused && m_host->backend()
+        && (!m_host->settings() || m_host->settings()->b(keys::bt::SeedCompleted))) {
+        const TorrentSnapshot sn = m_host->backend()->snapshot(m_torrentId);
+        if (!sn.seedPaused && sn.notSeeding.isEmpty()) m_host->backend()->resumeTorrent(m_torrentId);
+    }
+    // [crashlie-618] r2: its check ended: it need not be named in the running mark any more
+    if (firstRun && !m_verify.stopped && m_verify.finishedFile) m_host->checkedAfterUnclean(this);
     if (m_verifyJob) {
         disconnect(m_verifyJob.get(), nullptr, this, nullptr);
         m_verifyJob->stop();
@@ -9926,6 +11739,7 @@ void Download::dropReadded()
         disconnect(m_torrent.get(), nullptr, this, nullptr);
         m_torrent->releaseAll();
         m_torrent.reset();
+        m_torrentFolderWait.clear(); m_torrentFolderDrive.clear(); m_torrentTakeJudging = false;   // [btaway-618] what the store's torrent waited for goes with it
     }
     if (TorrentBackend *be = m_host->backend()) be->removeTorrent(m_torrentId, false);
     qCInfo(lcEngine) << m_rec.id << "Verify File: the torrent taken back for the check leaves the session again";
@@ -9979,6 +11793,10 @@ void Download::keepBlockHashes(qint64 tthUnit, const QList<QByteArray> &tthLevel
 void Download::enterRepair(const RangeSet &bad, const RangeSet &good, bool paused, bool awaitSets)
 {
     const qint64 size = m_rec.size;
+    // the file is damaged: nothing is named for it before the repair's end check proves it again. The kinds the finished
+    // file's read computed still judge the repair (ownKind): its kept block hashes are of the bytes that read proved
+    if (!m_proven.isEmpty()) m_repairProven = fileKinds(m_proven);
+    m_proven = FileHashes();
     m_repairPath = m_rec.savePath;
     m_partPath = m_repairPath;
     m_restoreHeld = RangeSet(0, size);
@@ -10044,6 +11862,7 @@ void Download::giveUpRepair(const QString &why)
     m_partPath.clear();
     m_restoreHeld = m_restoreVerified = RangeSet();
     m_damaged = true;
+    m_keptChanged = false;   // [crashlie-618] r2n
     m_userPaused = false;
     m_rec.completed = QDateTime::currentDateTime();
     m_rec.done = m_rec.size;
@@ -10077,8 +11896,22 @@ bool Download::startTorrentVerify()
             const QFileInfo fi(QDir(sn.savePath).filePath(f.path));
             if (!fi.isFile()) gone << QDir::toNativeSeparators(fi.filePath());
             else if (fi.size() != f.size) changed << QDir::toNativeSeparators(fi.filePath());
+            else if (changedSinceComplete(fi)) m_verify.changedLater = true;   // [crashlie-618] r2m: read all the same (keepChanged)
         }
-        if (!gone.isEmpty() || !changed.isEmpty()) {
+        // [btaway-618] round 8c: a torrent kept as changed whose changed file the user moved away (to keep it): the check runs
+        // and its repair fetches the torrent's file at its name (Restart Download is not offered for it)
+        const bool movedAway = !gone.isEmpty() && changed.isEmpty() && keptChangedState() && !m_checkFirstRun;   // (a torrent's check)
+        if (movedAway) qCInfo(lcEngine) << m_rec.id << "Verify File: kept as changed and its file is not there (moved away): it is checked and fetched";
+        if ((!gone.isEmpty() || !changed.isEmpty()) && !movedAway && !m_checkFirstRun && keptChangedNoRestart()) {
+            // [btaway-618] round 8c: kept as changed, a file of it there with another size: Restart Download is refused (it
+            // would write over it): not named; the refusal's own words say what can be done
+            setState(TransferState(m_rec.state), MX_TT("%1, but %2").arg(transferStateTyped(TransferState::Completed)).arg(MX_TT("a file was changed")));
+            persist(true);
+            m_host->notice(this, restartWouldWriteText());
+            markDirty(true);
+            return true;
+        }
+        if ((!gone.isEmpty() || !changed.isEmpty()) && !movedAway) {
             // [lang-1] review 2: whole texts, the path is the only value
             const QString text = !gone.isEmpty()
                 ? (gone.size() == 1 ? MX_TR("Cannot verify %1: its file is no longer there (%2). Nothing was changed; Restart Download fetches it again.")
@@ -10088,6 +11921,10 @@ bool Download::startTorrentVerify()
                                        : MX_TR("Cannot verify %1: files of it were changed (%2). Nothing was changed; Restart Download fetches it again."))
                       .arg(n, outsideText(changed.first()));
             setState(TransferState(m_rec.state), MX_TT("%1, but %2: Restart Download fetches it again").arg(transferStateTyped(TransferState::Completed)).arg(gone.isEmpty() ? MX_TT("a file was changed") : MX_TT("a file is gone")));
+            if (m_checkFirstRun) {   // [crashlie-618] r2: the check after the stop is over (nothing fetched, nothing resumed)
+                endCheckFirstHere(text);
+                return true;
+            }
             persist(true);
             m_host->notice(this, text);
             markDirty(true);
@@ -10097,16 +11934,24 @@ bool Download::startTorrentVerify()
     m_verify.running = true;
     m_verify.torrent = true;
     m_verify.finishedFile = isFinished();
+    m_verify.wasKept = isFinished() && m_damaged;   // [crashlie-618] r2m
     m_verify.unitWord = MX_TR("piece");
-    m_verify.haveBefore = sn.have;
+    // [crashlie-618] r2: a finished one claims every piece (what the backend has now may be what its own check at the add
+    // found, or what resume data older than the completion said): a piece the check does not find is damage
+    m_verify.haveBefore = isFinished() ? QBitArray(sn.numPieces, true) : sn.have;
     m_verify.checksBefore = sn.checksDone;
     m_verify.total = sn.totalSize;
     m_verify.resumeAfter = m_active;
-    qCInfo(lcEngine) << m_rec.id << "Verify File: torrent" << m_torrentId.left(8) << "rechecked by the backend;" << sn.have.count(true)
-                     << "of" << sn.numPieces << "pieces," << sn.totalDone << "bytes before";
+    qCInfo(lcEngine) << m_rec.id << "Verify File: torrent" << m_torrentId.left(8) << "rechecked by the backend;" << m_verify.haveBefore.count(true)
+                     << "of" << sn.numPieces << "pieces claimed," << sn.have.count(true) << "held," << sn.totalDone << "bytes before";
     if (m_active) deactivate();
     else m_torrent->releaseAll();
-    be->recheck(m_torrentId);
+    // [crashlie-618] r2m: only the check after an unclean stop joins one BitTorrent runs or plans; a finished one fetches
+    // nothing while it is checked, whatever the check finds (its repair's resume runs it: activate)
+    unsigned how = m_checkFirstRun ? TorrentBackend::RecheckJoin : TorrentBackend::RecheckFresh;
+    if (isFinished()) how |= TorrentBackend::RecheckNothingFetched;
+    how |= TorrentBackend::RecheckMayRepair;   // [btaway-618] round 8d: Verify File and the check after an unclean stop only
+    be->recheck(m_torrentId, how);
     QTimer::singleShot(0, this, [this] {
         if (m_verify.running && m_verify.torrent) pollTorrentVerify();
     });
@@ -10120,7 +11965,7 @@ void Download::pollTorrentVerify()
     m_torrent->refresh();
     const TorrentSnapshot &sn = m_torrent->snap();
     if (sn.checkPpm >= 0) m_verify.done = m_verify.total * qint64(sn.checkPpm) / 1000000;
-    if (sn.checksDone > m_verify.checksBefore && sn.state != TransferState::Verifying) {
+    if (sn.checksDone > m_verify.checksBefore && sn.state != TransferState::Verifying && !sn.checkPending) {   // [crashlie-618] r2
         finishTorrentVerify(false);
         return;
     }
@@ -10133,13 +11978,13 @@ void Download::finishTorrentVerify(bool stopped)
     const QString n = quotedName(m_rec.name);
     if (stopped) {
         // libtorrent forgot what it had when the check began and checks the rest when it runs again
+        m_verify.running = false;   // before the pause: its report must not end this check a second time
         if (be) be->pauseTorrent(m_torrentId);
         if (isFinished()) {
             m_rec.completed = QDateTime();
             m_rec.state = int(TransferState::Paused);
             m_userPaused = true;
         }
-        m_verify.running = false;
         endVerify(MX_TR("Verification of %1 stopped: BitTorrent checks the rest when you resume it (it does not keep the earlier result "
                                  "of the pieces it has not read again yet).").arg(n),
                   MX_TR("check goes on when resumed"));
@@ -10171,6 +12016,7 @@ void Download::finishTorrentVerify(bool stopped)
     if (lost == 0) {
         const bool all = sn.finished || m_verify.finishedFile;
         const bool readded = m_verify.readded;
+        if (m_verify.finishedFile) m_damaged = false;   // [crashlie-618] r2m: one kept as changed is intact again
         endVerify(all ? MX_TR("Verified: %1 is intact.").arg(n)
                       : MX_TR("Verified: the %1 of %2 received so far are intact.").arg(humanBytes(sn.totalDone), n),
                   m_verify.finishedFile ? MX_TR("%1, verified intact").arg(transferStateText(TransferState::Completed)) : MX_TR("intact"));
@@ -10178,6 +12024,10 @@ void Download::finishTorrentVerify(bool stopped)
         return;
     }
     const QString damage = MX_TR("%1 of %2 (%3)").arg(countNoun(lost, MX_TR("piece")), n, humanBytes(lostBytes));
+    if (m_verify.finishedFile && m_verify.changedLater) {   // [crashlie-618] r2m
+        keepChanged(MX_TR("%1 (%2)").arg(countNoun(lost, MX_TR("piece")), humanBytes(lostBytes)));
+        return;
+    }
     if (m_verify.finishedFile) {
         // unfinished again: the swarm (and the other networks, through the engine) fetch the pieces
         m_rec.completed = QDateTime();
@@ -10210,7 +12060,37 @@ bool Download::canRestart(QString *why) const
     if (TransferState(m_rec.state) == TransferState::Cancelled) return no(MX_TR("It was cancelled."));
     if (m_completing) return no(MX_TR("It is being finished now; try again in a moment."));
     if (!m_movingTo.isEmpty()) return no(MX_TR("Its files are being moved now; try again in a moment."));
+    if (keptChangedNoRestart()) return no(restartWouldWriteText());
     return true;
+}
+
+QString Download::keptChangedText()
+{
+    //: [btaway-618] Transfers, why a finished download's seeding cannot be paused or resumed, nor files of its torrent added:
+    //: a file of it was changed after it finished (found at a start or by the check after OctoMX was not closed properly).
+    //: Verify File writes the download's data over the change; Restart Download is not offered for it
+    return MX_TR("A file of it was changed after it finished, so it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.");
+}
+
+QString Download::restartWouldWriteText()
+{
+    //: [btaway-618] Transfers, why Restart Download is not offered (and Verify File's answer when it cannot read such a file):
+    //: a finished download whose file was changed after it finished (the restart would write the download's data into it or
+    //: over it). Verify File writes over the change too: moving the changed file away first keeps it
+    return MX_TR("A file of this download was changed after it finished, and Restart Download would write into it. Use Verify File, after moving the changed file away if you want to keep it.");
+}
+
+bool Download::keptChangedNoRestart() const
+{
+    if (!keptChangedState()) return false;
+    if (!torrentData(m_torrent != nullptr, m_part != nullptr, m_partPath, m_torrentId))
+        return m_rec.savePath.isEmpty() || QFileInfo::exists(m_rec.savePath);
+    TorrentBackend *be = m_host->backend();
+    const TorrentSnapshot sn = m_torrent ? m_torrent->snap() : be && !m_torrentId.isEmpty() ? be->snapshot(m_torrentId) : TorrentSnapshot();
+    if (sn.id.isEmpty() || !sn.hasMetadata) return true;   // not known: as if there (refused)
+    for (const TorrentFile &f : sn.files)
+        if (f.priority > 0 && !padPath(QDir::fromNativeSeparators(f.path)) && QFileInfo::exists(QDir(sn.savePath).filePath(f.path))) return true;
+    return false;
 }
 
 DownloadRecord Download::restartRecord() const
@@ -10220,7 +12100,7 @@ DownloadRecord Download::restartRecord() const
     r.name = m_rec.name;
     r.size = linkSize();   // [ed3k-1] the link's size again, whatever size was tried
     // the hashes of a file that had no checksum came from that data: not trusted
-    r.hashes = m_noChecksum ? FileHashes() : linkHashes();
+    r.hashes = m_noChecksum ? FileHashes() : ownForRestart();   // the user's own only: nothing learned on the way
     r.uri = m_rec.uri;
     r.saveDir = m_rec.saveDir;
     r.wantedFiles = m_rec.wantedFiles;
@@ -10321,18 +12201,25 @@ QByteArray Download::restartBlob(bool keepTorrent, bool newSize) const
     // a source that had the link's size stays a fact. The user's Restart Download is a fresh start: none of it
     if (newSize) {
         m.insert(QStringLiteral("linkSize"), linkSize());
-        m.insert(QStringLiteral("linkHashes"), linkHashes().toVariant());
+        m.insert(QStringLiteral("linkHashes"), (m_noChecksum ? FileHashes() : ownForRestart()).toVariant());
         m.insert(QStringLiteral("sizeTried"), true);
         m.insert(QStringLiteral("trialAt"), QDateTime::currentMSecsSinceEpoch());   // the trial starts now
         if (m_linkConfirmed) m.insert(QStringLiteral("linkConfirmed"), true);
     }
     // what is known about the file (not about the data): the trusted block hashes, proven-wrong claims; none of
     // a file of another size than the one started with
+    // what is the user's own and what is still a claim go along: a restart makes nothing learned on the way the user's
+    // own, and a claimed root stays a claim (decided once, not again from scratch). The block hashes only of a root kept
+    const FileHashes own = m_noChecksum ? FileHashes() : ownForRestart();
+    m.insert(QStringLiteral("ownKinds"), own.toVariant());
+    m.insert(QStringLiteral("startId"), fileKinds(own).toVariant());
+    m.insert(QStringLiteral("tthClaim"), m_tthClaim && !own.tth.isEmpty());
     if (!m_noChecksum && !newSize && m_rec.size == linkSize()) {
         QVariantList parts, leaves;
-        if (!m_ed2kProvisional)
+        if (!m_ed2kProvisional && !own.ed2k.isEmpty())
             for (const QByteArray &b : m_ed2kParts) parts << b;
-        for (const QByteArray &b : m_tthLeaves) leaves << b;
+        if (!own.tth.isEmpty())
+            for (const QByteArray &b : m_tthLeaves) leaves << b;
         if (!parts.isEmpty()) m.insert(QStringLiteral("ed2kParts"), parts);
         if (!leaves.isEmpty()) {
             m.insert(QStringLiteral("tthUnit"), m_tthUnit);
@@ -10388,7 +12275,10 @@ void Download::stopForRestart(bool keepTorrent)
         else be->removeTorrent(m_torrentId, false);
     }
     if (be && !m_promoteTorrent.isEmpty()) be->removeTorrent(m_promoteTorrent, false);
-    if (m_part) m_part->close();
+    if (m_part) {   // [i77b-618] on its queue: the engine goes on when the path is free (retirePart)
+        dropPreviewAfterClose(m_part->path());
+        m_part->close();
+    }
     QFile::remove(PartStore::moveMarkerPath(partPath()));   // [safe-1] a move of the old data is history now
     dropPreview();
 }

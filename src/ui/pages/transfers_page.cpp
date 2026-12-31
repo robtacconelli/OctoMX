@@ -1030,10 +1030,40 @@ void TransfersPage::changeDestination(const QList<TransferInfo> &items)
             same = false;
     }
     const QString start = same ? common : core()->transfers()->incomingDir();
-    s_dirTitle = items.size() == 1 ? tr("Change Destination") : tr("Change Destination of %n Downloads", nullptr, int(items.size()));
+    // [btaway-618] round 6: a row that waits for its folder (its drive away): the folder chosen is where its files are now
+    bool anyHeld = false;
+    for (const TransferInfo &t : items)
+        anyHeld = anyHeld || !t.waitingFolder.isEmpty();
+    //: Transfers, the title of the folder chooser of Change Destination for a download that waits for its folder (its
+    //: drive is not connected): the user shows where its files are now. PROVISIONAL
+    s_dirTitle = items.size() == 1 ? (anyHeld ? tr("Where Are the Files Now?") : tr("Change Destination"))
+                                   : tr("Change Destination of %n Downloads", nullptr, int(items.size()));
     const QString dir = s_dirHook ? s_dirHook(this, start) : QFileDialog::getExistingDirectory(this, s_dirTitle, start);
     if (dir.isEmpty())
         return;
+    if (anyHeld) {
+        //: Transfers, asked after a folder was chosen for a download that waits for its folder (Change Destination): the
+        //: folder is taken as where its files are now. %1 the folder. PROVISIONAL
+        const QString text = items.size() == 1
+                                 ? tr("OctoMX looks at the files in %1 and goes on from what it finds there. Nothing is moved or copied, and "
+                                      "files that do not belong to this download are not touched.")
+                                       .arg(QDir::toNativeSeparators(dir))
+                                 //: Transfers, as the one above for several downloads that wait for the same folder. %1 the folder.
+                                 //: PROVISIONAL
+                                 : tr("OctoMX looks at the files in %1 and goes on from what it finds there. Nothing is moved or copied, and "
+                                      "files that do not belong to these downloads are not touched.")
+                                       .arg(QDir::toNativeSeparators(dir));
+        int answer = QMessageBox::Ok;
+        if (s_askHook) {
+            answer = s_askHook(s_dirTitle, text);
+        } else {
+            QMessageBox box(QMessageBox::Information, s_dirTitle, text, QMessageBox::Ok | QMessageBox::Cancel, this);
+            box.setObjectName(QStringLiteral("transfersHeldDestination"));
+            answer = box.exec();
+        }
+        if (answer != QMessageBox::Ok && answer != QMessageBox::Yes)
+            return;
+    }
     QStringList failed;
     for (const TransferInfo &t : items)
         if (!core()->transfers()->setDownloadTarget(t.id, dir))
@@ -1448,9 +1478,36 @@ void TransfersPage::editTrackers(const QStringList &ids, int skipped)
         (new EditManyTrackersDialog(core()->transfers(), items, this, skipped))->open();
 }
 
-void TransfersPage::verifyDownloads(const QStringList &ids)
+void TransfersPage::verifyDownloads(const QStringList &ids, int answer)
 {
+    // [btfix10-618] (2b) a row kept as changed (a file of it changed after it finished): Verify File writes the download's
+    // data over that change, so it asks first (Yes/No, default No; No verifies none of them). The other rows are verified
+    // at once, as before. The engine's own check after an unclean stop does not come here
+    QStringList go = ids, kept;
     for (const QString &id : ids)
+        if (!core()->transfers()->transfer(id).keptChanged.isEmpty())
+            kept << id;
+    if (!kept.isEmpty()) {
+        //: Transfers, the question before Verify File on a finished download a file of which was changed after it finished
+        //: (its Status: "Complete, but a file was changed: Verify File repairs it"). Yes repairs, No does nothing
+        const QString text = tr("Verify File will write this download's data over the change made to its file. To keep the changed "
+                                "file, move it away first. Repair it now?");
+        int reply = answer;
+        if (reply == 0) {
+            if (s_askHook) {
+                reply = s_askHook(tr("Verify File"), text);
+            } else {
+                QMessageBox box(QMessageBox::Question, tr("Verify File"), text, QMessageBox::Yes | QMessageBox::No, this);
+                box.setObjectName(QStringLiteral("verifyKeptQuestion"));
+                box.setDefaultButton(QMessageBox::No);   // the change is not overwritten by a hasty Enter
+                reply = box.exec();
+            }
+        }
+        if (reply != QMessageBox::Yes)
+            for (const QString &id : std::as_const(kept))
+                go.removeAll(id);
+    }
+    for (const QString &id : std::as_const(go))
         core()->transfers()->verifyDownload(id);
 }
 
@@ -1512,15 +1569,15 @@ bool TransfersPage::restartDownloads(const QStringList &ids, int answer)
     return true;
 }
 
-// [ver-1] script driver: verify-file <name part> / restart-download <name part> [yes|no]
+// [ver-1] script driver: verify-file <name part> [yes|no] / restart-download <name part> [yes|no] ([btfix10-618] verify-file: the
+// answer for a row kept as changed)
 bool TransfersPage::scriptCommand(const QString &verb, const QStringList &args, QString *error)
 {
     if (verb != QLatin1String("verify-file") && verb != QLatin1String("restart-download"))
         return Page::scriptCommand(verb, args, error);
     QStringList words = args;
     int answer = 0;
-    if (verb == QLatin1String("restart-download") && !words.isEmpty() &&
-        (words.last() == QLatin1String("yes") || words.last() == QLatin1String("no")))
+    if (!words.isEmpty() && (words.last() == QLatin1String("yes") || words.last() == QLatin1String("no")))   // [btfix10-618] verify-file too
         answer = words.takeLast() == QLatin1String("yes") ? int(QMessageBox::Yes) : int(QMessageBox::No);
     const QString part = words.join(QLatin1Char(' '));
     QStringList ids;
@@ -1538,7 +1595,7 @@ bool TransfersPage::scriptCommand(const QString &verb, const QStringList &args, 
                 ok << id;
         if (ok.isEmpty())
             *error = QStringLiteral("'%1' cannot be verified now").arg(part);
-        verifyDownloads(ok);
+        verifyDownloads(ok, answer);
         return true;
     }
     QStringList ok;
@@ -1591,10 +1648,12 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     const QList<TransferInfo> sel = menuDownloads(viewIndex);
     const TransferInfo t = m_downModel->transferFor(i);   // the clicked one (of a source row: its download)
     const int n = int(sel.size());
-    QStringList ids, unfinished, errored, paused, pausable;
+    QStringList ids, unfinished, errored, paused, pausable, held;
     for (const TransferInfo &x : sel) {
         ids << x.id;
         if (transfers::isFinished(x)) {
+            if (!x.waitingFolder.isEmpty())   // [btaway-618] round 6: a held seed: Change Destination takes its files where they are now
+                held << x.id;
             // [iss-5] a finished torrent: Pause / Resume its seeding
             if (x.sharing == 1)
                 pausable << x.id;
@@ -1743,7 +1802,9 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
     if (t.isBundle) {
         // the files of one torrent: a choice that means nothing for another torrent
         QAction *files = menu->addAction(tr("Select Files..."), this, [this, t] { selectBundleFiles(t); });
-        files->setEnabled(!t.files.isEmpty());
+        files->setEnabled(!t.files.isEmpty() && t.keptChanged.isEmpty());
+        if (!t.keptChanged.isEmpty())   // [btfix10-618] (3) kept as changed: its files are not chosen again (the reason)
+            files->setToolTip(coreText(t.keptChanged));
         selmenu::oneRow(files, n);
     }
     addTorrentFilesEntry(menu, t, n);   // [bundle-1] [parent-files]
@@ -1755,10 +1816,33 @@ void TransfersPage::showDownloadMenu(const QModelIndex &viewIndex, const QPoint 
         answer->setObjectName(QStringLiteral("existAnswerAction"));
         selmenu::oneRow(answer, n);
     }
-    QAction *dest = menu->addAction(n > 1 ? tr("Change Destination of %1...").arg(unfinished.size()) : tr("Change Destination..."), this,
-                                    [this, unfinished, byIds] { changeDestination(byIds(unfinished)); });
-    dest->setEnabled(!unfinished.isEmpty());
-    selmenu::targets(dest, unfinished);
+    QStringList movable = unfinished + held;   // [btaway-618] round 6: also a finished seed that waits for its folder
+    // [btaway-618] 6.18: a torrent held for its folder is not taken somewhere else in this version (it waits for its folder)
+    for (const TransferInfo &x : sel)
+        if (!x.waitingFolder.isEmpty() && !x.waitingTakeable)
+            movable.removeAll(x.id);
+    // [btaway-618] review item 7: rows that wait for their folder are taken where their files are now, the others are moved:
+    // never both from one choice of a folder, and the waiting ones together only when they wait for the same folder
+    bool waiting = false, notWaiting = false, otherFolders = false;
+    QString waitedFor;
+    for (const TransferInfo &x : sel) {
+        if (!movable.contains(x.id))
+            continue;
+        if (x.waitingFolder.isEmpty()) {
+            notWaiting = true;
+            continue;
+        }
+        if (waiting && QDir::cleanPath(QDir::fromNativeSeparators(x.waitingFolder)) != waitedFor)
+            otherFolders = true;
+        waiting = true;
+        waitedFor = QDir::cleanPath(QDir::fromNativeSeparators(x.waitingFolder));
+    }
+    //: Transfers, the menu entry for several selected downloads: %1 how many (more than one)
+    QAction *dest = menu->addAction(n > 1 ? tr("Change Destination of %1 Downloads...").arg(movable.size()) : tr("Change Destination..."), this,
+                                    [this, movable, byIds] { changeDestination(byIds(movable)); });
+    dest->setEnabled(!movable.isEmpty() && !(waiting && (notWaiting || otherFolders)));
+    dest->setObjectName(QStringLiteral("actChangeDestination"));
+    selmenu::targets(dest, movable);
     rename::addMenuEntry(menu, this, core(), sel, t);   // [iss-12] Rename... (F2)
     // [ui-e] Copy Magnet Link / Copy ed2k Link / Copy Name; [iss-3] of all, one per line
     QStringList magnets, ed2ks, ed3ks, names, magnetIds, ed2kIds, ed3kIds;
@@ -2015,7 +2099,7 @@ void TransfersPage::addI2pMenu(QMenu *menu, const QList<TransferInfo> &all)
     QSet<int> modes;
     bool anyClosed = false;
     for (const TransferInfo &x : all) {
-        if (x.i2pMode < 0 || (x.i2pMode == 0 && !on))
+        if (x.i2pMode < 0 || x.i2pLocked || (x.i2pMode == 0 && !on))
             continue;
         sel << x;
         modes.insert(x.i2pMode);

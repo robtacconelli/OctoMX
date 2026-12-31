@@ -105,6 +105,7 @@ public:
     QStringList addedServers, removedServers, connectedServers;
     QList<QPair<FileHashes, qint64>> hashLinkLookups;
     QList<FileHashes> publishedLinks;
+    QStringList publishedNames;              // the name given with each of publishedLinks
     QList<QPointer<FakeRangeSource>> openedSources;
     QList<QList<UserRef>> hotlists;          // setHotlist() calls
     QList<FileHashes> bundleRequests;        // requestBundleFiles() calls
@@ -210,7 +211,11 @@ public:
     }
     void setSharedFiles(const QList<SharedFile> &files) override { sharedLists << files; }
     void lookupHashLinks(const FileHashes &known, qint64 size) override { hashLinkLookups << qMakePair(known, size); }
-    void publishHashLinks(const FileHashes &all, qint64, const QString &) override { publishedLinks << all; }
+    void publishHashLinks(const FileHashes &all, qint64, const QString &name) override
+    {
+        publishedLinks << all;
+        publishedNames << name;
+    }
     void browse(quint32 requestId, const UserRef &u) override { browseCalls << qMakePair(requestId, u); }
     void whois(const UserRef &u) override { whoisCalls << u; }
     void cancelUpload(const QString &uploadId) override { cancelledUploads << uploadId; }

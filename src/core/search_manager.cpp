@@ -7,6 +7,7 @@
 #include "core/search_hygiene.h"
 #include "core/search_merge.h"
 #include "core/torrent_file_lists.h"
+#include "core/engine/engine_types.h"   // netUsesHashOf
 
 #include "mxhash/encoding.h"
 #include "mxhash/links.h"
@@ -37,6 +38,9 @@ struct SearchManager::Search {
     bool hashMode = false;
     QString linkText;                          // the pasted link / hash as typed
     SearchHit hashBase;                        // name / size / hashes of the wanted file
+    // the hashes the user searched by: the rows' identity. hashBase grows by what remote parties linked to them (a hash
+    // link, a source's answer): that finds more sources, it never becomes the rows' identity
+    FileHashes chosen;
     QList<QPointer<NetworkPlugin>> lookups;    // plugins asked with findSources()
     // [glue-2] hygiene
     SearchManager::HygieneStats stats;
@@ -445,9 +449,12 @@ QList<SearchCut> SearchManager::searchCuts(quint32 id) const
 void SearchManager::flushNow()
 {
     m_flushTimer.stop();
-    for (auto it = m_searches.begin(); it != m_searches.end(); ++it) {
-        Search *s = it.value();
-        if (s->dirty.isEmpty()) continue;
+    // over the ids, each search found again: a slot of hitsChanged can start, end or flush searches (the engine asks
+    // for a bundle's files, whose answer comes back here at once)
+    const QList<quint32> ids = m_searches.keys();
+    for (const quint32 id : ids) {
+        Search *s = m_searches.value(id);
+        if (!s || s->dirty.isEmpty()) continue;
         QList<int> idx;
         for (const QString &k : std::as_const(s->dirty)) {
             const int i = s->merger->indexOfKey(k);
@@ -464,7 +471,7 @@ void SearchManager::flushNow()
             fillHitNumbers(h);
             out << h;
         }
-        emit hitsChanged(it.key(), out);
+        emit hitsChanged(id, out);
     }
 }
 
@@ -856,6 +863,7 @@ void SearchManager::startHashSearch(Search *s, const QList<NetworkPlugin *> &tar
     SearchHit &b = s->hashBase;
     b.queryId = id;
     b.hashes = s->q.hashes;
+    s->chosen = s->q.hashes;
     b.size = s->q.fileSize > 0 ? s->q.fileSize : 0;
     b.fileName = s->q.text.isEmpty() ? hashDisplayName(b.hashes) : s->q.text;
     b.type = mediaTypeForFileName(b.fileName);
@@ -890,11 +898,16 @@ void SearchManager::startHashSearch(Search *s, const QList<NetworkPlugin *> &tar
         const QString dl = hashSearchDownloadId(id);
         const qint64 size = s->q.fileSize > 0 ? s->q.fileSize : 0;
         const QList<QPointer<NetworkPlugin>> lookups = s->lookups;
+        const FileHashes hashes = s->q.hashes;   // copies: the plugins get no reference into a search that may end
+        const QString text = s->q.text;
         for (const QPointer<NetworkPlugin> &p : lookups) {
             if (!p) continue;
-            if (p->capabilities() & NetworkPlugin::CanFindSources) p->findSources(dl, s->q.hashes, size, s->q.text);
-            if (p->capabilities() & NetworkPlugin::CanHashLinks) p->lookupHashLinks(s->q.hashes, size);
-            emit searchProgress(id, p->net(), MX_TR("%1: looking up sources").arg(netName(p->net())));
+            if (p->capabilities() & NetworkPlugin::CanFindSources) p->findSources(dl, hashes, size, text);
+            s = m_searches.value(id);   // a plugin may report at once, and what follows may end the search
+            if (!s) return;
+            if (!p) continue;
+            if (p->capabilities() & NetworkPlugin::CanHashLinks) p->lookupHashLinks(hashes, size);
+            if (p) emit searchProgress(id, p->net(), MX_TR("%1: looking up sources").arg(netName(p->net())));
             s = m_searches.value(id);
             if (!s) return;
         }
@@ -917,9 +930,19 @@ void SearchManager::onSourcesFound(NetworkPlugin *p, const QString &downloadId, 
     Search *s = hashSearchFor(downloadId);
     if (!s || sources.isEmpty()) return;
     SearchHit h = s->hashBase;
+    h.hashes = s->chosen;
     for (SearchSource src : sources) {
         if (src.net == Net::Unknown) src.net = p->net();
         if (src.user.net == Net::Unknown && !src.user.id.isEmpty()) src.user.net = src.net;
+        // found by a kind only a remote party linked to the searched one: a hint, judged by the searched identity
+        if (!engine::netUsesHashOf(src.net, s->chosen)) {
+            src.extra.insert(QStringLiteral("hint"), true);
+            if (!src.extra.contains(QStringLiteral("hashes"))) {
+                // what the search looked for, not the source's own word: never held against it (checkClaimsAgainst)
+                src.extra.insert(QStringLiteral("hashes"), s->hashBase.hashes.toVariant());
+                src.extra.insert(QStringLiteral("hashesOurs"), true);
+            }
+        }
         h.sources << src;
     }
     const SearchMerger::Result r = s->merger->add(h, true);
@@ -945,9 +968,10 @@ void SearchManager::onHashesLearned(const QString &downloadId, const FileHashes 
     for (int i = 0; i < s->merger->size(); ++i) {
         SearchHit &x = s->merger->hitAt(i);
         if (!x.hashes.matches(before) && !x.hashes.matches(more)) continue;
-        x.hashes.mergeFrom(more);
-        if (x.size <= 0 && size > 0) x.size = size;
-        s->dirty.insert(x.key);
+        if (x.size <= 0 && size > 0) {   // the learned kinds stay out of the row's identity (Search::chosen)
+            x.size = size;
+            s->dirty.insert(x.key);
+        }
     }
     if (grew) {
         // more hash kinds unlock more networks (e.g. a btih learned from the hash registry)

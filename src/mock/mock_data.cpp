@@ -419,6 +419,7 @@ QList<SearchHit> genericHits(const SearchQuery &q, QList<int> *batch)
     for (const QString &w : base.split(QLatin1Char(' '), Qt::SkipEmptyParts))
         caps << w.left(1).toUpper() + w.mid(1);
     const QString Base = caps.join(QLatin1Char(' '));
+    // [kadfit-618] %1: the words; %2, in some: a number of two digits
     struct T { const char *fmt; MediaType type; int kbps; };
     const T templates[] = {
         {"%1 - Track %2.mp3", MediaType::Audio, 192},
@@ -437,7 +438,11 @@ QList<SearchHit> genericHits(const SearchQuery &q, QList<int> *batch)
         const T &t = templates[rng.bounded(10)];
         SearchHit h;
         h.queryId = q.id;
-        h.fileName = QString::fromLatin1(t.fmt).arg(i % 2 ? Base : base).arg(rng.bounded(1, 20), 2, 10, QLatin1Char('0'));
+        // [kadfit-618] one pass, and the number only where the name has a place for it (159 "QString::arg: Argument
+        // missing" warnings in a test's output); the number is drawn for every name, so the names stay as they were
+        const QString number = QString::number(rng.bounded(1, 20)).rightJustified(2, QLatin1Char('0'));
+        const QString fmt = QString::fromLatin1(t.fmt);
+        h.fileName = fmt.contains(QLatin1String("%2")) ? fmt.arg(i % 2 ? Base : base, number) : fmt.arg(i % 2 ? Base : base);
         h.type = t.type;
         h.bitrateKbps = t.kbps;
         if (t.kbps > 0) {
@@ -853,6 +858,37 @@ QList<TransferInfo> downloads()
         t.sourcesActive = 9;
         t.i2pMode = 0;   // [i2p-1] it runs on the normal network: [i2p-616] "only" asks first
         t.i2pOnlyClosed = true;
+        l << t;
+    }
+    // [btaway-618] round 6: a download (its part file) and a finished seed (a torrent) that wait for their folder (the drive
+    // E: is not connected): the rows, their tips and Change Destination's "Where Are the Files Now?" (pictures for the
+    // owner). In 6.18 only a part file is taken somewhere else (TransferInfo::waitingTakeable). Invented names
+    {
+        TransferInfo t = mk(QStringLiteral("d20"), QStringLiteral("Sample Harbour Lights - Episode 04.mkv"), 734003200, 301989888,
+                            TransferState::Queued, QString());
+        t.statusText = MX_TT("Waiting for its folder");
+        t.savePath = QStringLiteral("E:\\Videos\\Sample Harbour Lights - Episode 04.mkv");
+        t.waitingFolder = QStringLiteral("E:\\Videos\\Incomplete");
+        t.waitingTakeable = true;
+        t.diagnosis = MX_TT("%1 %2")
+                          .arg(MX_TT("%1 is not there now (a drive that is not connected?). The download goes on by itself when the folder is back.")
+                                   .user(t.waitingFolder))
+                          .arg(MX_TT("If the files are somewhere else now, choose Change Destination."));
+        t.networks = {Net::ED2K};
+        l << t;
+    }
+    {
+        TransferInfo t = mk(QStringLiteral("d21"), QStringLiteral("Sample Mountain Rail Journey (2019).mkv"), 1468006400, 1468006400,
+                            TransferState::Completed, QString());
+        t.statusText = MX_TT("Waiting for its folder");
+        t.savePath = QStringLiteral("E:\\Videos\\Sample Mountain Rail Journey (2019).mkv");
+        t.waitingFolder = QStringLiteral("E:\\Videos");
+        t.diagnosis = MX_TT("%1 is not there now (a drive that is not connected?). Sharing goes on by itself when the folder is back.")
+                          .user(t.waitingFolder);
+        t.hashes.btih = fakeHash(t.name, 20);
+        t.networks = {Net::BitTorrent};
+        t.i2pMode = 0;
+        t.i2pLocked = true;   // [uifix-618] as the engine: a torrent, its I2P mode not changed while it is held
         l << t;
     }
     for (TransferInfo &t : l) {

@@ -259,6 +259,7 @@ private:
     QList<mx::SharedFile> m_partial;      // [share-ed2k] 1a
     struct Offered { bool complete = false; qint64 atMs = 0; };
     QHash<QByteArray, Offered> m_offered;   // [share-ed2k] hash -> offered as complete, first offered at (epoch ms)
+    QSet<QByteArray> m_goneOffered;   // [pub-618] offered on this login and no longer shared: the server still counts them
     // [share-ed2k] round 2 the files still to offer on this login: hash -> their place in the queue (-1: beyond the
     // server's limit), made again when what it depends on changed
     struct PlanKey {

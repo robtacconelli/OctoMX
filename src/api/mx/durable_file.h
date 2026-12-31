@@ -32,6 +32,20 @@ QString copyTempName(const QString &to);
 // ---- test seams; inactive (and free) unless the environment variable is set when the program starts
 // MX_TEST_SLOW_WRITE_MS=<n>: every part-file write takes n ms longer (a slow or busy disk)
 int testWriteDelayMs();
+// [i77c-618] the two below set one setting (durable_file.cpp, slowSyncMs): the last call decides
+#ifdef MX_DISK_TEST_HOOKS
+// [i77-618] test seam, at run time: every sync of a file or folder takes `ms` longer (a disk busy with a check), on
+// every thread (SlowAll), on every thread but the main one (SlowOffMain: the workers' syncs) or on the main one only
+enum SlowWhere { SlowAll = 0, SlowOffMain = 1, SlowMainOnly = 2 };
+void setSlowSyncForTests(int ms, SlowWhere where = SlowAll);
+// syncs that took the seam's time on the main thread since the start (tests: the window's thread synced)
+int slowSyncsOnMainForTests();
+#endif
+#ifdef MX_DURABLE_TEST_HOOKS
+// [i77b-618] r4: MX_TEST_SLOW_SYNC_MS=<n> (every sync of a file takes n ms longer), changed by a test while it runs (0: none)
+void setTestSlowSyncMs(int ms);
+int testSlowSyncMs();
+#endif
 // MX_TEST_POWERCUT=1: what is written through journalWrite() / announced with noteWritten() is
 // remembered per file until noteSynced(); simulatePowerCut() then overwrites every range that was
 // not synced with zeros (what a power cut loses), and the test kills the process.

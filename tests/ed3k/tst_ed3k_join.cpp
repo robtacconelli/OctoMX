@@ -715,6 +715,29 @@ private slots:
         NodeListFetch::s_caForTests.clear();
     }
 
+    // a run of two sources that both fail at once (refused before a request): the first one's failure takes the next
+    // spare while the run still starts its second; each is tried once and the run ends once, with nothing used
+    void fetchTwoSourcesThatFailAtOnce()
+    {
+        SimpleSettings settings;
+        const QByteArray key(32, 'k');
+        const QList<NodeListFetch::Source> src = {{QStringLiteral("http://a.example/nodes"), key},
+                                                  {QStringLiteral("http://b.example/nodes"), key}};
+        NodeListFetch f(&settings, QStringLiteral("OctoMX/" MX_VERSION_STRING));
+        QStringList notUsed;
+        QObject::connect(&f, &NodeListFetch::log, &f, [&](const QString &l) { if (l.contains(QLatin1String("not used"))) notUsed << l; });
+        QList<int> ends;
+        QObject::connect(&f, &NodeListFetch::finished, &f, [&](int n) { ends << n; });
+        const int sent = NodeListFetch::s_requestsForTests;
+        f.run(src, [](const QByteArray &, const NodeListFetch::Source &) { return false; });
+        QTRY_COMPARE_WITH_TIMEOUT(ends.size(), 1, 5000);
+        QTest::qWait(100);
+        QCOMPARE(ends, QList<int>{0});
+        QCOMPARE(notUsed.size(), 2);
+        QVERIFY(!f.running());
+        QCOMPARE(NodeListFetch::s_requestsForTests, sent);
+    }
+
     // Protocol.md 14.1 / 14.2 inbound, for a new profile only: eD2k takes the user hash derived from the profile's
     // ed3k node ID (the identity the ed3k plugin then uses); an existing hash is kept; ed3k off: a random one
     void newProfileDerivesItsUserHash()
@@ -771,6 +794,35 @@ private slots:
             QString why;
             QVERIFY(!resolveDownloadRequest(r, &why));
             QCOMPARE(why, QStringLiteral("ed3k node links are not downloads: paste them into the OctoMX window"));
+        }
+    }
+
+    // [pub-618] issue 79: the tree is read from the disk in 2 MiB, as the library and the torrents read (in 256 KiB a hard
+    // disk shared with another reader of the shares seeked between the two files at every block); the tree and the root
+    // are the same at every size around a read's end
+    void treeReadInBigReads()
+    {
+        QTemporaryDir dir;
+        DiskLibrary lib;
+        constexpr qint64 Read = 8 * kBlock;
+        const qint64 sizes[] = {Read - 1, Read, Read + 1, 4 * Read + 5 * kBlock + 3};
+        for (int i = 0; i < 4; ++i) QVERIFY(lib.add(dir.filePath(QStringLiteral("generated-%1.bin").arg(i)), sizes[i], 70 + i).size);
+        ShareIndex::s_reads = 0;
+        ShareIndex::s_diskReads = 0;
+        ShareIndex share(&lib, dir.filePath(QStringLiteral("ed3k")));
+        share.setFiles(lib.files);
+        QTRY_COMPARE(share.files().size(), 4);
+        qint64 blocks = 0, reads = 0;
+        for (const qint64 n : sizes) {
+            blocks += (n + kBlock - 1) / kBlock;
+            reads += (n + Read - 1) / Read;
+        }
+        QCOMPARE(qint64(ShareIndex::s_reads.load()), blocks);
+        QCOMPARE(qint64(ShareIndex::s_diskReads.load()), reads);
+        for (const SharedRoot &r : share.files()) {
+            QFile f(r.file.path);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(r.root, hash::Blake3::hash(f.readAll()));
         }
     }
 

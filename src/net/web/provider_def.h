@@ -55,6 +55,10 @@ struct ProviderDef {
     bool    enabled = true;
     QString origin;          // "builtin" or the file path it came from (last one that touched it)
     bool    userDefined = false;   // defined (not only overridden) by a user file
+    // [localidx-618] the definition as it is: SHA-256 (hex) of the merged object (compact JSON, keys in order), set by
+    // loadProviderFiles(). The answer to the question about an index of this computer or its network is for this
+    // content only (needsLocalAnswer())
+    QString fingerprint;
 
     // request
     QString url;             // template: {query} {page} {offset} {category} {pageSize} {adult_hide}
@@ -103,6 +107,12 @@ struct ProviderDef {
     mx::netpolicy::HostClass side = mx::netpolicy::HostClass::Outside;
     bool matchName = true;   // drop rows whose name does not contain every query word
 };
+
+// [localidx-618] An index the user is asked about once before it is used: every request of it goes to this computer or
+// its network (side Local: request.url and details.url, and its redirects, are held to it) and a file of the user
+// defines it or changed it (a built-in index as the program has it is of the internet). A stranger's definition could
+// make OctoMX call the router or another device at home at every search
+bool needsLocalAnswer(const ProviderDef &d);
 
 QString mediaTypeKey(MediaType t);                 // "any", "audio", "video", ...
 MediaType mediaTypeFromKey(const QString &key);    // unknown → Any

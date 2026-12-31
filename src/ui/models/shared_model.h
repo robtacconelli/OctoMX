@@ -19,6 +19,14 @@
 // a folder's tool tip) are of the shared files only, whatever is shown. Show: all rows, only the shared ones (the list
 // as before 6.17), only the greyed ones (with the folders they are in).
 //
+// [hashview-618] Show also by the library's own pass: only the hashed files (SharedFile::hashed, they can be offered),
+// only the files waiting to be hashed (the file being read now among them, its Published cell says "Hashing"), each
+// in its folder; a folder row only where such a file is. The greyed rows are in neither: their record
+// (mx::UnsharedPath) carries no hashes. updateFiles() takes the library's lists again in place when only the records
+// changed (hashing went on): rows move in or out one by one (no reset, the view keeps its selection and place), else
+// it answers false and setContent() rebuilds. A child row names its folder by the folder's id (stable while rows of
+// folders come and go), never by the folder's row.
+//
 // [pubview] the Published column: per network a mark whose form tells the state (ui/publish_texts.h), the words in
 // its tool tip. Asked lazily: a file row asks the library (LibraryService::publishInfo, a few calls per network)
 // when it is drawn or pointed at, and keeps the answer kPublishFreshMs; a folder row shows the totals of the
@@ -30,6 +38,7 @@
 #include <QtCore/QAbstractItemModel>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QHash>
+#include <QtCore/QSet>
 #include <QtCore/QSortFilterProxyModel>
 #include <functional>
 
@@ -59,13 +68,23 @@ public:
     QVariant data(const QModelIndex &index, int role) const override;
     QVariant headerData(int section, Qt::Orientation o, int role) const override;
 
-    enum class Show { All = 0, Shared, Unshared };   // [unshared-617]
-    static QString showId(Show s);                   // "all", "shared", "unshared" (ui/sharedShow)
+    enum class Show { All = 0, Shared, Unshared, Hashed, Waiting };   // [unshared-617] [hashview-618] Hashed, Waiting
+    static constexpr Show kLastShow = Show::Waiting;
+    static QString showId(Show s);                   // "all", "shared", "unshared", "hashed", "waiting" (ui/sharedShow)
     static Show showFromId(const QString &id);       // anything else: All
 
     // Rebuild everything (model reset).
     void setContent(const QList<mx::SharedFolder> &roots, const QList<mx::SharedFile> &files,
                     const QList<mx::UnsharedPath> &unshared = {}, Show show = Show::All);
+    // [hashview-618] the same lists again with new records of the same files (same roots, same greyed rows, the same
+    // files in the same order): the rows that changed are redrawn, under Hashed / Waiting they move in or out (a folder
+    // row comes or goes with its first or last such file); false, and nothing changed: anything else (setContent)
+    bool updateFiles(const QList<mx::SharedFolder> &roots, const QList<mx::SharedFile> &files,
+                     const QList<mx::UnsharedPath> &unshared, Show show, int *changedFiles = nullptr);
+    // [hashview-618] the file the library reads now (scanProgress: its path, or its name: the real library gives the
+    // name; a name more than one waiting file has marks none); empty: none
+    void setHashingNow(const QString &file);
+    bool isHashingNow(const QModelIndex &i) const;
 
     bool isFolderRow(const QModelIndex &i) const { return i.isValid() && i.internalId() == 0; }
     // [unshared-617] a greyed row: a file or folder the user stopped sharing
@@ -126,6 +145,7 @@ private:
     std::function<void()> m_sortDone;
 
     struct Folder {
+        int id = -1;          // [hashview-618] stable while the model lives (child rows: internalId() == id + 1)
         QString key;          // dirKey()
         QString display;      // native, trailing separator
         QList<int> files;     // indexes into m_files (the shared files: counts and sizes)
@@ -136,6 +156,13 @@ private:
         qint64 bytes = 0;
     };
     const mx::UnsharedPath *greyAt(const QModelIndex &i) const;
+    // [hashview-618] the folder a child row is in (by its id); a folder row's own row
+    const Folder &folderOf(const QModelIndex &child) const { return m_folders.at(m_rowOfId.at(int(child.internalId() - 1))); }
+    bool listed(const mx::SharedFile &f) const;          // a row under the Show (greyed rows aside)
+    bool kidLess(int a, int b) const;                    // the order of the rows in a folder
+    void fileChanged(int fi);                            // [hashview-618] updateFiles: its row redrawn
+    void renumberFrom(int row);                          // m_rowOfId, m_rowOfDir after a folder row came or went
+    int findHashing() const;
     QVariant greyData(const mx::UnsharedPath &u, bool folderRow, int col, int role) const;
     QList<mx::SharedFile> m_files;
     QList<mx::UnsharedPath> m_grey;   // [unshared-617]
@@ -144,6 +171,14 @@ private:
     QHash<QString, int> m_rowOfDir;
     QHash<QString, int> m_fileOfPath;
     QStringList m_roots;      // dir keys of the shared roots
+    QSet<QString> m_offlineRoots;                 // [hashview-618] of them, those not there now
+    QList<int> m_rowOfId;                         // [hashview-618] a folder's row by its id (-1: gone)
+    QHash<QString, QList<int>> m_allOfDir;        // [hashview-618] under Hashed / Waiting: every shared file per folder
+    QList<QPair<QString, bool>> m_inRoots;        // [hashview-618] what setContent() was given (updateFiles compares)
+    QList<mx::UnsharedPath> m_inUnshared;
+    int m_libFiles = 0;                           // [hashview-618] m_files: the library's, then those shared again
+    QString m_hashingName;                        // [hashview-618] setHashingNow()
+    int m_hashingFile = -1;                       // its index into m_files (-1: none)
     NetText m_netText;        // [net-611]
     NetTip m_netTip;
     qint64 m_total = 0;

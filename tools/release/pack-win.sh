@@ -24,6 +24,18 @@ rm -rf "$DEST"; mkdir -p "$DEST" "$SYM"
 llvm-objcopy --only-keep-debug "$EXE" "$SYM/octomx.exe.debug"
 llvm-strip --strip-all -o "$DEST/octomx.exe" "$EXE"
 (cd "$SYM" && llvm-objcopy --add-gnu-debuglink=octomx.exe.debug "$DEST/octomx.exe")
+# [winquit-618] the build id a crash file of the shipped exe says must find this symbol file (tools/crash-names.py);
+# it never did up to 6.18 (the symbol file's image size counts its DWARF sections)
+python3 -I - "$(dirname "${BASH_SOURCE[0]}")/../crash-names.py" "$DEST/octomx.exe" "$SYM/octomx.exe.debug" <<'PY' || { echo "tools/crash-names.py would not find $SYM/octomx.exe.debug for a crash file of $DEST/octomx.exe" >&2; exit 1; }
+import importlib.util, struct, sys
+spec = importlib.util.spec_from_file_location("crash_names", sys.argv[1])
+cn = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cn)
+head = open(sys.argv[2], "rb").read(4096)
+pe = struct.unpack_from("<I", head, 0x3C)[0]
+shipped = "%x-%x" % (struct.unpack_from("<I", head, pe + 8)[0], struct.unpack_from("<I", head, pe + 24 + 56)[0])
+sys.exit(0 if shipped in cn.pe_ids(sys.argv[3]) else 1)
+PY
 cp "$BD/bin/octomx-i2p.exe" "$DEST/octomx-i2p.exe"   # [i2p-1] the I2P router, a program of its own
 
 QP=$QT_WIN_DIR/plugins

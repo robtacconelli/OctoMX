@@ -146,8 +146,10 @@ void TstEngineRemoveFinishing::inTheFinalCheck()
     env.engine->removeDownload(id, FileRemoval(mode));
     const qint64 took = t.elapsed();
     qInfo("removed in its final check in %lld ms", took);
-    QVERIFY(took < DownloadEngine::kRemoveCheckWaitMs);   // the check stopped on its cancel flag
-    QVERIFY(hold.cancelled.load());
+    QVERIFY(took < DownloadEngine::kRemoveCheckWaitMs);
+    // [i77c-618] the check stops on its cancel flag; since the removal no longer waits for it on the window's thread
+    // (a3562309) it stops just after
+    QTRY_VERIFY_WITH_TIMEOUT(hold.cancelled.load(), 5000);
     QCOMPARE(rows.count(), 1);
     QCOMPARE(removed.count(), 1);
     QCOMPARE(removed.at(0).at(0).toString(), id);

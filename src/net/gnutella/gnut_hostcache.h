@@ -73,10 +73,16 @@ public:
     int size() const { return int(m_hosts.size()); }
     int usableCount(qint64 now = 0) const;
 
-    // GWebCaches / UHCs
+    // GWebCaches / UHCs. The lists hold MaxCaches. The built-in caches and the user's (setBuiltinCaches) always enter,
+    // in place of the named entry with the most failures; one named by the network (addGwc / addUhc: the list of a
+    // cache, a pong) enters only while there is room, and leaves again when it failed 3 times with no success for
+    // CacheDeadSecs (pruneCaches; also at the start). Returns true when the entry is new.
+    static constexpr int MaxCaches = 100;
+    static constexpr qint64 CacheDeadSecs = 7 * 24 * 3600;
     void setBuiltinCaches(const QStringList &gwcs, const QStringList &uhcs);
-    void addGwc(const QString &url);
-    void addUhc(const QString &hostPort);
+    bool addGwc(const QString &url);
+    bool addUhc(const QString &hostPort);
+    void pruneCaches(qint64 now = 0);
     QList<CacheEntry> &gwcs() { return m_gwcs; }
     QList<CacheEntry> &uhcs() { return m_uhcs; }
     CacheEntry *nextGwc(qint64 now, int minIntervalSec);
@@ -97,5 +103,8 @@ qint64 nowSecs();
 // the internet, or when the cache that named it is on this computer or its network itself (one the user set up there).
 // The caches of the settings are the user's and kept as they are (gnut_net.cpp)
 bool gwcFromOutsideIsKept(const QString &url, const QString &namedBy = QString());
+// the form of a cache's address that two spellings of one cache share (case of the scheme and host, the default port,
+// a trailing slash, a query or fragment): the lists hold one entry per form
+QString cacheKey(const QString &url);
 
 } // namespace mx::gnut

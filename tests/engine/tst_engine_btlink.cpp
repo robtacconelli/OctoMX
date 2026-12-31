@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [iss-47] round 3, the sharing audit's R2.6 step 2: a shared file that is also seeded as a torrent (bt/seedLibrary) is
 // one file in two places. The OctoMX network's answers about it (a name search, a source lookup by its hashes, a hash
-// link lookup) name that torrent while it is seeded, so that another OctoMX user who finds the file gets the torrent as
-// one more source of the same download; while it is not seeded (library seeding off, its seeding paused, its folder
-// away) nothing names it.
+// link lookup) name that torrent while it is seeded, so that another OctoMX user who finds the file sees the torrent and
+// can take it (a download with a file hash does not take a torrent only another user named: nothing proves it holds that
+// file); while it is not seeded (library seeding off, its seeding paused, its folder away) nothing names it.
 //
 // Two nodes, each a real OctoMX network node and a real BitTorrent session; the second one has the download engine. The
 // owner's OctoMX network serves nobody (uploads to the hotlist only), so every byte the second node gets comes over
@@ -201,9 +201,28 @@ void TstEngineBtLink::foundOnOctoMxDownloadedOverBitTorrent()
         if (const QByteArray x = btihOf(s); !x.isEmpty()) named = x;
     QCOMPARE(named.toHex(), btih.toHex());
     QVERIFY2(hit.hashes.btih.isEmpty(), "the torrent is a source of the file, not its identity");
+    // the test library's eD2k hash is a stand-in, not the file's. A download of the hit with a file hash does not take
+    // the torrent the answer named (nothing proves it holds that file: tst_engine_hashtrust); its BitTorrent row says
+    // so. The user takes the torrent itself (its row of the hit, a magnet of it): that one runs
+    hit.hashes.ed2k.clear();
+    {
+        const QString byHash = eb.engine->downloadHit(hit, root + QStringLiteral("/asker-by-hash"));
+        QVERIFY(!byHash.isEmpty());
+        const auto notUsed = [&] {
+            for (const TransferSource &s : eb.info(byHash).sources)
+                if (s.net == Net::BitTorrent && s.statusText.contains(QStringLiteral("nothing proves this torrent holds the file you asked for")))
+                    return true;
+            return false;
+        };
+        QVERIFY2(QTest::qWaitFor(notUsed, 60000), qPrintable(eb.info(byHash).statusText));
+        QVERIFY(eb.info(byHash).state != TransferState::Completed);
+        eb.engine->cancel(byHash, true);   // the next one is the same file
+        QVERIFY(QTest::qWaitFor([&] { return eb.info(byHash).id.isEmpty() || eb.info(byHash).state == TransferState::Cancelled; }, 10000));
+    }
 
-    // as the Search page downloads a hit
-    const QString id = eb.engine->downloadHit(hit, root + QStringLiteral("/asker-in"));
+    // the torrent the hit names, as the user takes it
+    const QString id = eb.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:%1&dn=%2").arg(QString::fromLatin1(btih.toHex()), kName),
+                                              root + QStringLiteral("/asker-in"));
     QVERIFY(!id.isEmpty());
     QElapsedTimer t;
     t.start();

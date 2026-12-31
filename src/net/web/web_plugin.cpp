@@ -131,18 +131,31 @@ void WebSearchPlugin::reloadProviders()
         qCWarning(lcWeb).noquote() << userPathsIn(m);   // [iss-10] the program's sentence, the folders marked; [iss-6] once: logMessage would put it in the log a second time (NetworkManager)
     QList<SearchBackend *> keep;
     QSet<QString> ids;
+    QSet<QString> held;   // [localidx-618]
     for (const ProviderDef &def : set.providers) {
         ids.insert(def.id);
         HttpIndexProvider *p = nullptr;
         for (SearchBackend *b : std::as_const(m_backends))
             if (b->id() == def.id) p = qobject_cast<HttpIndexProvider *>(b);
+        // [localidx-618] an index of this computer or its network from a file of the user: off until the user said yes
+        // to it as it is (a no keeps it off too; the file stays)
+        const bool waits = needsLocalAnswer(def) && localAnswer(def) != LocalAnswer::Allowed;
+        // [localidx-618] review: one that was on and waits now sends nothing more, also of a search begun before (as
+        // Switch Off, without its setting)
+        if (waits && p && p->isEnabled()) switchOff(p);
         if (p) {
             p->setDef(def);
         } else {
             p = new HttpIndexProvider(def, &m_env, this);
             wireBackend(p);
         }
-        p->setEnabled(persistedEnabled(def.id, def.enabled));
+        if (waits) {
+            held.insert(def.id);
+            if (!m_heldLocal.contains(def.id))
+                emit logMessage(QStringLiteral("Web search: index %1 sends its requests only to this computer or its network: it is used once you allow it in the window")
+                                    .arg(userText(def.id)));
+        }
+        p->setEnabled(persistedEnabled(def.id, def.enabled) && !waits);
         keep << p;
     }
     for (SearchBackend *b : std::as_const(m_backends)) {
@@ -154,6 +167,7 @@ void WebSearchPlugin::reloadProviders()
         b->deleteLater();
     }
     m_backends = keep;
+    m_heldLocal = held;   // [localidx-618]
     // [maps-3] where the list offers Remove: the one rule, asked now (removeServer() asks it again before it deletes)
     m_removeStates.clear();
     for (const SearchBackend *b : std::as_const(m_backends)) noteRemoveState(b->id());
@@ -175,6 +189,36 @@ void WebSearchPlugin::reloadProviders()
             }
         }
         if (changed) m_ctx.settings->setValue(wkeys::ProviderEnabled, m);
+    }
+    // [localidx-618] an answer means nothing any more when its index is another definition now (a changed file: asked
+    // again), is no index of the user's own network any more, or is gone (only when every file was read without a
+    // fault, as above: a file that could not be read may define it again as it was)
+    if (m_ctx.settings) {
+        QHash<QString, const ProviderDef *> byId;
+        for (const ProviderDef &def : set.providers) byId.insert(def.id, &def);
+        QVariantMap answers = m_ctx.settings->value(keys::web::LocalIndexAnswers).toMap();
+        bool changed = false;
+        for (auto it = answers.begin(); it != answers.end();) {
+            const ProviderDef *d = byId.value(it.key());
+            const QVariantMap a = it.value().toMap();
+            const bool same = d && a.value(QStringLiteral("sha256")).toString() == d->fingerprint;
+            // [localidx-618] review: a yes for content that changed is kept only as "allowed before" (the question says
+            // so); it never counts as a yes (localAnswer() compares the fingerprint), and it goes as an answer does
+            const bool before = d && !same && needsLocalAnswer(*d)
+                                && (a.value(QStringLiteral("allow")).toBool() || a.value(QStringLiteral("allowedBefore")).toBool());
+            const bool stale = d ? !needsLocalAnswer(*d) || (!same && !before) : set.messages.isEmpty();
+            if (before && a != QVariantMap{{QStringLiteral("allowedBefore"), true}}) {
+                it.value() = QVariantMap{{QStringLiteral("allowedBefore"), true}};
+                changed = true;
+            }
+            if (stale) {
+                it = answers.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (changed) m_ctx.settings->setValue(keys::web::LocalIndexAnswers, answers);
     }
     qCInfo(lcWeb) << "providers:" << m_backends.size();
     m_statusTimer.start();
@@ -222,6 +266,41 @@ bool WebSearchPlugin::persistedEnabled(const QString &id, bool def) const
     const QVariantMap m = m_ctx.settings->value(wkeys::ProviderEnabled).toMap();
     auto it = m.constFind(id);
     return it == m.constEnd() ? def : it.value().toBool();
+}
+
+// [localidx-618] the user's answer for this definition as it is now: an answer about other content of the same id is none
+WebSearchPlugin::LocalAnswer WebSearchPlugin::localAnswer(const ProviderDef &d) const
+{
+    if (!m_ctx.settings || d.fingerprint.isEmpty()) return LocalAnswer::None;
+    const QVariantMap a = m_ctx.settings->value(keys::web::LocalIndexAnswers).toMap().value(d.id).toMap();
+    if (a.value(QStringLiteral("sha256")).toString() != d.fingerprint) return LocalAnswer::None;
+    return a.value(QStringLiteral("allow")).toBool() ? LocalAnswer::Allowed : LocalAnswer::Refused;
+}
+
+void WebSearchPlugin::answerLocalIndexes(const QMap<QString, QString> &keyById, bool allow)
+{
+    if (!m_ctx.settings) return;
+    QVariantMap answers = m_ctx.settings->value(keys::web::LocalIndexAnswers).toMap();
+    bool changed = false;
+    for (auto it = keyById.cbegin(); it != keyById.cend(); ++it) {
+        auto *index = qobject_cast<HttpIndexProvider *>(backend(it.key()));
+        // only an index that waits, and only for the definition the user was asked about: a file changed meanwhile is
+        // another definition, and the window asks about it again
+        if (!index || !m_heldLocal.contains(it.key()) || it.value().isEmpty() || index->def().fingerprint != it.value()) continue;
+        const ProviderDef &d = index->def();
+        answers.insert(d.id, QVariantMap{{QStringLiteral("sha256"), d.fingerprint}, {QStringLiteral("allow"), allow}});
+        changed = true;
+        if (!allow) {
+            emit logMessage(QStringLiteral("Web search: index %1 of this computer or its network refused by the user: it stays off").arg(userText(d.id)));
+            continue;
+        }
+        emit logMessage(QStringLiteral("Web search: index %1 of this computer or its network allowed by the user").arg(userText(d.id)));
+        m_heldLocal.remove(d.id);
+        index->setEnabled(persistedEnabled(d.id, d.enabled));
+        if (m_running && index->isEnabled()) index->probe();
+    }
+    if (changed) m_ctx.settings->setValue(keys::web::LocalIndexAnswers, answers);
+    m_statusTimer.start();
 }
 
 void WebSearchPlugin::persistEnabled(const QString &id, bool on)
@@ -510,10 +589,36 @@ QList<ServerEntry> WebSearchPlugin::servers() const
         e.removeReason = rs.reason;
         e.removeFile = rs.file.isEmpty() ? QString() : QFileInfo(rs.file).fileName();
         e.removeError = rs.error;
+        // [localidx-618] it waits for the user's yes: asked at once when it would be on and was never answered, else
+        // when it is switched on
+        if (const auto *index = qobject_cast<const HttpIndexProvider *>(b); index && m_heldLocal.contains(b->id())) {
+            const ProviderDef &d = index->def();
+            const LocalAnswer answer = localAnswer(d);
+            e.localAsk = answer == LocalAnswer::None && persistedEnabled(d.id, d.enabled) ? LocalAsk::AskNow : LocalAsk::AskBeforeOn;
+            e.localAskKey = d.fingerprint;
+            // [localidx-618] review: every place it would send requests to by itself (the pages and the probe: request.url;
+            // a request per result: details.url; nothing else of a definition is asked without a click: homepage, result
+            // links and trackers only when the user opens or downloads), and whether the user had allowed it as it was
+            QStringList hosts;
+            for (const QString &tmpl : {d.url, d.details.url}) {
+                if (tmpl.isEmpty()) continue;
+                const QUrl origin = templateOrigin(tmpl);
+                const QString host = origin.host().contains(QLatin1Char(':')) ? QLatin1Char('[') + origin.host() + QLatin1Char(']') : origin.host();
+                const QString place = origin.port() < 0 ? host : host + QLatin1Char(':') + QString::number(origin.port());
+                if (!host.isEmpty() && !hosts.contains(place)) hosts << place;
+            }
+            e.localAskHost = hosts.join(QLatin1Char(' '));
+            e.localAskRefused = answer == LocalAnswer::Refused;
+            e.localAskChanged = answer == LocalAnswer::None && m_ctx.settings
+                                && m_ctx.settings->value(keys::web::LocalIndexAnswers).toMap().value(d.id).toMap().value(QStringLiteral("allowedBefore")).toBool();
+            // the state column of the row says why it is off
+            desc = MX_TT("%1 (%2)").arg(desc).arg(answer == LocalAnswer::Refused ? MX_TT("not allowed by you") : MX_TT("waits for your answer"));
+        }
         const BackendHealth &h = b->health();
         e.pingMs = h.lastLatencyMs;
         // [core-5] the last answer's result count is no "files" figure of the index: description only
-        if (h.lastResultCount >= 0) desc = MX_TT("%1, %2 last search").arg(desc).arg(typedNoun(h.lastResultCount, MX_TR("result")));   // [lang-1] review 3: one text
+        // [lang-1] review 3: one text; [localidx-618] review: a row that waits for the user says its reason last, alone
+        if (h.lastResultCount >= 0 && e.localAsk == LocalAsk::None) desc = MX_TT("%1, %2 last search").arg(desc).arg(typedNoun(h.lastResultCount, MX_TR("result")));
         if (!b->isEnabled()) e.state = ConnState::Disconnected;
         else if (!m_running) e.state = ConnState::Disconnected;
         else if (h.state == BackendState::Ok) e.state = ConnState::Connected;
@@ -521,6 +626,9 @@ QList<ServerEntry> WebSearchPlugin::servers() const
         else e.state = ConnState::Connecting;
         if (e.state == ConnState::Error && !h.lastError.isEmpty()) desc = MX_TT("%1 (%2)").arg(desc).arg(h.lastWhy);
         e.description = desc;
+        // [lang-1] a text of ours (translated where it is shown) with the host name and the words of others (an error of
+        // Qt, an id of a definition) as values of someone else: shown as they are, each "hidden" under Hide Addresses
+        e.ownDescription = true;
         out << e;
     }
     return out;
@@ -530,6 +638,11 @@ void WebSearchPlugin::connectServer(const QString &id)
 {
     SearchBackend *b = backend(id);
     if (!b) return;
+    if (m_heldLocal.contains(id)) {   // [localidx-618] only the user's yes in the window switches it on (answerLocalIndexes())
+        emit logMessage(QStringLiteral("Web search: index %1 not switched on: it sends its requests only to this computer or its network and is used once you allow it in the window")
+                            .arg(userText(id)));
+        return;
+    }
     // [maps-1] on already ("Try Now", a double click): it is asked once, and what is known of it stays until it answers
     const bool askOnly = b->isEnabled() && b->canProbe();
     if (askOnly) {   // [maps-618] at most once in kTryFloorMs: a press inside that time sends nothing
@@ -549,6 +662,14 @@ void WebSearchPlugin::disconnectServer(const QString &id)
 {
     SearchBackend *b = backend(id);
     if (!b) return;
+    switchOff(b);
+    persistEnabled(id, false);
+    m_statusTimer.start();
+}
+
+// off at once: nothing more of it is sent, the searches it was part of finish without it (its setting is not written)
+void WebSearchPlugin::switchOff(SearchBackend *b)
+{
     b->setEnabled(false);
     b->cancelAll();
     noteGone(b);   // [maps-1]
@@ -558,8 +679,6 @@ void WebSearchPlugin::disconnectServer(const QString &id)
             QTimer::singleShot(0, this, [this, sid] { if (m_searches.contains(sid) && m_searches.value(sid)->pending.isEmpty()) finishSearch(sid); });
         }
     }
-    persistEnabled(id, false);
-    m_statusTimer.start();
 }
 
 namespace {
@@ -847,6 +966,8 @@ void WebSearchPlugin::removeServer(const QString &id)
     if (m_ctx.settings) {
         QVariantMap m = m_ctx.settings->value(wkeys::ProviderEnabled).toMap();
         if (m.remove(id) > 0) m_ctx.settings->setValue(wkeys::ProviderEnabled, m);
+        QVariantMap answers = m_ctx.settings->value(keys::web::LocalIndexAnswers).toMap();   // [localidx-618] and its answer
+        if (answers.remove(id) > 0) m_ctx.settings->setValue(keys::web::LocalIndexAnswers, answers);
     }
     reloadProviders();
     m_statusTimer.start();

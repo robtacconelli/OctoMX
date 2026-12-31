@@ -603,12 +603,14 @@ void SoulseekPlugin::tick()
     if (m_failures > 0 && now - m_loggedInAt > timing.steadyMs) m_failures = 0;
     m_parentSearches = 0;
     if (m_wantSearches) tellBranch();
+    QList<Check> unanswered;   // dropped after the loop: a drop can reach m_checks
     for (auto it = m_checks.begin(); it != m_checks.end();) {
         if (now - it->at < 15000) { ++it; continue; }
-        const Check c = *it;   // the server did not answer
+        unanswered << *it;   // the server did not answer
         it = m_checks.erase(it);
-        if (c.link) c.link->drop();
     }
+    for (const Check &c : std::as_const(unanswered))
+        if (c.link) c.link->drop();
     for (auto it = m_hosts.begin(); it != m_hosts.end();)
         it = now - it->seen > 60000 && it->liarUntil <= now ? m_hosts.erase(it) : std::next(it);
     pumpPierces();

@@ -8,6 +8,7 @@
 
 #include <QtNetwork/QHostAddress>
 
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QJsonArray>
@@ -600,6 +601,11 @@ static QByteArray builtinBytes(const QByteArray &builtinOverride, QStringList *m
     return QByteArray();
 }
 
+bool needsLocalAnswer(const ProviderDef &d)   // [localidx-618]
+{
+    return d.side == mx::netpolicy::HostClass::Local && (d.userDefined || d.origin != QLatin1String("builtin"));
+}
+
 QSet<QString> builtinProviderIds(const QByteArray &builtinOverride)
 {
     QSet<QString> ids;
@@ -696,6 +702,9 @@ ProviderSet loadProviderFiles(const QList<ProviderFile> &files, const QByteArray
         }
         d.origin = origin.value(id);
         d.userDefined = userDefined.contains(id);
+        // [localidx-618] QJsonObject keeps its keys in order: the same definition gives the same bytes
+        d.fingerprint = QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(objs.value(id)).toJson(QJsonDocument::Compact),
+                                                                     QCryptographicHash::Sha256).toHex());
         set.providers << d;
     }
     return set;

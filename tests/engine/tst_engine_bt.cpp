@@ -3,14 +3,20 @@
 // node A seeds a file; the engine (node B) downloads the same torrent from A AND from a fake HTTP
 // mirror at the same time; pieces from the mirror go through reservePieces + injectPiece.
 #include <QtCore/QElapsedTimer>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
+#include <atomic>
+#include <QtCore/QScopeGuard>
 #include <QtTest/QTest>
 
+#include "core/dao.h"
 #include "bt_plugin.h"
 #include "core/engine/download.h"
 #include "core/library.h"
 #include "engine_env.h"
 #include "mxhash/ed2k.h"
 #include "mx/download_order.h"
+#include "mx/file_fate.h"   // [btfix10-618] (8) the drive's identity
 #include "mx/trash.h"
 
 using namespace mx;
@@ -97,6 +103,17 @@ private slots:
     void editedTrackers();                       // [trk-1]
     void repairOfASharedTorrent();               // [iss-47] round 2
     void revReaddAtOnceWithRealLibtorrent();     // [rev-readd-617]
+    void heldSeedSeedsWhenBack();                // [btaway-618] round 3
+    void heldSeedDeleteWaitsForItsDrive();       // [btaway-618] round 3
+    void heldSeedTakenWhereItIsNow();            // [btaway-618] round 6
+    void heldDownloadTakenWhereItIsNow();        // [btaway-618] round 6
+    void finishedFileGoneNoFetch();              // [btaway-618] round 6: the general rule, the proof row
+    void finishedPieceDamagedNoFetch_data();
+    void finishedPieceDamagedNoFetch();          // [btaway-618] round 6: a piece damaged, a normal start; and Verify File
+    void sameTorrentAgainNoSecondRow_data();     // [btfix10-618] (8)
+    void sameTorrentAgainNoSecondRow();
+    void heldTakeDeleteDuringJudge();   // [btaway-618] review r6
+    void heldTakeDeleteDuringJudgeZeros();   // [btaway-618] review r6 recheck (the reviewer's row)
 
 private:
     void run(bool withPeer);
@@ -226,7 +243,7 @@ void TstEngineBt::promotionWithRealLibtorrent()
     BtNode b(env.root + QStringLiteral("/nodeB"));
     QVERIFY(b.start());
     auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
-    auto *links = env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
+    env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
     ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
     SourceConfig c;
     c.data = data;
@@ -242,14 +259,17 @@ void TstEngineBt::promotionWithRealLibtorrent()
     r.size = data.size();
     r.hashes = hashesOf(data, 2);
     r.sources = {s};
+    {   // the torrent of this file is a link this program proved itself (its library hashed the file and made the
+        // torrent): it may take the download over (checked against a held piece); a torrent only another party named
+        // would never run for a download with a chosen file hash
+        FileHashes all = r.hashes;
+        all.btih = QByteArray::fromHex(tid.toLatin1());
+        HashLinksDao(env.db.get()).upsert(all, data.size(), QStringLiteral("promo.bin"), QStringLiteral("library"));
+    }
     const QString id = env.engine->download(r);
     QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= P; }, 30000));
     QCOMPARE(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("part"));
     const qint64 verifiedBefore = env.info(id).done;
-    // the hash-link registry tells us the torrent of this file (a hint: checked against a piece)
-    FileHashes all = r.hashes;
-    all.btih = QByteArray::fromHex(tid.toLatin1());
-    links->emitHashLinks(r.hashes, all, data.size());
     QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(tid); }, 10000));
     // [trk-1] the torrent among the sources of a download from several networks has trackers to edit
     const QString tracker = QStringLiteral("udp://127.0.0.1:9/mine");
@@ -311,7 +331,7 @@ void TstEngineBt::promotedFileStaysBusy()
     QVERIFY(b.start());
     b.ctl->setRateLimits(1024 * 1024, 0);   // the torrent part takes a while
     auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
-    auto *links = env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
+    env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
     ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
     SourceConfig c;
     c.data = data;
@@ -326,11 +346,15 @@ void TstEngineBt::promotedFileStaysBusy()
     r.size = data.size();
     r.hashes = hashesOf(data, 2);
     r.sources = {s};
+    {   // the torrent of this file is a link this program proved itself (its library hashed the file and made the
+        // torrent): it may take the download over (checked against a held piece); a torrent only another party named
+        // would never run for a download with a chosen file hash
+        FileHashes all = r.hashes;
+        all.btih = QByteArray::fromHex(tid.toLatin1());
+        HashLinksDao(env.db.get()).upsert(all, data.size(), QStringLiteral("promo.bin"), QStringLiteral("library"));
+    }
     const QString id = env.engine->download(r);
     QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= P; }, 30000));
-    FileHashes all = r.hashes;
-    all.btih = QByteArray::fromHex(tid.toLatin1());
-    links->emitHashLinks(r.hashes, all, data.size());
     QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(tid); }, 10000));
     b.ctl->addPeer(tid, a.endpoint());
     QVERIFY(QTest::qWaitFor([&] { return env.engine->debugInfo(id).value(QStringLiteral("store")).toString() == QLatin1String("torrent"); }, 30000));
@@ -987,4 +1011,880 @@ void TstEngineBt::revReaddAtOnceWithRealLibtorrent()
 }
 
 QTEST_GUILESS_MAIN(TstEngineBt)
+// [btaway-618] round 3 (review): a finished torrent download whose folder is away at a start is held by the worker; when
+// its folder is back it seeds (the engine does not pause it: a finished row is never "active"), the resume data written
+// then says so, and at the next start it seeds again
+void TstEngineBt::heldSeedSeedsWhenBack()
+{
+    Env env(QStringLiteral("bt-held-seed"));
+    const QByteArray data = randomBytes(3 * 1024 * 1024 + 77, 6180);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 09.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 09.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};   // before the node goes away (idempotent)
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).paused; }, 10000));
+    const QString inc = env.engine->incomingDir();
+    const auto restart = [&] {
+        env.engineDown(true);
+        b.reset();
+        b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+        return b->start();
+    };
+    env.engineDown(true);
+    b.reset();
+    const QString away = env.root + QStringLiteral("/incoming-away");
+    QVERIFY(QDir().rename(inc, away));   // its drive is away at the start
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return !b->be->snapshot(tid).folderWaiting.isEmpty(); }, 10000), "not held");
+    QTest::qWait(1500);
+    qInfo("held: %s", qPrintable(QString(env.info(id).statusText)));   // a finished row: its status stays (it is not running)
+    QVERIFY(QDir().rename(away, inc));
+    QVERIFY2(QTest::qWaitFor([&] { return b->be->snapshot(tid).folderWaiting.isEmpty() && b->be->snapshot(tid).finished; }, 40000), "not back");
+    QTest::qWait(3000);   // the engine has heard of it (and would have paused it)
+    qInfo("back: paused %d, %s", int(b->be->snapshot(tid).paused), qPrintable(QString(env.info(id).statusText)));
+    QVERIFY2(!b->be->snapshot(tid).paused, "a finished torrent is paused when its folder is back");
+    QVERIFY(restart());   // its resume data written at the close
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY(QTest::qWaitFor([&] { return b->be->snapshot(tid).finished; }, 20000));
+    QTest::qWait(3000);
+    qInfo("the next start: paused %d, %s", int(b->be->snapshot(tid).paused), qPrintable(QString(env.info(id).statusText)));
+    QVERIFY2(!b->be->snapshot(tid).paused, "it does not seed at the next start");
+    QVERIFY(env.info(id).state == TransferState::Completed);
+    env.engineDown(true);
+}
+
+// [btaway-618] round 3: Remove with Delete Files of a finished torrent held at a start because the drive of its folder is
+// away (its row has no torrent store: the delete learns the hold and the noted drive from the snapshot): nothing is
+// deleted, the user is told, the delete waits; the next start with the drive there deletes its file. (A drive away is a
+// folder whose parent cannot be looked into here)
+void TstEngineBt::heldSeedDeleteWaitsForItsDrive()
+{
+#ifdef Q_OS_WIN
+    QSKIP("a folder that cannot be looked into is made with POSIX permissions");
+#else
+    Env env(QStringLiteral("bt-held-del"));
+    const QString mnt = env.root + QStringLiteral("/mnt");
+    const QString drive = mnt + QStringLiteral("/drive");
+    env.settings.setValue(QString(keys::transfers::IncomingDir), drive + QStringLiteral("/incoming"));
+    const QByteArray data = randomBytes(2 * 1024 * 1024 + 99, 6181);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 10.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 10.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    const QString file = env.info(id).savePath;
+    QVERIFY(file.startsWith(drive + QLatin1Char('/')));
+    QTest::qWait(1500);   // its drive noted (the worker's tick)
+    env.engineDown(true);
+    b.reset();
+    const QString away = env.root + QStringLiteral("/drive-away");
+    const QString fileAway = away + file.mid(drive.size());
+    const auto openMnt = [&] { QFile::setPermissions(mnt, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner); };
+    const auto restore = qScopeGuard(openMnt);
+    QVERIFY(QDir().rename(drive, away));
+    QVERIFY(QFile::setPermissions(mnt, QFileDevice::WriteOwner | QFileDevice::ExeOwner));   // cannot be looked into
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return !b->be->snapshot(tid).folderWaiting.isEmpty(); }, 10000), "not held");
+    QVERIFY2(!b->be->snapshot(tid).folderDrive.isEmpty(), "no drive noted");
+    QSignalSpy told(env.engine.get(), &TransferService::downloadFilesDeleted);
+    env.engine->removeDownload(id, FileRemoval::Delete);
+    QVERIFY(QTest::qWaitFor([&] { return !told.isEmpty(); }, 15000));
+    const QString why = told.first().at(5).toStringList().join(QLatin1Char('\n'));
+    qInfo("told: %s", qPrintable(why));
+    QVERIFY2(why.contains(QStringLiteral("its drive is not connected")), qPrintable(why));
+    QVERIFY(told.first().at(3).toStringList().isEmpty());
+    env.engineDown(true);
+    b.reset();
+    QVERIFY(QFileInfo::exists(fileAway));
+    openMnt();
+    QVERIFY(QDir().rename(away, drive));
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(file); }, 20000), "its file stayed once its drive was back");
+    env.engineDown(true);
+#endif
+}
+
+// [btfix10-618] (8) the same .torrent opened again (a copy of it, as the user's second start of the program with it on its
+// command line or Add Torrent does: the window's path, askFiles) while its finished row is whole and seeds, held for a file
+// that is gone (T4), kept as changed, or held for its folder: no second row of the torrent; the request is the row that is
+// here (its id), and the window's question ("here already") knows it when the row is finished and whole
+void TstEngineBt::sameTorrentAgainNoSecondRow_data()
+{
+    QTest::addColumn<QString>("state");
+    for (const char *k : {"whole", "gone", "kept", "held", "kept, Verify File"}) QTest::newRow(k) << QString::fromLatin1(k);
+}
+
+void TstEngineBt::sameTorrentAgainNoSecondRow()
+{
+    QFETCH(QString, state);
+    // "kept, Verify File": (2a) the Status tip of the kept row says why; (6) Verify File's repair shows the status of a row
+    // that runs, never "its files are not all in its folder" (the file is there)
+    const bool verifyRow = state.startsWith(QLatin1String("kept, "));
+    if (verifyRow) state = QStringLiteral("kept");
+    Env env(QStringLiteral("bt-again-") + state + (verifyRow ? QStringLiteral("-v") : QString()));
+    const QByteArray data = randomBytes(2 * 1024 * 1024 + 501, 6301);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 31.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 31.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    const QString file = env.info(id).savePath;
+    const QString recordFile = env.root + QStringLiteral("/nodeB/bt/torrents/") + tid + QStringLiteral(".json");
+    const auto recordHas = [&](const char *key) {
+        QFile rf(recordFile);
+        return rf.open(QIODevice::ReadOnly) && rf.readAll().contains(key);
+    };
+    QVERIFY2(QTest::qWaitFor([&] { return recordHas("\"origins\"") && recordHas("\"dataDrive\""); }, 20000), "the file's origin was not noted");
+    QTest::qWait(1500);
+    const auto status = [&] { return QString(env.info(id).statusText); };
+    if (state != QLatin1String("whole")) {
+        env.engineDown(true);
+        b.reset();
+        if (state == QLatin1String("gone")) {
+            QVERIFY(QFile::remove(file));
+        } else {   // the user's bytes in the middle of it, the size stays
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::ReadWrite) && f.seek(1024 * 1024 + 100));
+            QCOMPARE(f.write(QByteArray(4096, 'u')), qint64(4096));
+        }
+        if (state == QLatin1String("held")) {   // and the drive noted for its data is another one: held, its files not proven
+            QFile rf(recordFile);
+            QVERIFY(rf.open(QIODevice::ReadOnly));
+            QVariantMap m = QJsonDocument::fromJson(rf.readAll()).object().toVariantMap();
+            rf.close();
+            const QString noted = m.value(QStringLiteral("dataDrive")).toString();
+            const QString kind = mx::volumeIdentityOf(noted).section(QLatin1Char(':'), 0, 0);
+            if (kind.isEmpty()) QSKIP("no identity read for this drive here");
+            m.insert(QStringLiteral("dataDrive"), mx::normalizedRoot(noted) + QLatin1Char('|') + kind + QStringLiteral(":0badd71e"));
+            QVERIFY(rf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            rf.write(QJsonDocument(QJsonObject::fromVariantMap(m)).toJson());
+        }
+        b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+        QVERIFY(b->start());
+        env.engineUp(b->be, b->plugin.get());
+        const QString want = state == QLatin1String("gone") ? QStringLiteral("not all in its folder")
+                             : state == QLatin1String("kept") ? QStringLiteral("a file was changed")
+                                                              : QStringLiteral("Waiting: its files are not confirmed");   // (5) B
+        QVERIFY2(QTest::qWaitFor([&] { return status().contains(want); }, 40000), qPrintable(status()));
+    }
+    // the same torrent again: a copy of the .torrent elsewhere, through the window's path
+    const QString copy = env.root + QStringLiteral("/Downloads/Sample Show 31 (copy).torrent");
+    QVERIFY(QDir().mkpath(QFileInfo(copy).absolutePath()));
+    QVERIFY(QFile::copy(torrentFile, copy));
+    const int rows = env.engine->downloads().size();
+    DownloadRequest again;
+    again.uri = copy;
+    again.askFiles = true;
+    const QList<HereFile> here = env.engine->hereFor(again);
+    QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+    const QString got = env.engine->download(again);
+    QTest::qWait(4000);
+    qInfo("%s: the request gave %s (row %s), %d rows (%d before), here %d; row: %s", qPrintable(state), qPrintable(got), qPrintable(id),
+          int(env.engine->downloads().size()), rows, int(here.size()), qPrintable(status()));
+    QCOMPARE(env.engine->downloads().size(), rows);   // no second row
+    QCOMPARE(got, id);
+    if (state == QLatin1String("whole")) QVERIFY2(!here.isEmpty() && here.first().rowId == id, "the window does not know it is here");
+    if (state != QLatin1String("whole")) QVERIFY2(here.isEmpty(), "the window says \"you already have this file\"");   // [btfix11-618]
+    if (state == QLatin1String("kept")) {
+        bool told = false;
+        for (const QList<QVariant> &n : std::as_const(notices))
+            told = told || (n.at(0).toString() == id && n.at(1).toString().contains(QStringLiteral("Verify File repairs it and overwrites the change")));
+        QVERIFY2(told, "the kept row's reason was not told");
+    }
+    if (state != QLatin1String("whole")) QVERIFY2(!status().contains(QStringLiteral("choose its files")), qPrintable(status()));
+    if (!verifyRow) return;
+    QVERIFY2(QString(env.info(id).diagnosis).contains(QStringLiteral("so it is not shared. Verify File repairs it")), qPrintable(QString(env.info(id).diagnosis)));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY(env.engine->verifyDownload(id));
+    QStringList seen;
+    QElapsedTimer clock;
+    clock.start();
+    while (clock.elapsed() < 90000) {
+        const TransferInfo t = env.info(id);
+        if (seen.isEmpty() || seen.last() != QString(t.statusText)) seen << QString(t.statusText);
+        if (t.state == TransferState::Completed && QString(t.statusText).contains(QStringLiteral("seeding")) && !QString(t.statusText).contains(QStringLiteral("not")))
+            break;
+        QTest::qWait(20);
+    }
+    qInfo("the statuses of the repair: %s", qPrintable(seen.join(QStringLiteral(" | "))));
+    for (const QString &x : std::as_const(seen)) QVERIFY2(!x.contains(QStringLiteral("not all in its folder")), qPrintable(x));
+    QFile f(file);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    QVERIFY2(f.readAll() == data, "the file was not repaired");
+}
+
 #include "tst_engine_bt.moc"
+
+// [btaway-618] round 6: a finished torrent held at a start because the drive of its folder is away: its row says
+// "Waiting for its folder", its tip says why and the way out; the user copied its folder elsewhere and chooses it with
+// Change Destination ("the files are here now"): it is checked there and seeds from there, the row's path goes there. A
+// later Remove with Delete Files deletes its file there; the folder of before, back by then, is never touched
+void TstEngineBt::heldSeedTakenWhereItIsNow()
+{
+    Env env(QStringLiteral("bt-held-take"));
+    const QByteArray data = randomBytes(2 * 1024 * 1024 + 4321, 6182);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 11.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 11.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    QTest::qWait(1500);   // its drive noted (the worker's tick)
+    const QString inc = QDir::cleanPath(env.engine->incomingDir());
+    const QString file = env.info(id).savePath;
+    QVERIFY(file.startsWith(inc + QLatin1Char('/')));
+    env.engineDown(true);
+    b.reset();
+    const QString away = env.root + QStringLiteral("/incoming-away");
+    const QString now = env.root + QStringLiteral("/copied");
+    QVERIFY(QDir().rename(inc, away));
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return !b->be->snapshot(tid).folderWaiting.isEmpty(); }, 10000), "not held");
+    QVERIFY2(QTest::qWaitFor([&] { return QString(env.info(id).statusText) == QStringLiteral("Waiting for its folder"); }, 10000),
+             qPrintable(QString(env.info(id).statusText)));
+    const TransferInfo held = env.info(id);
+    qInfo("held: %s | %s | %s", qPrintable(QString(held.statusText)), qPrintable(QString(held.diagnosis)), qPrintable(held.waitingFolder));
+    QVERIFY(QString(held.diagnosis).contains(QStringLiteral("is not there now")));
+    QCOMPARE(held.waitingFolder, inc);
+    QVERIFY(held.state == TransferState::Completed);
+    // [btaway-618] 6.18: no take of a torrent (docs/status): the seed's tip says that sharing goes on by itself, without
+    // "choose Change Destination"; Change Destination is refused and changes nothing; the folder back: it seeds there
+    QVERIFY2(QString(held.diagnosis).endsWith(QStringLiteral("Sharing goes on by itself when the folder is back.")), qPrintable(QString(held.diagnosis)));
+    QVERIFY(!held.waitingTakeable);
+    QVERIFY(QDir().rename(away, now));   // copied elsewhere (here: moved)
+    QVERIFY(!env.engine->setDownloadTarget(id, now));
+    QTest::qWait(1500);
+    QCOMPARE(env.info(id).waitingFolder, inc);
+    QCOMPARE(env.info(id).savePath, file);
+    QCOMPARE(QDir::cleanPath(b->be->snapshot(tid).folderWaiting), inc);
+    QVERIFY(QDir().rename(now, inc));   // the folder back where it was
+    QVERIFY2(QTest::qWaitFor([&] { const TorrentSnapshot x = b->be->snapshot(tid); return x.folderWaiting.isEmpty() && x.finished && x.state != TransferState::Verifying; }, 40000),
+             "not back when its folder came back");
+    QVERIFY2(QTest::qWaitFor([&] { return env.info(id).waitingFolder.isEmpty(); }, 10000), "the row still waits");
+    QCOMPARE(env.info(id).savePath, file);
+    QVERIFY(!b->be->snapshot(tid).paused);   // it seeds
+    env.engineDown(true);
+    return;
+    QVERIFY(env.engine->setDownloadTarget(id, now));   // (6.17 rows of the take, kept for a later version)
+    QVERIFY2(QTest::qWaitFor([&] { const TorrentSnapshot x = b->be->snapshot(tid); return x.folderWaiting.isEmpty() && x.finished && x.state != TransferState::Verifying; }, 40000),
+             "not taken up in the folder chosen");
+    QTest::qWait(1500);
+    const TransferInfo t = env.info(id);
+    qInfo("taken: %s | %s", qPrintable(QString(t.statusText)), qPrintable(t.savePath));
+    QVERIFY(t.waitingFolder.isEmpty());
+    QVERIFY2(t.savePath.startsWith(now + QLatin1Char('/')), qPrintable(t.savePath));
+    QVERIFY(!b->be->snapshot(tid).paused);   // it seeds
+    QVERIFY(t.state == TransferState::Completed);
+    // the folder of before back with the user's file at its name; Remove with Delete Files: the file in the folder taken
+    QVERIFY(QDir().mkpath(inc));
+    writeFile(file, QByteArray(777, 'u'));
+    env.engine->removeDownload(id, FileRemoval::Delete);
+    QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(now + file.mid(inc.size())); }, 20000), "its file in the folder taken stayed");
+    QTest::qWait(1000);
+    QCOMPARE(readFile(file), QByteArray(777, 'u'));
+    env.engineDown(true);
+}
+
+// [btaway-618] round 6: an unfinished torrent download held at a start (its drive away); Change Destination through the
+// engine takes its files in the folder chosen: what is there is counted, the rest is fetched there, and it finishes there
+void TstEngineBt::heldDownloadTakenWhereItIsNow()
+{
+    Env env(QStringLiteral("bt-held-take-dl"));
+    const QByteArray data = randomBytes(3 * 1024 * 1024 + 99, 6183);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 12.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 12.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    // added and paused at once, no peer known; the first half of its file written at its place and checked: unfinished,
+    // with data. Paused at the stop: the next start does not run it (its row has no torrent store then)
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    const QString in = QDir::cleanPath(env.engine->incomingDir());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    env.engine->pause(id);
+    QVERIFY(QTest::qWaitFor([&] { return b->be->snapshot(tid).files.size() == 1; }, 30000));
+    QTest::qWait(1000);
+    const QString path = env.info(id).savePath;
+    QVERIFY2(path.startsWith(in + QLatin1Char('/')), qPrintable(path));
+    // [btaway-618] review r6: whole pieces only (1 MiB, a multiple of its piece size): a piece half there that its resume
+    // data does not list is not the torrent's (the judge's rule), and the file would be refused
+    writeFile(path, data.left(1024 * 1024));
+    b->be->recheck(tid);
+    QVERIFY(QTest::qWaitFor([&] { const TorrentSnapshot x = b->be->snapshot(tid); return x.checksDone > 0 && x.files.at(0).done > 0 && x.state != TransferState::Verifying; }, 30000));
+    QTest::qWait(2000);   // its drive noted
+    QVERIFY(!b->be->snapshot(tid).finished);
+    env.engineDown(true);
+    b.reset();
+    const QString now = env.root + QStringLiteral("/moved");
+    QVERIFY(QDir().rename(in, now));
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return !b->be->snapshot(tid).folderWaiting.isEmpty(); }, 10000), "not held");
+    QVERIFY2(QTest::qWaitFor([&] { return env.info(id).waitingFolder == in; }, 10000), qPrintable(env.info(id).waitingFolder));   // (paused: its status says so)
+    // [btaway-618] 6.18: no take of a torrent (docs/status): refused, nothing changed; its tip without "choose Change Destination"
+    QVERIFY(!env.info(id).waitingTakeable);
+    QVERIFY(!QString(env.info(id).diagnosis).contains(QStringLiteral("Change Destination")));
+    QVERIFY(!env.engine->setDownloadTarget(id, now));
+    QTest::qWait(1500);
+    QCOMPARE(env.info(id).waitingFolder, in);
+    QCOMPARE(QDir::cleanPath(b->be->snapshot(tid).folderWaiting), in);
+    QVERIFY(!QFileInfo::exists(in));   // nothing made at the place of before
+    env.engineDown(true);
+    return;
+    QVERIFY(env.engine->setDownloadTarget(id, now));   // (the rows of the take, kept for a later version)
+    env.engine->resume(id);   // (a paused torrent is checked when it runs)
+    QVERIFY2(QTest::qWaitFor([&] { const TorrentSnapshot x = b->be->snapshot(tid); return x.folderWaiting.isEmpty() && x.files.size() == 1 && x.state != TransferState::Verifying && x.files.at(0).done > 0; }, 40000),
+             "not taken up in the folder chosen");
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    QVERIFY2(env.info(id).savePath.startsWith(now + QLatin1Char('/')), qPrintable(env.info(id).savePath));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    QVERIFY(!QFileInfo::exists(in));   // nothing made at the place of before
+    env.engineDown(true);
+}
+
+// [btaway-618] review r6: Remove with Delete Files while the files of a take are judged (the judge held by a test seam):
+// none of the files in the folder taken is proven the torrent's yet (TorrentSnapshot::takePending): nothing there is
+// deleted (the delete waits as one without a noted drive; its files are unproven and stay), also after the judge ends
+void TstEngineBt::heldTakeDeleteDuringJudge()
+{
+    QSKIP("[btaway-618] no take of a torrent in 6.18 (Download::takeHeldAt refuses it: docs/status); kept for a later version");
+    Env env(QStringLiteral("bt-held-take-del"));
+    const QByteArray data = randomBytes(2 * 1024 * 1024 + 1234, 6184);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 12.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 12.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    QTest::qWait(1500);   // its drive noted (the worker's tick)
+    const QString inc = QDir::cleanPath(env.engine->incomingDir());
+    const QString file = env.info(id).savePath;
+    env.engineDown(true);
+    b.reset();
+    const QString now = env.root + QStringLiteral("/copied");
+    QVERIFY(QDir().rename(inc, env.root + QStringLiteral("/incoming-away")));
+    const QString there = now + file.mid(inc.size());
+    writeFile(there, QByteArray(777, 'u'));   // the user's own file at its name in the folder chosen
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return !b->be->snapshot(tid).folderWaiting.isEmpty(); }, 10000), "not held");
+    QVERIFY2(QTest::qWaitFor([&] { return env.info(id).waitingFolder == inc; }, 10000), qPrintable(env.info(id).waitingFolder));
+    const QString hold = env.root + QStringLiteral("/judge-hold");
+    writeFile(hold, "hold");
+    qputenv("MX_TEST_JUDGE_HOLD", QFile::encodeName(hold));
+    const auto unhold = qScopeGuard([&] { qunsetenv("MX_TEST_JUDGE_HOLD"); QFile::remove(hold); });
+    QVERIFY(env.engine->setDownloadTarget(id, now));
+    QVERIFY2(QTest::qWaitFor([&] { return b->be->snapshot(tid).takePending; }, 10000), "the take is not seen");
+    // [btaway-618] review r6 re-check: while its files there are judged its row says it is checked (the text of a check)
+    QVERIFY2(QTest::qWaitFor([&] { return QString(env.info(id).statusText) == transferStateText(TransferState::Verifying); }, 10000),
+             qPrintable(QString(env.info(id).statusText)));
+    QSignalSpy told(env.engine.get(), &TransferService::downloadFilesDeleted);
+    env.engine->removeDownload(id, FileRemoval::Delete);
+    QVERIFY(QTest::qWaitFor([&] { return !told.isEmpty(); }, 15000));
+    qInfo() << "deleted:" << told.first().at(3).toStringList() << "why not:" << told.first().at(5).toStringList();
+    QVERIFY(told.first().at(3).toStringList().isEmpty());
+    QFile::remove(hold);   // the judge ends: its answer finds the torrent gone
+    QTest::qWait(3000);
+    QCOMPARE(readFile(there), QByteArray(777, 'u'));
+    env.engineDown(true);
+    b.reset();
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));   // the next start: the delete that waited
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QTest::qWait(5000);
+    QCOMPARE(readFile(there), QByteArray(777, 'u'));
+}
+
+// [btaway-618] review r6 recheck (the reviewer's row): as heldTakeDeleteDuringJudge, the file at its name in the folder
+// chosen of nothing but zeros of its size (another program's preallocated download): "nothing there is taken for its
+// own" while the files are judged, also not by the zeros rule of the delete (provenOwn), also at the next start
+void TstEngineBt::heldTakeDeleteDuringJudgeZeros()
+{
+    QSKIP("[btaway-618] no take of a torrent in 6.18 (Download::takeHeldAt refuses it: docs/status); kept for a later version");
+    Env env(QStringLiteral("bt-held-take-delz"));
+    const QByteArray data = randomBytes(2 * 1024 * 1024 + 1234, 6184);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 12.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 12.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    QTest::qWait(1500);   // its drive noted (the worker's tick)
+    const QString inc = QDir::cleanPath(env.engine->incomingDir());
+    const QString file = env.info(id).savePath;
+    env.engineDown(true);
+    b.reset();
+    const QString now = env.root + QStringLiteral("/copied");
+    QVERIFY(QDir().rename(inc, env.root + QStringLiteral("/incoming-away")));
+    const QString there = now + file.mid(inc.size());
+    const QByteArray users(data.size(), '\0');   // another program's preallocated file at its name in the folder chosen
+    writeFile(there, users);
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY2(QTest::qWaitFor([&] { return !b->be->snapshot(tid).folderWaiting.isEmpty(); }, 10000), "not held");
+    QVERIFY2(QTest::qWaitFor([&] { return env.info(id).waitingFolder == inc; }, 10000), qPrintable(env.info(id).waitingFolder));
+    const QString hold = env.root + QStringLiteral("/judge-hold");
+    writeFile(hold, "hold");
+    qputenv("MX_TEST_JUDGE_HOLD", QFile::encodeName(hold));
+    const auto unhold = qScopeGuard([&] { qunsetenv("MX_TEST_JUDGE_HOLD"); QFile::remove(hold); });
+    QVERIFY(env.engine->setDownloadTarget(id, now));
+    QVERIFY2(QTest::qWaitFor([&] { return b->be->snapshot(tid).takePending; }, 10000), "the take is not seen");
+    QSignalSpy told(env.engine.get(), &TransferService::downloadFilesDeleted);
+    env.engine->removeDownload(id, FileRemoval::Delete);
+    QVERIFY(QTest::qWaitFor([&] { return !told.isEmpty(); }, 15000));
+    qInfo() << "zeros: deleted:" << told.first().at(3).toStringList() << "why not:" << told.first().at(5).toStringList();
+    QVERIFY(told.first().at(3).toStringList().isEmpty());
+    QFile::remove(hold);   // the judge ends: its answer finds the torrent gone
+    QTest::qWait(3000);
+    QVERIFY2(QFileInfo::exists(there) && readFile(there) == users, "the zero file of another program at its name was deleted");
+    env.engineDown(true);
+    b.reset();
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));   // the next start: the delete that waited
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QTest::qWait(5000);
+    QVERIFY2(QFileInfo::exists(there) && readFile(there) == users, "the zero file of another program at its name was deleted");
+}
+
+// [btaway-618] round 6, the general rule (the PROOF row): a finished torrent with a row never fetches by itself. Its file
+// deleted while OctoMX is closed; at the next start a second node that has everything is there: nothing is downloaded,
+// no file appears, the row says that its files are not all in its folder (and that Resume downloads what is missing)
+void TstEngineBt::finishedFileGoneNoFetch()
+{
+    Env env(QStringLiteral("bt-gone-nofetch"));
+    const QByteArray data = randomBytes(2 * 1024 * 1024 + 555, 6190);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 20.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 20.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    const QString file = env.info(id).savePath;
+    QTest::qWait(2000);
+    env.engineDown(true);
+    b.reset();
+    QVERIFY(QFile::remove(file));   // deleted while OctoMX is closed
+    qint64 sentBefore = -1;
+    for (int k = 0; k < 10; ++k) {   // the seeder's count, once it stands still
+        const qint64 x = a.be->snapshot(tid).uploadedSession;
+        if (x == sentBefore) break;
+        sentBefore = x;
+        QTest::qWait(1000);
+    }
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QTest::qWait(15000);
+    const TorrentSnapshot x = b->be->snapshot(tid);
+    const TransferInfo t = env.info(id);
+    const qint64 sent = a.be->snapshot(tid).uploadedSession - sentBefore;
+    qInfo("after the start: sent by the second node %lld, file there %d (%lld bytes), done %lld, peers %d, row: %s | %s", sent, int(QFileInfo::exists(file)),
+          QFileInfo(file).size(), x.totalDone, x.peers, qPrintable(QString(t.statusText)), qPrintable(QString(t.diagnosis)));
+    QCOMPARE(sent, 0);
+    QVERIFY2(!QFileInfo::exists(file), "a file appeared");
+    QVERIFY2(QString(t.statusText).contains(QStringLiteral("its files are not all in its folder (Resume downloads what is missing)")), qPrintable(QString(t.statusText)));
+    QVERIFY(t.state == TransferState::Completed);
+    QCOMPARE(t.sharing, 0);   // Resume is offered
+    // over a restart too: still nothing fetched
+    env.engineDown(true);
+    b.reset();
+    b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QTest::qWait(8000);
+    QCOMPARE(a.be->snapshot(tid).uploadedSession - sentBefore, 0);
+    QVERIFY2(!QFileInfo::exists(file), "a file appeared after the second start");
+    QVERIFY(QString(env.info(id).statusText).contains(QStringLiteral("its files are not all in its folder")));
+    // only the user's Resume fetches what is missing
+    env.engine->resume(id);
+    QVERIFY2(QTest::qWaitFor([&] { return QFileInfo(file).size() == data.size() && b->be->snapshot(tid).finished; }, 60000), "Resume did not fetch it");
+    QCOMPARE(readFile(file), data);
+    QTest::qWait(2000);
+    qInfo("after Resume: %s", qPrintable(QString(env.info(id).statusText)));
+    QVERIFY(!QString(env.info(id).statusText).contains(QStringLiteral("not all in its folder")));
+    env.engineDown(true);
+}
+
+void TstEngineBt::finishedPieceDamagedNoFetch_data()
+{
+    QTest::addColumn<QString>("how");
+    QTest::newRow("normal start") << QStringLiteral("start");
+    QTest::newRow("Verify File") << QStringLiteral("verify");
+    QTest::newRow("Restart Download") << QStringLiteral("restart");
+    QTest::newRow("moved away, Verify File") << QStringLiteral("moved");
+    QTest::newRow("gone, Restart Download") << QStringLiteral("goneRestart");
+    QTest::newRow("another size, Verify File") << QStringLiteral("sizeVerify");
+    QTest::newRow("longer file") << QStringLiteral("longer");
+    QTest::newRow("damaged record") << QStringLiteral("record");
+}
+
+namespace {
+// [btaway-618] round 8c: the backend's full reads of a changed file at a start (judgeChangedAtStart's line)
+std::atomic<int> g_changedReads{0};
+QtMessageHandler g_prevHandler = nullptr;
+void countChangedReads(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+{
+    if (msg.contains(QLatin1String("changed while OctoMX did not run ("))) ++g_changedReads;
+    if (g_prevHandler) g_prevHandler(type, ctx, msg);
+}
+}
+
+// [btaway-618] round 6 (the general rule): a finished row whose file lost a piece while OctoMX was closed (its size
+// stays). A normal start (no unclean mark, no check asked for): the change is seen (judgeChangedAtStart) and the file is
+// checked in full; nothing is fetched with a seeder there, past libtorrent's optimistic_disk_retry (set to 2 s: it ends the
+// upload mode of an auto-managed torrent by itself).
+// [btaway-618] round 8c (the meeting with the crash rule): the piece has bytes the torrent cannot account for (a wrong piece
+// with bytes that are not zeros: the user's change, or the half-written pieces of a power cut): a plain file of the same
+// size keeps its name and the row is kept as changed (the crash fix's state: "a file was changed", not shared, neither
+// Pause nor Resume). Resume is no way out: also the backend's own resume (its row runs it) writes nothing into it without a
+// check asked for. A second start without the user's act does not read it in full again. Verify File repairs it in place;
+// Restart Download is refused (the delete rules keep the changed file, the new torrent would write into it); the changed
+// file moved away by the user, Verify File fetches the torrent's file whole at its name and the moved file is untouched.
+// "longer file": a changed file of another size keeps the free-name rule (the torrent's file beside it, T4, Resume fetches
+// it there). "damaged record": its backend record is damaged as well (a new record, nothing noted about the file, checked in
+// full, Worker::holdUntilRow): T4 and the user's Resume lifts it (the engine never runs a completed row by itself)
+void TstEngineBt::finishedPieceDamagedNoFetch()
+{
+    QFETCH(QString, how);
+    const bool longer = how == QLatin1String("longer"), damagedRecord = how == QLatin1String("record");
+    qputenv("MX_TEST_DISK_RETRY_S", "2");
+    struct Unset { ~Unset() { qunsetenv("MX_TEST_DISK_RETRY_S"); } } unset;
+    g_changedReads = 0;
+    g_prevHandler = qInstallMessageHandler(countChangedReads);
+    struct Handler { ~Handler() { qInstallMessageHandler(g_prevHandler); } } handler;
+    Env env(QStringLiteral("bt-damage-") + how);
+    const QByteArray data = randomBytes(2 * 1024 * 1024 + 777, 6191);
+    writeFile(env.root + QStringLiteral("/seed/Sample Show 21.mkv"), data);
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    QSignalSpy ready(a.ev, &BitTorrentEvents::seedReady);
+    QString err;
+    QVERIFY2(a.be->seedLocalFile(env.root + QStringLiteral("/seed/Sample Show 21.mkv"), &err), qPrintable(err));
+    QVERIFY(QTest::qWaitFor([&] { return ready.size() == 1; }, 60000));
+    const QString tid = ready.first().at(1).toString();
+    const QString torrentFile = env.root + QStringLiteral("/nodeA/bt/torrents/") + tid + QStringLiteral(".torrent");
+    QVERIFY(QTest::qWaitFor([&] { return QFileInfo(torrentFile).size() > 0; }, 10000));
+    auto b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    DownloadRequest r;
+    r.uri = torrentFile;
+    const QString id = env.engine->download(r);
+    QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty(); }, 10000));
+    b->ctl->addPeer(tid, a.endpoint());
+    QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));
+    const QString file = env.info(id).savePath;
+    QTest::qWait(2000);
+    const QString recordFile = env.root + QStringLiteral("/nodeB/bt/torrents/") + tid + QStringLiteral(".json");
+    const auto originNoted = [&] {   // what the file was when it finished (a change is told from it at the next start)
+        QFile rf(recordFile);
+        return rf.open(QIODevice::ReadOnly) && rf.readAll().contains("\"origins\"");
+    };
+    if (!damagedRecord) QVERIFY2(QTest::qWaitFor(originNoted, 20000), "the file's origin was not noted");
+    env.engineDown(true);
+    b.reset();
+    {   // one piece partly zeroed while OctoMX was closed (the size stays); or bytes added at its end
+        QFile f(file);
+        QVERIFY(f.open(QIODevice::ReadWrite) && f.seek(longer ? f.size() : 1024 * 1024 + 100));
+        QVERIFY(f.write(longer ? randomBytes(1000, 77) : QByteArray(4096, '\0')) == (longer ? 1000 : 4096));
+    }
+    const QByteArray damaged = readFile(file);
+    if (damagedRecord) {   // its backend record cut short (a disk that lied)
+        QFile rf(recordFile);
+        QVERIFY(rf.open(QIODevice::ReadOnly));
+        const QByteArray was = rf.readAll();
+        rf.close();
+        QVERIFY(rf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(rf.write(was.left(was.size() / 2)), qint64(was.size() / 2));
+    }
+    qint64 sentBefore = -1;
+    const auto settle = [&] {
+        sentBefore = -1;
+        for (int k = 0; k < 10; ++k) {
+            const qint64 x = a.be->snapshot(tid).uploadedSession;
+            if (x == sentBefore) break;
+            sentBefore = x;
+            QTest::qWait(1000);
+        }
+    };
+    settle();
+    const auto startB = [&] {
+        b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"));
+        if (!b->start()) return false;
+        env.engineUp(b->be, b->plugin.get());
+        if (!QTest::qWaitFor([&] { return !b->be->snapshot(tid).id.isEmpty() && env.info(id).state == TransferState::Completed; }, 10000)) return false;
+        b->ctl->addPeer(tid, a.endpoint());
+        return true;
+    };
+    QVERIFY(startB());
+    const auto status = [&] { return QString(env.info(id).statusText); };
+    if (longer || damagedRecord) {
+        QVERIFY2(QTest::qWaitFor([&] { return status().contains(QStringLiteral("its files are not all in its folder")); }, 30000), qPrintable(status()));
+        QTest::qWait(10000);   // past optimistic_disk_retry (2 s here)
+        const qint64 sent = a.be->snapshot(tid).uploadedSession - sentBefore;
+        qInfo("after the start: sent %lld, row: %s, at %s", sent, qPrintable(status()), qPrintable(env.info(id).savePath));
+        QCOMPARE(sent, 0);
+        QCOMPARE(env.info(id).sharing, 0);   // Resume is offered
+        if (longer) QVERIFY2(env.info(id).savePath != file, qPrintable(env.info(id).savePath));   // the free name beside it
+        env.engine->resume(id);
+        QVERIFY2(QTest::qWaitFor([&] { return readFile(env.info(id).savePath) == data && b->be->snapshot(tid).finished; }, 60000), "Resume did not fetch it");
+        if (longer) QCOMPARE(readFile(file), damaged);   // never written into
+        QTest::qWait(2000);
+        QVERIFY(!status().contains(QStringLiteral("not all in its folder")));
+        env.engineDown(true);
+        return;
+    }
+    // kept at its name, kept as changed
+    QVERIFY2(QTest::qWaitFor([&] { return status().contains(QStringLiteral("a file was changed")); }, 30000), qPrintable(status()));
+    QCOMPARE(env.info(id).savePath, file);
+    QCOMPARE(g_changedReads.load(), 1);
+    QCOMPARE(env.info(id).sharing, -1);   // neither Pause nor Resume
+    if (how == QLatin1String("verify")) {
+        QVERIFY(env.engine->verifyDownload(id));
+        QVERIFY2(QTest::qWaitFor([&] { return readFile(file) == data && b->be->snapshot(tid).finished; }, 60000), "Verify File did not repair it");
+        QCOMPARE(env.info(id).savePath, file);   // repaired in place
+        QTest::qWait(2000);
+        qInfo("after Verify File: %s", qPrintable(status()));
+        QVERIFY(!status().contains(QStringLiteral("a file was changed")));
+        env.engineDown(true);
+        return;
+    }
+    if (how == QLatin1String("restart")) {   // refused: the delete rules would keep the file and the new torrent write into it
+        QString why;
+        QVERIFY(!env.engine->canRestartDownload(id, &why));
+        QVERIFY2(why.contains(QStringLiteral("Restart Download would write into it")), qPrintable(why));
+        QVERIFY(!env.engine->restartDownload(id));
+        QTest::qWait(8000);
+        QCOMPARE(a.be->snapshot(tid).uploadedSession - sentBefore, 0);
+        QCOMPARE(readFile(file), damaged);
+        QCOMPARE(env.info(id).savePath, file);
+        QVERIFY(status().contains(QStringLiteral("Verify File repairs it")));
+        env.engineDown(true);
+        return;
+    }
+    if (how == QLatin1String("goneRestart")) {   // nothing at its name: nothing to write over, Restart Download is offered
+        QVERIFY(QFile::remove(file));
+        // (Windows, a drive without POSIX deletes, and wine: a deleted file keeps its name until the last program that has
+        // it open closes it; until then it is there)
+        QElapsedTimer gone;
+        gone.start();
+        const bool away = QTest::qWaitFor([&] { return !QFileInfo::exists(file); }, 60000);
+        qInfo("deleted: its name was free after %lld ms (%d)", gone.elapsed(), int(away));
+        QVERIFY(away);
+        QString why;
+        QVERIFY2(env.engine->canRestartDownload(id, &why), qPrintable(why));
+        QVERIFY(env.engine->restartDownload(id));
+        int tick = 0;
+        QVERIFY2(QTest::qWaitFor([&] {
+            if (tick++ % 40 == 0) b->ctl->addPeer(tid, a.endpoint());
+            return env.info(id).state == TransferState::Completed && readFile(env.info(id).savePath) == data;
+        }, 90000), qPrintable(status()));
+        env.engineDown(true);
+        return;
+    }
+    if (how == QLatin1String("sizeVerify")) {   // another size now: Verify cannot read it, Restart is not named (refused)
+        {
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::Append));
+            QCOMPARE(f.write(randomBytes(500, 78)), qint64(500));
+        }
+        const QByteArray longer = readFile(file);
+        QVERIFY(!env.engine->canRestartDownload(id));
+        QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+        env.engine->verifyDownload(id);
+        QVERIFY(QTest::qWaitFor([&] { return !notices.isEmpty(); }, 20000));
+        const QString text = notices.last().at(1).toString();
+        qInfo("Verify File: %s | %s", qPrintable(text), qPrintable(status()));
+        QVERIFY2(text.contains(QStringLiteral("Restart Download would write into it")), qPrintable(text));
+        QVERIFY2(status().contains(QStringLiteral("a file was changed")) && !status().contains(QStringLiteral("Restart")), qPrintable(status()));
+        QCOMPARE(readFile(file), longer);
+        env.engineDown(true);
+        return;
+    }
+    if (how == QLatin1String("moved")) {   // the user keeps the changed file: moved away, then Verify File fetches the torrent's
+        const QString kept = env.root + QStringLiteral("/kept-by-the-user.mkv");
+        QVERIFY(QFile::rename(file, kept));
+        QVERIFY(env.engine->verifyDownload(id));
+        int tick = 0;
+        QVERIFY2(QTest::qWaitFor([&] {
+            if (tick++ % 40 == 0) b->ctl->addPeer(tid, a.endpoint());
+            return readFile(file) == data && b->be->snapshot(tid).finished;
+        }, 60000), qPrintable(QStringLiteral("Verify File did not fetch it: ") + status()));
+        QCOMPARE(env.info(id).savePath, file);
+        QCOMPARE(readFile(kept), damaged);
+        env.engineDown(true);
+        return;
+    }
+    QTest::qWait(10000);   // past optimistic_disk_retry (2 s here)
+    QCOMPARE(a.be->snapshot(tid).uploadedSession - sentBefore, 0);
+    QCOMPARE(readFile(file), damaged);
+    // Resume is no way out: the engine's (refused: its row is kept as changed), and the backend's own (its row runs it, the
+    // user resumed it) without a check asked for
+    env.engine->resume(id);
+    b->be->resumeTorrent(tid);
+    b->be->setSeedingPaused(tid, false);
+    QTest::qWait(8000);
+    qInfo("after Resume: sent %lld, row: %s", a.be->snapshot(tid).uploadedSession - sentBefore, qPrintable(status()));
+    QCOMPARE(a.be->snapshot(tid).uploadedSession - sentBefore, 0);
+    QCOMPARE(readFile(file), damaged);
+    QVERIFY(status().contains(QStringLiteral("a file was changed")));
+    {   // [btaway-618] round 8d: Select Files on it is refused with its reason (it would run and write into the file)
+        QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+        env.engine->setWantedFiles(id, {-1});
+        QVERIFY2(QTest::qWaitFor([&] { return !notices.isEmpty(); }, 5000), "Select Files was not refused");
+        QVERIFY2(notices.last().at(1).toString().contains(QStringLiteral("Verify File repairs it and overwrites the change")), qPrintable(notices.last().at(1).toString()));
+        QVERIFY(env.info(id).state == TransferState::Completed && status().contains(QStringLiteral("a file was changed")));
+    }
+    {   // [btfix9-618] nor moved to the other session ("only over I2P"): refused with its reason, not offered
+        // [uifix-618] still told as a torrent (the tip of its greyed Pause, the Network column)
+        QCOMPARE(env.info(id).i2pMode, 0);
+        QVERIFY(env.info(id).i2pLocked);
+        QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+        QVERIFY(!env.engine->setI2pMode(id, int(I2pMode::Only)));
+        QVERIFY2(!notices.isEmpty() && notices.last().at(1).toString().contains(QStringLiteral("Verify File repairs it and overwrites the change")),
+                 "the move to I2P was not refused with the row's reason");
+        QCOMPARE(b->be->torrentI2pMode(tid), I2pMode::Off);
+        QVERIFY(status().contains(QStringLiteral("a file was changed")));
+    }
+    // a second start without the user's act: the same state, the file not read in full again
+    env.engineDown(true);
+    b.reset();
+    settle();
+    QVERIFY(startB());
+    QVERIFY2(QTest::qWaitFor([&] { return status().contains(QStringLiteral("a file was changed")); }, 30000), qPrintable(status()));
+    QTest::qWait(8000);
+    QCOMPARE(g_changedReads.load(), 1);
+    QCOMPARE(a.be->snapshot(tid).uploadedSession - sentBefore, 0);
+    QCOMPARE(readFile(file), damaged);
+    QCOMPARE(env.info(id).sharing, -1);
+    env.engineDown(true);
+}

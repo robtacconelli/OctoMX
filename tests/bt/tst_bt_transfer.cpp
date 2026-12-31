@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // OctoMX: BitTorrent plugin: seed/download, pause/resume/remove, wanted files, URL add.
+#include <QtCore/QDateTime>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QUrl>
 #include <QtCore/QUrlQuery>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
+
+#include <libtorrent/read_resume_data.hpp>
 
 #include "bt_test_util.h"
 #include "mx/net_policy.h"
@@ -21,7 +24,40 @@ private slots:
     void addFromHttpUrl();
     void aTorrentLinkIsNotSentHomeByTheInternet();
     void liveReconfigureAndServers();
+    void aSeedOfEightToFifteenPiecesIsKeptInTheResumeData();   // [lt4-618]
+    void aGoodPeerInOneFailedPieceIsNotBanned();               // [lt4-618]
 };
+
+namespace {
+// [lt4-618] the resume data a node wrote for a torrent (empty params when it cannot be read)
+lt::add_torrent_params resumeOf(const Node &n, const QString &id, bool *ok)
+{
+    QFile f(n.profile + QStringLiteral("/bt/torrents/%1.fastresume").arg(id));
+    *ok = f.open(QIODevice::ReadOnly);
+    if (!*ok) return {};
+    const QByteArray b = f.readAll();
+    lt::error_code ec;
+    lt::add_torrent_params p = lt::read_resume_data(lt::span<char const>(b.constData(), b.size()), ec);
+    *ok = !ec;
+    return p;
+}
+
+QDateTime resumeTime(const Node &n, const QString &id)
+{
+    return QFileInfo(n.profile + QStringLiteral("/bt/torrents/%1.fastresume").arg(id)).lastModified();
+}
+
+// [lt4-618] the index of the file of a torrent whose path ends with this name (-1: none)
+int fileIndex(const QByteArray &tor, const QString &name)
+{
+    lt::error_code ec;
+    const lt::add_torrent_params parsed = lt::load_torrent_buffer(lt::span<char const>(tor.constData(), tor.size()), ec, lt::load_torrent_limits{});
+    if (!parsed.ti) return -1;
+    for (int i = 0; i < parsed.ti->num_files(); ++i)
+        if (QString::fromStdString(parsed.ti->layout().file_path(lt::file_index_t(i))).endsWith(name)) return i;
+    return -1;
+}
+} // namespace
 
 void TstBtTransfer::seedLocalFileAndDownload()
 {
@@ -456,6 +492,134 @@ void TstBtTransfer::liveReconfigureAndServers()
     m.plugin->removeServer(QStringLiteral("192.0.2.7:6881"));
     QVERIFY(!QFile(profile + QStringLiteral("/bt/nodes.json")).open(QIODevice::ReadOnly)
             || !readRange(profile + QStringLiteral("/bt/nodes.json"), 0, 4096).contains("192.0.2.7"));
+}
+
+// [lt4-618] libtorrent counts how far it trusts a peer in a field of 4 bits ([-7, 7]); each piece the peer helped to pass
+// adds one, up to 8 before the patch -trust-points (tools/patches), and 8 was kept as -8. A peer that had sent 8 to 15
+// good pieces was then taken for one that sends bad data: left out of the resume data. Here one seed sends exactly the
+// 10 pieces of the file that is wanted, of a torrent of 26
+void TstBtTransfer::aSeedOfEightToFifteenPiecesIsKeptInTheResumeData()
+{
+    constexpr int kSmall = 64 * 1024;
+    const QString root = freshDir(QStringLiteral("trust1"));
+    const QString bundle = root + QStringLiteral("/share/Trust");
+    makeFile(bundle + QStringLiteral("/a.bin"), 10 * kSmall, 21);
+    makeFile(bundle + QStringLiteral("/b.bin"), 16 * kSmall, 22);
+    const QByteArray tor = makeTorrent(bundle, kSmall);
+    const QString id = infoHashOf(tor);
+    const int iA = fileIndex(tor, QStringLiteral("a.bin"));
+    QVERIFY(iA >= 0);
+
+    Node s(root + QStringLiteral("/s")), d(root + QStringLiteral("/d"));
+    s.create();
+    d.create();
+    QVERIFY(s.start());
+    QVERIFY(d.start());
+    QString err;
+    QCOMPARE(s.be->addTorrent(QString(), tor, root + QStringLiteral("/share"), false, {}, &err), id);
+    QVERIFY(QTest::qWaitFor([&] { return s.snap(id).finished; }, 30000));
+    QCOMPARE(s.snap(id).numPieces, 26);
+
+    const QString dl = root + QStringLiteral("/d-dl");
+    QCOMPARE(d.be->addTorrent(QString(), tor, dl, false, {iA}, &err), id);
+    d.ctl->addPeer(id, s.endpoint());
+    QVERIFY2(QTest::qWaitFor([&] { return d.finished.contains(id); }, 60000), qPrintable(d.snap(id).statusText));
+    QCOMPARE(QSet<int>(d.done[id].cbegin(), d.done[id].cend()).size(), 10);
+    QVERIFY(d.failed[id].isEmpty());
+    QCOMPARE(sha1File(dl + QStringLiteral("/Trust/a.bin")), sha1File(bundle + QStringLiteral("/a.bin")));
+
+    // the resume data written once the wanted file is there holds its 10 pieces, and the seed they came from
+    bool ok = false;
+    QVERIFY(QTest::qWaitFor([&] { return resumeOf(d, id, &ok).have_pieces.count() == 10 && ok; }, 15000));
+    const lt::add_torrent_params p = resumeOf(d, id, &ok);
+    QVERIFY(ok);
+    QStringList saved;
+    for (const lt::tcp::endpoint &e : p.peers) saved << QStringLiteral("%1:%2").arg(QString::fromStdString(e.address().to_string())).arg(e.port());
+    QVERIFY2(saved.contains(s.endpoint()), qPrintable(saved.join(QLatin1Char(' ')) + QStringLiteral(" (seed %1)").arg(s.endpoint())));
+    QCOMPARE(int(p.banned_peers.size()), 0);
+}
+
+// [lt4-618] a piece that fails its check made up of the blocks of two peers: libtorrent takes two trust points from each
+// and bans one whose points fall to -7. A good peer that had sent 8 good pieces had 8, kept as -8, and was banned for
+// a piece another peer spoiled. Here p sends the 8 pieces of a.bin, then the first blocks of the piece of b.bin, slowly,
+// and stops (paused); q, whose copy of that piece is spoiled, sends the rest
+void TstBtTransfer::aGoodPeerInOneFailedPieceIsNotBanned()
+{
+    constexpr int kBlock = 16 * 1024;
+    constexpr int kBig = 256 * 1024;   // 16 blocks
+    const QString root = freshDir(QStringLiteral("trust2"));
+    const QString bundle = root + QStringLiteral("/share/Trust");
+    makeFile(bundle + QStringLiteral("/a.bin"), 8 * kBig, 31);
+    makeFile(bundle + QStringLiteral("/b.bin"), kBig, 32);
+    const QByteArray tor = makeTorrent(bundle, kBig);
+    const QString id = infoHashOf(tor);
+    const int iA = fileIndex(tor, QStringLiteral("a.bin")), iB = fileIndex(tor, QStringLiteral("b.bin"));
+    QVERIFY(iA >= 0 && iB >= 0);
+    const int spoiled = iB > iA ? 8 : 0;   // the piece of b.bin
+    const QString qShare = root + QStringLiteral("/q-share");
+    QDir().mkpath(qShare + QStringLiteral("/Trust"));
+    for (const QString &f : {QStringLiteral("/Trust/a.bin"), QStringLiteral("/Trust/b.bin")})
+        QVERIFY(QFile::copy(root + QStringLiteral("/share") + f, qShare + f));
+
+    Node p(root + QStringLiteral("/p"), /*limitLan*/ true), q(root + QStringLiteral("/q"), /*limitLan*/ true), d(root + QStringLiteral("/d"));
+    p.create();
+    q.create();
+    d.create();
+    QVERIFY(p.start());
+    QVERIFY(q.start());
+    QVERIFY(d.start());
+    QString err;
+    QCOMPARE(p.be->addTorrent(QString(), tor, root + QStringLiteral("/share"), false, {}, &err), id);
+    QCOMPARE(q.be->addTorrent(QString(), tor, qShare, false, {}, &err), id);
+    QVERIFY(QTest::qWaitFor([&] { return p.snap(id).finished && q.snap(id).finished; }, 30000));
+    // q's copy of the piece of b.bin is spoiled after its check: it still says it has it, and sends what its file holds
+    {
+        QFile f(qShare + QStringLiteral("/Trust/b.bin"));
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QByteArray all = f.readAll();
+        for (char &c : all) c = char(c ^ 0x5A);
+        QVERIFY(f.seek(0));
+        QCOMPARE(f.write(all), qint64(all.size()));
+    }
+    q.ctl->setRateLimits(0, 2 * kBlock);   // slow enough to be paused before it sends the piece again alone
+
+    // 8 good pieces from p: 8 trust points
+    const QString dl = root + QStringLiteral("/d-dl");
+    QCOMPARE(d.be->addTorrent(QString(), tor, dl, false, {iA}, &err), id);
+    d.ctl->addPeer(id, p.endpoint());
+    QVERIFY2(QTest::qWaitFor([&] { return d.finished.contains(id); }, 60000), qPrintable(d.snap(id).statusText));
+    QCOMPARE(QSet<int>(d.done[id].cbegin(), d.done[id].cend()).size(), 8);
+    QVERIFY(QTest::qWaitFor([&] { return p.snap(id).uploadedBytes >= 8 * kBig; }, 10000));
+
+    // p sends the first blocks of the piece of b.bin, one a second, and is paused
+    p.ctl->setRateLimits(0, kBlock);
+    const qint64 before = p.snap(id).uploadedBytes;
+    d.be->setWantedFiles(id, {iA, iB});
+    QVERIFY(QTest::qWaitFor([&] { return p.snap(id).uploadedBytes >= before + 2 * kBlock; }, 20000));
+    p.be->pauseTorrent(id);
+    QVERIFY(QTest::qWaitFor([&] { return d.snap(id).seeds + d.snap(id).peers == 0; }, 20000));
+    QVERIFY2(p.snap(id).uploadedBytes < before + kBig, "p sent the whole piece");
+
+    // q sends the rest: the piece fails, and q is paused at once
+    QObject guard;
+    connect(d.ev, &mx::TorrentEvents::torrentPieceFailed, &guard, [&](const QString &i, int) { if (i == id) q.be->pauseTorrent(id); });
+    d.ctl->addPeer(id, q.endpoint());
+    QVERIFY2(QTest::qWaitFor([&] { return !d.failed[id].isEmpty(); }, 60000), qPrintable(d.snap(id).statusText));
+    QCOMPARE(d.failed[id], QList<int>{spoiled});
+
+    // the resume data written after it bans nobody: not p (8 - 2), not q (0 - 2), and a piece of two peers bans no one
+    // of them for being its only source
+    const QDateTime t0 = resumeTime(d, id);
+    d.be->pauseTorrent(id);
+    QVERIFY(QTest::qWaitFor([&] { return resumeTime(d, id) != t0; }, 15000));
+    QTest::qWait(200);
+    bool ok = false;
+    const lt::add_torrent_params r = resumeOf(d, id, &ok);
+    QVERIFY(ok);
+    QStringList banned;
+    for (const lt::tcp::endpoint &e : r.banned_peers) banned << QString::fromStdString(e.address().to_string());
+    QVERIFY2(banned.isEmpty(), qPrintable(banned.join(QLatin1Char(' '))));
+    QCOMPARE(d.failed[id], QList<int>{spoiled});
 }
 
 QTEST_GUILESS_MAIN(TstBtTransfer)

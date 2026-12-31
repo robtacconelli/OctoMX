@@ -261,6 +261,7 @@ private:
         QRect plot;
         int axis = 0, count = 8;
         double pitch = 1;
+        bool low = false;                // [kadfit-618] r2: a plot that took the line of numbers under it
         int height(int n) const { return int(std::sqrt(qBound(0, n, 128) / 128.0) * plot.height()); }   // 8 beside 128 can still be read
         int x(int i) const { return plot.left() + int(i * pitch); }
     };
@@ -594,6 +595,11 @@ void BittorrentView::paintBuckets(QPainter &p, const QRect &r, QList<MapHit> &hi
     BucketScale s;
     s.axis = fm.horizontalAdvance(QStringLiteral("128")) + S(6);
     s.plot = QRect(r.left() + s.axis, r.top() + S(3) + fm.height(), r.width() - s.axis - S(4), r.height() - S(5) - 2 * fm.height());
+    // [kadfit-618] r2: a canvas too low for the plot (150 % on a laptop) gives the line of numbers under it to the bars
+    // (the tips say which bucket is which) before it shows nothing
+    const bool numbers = s.plot.height() >= S(14);
+    s.low = !numbers;
+    if (!numbers) s.plot.setHeight(s.plot.height() + fm.height());
     if (!t || s.plot.width() < S(30) || s.plot.height() < S(14)) return;
     s.count = qMax(8, int(t->inUse.size()));
     s.pitch = double(s.plot.width()) / s.count;
@@ -601,7 +607,7 @@ void BittorrentView::paintBuckets(QPainter &p, const QRect &r, QList<MapHit> &hi
     const int every = qMax(1, int(std::ceil((fm.horizontalAdvance(QStringLiteral("88")) + S(3)) / s.pitch)));
     for (int i = 0; i < s.count; ++i) {
         if (i < t->inUse.size()) drawBucket(p, r, s, i, hits);
-        if (i % every) continue;
+        if (i % every || !numbers) continue;
         p.setPen(color(colors::GraphText));
         draw::text(&p, QRect(s.x(i) - S(6), s.plot.bottom() + S(1), s.x(i + 1) - s.x(i) + S(12), fm.height()), Qt::AlignHCenter, QString::number(i));
     }
@@ -610,9 +616,11 @@ void BittorrentView::paintBuckets(QPainter &p, const QRect &r, QList<MapHit> &hi
 void BittorrentView::drawBucketAxis(QPainter &p, const QRect &r, const BucketScale &s) const
 {
     const QFontMetrics fm(p.font());
+    mapdraw::Spacer spacer(0);                 // [kadfit-618] in a low plot the numbers that would touch the one above go
     for (const int n : {128, 32, 8}) {
         const int y = s.plot.bottom() + 1 - s.height(n);
         p.fillRect(QRect(s.plot.left(), y, s.plot.width(), uiLine()), mapdraw::gridColor());
+        if (s.low && !spacer.fits(y - fm.height() / 2, fm.height())) continue;
         p.setPen(color(colors::GraphText));
         draw::text(&p, QRect(r.left(), y - fm.height() / 2, s.axis - S(4), fm.height()), Qt::AlignRight, QString::number(n));
     }
@@ -652,7 +660,10 @@ void BittorrentView::paintMessages(QPainter &p, const QRect &r, QList<MapHit> &h
     const int minute = qMax(1, 60000 / qMax(1, history().stepMs));
     const auto half = [&](const QRect &h, const QString &title, const QList<mapdraw::Series> &s, const QString &tip) {
         p.setPen(color(colors::GraphText));
-        draw::text(&p, QRect(h.left() + S(4), h.top() + S(1), h.width() - S(8), line), Qt::AlignLeft, title);
+        // [kadfit-618] the title only where it is inside the canvas (a low window); the chart under it draws itself only
+        // where it has room (mapdraw::history), the tip says it all
+        const QRect place(h.left() + S(4), h.top() + S(1), h.width() - S(8), line);
+        if (place.bottom() <= r.bottom()) draw::text(&p, place, Qt::AlignLeft, title);
         mapdraw::history(&p, h.adjusted(0, line, 0, 0), history(), s);
         // [maps-618] F-14 the numbers of the last minute in the tip, and so in the chart's accessible description
         QStringList l{tip, title};

@@ -564,9 +564,10 @@ void Ed3kPlugin::finishSearch(quint32 id, qint64 latest)
 
 void Ed3kPlugin::answerPage(quint32 id, const KadRequestMsg &op, const KadAnswerMsg &a, QuicConn *from, int page)
 {
-    const auto s = m_searches.find(id);
-    if (s == m_searches.end()) return;
+    if (!m_searches.contains(id)) return;
     addHits(id, op, a, from ? from->peerId() : QByteArray());
+    const auto s = m_searches.find(id);   // only now: the slots of the hits may change m_searches
+    if (s == m_searches.end()) return;
     if (s->hits >= s->q.maxResults || s->full || !from) return;   // [search-1] full: no next page, no level below
     // an index node with `spill` holds more under this word one level down (11, keyword-load.md 4): asked
     // there too, up to level 15; Kad has level 0 only
@@ -876,6 +877,13 @@ void Ed3kPlugin::setSharedFiles(const QList<SharedFile> &files)
 {
     m_files = files;
     if (m_started) m_share->setFiles(files);                   // hashed only while the network is on
+}
+
+int Ed3kPlugin::filePassWants() const { return m_started && m_share ? FilePass::Ed3kValues : 0; }
+
+void Ed3kPlugin::takeFilePass(const FilePass &pass)
+{
+    if (m_share) m_share->takePass(pass);                      // also stopped: a pass asked while it ran is kept
 }
 
 // [pubview] ed3k: the BLAKE3 tree read or waiting, then the file's source record ([small-611] also one the last run

@@ -27,7 +27,14 @@ mx_core_test(tst_file_fate)       # [seed-611] deleted, changed, or only away
 mx_core_test(tst_safe_tree)       # [del-611] the safe walk: no link, junction, mount or other drive entered
 mx_core_test(tst_profile_clock)   # [audit-611] the clock of a profile: only forward, at most 7 days a start
 mx_core_test(tst_database)
+if(TEST core_database)   # [hashkeep-618] four rows wait out the 30 s of retries on a locked file
+    set_tests_properties(core_database PROPERTIES TIMEOUT 400)
+endif()
+mx_core_test(tst_db_syncs)       # [i77-618] a commit on the window's thread waits for no sync of the disk
 mx_core_test(tst_map_hub)          # [maps-1] the networks' maps: read while watched, the last hour of counters
+mx_core_test(tst_stall_watch)      # [i77] the window's thread that stops turning: what the threads do, in the log
+mx_core_test(tst_shown_rate)       # [upspeed-618] an upload's Speed column: what the downloader took, over about 5 s
+mx_core_test(tst_link_figures)     # [up0-618] the link figures of the eD2k upload line: window, bytes sent again, timeouts
 mx_core_test(tst_network_map)      # [maps-2] the parts of a map: typed, compared member by member, cut to the limits
 if(TARGET tst_network_map)
     target_link_libraries(tst_network_map PRIVATE mxmock)   # parts made in another library
@@ -47,6 +54,35 @@ if(TARGET tst_library)
             ENVIRONMENT "REV2_QUIT=1;MX_PORT_MAPPING=0;TMPDIR=${MX_CORE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share"
             TIMEOUT 60)
     endforeach()
+    # [libgo-618] the end while a hashing task is held at its start or after the gate (hashTaskLeftAtTheEnd): one process
+    # per case (the pool that was let go of is never freed)
+    foreach(tag start gate)
+        add_test(NAME core_library_task_left_${tag} COMMAND tst_library hashTaskLeftAtTheEnd:${tag})
+        set_tests_properties(core_library_task_left_${tag} PROPERTIES
+            ENVIRONMENT "TASK_LEFT=1;MX_PORT_MAPPING=0;TMPDIR=${MX_CORE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share"
+            TIMEOUT 120)
+    endforeach()
+    # [winquit-618] the watcher's thread (Qt's QObject hooks: Qt6::CorePrivate), also on its own: the whole suite takes minutes
+    find_package(Qt6 REQUIRED COMPONENTS CorePrivate)
+    target_link_libraries(tst_library PRIVATE Qt6::CorePrivate)
+    add_test(NAME core_library_watch_thread COMMAND tst_library watcherMadeAndEndedOnItsThread)
+    set_tests_properties(core_library_watch_thread PROPERTIES
+        ENVIRONMENT "MX_PORT_MAPPING=0;TMPDIR=${MX_CORE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share"
+        TIMEOUT 120)
+endif()
+mx_core_test(tst_hash_keep)      # [hashkeep-618] the rules of core/hash_keep.h
+mx_core_test(tst_library_keep)   # [hashkeep-618] a hashed file is not read again for what a system changes of it
+if(TEST core_library_keep)
+    set_tests_properties(core_library_keep PROPERTIES TIMEOUT 900)
+endif()
+mx_core_test(tst_library_cold)   # [i77c-618] issue 77: a start with a big library on a drive every look at is slow
+if(TEST core_library_cold)
+    set_tests_properties(core_library_cold PROPERTIES TIMEOUT 600)
+    # [i77c-review] the reporter's size, 48,000 files restored from the cache: start() and the longest stand-still
+    add_test(NAME core_library_cold_48k COMMAND tst_library_cold startWith48000Files)
+    set_tests_properties(core_library_cold_48k PROPERTIES
+        ENVIRONMENT "MX_TEST_BIG=1;MX_PORT_MAPPING=0;TMPDIR=${MX_CORE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share"
+        TIMEOUT 1800)
 endif()
 mx_core_test(tst_library_unshared)   # [unshared-617] issue 76: the unshared files listed, shared again, kept out by OctoMX
 mx_core_test(tst_folder_nets)    # [net-611] networks switched off for a folder: the rule, the views, when a choice goes
@@ -54,7 +90,24 @@ mx_core_test(tst_profile_sweep)   # [audit-611] what no longer means anything go
 if(TEST core_profile_sweep)
     set_tests_properties(core_profile_sweep PROPERTIES TIMEOUT 600)
 endif()
+mx_core_test(tst_one_pass)         # [onepass-618] one read per shared file: the pass handed over, the catch-up read once
+# [onepass-618] end to end: the library with the real BitTorrent plugin (library seeds) and ed3k's tree index
+if(TARGET mxnet_bt AND TARGET mxnet_ed3k)
+    find_package(LibtorrentRasterbar CONFIG QUIET)
+    if(LibtorrentRasterbar_FOUND)
+        mx_core_test(tst_one_pass_e2e)
+        if(TARGET tst_one_pass_e2e)
+            target_link_libraries(tst_one_pass_e2e PRIVATE mxnet_bt mxnet_ed3k LibtorrentRasterbar::torrent-rasterbar)
+            target_include_directories(tst_one_pass_e2e PRIVATE ${CMAKE_SOURCE_DIR}/tests/bt)
+            set_tests_properties(core_one_pass_e2e PROPERTIES TIMEOUT 1200)
+        endif()
+    endif()
+endif()
 mx_core_test(tst_hashing)          # [hash-1] background hashing: pause, limit, giving way, never twice
+if(TEST core_hashing)
+    set_tests_properties(core_hashing PROPERTIES TIMEOUT 600)   # 108 s alone with its held looks; over 120 s beside another suite
+endif()
+mx_core_test(tst_task_left)        # [libgo-618] the engine's tasks that outlive their owner name nothing of it
 mx_core_test(tst_disk_load)        # [hash-612] hashing that adapts by itself: one controller per disk, fake disk and clock
 mx_core_test(tst_search)
 mx_core_test(tst_parent_files_core)   # [parent-files] the file list of any torrent
@@ -70,6 +123,9 @@ mx_core_test(tst_memory_watch)  # [iss-11] the memory line, the state file, "Las
 mx_core_test(tst_disk_writer)   # [freeze-611] the settings and the state record saved without the main thread waiting
 mx_core_test(tst_legacy_names)   # [ren-1] legacy profiles, database, download folder, settings
 mx_core_test(tst_upload_rows)    # [up-1] how an upload row ends: Complete only for the whole file
+if(TARGET tst_upload_rows)   # [uprow-618] the row that reads which files name TransferInfo::uploadUser
+    target_compile_definitions(tst_upload_rows PRIVATE MX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+endif()
 mx_core_test(tst_publish_view)   # [pubview] where each shared file is really published
 if(TARGET tst_publish_view)
     set_tests_properties(core_publish_view PROPERTIES TIMEOUT 900)   # 34 s of processor time; over 120 s on a slow Intel Mac

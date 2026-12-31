@@ -18,6 +18,8 @@ QString forMenuEntry(const QString &text);
 // Gives every entry of `menu` (and its submenus) without a tool tip the explanation from `extra` or
 // forMenuEntry(), as tool tip and status tip, and shows the tool tips (QMenu::setToolTipsVisible).
 // Entries that need none (their text is the whole story) keep the default (no tip).
+// [btfix10-618] A greyed entry whose tip would be only its own name (Qt's default tip: its text without "..." and '&')
+// gets no tip: its name reads as an empty reason. One with a reason of its own keeps it.
 void explainMenu(QMenu *menu, const QHash<QString, QString> &extra = {});
 
 // A plain tip broken into lines of at most `designWidth` design px (scaled) in the tool-tip font, bounded()
@@ -36,7 +38,8 @@ QString bounded(const QString &text);
 // items of Qt's item views and headers go through it (installToolTipWrapper). The tip of an item comes from the
 // model's Qt::ToolTipRole: a delegate's own helpEvent() is never called for a tip (src/ui has none; the source check
 // of tests/ui/tst_iss13.cpp refuses a new one).
-void show(const QPoint &globalPos, const QString &text, QWidget *w = nullptr, const QRect &rect = QRect());
+// [uprow-618] msecShowTime: how long it stays (Qt's own time when not given), for a text put into a tip that is up
+void show(const QPoint &globalPos, const QString &text, QWidget *w = nullptr, const QRect &rect = QRect(), int msecShowTime = -1);
 
 // Application-wide: long plain tool tips of widgets are shown wrapped at a readable width, just below
 // the widget (so they never cover the button they explain). Called by installClassicLook().

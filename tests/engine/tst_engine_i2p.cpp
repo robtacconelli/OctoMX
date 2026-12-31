@@ -260,12 +260,16 @@ void TstEngineI2p::upgradeKeepsOnlyFilesOut()
     KvStore(env.db.get()).remove(QStringLiteral("libraryKeptOut"), file);
     env.library = std::make_unique<Library>(&env.settings, env.db.get());
     env.libraryStarted = false;
+    QSignalSpy listed(env.library.get(), &Library::scanListed);
     be.holdSnapshots = true;   // [unshared-617] round 3: as the real session, which tells of its torrents later
     env.engineUp(&be);
     QTRY_COMPARE(env.info(id).i2pMode, int(I2pMode::Only));
     QCOMPARE(env.library->excludedPaths(), QStringList{file});
-    QTRY_VERIFY_WITH_TIMEOUT(env.library->unsharedLooksForTest() > 0, 20000);   // the first scan's look at the unshared paths
-    QTest::qWait(500);   // its answer (queued to the main thread)
+    // [libfix-618] the first scan has listed the shared folders. Since issue 77 it waits for the hash cache, and by then
+    // the engine's load has marked the file (keptOutAtLoad): a marked path is not looked at (unsharedToLook), so the
+    // look of an unshared path that 6.17 made here may not come; any look's answer comes before the scan lists
+    QTRY_VERIFY_WITH_TIMEOUT(listed.count() > 0, 20000);
+    QTest::qWait(500);   // queued answers
     QVERIFY2(env.library->unsharedPaths().isEmpty(), "a file of a torrent that runs only over I2P is listed with Share Again");
     be.giveSnapshots();
     QTest::qWait(300);

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // [bw-2] The rule for what libtorrent keeps in flight under a speed limit (bt_pacing.h), and that
 // without a limit libtorrent's own defaults are back. Pure functions, no network. The running
-// session (a limit changed while transferring, switched off again) is covered by tst_bt_limits.
+// session (a limit changed while transferring, switched off again) is covered by tst_bt_limits. [flakes-618] r2 and the
+// bookkeeping of the sources a torrent wakes when it downloads again (ClosedSources).
 #include <QtTest/QTest>
 
 #include <libtorrent/settings_pack.hpp>
@@ -70,6 +71,62 @@ private slots:
         applyRatePacing(up, 0, 50 * 1024, 1);
         QCOMPARE(up.get_int(lt::settings_pack::tick_interval), 100);
         QCOMPARE(up.get_int(lt::settings_pack::request_queue_time), def.get_int(lt::settings_pack::request_queue_time));
+    }
+
+    // [flakes-618] r2 the sources noted while a torrent was finished without being a seed (ClosedSources): the newest kKept,
+    // none older than libtorrent's wait. Before: the first 64 were kept and the newer ones dropped (a seed that closed in
+    // the last minute before a file was ticked was not noted on a torrent finished for long)
+    void closedSourcesKeepTheNewest()
+    {
+        using namespace std::chrono_literals;
+        ClosedSources c;
+        const auto t0 = ClosedSources::Clock::now();
+        const lt::address addr = lt::make_address_v4("198.51.100.7");
+        int peers[80] = {};
+        for (int i = 0; i < 70; ++i) c.closed(&peers[i], addr, t0 + std::chrono::milliseconds(100 * i), 60s);
+        QCOMPARE(c.size(), ClosedSources::kKept);
+        const auto got = c.take(t0 + 8s, 60s);
+        QCOMPARE(got.size(), ClosedSources::kKept);
+        QVERIFY2(got.back().peer == &peers[69], "the newest source was not kept");
+        QVERIFY2(got.front().peer == &peers[70 - int(ClosedSources::kKept)], "not the oldest went");
+        QVERIFY(c.empty());
+        // older than libtorrent's wait: dropped when another comes, and never given
+        c.closed(&peers[0], addr, t0, 60s);
+        c.closed(&peers[1], addr, t0 + 61s, 60s);
+        QCOMPARE(c.size(), std::size_t(1));
+        c.closed(&peers[2], addr, t0 + 62s, 60s);
+        const auto late = c.take(t0 + 125s, 60s);
+        QVERIFY2(late.empty(), "a source older than libtorrent's own wait was given");
+    }
+
+    // [flakes-618] r2 a source woken is not woken again for kWakeAgain (a torrent whose finished state flips by itself dialled
+    // the same seed at every flip); one entry taken by another peer (the same entry, another address) is another source
+    void closedSourcesWakeOncePer15s()
+    {
+        using namespace std::chrono_literals;
+        ClosedSources c;
+        const auto t0 = ClosedSources::Clock::now();
+        const lt::address a1 = lt::make_address_v4("198.51.100.7"), a2 = lt::make_address_v4("198.51.100.8");
+        int seed = 0;
+        c.closed(&seed, a1, t0, 60s);
+        auto got = c.take(t0 + 1s, 60s);
+        QCOMPARE(got.size(), std::size_t(1));
+        c.woken(&seed, a1, t0 + 1s);
+        c.closed(&seed, a1, t0 + 3s, 60s);   // it turned upload-only again, the seed closed
+        QVERIFY2(c.take(t0 + 5s, 60s).empty(), "the same seed woken again 4 s later");
+        c.closed(&seed, a1, t0 + 10s, 60s);
+        c.closed(&seed, a2, t0 + 10s, 60s);   // the entry freed and taken by another peer
+        got = c.take(t0 + 12s, 60s);
+        QCOMPARE(got.size(), std::size_t(1));
+        QVERIFY2(got.front().addr == a2, "the other peer in the same entry was taken for the one woken");
+        c.closed(&seed, a1, t0 + 15s, 60s);
+        got = c.take(t0 + 17s, 60s);
+        QCOMPARE(got.size(), std::size_t(1));   // 16 s after it was woken: again
+        // the same source noted twice is one
+        ClosedSources d;
+        d.closed(&seed, a1, t0, 60s);
+        d.closed(&seed, a1, t0 + 1s, 60s);
+        QCOMPARE(d.size(), std::size_t(1));
     }
 };
 

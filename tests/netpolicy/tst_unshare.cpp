@@ -31,6 +31,7 @@
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QRandomGenerator>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
 #include <QtNetwork/QTcpSocket>
 #include <QtTest/QSignalSpy>
@@ -327,6 +328,14 @@ void TstUnshare::ed2kAndKadStopOfferingAtOnce()
     auto core = mx::ed2k::makeSharedCore();
     auto *ed = new mx::ed2k::Ed2kPlugin(core);
     auto *kad = new mx::ed2k::kad::KadPlugin(core);
+    // a check that fails returns from here: the plugins stop and go with the row (their core's timer read the row's
+    // settings after they were gone, and the next row died of it)
+    auto plugins = qScopeGuard([&] {
+        kad->stop();
+        ed->stop();
+        delete kad;
+        delete ed;
+    });
     QHash<QString, mx::TransferInfo> rows;
     connect(ed, &mx::NetworkPlugin::uploadChanged, this, [&](const mx::TransferInfo &t) { rows.insert(t.id, t); });
     mx::PluginContext ctx = mxtest::makeContext(&settings, L.lib.get(), &limiter, L.profile);
@@ -399,10 +408,13 @@ void TstUnshare::ed2kAndKadStopOfferingAtOnce()
     for (const mx::TransferInfo &t : rows)
         if (t.state == mx::TransferState::Error && t.statusText == QStringLiteral("Stopped: the file is no longer shared")) sawReason = true;
     QVERIFY(sawReason);
-    // the server is offered the list again, without it
-    QVERIFY(waitFor([&] { return offers().size() > offersMid; }, 10000));
-    QVERIFY(!offers().last().contains(gone.hashes.ed2k));
-    QVERIFY(offers().last().contains(keptNow.hashes.ed2k));
+    // [pub-618] issue 79: forgotten here only, as eMule does (the protocol has no "remove": a server keeps what each
+    // OP_OFFERFILES brought); the other file is not offered again (6.17 offered the whole list again). Asked for the
+    // file, the answer is "no such file" (below)
+    QVERIFY(waitFor([&] { return !ed->fileOffered(gone); }, 10000));
+    QVERIFY(ed->fileOffered(keptNow));
+    QTest::qWait(5000);   // two offer turns
+    QCOMPARE(int(offers().size()), offersMid);   // nothing sent again
     // Kad no longer publishes its keywords ("unshare"; "harbour" stays for the other file)
     QCOMPARE(kad->node()->publishedKeywordCount(), 2);
     // asked by hash again: no such file
@@ -419,6 +431,7 @@ void TstUnshare::ed2kAndKadStopOfferingAtOnce()
     delete dl1;
     delete dl2;
     delete dl3;
+    plugins.dismiss();
     kad->stop();
     ed->stop();
     delete kad;

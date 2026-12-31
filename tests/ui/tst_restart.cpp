@@ -43,7 +43,8 @@ private:
         QFile f(file);
         if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
             return -1;
-        f.write((script.join(QLatin1Char('\n')) + QStringLiteral("\nquit\n")).toUtf8());
+        // [crashwin-618] the first echo: this text must come back in the log (below)
+        f.write((QStringLiteral("echo log-is-read\n") + script.join(QLatin1Char('\n')) + QStringLiteral("\nquit\n")).toUtf8());
         f.close();
         QProcess p;
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -58,6 +59,8 @@ private:
         p.setWorkingDirectory(m_dir);
         env.insert(QStringLiteral("MX_OS_INTEGRATION"), QStringLiteral("fake"));
         env.insert(QStringLiteral("MX_FAKE_TRAY"), QStringLiteral("1"));
+        // [crashwin-618] Qt on Windows sends the log of a program without a console window to the debugger otherwise
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
         p.setProcessEnvironment(env);
         p.setProcessChannelMode(QProcess::MergedChannels);
         QString exe = QStringLiteral(MX_OCTOMX_EXE);
@@ -96,6 +99,11 @@ private:
             return -2;
         }
         *log = QStringLiteral("exit code %1\n").arg(p.exitCode()) + QString::fromUtf8(p.readAll());
+        // [crashwin-618] a log that does not come proves nothing about a text that must not be in it ("still-running")
+        if (p.exitCode() == 0 && !log->contains(QStringLiteral("log-is-read"))) {
+            log->prepend(QStringLiteral("the program's log is not read: "));
+            return -5;
+        }
         return p.exitCode();
     }
 
@@ -125,10 +133,12 @@ private slots:
                          QStringLiteral("close-dialogs"),
                          QStringLiteral("hotlist on"),
                          // [ui-e] a hand-sized column keeps its share of the list width: sized at the final window size
+                         // and splitter (since 6.18 the demo's downloads need the vertical scroll bar at 250 px: a column
+                         // sized before would follow the narrower viewport, 333 -> 325, as [ui-g] wants)
                          QStringLiteral("resize 900 640"),
+                         QStringLiteral("set-splitter transfersSplitter 250"),
                          QStringLiteral("wait 50"),
                          QStringLiteral("set-column downloadList 0 333"),
-                         QStringLiteral("set-splitter transfersSplitter 250"),
                          QStringLiteral("settings Queuing"),
                          QStringLiteral("setvalue set_transfers_maxDownloads 33"),
                          QStringLiteral("settings bt"),

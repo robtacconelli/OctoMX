@@ -1,0 +1,36 @@
+OctoMX [lt4-618], level 4 (6.18): torrent_peer::trust_points is a 4-bit signed field, so it holds -8 to 7, but a
+piece that passed raised it up to 8 (torrent.cpp), and 8 is stored as -8. After n good pieces from a peer its value
+was 0 to 7 for n mod 16 = 0 to 7 and -8 to -1 for n mod 16 = 8 to 15. A peer under 0 counts as one that sends
+corrupt data: write_resume_data leaves it out (about half of the productive peers, often the seed that sent most of
+the torrent, were missing from the resume data at every save, so a torrent taken out and added again, or restarted,
+did not find them again); a piece that failed takes 2 points and bans a peer at -7 or below, so a peer at -8 to -5
+(n mod 16 = 8 to 11) was banned at one failed piece, also when it was only one of several that sent it, and the ban
+went into the resume data; and such a seed was the first one dropped from a full peer list (compare_peer_erase). Now
+a passed piece raises the value up to 7. libtorrent 2.0.15 and 2.1.3 (the newest release here) have the same fault;
+2.1.3's ChangeLog does not name it. The other narrow fields of torrent_peer stay in range: failcount (5 bits,
+unsigned) stops at 31, fast_reconnects (4 bits, unsigned) at 15, hashfails (8 bits) at 255, source (6 bits) holds the
+6 peer_source flags.
+Applied by tools/build-third-party.sh and tools/mac/deps.sh to the unpacked source (patch -p1).
+
+--- a/include/libtorrent/aux_/torrent_peer.hpp
++++ b/include/libtorrent/aux_/torrent_peer.hpp
+@@ -144,7 +144,7 @@
+ 		// where this torrent_peer was a participant, we decrease
+ 		// this value. If it sinks below a threshold, its
+ 		// considered a bad torrent_peer and will be banned.
+-		signed trust_points:4; // [-7, 8]
++		signed trust_points:4; // [-7, 7] (OctoMX [lt4-618]: 8 did not fit)
+ 
+ 		// a bitmap combining the peer_source flags
+ 		// from peer_info.
+--- a/src/torrent.cpp
++++ b/src/torrent.cpp
+@@ -5018,7 +5018,7 @@
+ 			p->on_parole = false;
+ 			int trust_points = p->trust_points;
+ 			++trust_points;
+-			if (trust_points > 8) trust_points = 8;
++			if (trust_points > 7) trust_points = 7; // OctoMX [lt4-618]: 8 did not fit (stored as -8)
+ 			p->trust_points = trust_points;
+ 			if (p->connection)
+ 			{

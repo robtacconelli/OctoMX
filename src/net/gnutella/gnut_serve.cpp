@@ -289,6 +289,7 @@ void GnutellaPlugin::handleGiv(QTcpSocket *s, const QByteArray &lineIn)
 void GnutellaPlugin::setSharedFiles(const QList<mx::SharedFile> &files)
 {
     m_shared.clear();
+    m_shared.reserve(files.size());   // [i77c-618]
     for (const mx::SharedFile &f : files) {
         if (f.size <= 0 || f.name.isEmpty()) continue;
         m_shared << f;
@@ -303,6 +304,7 @@ void GnutellaPlugin::setSharedFiles(const QList<mx::SharedFile> &files)
 void GnutellaPlugin::dropUnshared()
 {
     QSet<QString> paths;
+    paths.reserve(m_shared.size());   // [i77c-618]
     for (const mx::SharedFile &f : std::as_const(m_shared)) paths.insert(f.path);
     auto stillShared = [this, &paths](const QByteArray &sha1, const QString &path) {
         mx::SharedFile f;
@@ -346,6 +348,11 @@ void GnutellaPlugin::rebuildShareIndex()
     m_byTth.clear();
     m_browseCache.clear();
     m_qrp.clear();
+    m_byIndex.reserve(m_shared.size());   // [i77c-618]
+    m_bySha1.reserve(m_shared.size());
+    m_byTth.reserve(m_shared.size());
+    m_sharedLower.reserve(m_shared.size());
+    m_pathIndex.reserve(m_shared.size());
     for (int i = 0; i < m_shared.size(); ++i) {
         const mx::SharedFile &f = m_shared[i];
         quint32 idx = m_pathIndex.value(f.path, 0);
@@ -356,8 +363,9 @@ void GnutellaPlugin::rebuildShareIndex()
             m_qrp.addUrn(sha1Urn(f.hashes.sha1));
         }
         if (f.hashes.tth.size() == 24) m_byTth.insert(f.hashes.tth, i);
-        m_sharedLower << splitKeywords(f.name).join(QLatin1Char(' '));
-        m_qrp.addFileName(f.name);
+        const QStringList words = splitKeywords(f.name);   // [i77c-618] once for both
+        m_sharedLower << words.join(QLatin1Char(' '));
+        m_qrp.addKeywords(words);
     }
     const QByteArray digest = QCryptographicHash::hash(QByteArray(reinterpret_cast<const char *>(m_qrp.present().bits()), (m_qrp.nslots() + 7) / 8),
                                                        QCryptographicHash::Sha1);
@@ -968,6 +976,7 @@ void GnutellaPlugin::reportUploadQueue()
         t.queuePosition = i + 1;
         t.priority = e.priority;
         t.rateUpBps = 0;
+        t.shownUpBps = 0;   // [upspeed-618]
         if (!t.sources.isEmpty()) t.sources[0].statusText = t.statusText;
         reportUpload(t);
     }
@@ -1068,13 +1077,13 @@ QList<HostPort> GnutellaPlugin::altLocsFor(const QByteArray &sha1, const HostPor
 void GnutellaPlugin::addAltLocs(const QByteArray &sha1, const QList<HostPort> &hosts)
 {
     if (!m_bySha1.contains(sha1)) return;
+    if (m_altLocs.size() >= 1000 && !m_altLocs.contains(sha1)) m_altLocs.clear();   // before: not the ones just learnt
     QList<HostPort> &l = m_altLocs[sha1];
     for (const HostPort &h : hosts) {
         if (!isRoutableIp(h.ip) || l.contains(h)) continue;
         l.prepend(h);
     }
     while (l.size() > 20) l.removeLast();
-    if (m_altLocs.size() > 1000) m_altLocs.clear();
 }
 
 // ---------------------------------------------------------------- THEX cache

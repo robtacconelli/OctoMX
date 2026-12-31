@@ -334,12 +334,19 @@ QString StreamService::streamKey(const QString &streamId) const
                                    .left(32));
 }
 
+void StreamService::tellCacheFolder()
+{
+    if (m_torrents && m_engine) m_torrents->setStreamCacheDir(m_engine->streamCacheRoot());
+}
+
 void StreamService::start()
 {
     if (m_started) return;
     m_started = true;
     const QString root = m_engine->streamCacheRoot();
-    QDir().mkpath(root);
+    // [i77b-618] r5: not made here: at every start it made <incomplete> again at the place of a drive not mounted, and
+    // the part files of the downloads there were taken for deleted. A stream's folder is made when the stream starts,
+    // never through an incomplete folder that holds downloads and is not there (DownloadEngine::download)
     if (m_torrents) m_torrents->setStreamCacheDir(root);
     // [del-611] the caches of earlier runs are looked at once the library knows what it shares: its list of the start
     // holds only what was hashed before, a file still being hashed when OctoMX stopped is in it only after its first scan
@@ -389,7 +396,8 @@ void StreamService::shutdown()
 // every cache below <incomplete>/Streams that no download of the list uses: a stream of an
 // earlier session (or a crash) leaves nothing behind
 // [audit-611] what the caches of earlier streams are checked against is taken on the main thread in steps of
-// kCleanStep rows (with 5,000 rows the whole of it held the thread 125 ms, 15 s after the start: the disk paths of
+// kCleanStep rows ([i77-618] from the records, DownloadEngine::diskPaths: before, a delete's plan of every row, which asked
+// the BitTorrent worker for each torrent and waited for it, minutes on a disk busy with a check at the start) (with 5,000 rows the whole of it held the thread 125 ms, 15 s after the start: the disk paths of
 // every row); the listing and the deletions run on a thread of their own
 void StreamService::cleanLeftovers()
 {
@@ -422,7 +430,7 @@ void StreamService::cleanStep()
         const int end = qMin(int(job->ids.size()), job->next + kCleanStep);
         for (; job->next < end; ++job->next) {
             job->visited.insert(job->ids.at(job->next));
-            for (const QString &p : m_engine->diskInfo(job->ids.at(job->next)).paths) keep(p);
+            for (const QString &p : m_engine->diskPaths(job->ids.at(job->next))) keep(p);
         }
     } else if (job->nextTorrent < job->torrents.size()) {
         const int end = qMin(int(job->torrents.size()), job->nextTorrent + kCleanStep);
@@ -458,7 +466,7 @@ void StreamService::cleanStep()
         for (const engine::TrafficRow &r : m_engine->trafficRows(true)) {
             if (job->visited.contains(r.info.id)) continue;
             job->used << QDir::cleanPath(r.info.savePath);
-            for (const QString &p : m_engine->diskInfo(r.info.id).paths) keep(p);
+            for (const QString &p : m_engine->diskPaths(r.info.id)) keep(p);
         }
         QSet<QString> live;
         for (const Stream *st : std::as_const(m_streams))

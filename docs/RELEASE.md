@@ -88,6 +88,38 @@ files to `dist/OctoMX-<v>-symbols/` (`tools/release/fetch-mac.sh` adds the macOS
 folder of every published release, they are not in the archives and are never uploaded.
 `tools/crash-names.py <report.txt>` turns the stack of a user's problem report into function names
 with them (it checks the build id, so the files of another build are never used).
+
+**A stall report** ([i77]): when the window's thread has not turned for 20 s, the log gets
+`octomx: the window's thread has not turned for N s; what the threads of OctoMX do now (K lines):`,
+then `octomx: stall: build: <system>-<cpu> <build id>` and one `octomx: stall: thread "<name>" <tid>`
+line per thread: its state (`R` running, `S` asleep, `D` waiting for the disk), the kernel function it
+waits in (`wait`, e.g. `futex_do_wait` for a lock, `folio_wait_bit_common` or `jbd2_log_wait_commit`
+for the disk), the system call number it is in (x86-64: 0 read, 1 write, 74 fsync, 75 fdatasync, 202
+futex, 230 clock_nanosleep), and for the window's thread alone its frames as `module+0xoffset` (the
+other threads get no signal: a signal would end a library's `select()`; on Windows the window's thread
+is told by the one instruction it stands at, on macOS by its frames). A look takes at most 5 s; the
+threads after that are listed as `not looked at`. The close of the program is no stall: the watch
+stands down at `aboutToQuit`. Problem reports keep these lines as they are. Put the lines (the whole log will
+do) through `tools/crash-names.py <log> [<symbols folder>]`: it takes the build line, finds the
+symbol file (`octomx.debug` of that release) and prints every frame of the program and of Qt with
+its function, file and line. Read the window's thread first (marked `(the window's thread)`): the
+deepest frame of OctoMX names what it waits for; a `D` state or a disk wait under it means the disk,
+`futex_do_wait` a lock or another thread (then look for the threads in a disk wait or in a system call
+of the disk: `pread64`, `pwrite64`, `fdatasync`; their names say whose they are). A second
+report 5 times later means it still stands; `the window's thread turns again: it stood N s` ends it.
+A look that the window's thread answers late (it was in the kernel past the 5 s, e.g. in a long
+`fsync`) is not written then: `(no answer: it waits in the system)` stands in its place, and the late
+answer is dropped (tests/core/tst_stall_watch `lateAnswerWritesNothing`).
+On Windows (6.18: accepted as it is) a stall report tells less: one `module+0xoffset` line for the
+window's thread, the instruction it stood at when it was looked at (its `Rip`), and nothing else. It
+can tell the module (octomx.exe, Qt6Core.dll, ntdll.dll, ...) and, through crash-names.py, the function
+of that one instruction; a `ntdll.dll` offset in `NtWaitForSingleObject`, `NtWaitForAlertByThreadId`
+or `NtFlushBuffersFile` says it waits for an object, a lock or the disk. It cannot tell who called
+that function (no call chain: a wait in ntdll looks the same whoever waits), what the other threads
+do (no states, no kernel waits, no system calls, no names), or what is waited for; a module loaded
+after the start (a plugin, a shell extension) shows as a bare address. Two reports of one stall that
+stand at the same instruction say it did not move; a different one says it worked on. Ask the user
+for a Linux log or a dump (Task Manager ▸ Create dump file) when the function alone does not say why.
 After adding log messages run `tools/make-log-words.py`: problem reports keep only words of OctoMX's
 own messages in log lines.
 

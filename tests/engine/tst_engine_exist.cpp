@@ -976,6 +976,28 @@ private slots:
         other.uri = magnetOf(r.tid, kTorrentName);
         QVERIFY(r.env.engine->hereFor(other).isEmpty());
     }
+    // [btfix11-618] a finished row that wants one file of three: "here" for that file, not for another one or for the whole
+    // torrent; also while the row cannot be widened (Verify File runs: the row is met by its torrent alone)
+    void oneFileRowIsHereForItsFileOnly()
+    {
+        Rig r(QStringLiteral("exist_onefile"));
+        QVERIFY(r.up());
+        const QString id = r.start(r.torrentFile({1}), false);
+        QVERIFY(r.peer(r.tid));
+        QVERIFY2(r.waitDone(id), qPrintable(r.row(id)));
+        const auto hereOf = [&](const QList<int> &want) {
+            const QList<HereFile> h = r.env.engine->hereFor(r.torrentFile(want));
+            return !h.isEmpty() && h.first().rowId == id;
+        };
+        const auto look = [&](const char *when) {
+            const bool same = hereOf({1}), another = hereOf({0}), all = hereOf({});
+            qInfo("%s: here for its file %d, for another %d, for the whole torrent %d", when, int(same), int(another), int(all));
+            return same && !another && !all;
+        };
+        QVERIFY(look("finished"));
+        QVERIFY(r.env.engine->verifyDownload(id));
+        QVERIFY(look("while it is verified"));
+    }
 #endif
 };
 

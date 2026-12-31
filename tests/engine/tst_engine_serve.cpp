@@ -493,6 +493,9 @@ void TstEngineServe::pausedNotPromoted()
 {
     FakeTorrentBackend be;
     Env env(QStringLiteral("serve-paused-promote"), true);
+    // a torrent only another party named never runs for a download with a chosen file hash (this version's rule): the
+    // rule of the earlier versions lets this row show what a pause does to a torrent that would run
+    env.tuning.hintTorrentTakesOver = true;
     auto *ov = env.addPlugin(Net::Overlay, NetworkPlugin::CanFetchRanges);
     auto *bt = env.addPlugin(Net::BitTorrent, 0);
     const QByteArray data = randomBytes(3 * P + 4321, 508);

@@ -2708,6 +2708,11 @@ Fidelity checks must treat these as intentional (the classic forms stay reachabl
   `Problem Report...` (macOS: also in the application menu). The window (560 x 440, title `Problem Report`) shows
   the whole text of the report, editable: the crash file, the system, the state of each network, the changed
   settings (names; values only of switches, numbers and choices; never tokens, passwords, the screen name, paths).
+  [ghost-618] `--- At this start ---`: the start audit's counts (torrents with a row, seeded without a row, library
+  seeds, of streams of earlier runs, leaving, none of these; kept downloads, deletes waiting; part files no download
+  has). `--- Data without a transfer ---`: the lines of what the guard blocked in this run (the first 30),
+  `N blocked in this run, kinds: ...` and `N blocks in the last 7 days, last at <time>, kinds: ...` (only when
+  there is any).
   `Include the last log lines` (off) adds them below; everything in them that is not a word of OctoMX's own
   messages is replaced (`<address 1>`, `<text 2>`). Buttons `Copy`, `Save...`, `Open GitHub` (the page for a new
   issue, with a title and a short text; the user pastes the report), `Close`. OctoMX sends nothing.

@@ -80,6 +80,35 @@ bool lowerThread(Level level)
     return lowerNow(level);
 }
 
+NormalIo::NormalIo()
+{
+    if (t_level != int(Level::Idle)) return;
+#if defined(Q_OS_WIN)
+    if (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END)) m_saved = 1;   // (an Idle without it: not lowered)
+#elif defined(Q_OS_MACOS)
+    const int was = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD);
+    if (was == IOPOL_THROTTLE && setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_DEFAULT) == 0) m_saved = was;
+#elif defined(Q_OS_LINUX)
+    const int tid = int(syscall(SYS_gettid));
+    const int was = int(syscall(SYS_ioprio_get, IoWhoProcess, tid));
+    if (was >= 0 && (was >> IoClassShift) == IoClassIdle
+        && syscall(SYS_ioprio_set, IoWhoProcess, tid, (IoClassBestEffort << IoClassShift) | 4) == 0)
+        m_saved = was;
+#endif
+}
+
+NormalIo::~NormalIo()
+{
+    if (m_saved < 0) return;
+#if defined(Q_OS_WIN)
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+#elif defined(Q_OS_MACOS)
+    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, m_saved);
+#elif defined(Q_OS_LINUX)
+    syscall(SYS_ioprio_set, IoWhoProcess, int(syscall(SYS_gettid)), m_saved);
+#endif
+}
+
 QString threadPriorityText()
 {
     QStringList out;
@@ -288,6 +317,21 @@ void Reader::dropCached()
 #endif
 }
 
+namespace {
+ReadTally &readTally()
+{
+    static ReadTally t;
+    return t;
+}
+std::atomic<bool> g_tallied{false};
+} // namespace
+
+void setReadTally(ReadTally tally)
+{
+    g_tallied = bool(tally);
+    readTally() = std::move(tally);
+}
+
 qint64 Reader::read(char *buf)
 {
 #if defined(Q_OS_LINUX)
@@ -308,6 +352,7 @@ qint64 Reader::read(char *buf)
         if (n == 0) break;
         got += n;
     }
+    if (got > 0 && g_tallied.load(std::memory_order_relaxed)) readTally()(m_file.fileName(), m_pos, got);   // [onepass-618]
     m_pos += got;
 #if defined(Q_OS_LINUX)
     if (got == m_block && (m_end < 0 || m_pos < m_end)) {   // the disk works while the caller hashes

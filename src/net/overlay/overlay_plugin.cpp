@@ -8,6 +8,7 @@
 
 #include <QtCore/QDir>
 #include <algorithm>
+#include <utility>
 #include <QtCore/QFile>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
@@ -286,8 +287,8 @@ void OverlayPlugin::changeMode()
         m_node->waitStopped(3000);
         delete m_node;
     }
-    for (auto it = m_outPms.begin(); it != m_outPms.end(); ++it) pmStatus(*it, PmDelivery::NotDelivered, MX_TR("the connection mode changed"));
-    m_outPms.clear();
+    const auto outPms = std::exchange(m_outPms, {});   // taken first: the slots of the status may send messages
+    for (const OutPm &p : outPms) pmStatus(p, PmDelivery::NotDelivered, MX_TR("the connection mode changed"));
     m_pmPartners.clear();
     m_pmVerdicts.clear();
     m_pmVerdictOrder.clear();
@@ -425,6 +426,7 @@ void OverlayPlugin::start()
             return;
         }
     }
+    m_boundAddress = cfg.bindAddress;   // [addr-618]
     cfg.dataDir = m_dataDir;
 #ifdef MX_TEST_HOOKS   // [release] fault-injection hooks only exist when CMake option MX_TEST_HOOKS is ON
     {   // [engine-3] hidden test hook: corrupt the bytes we serve in "start-end"
@@ -482,14 +484,16 @@ void OverlayPlugin::start()
             sendHello(id);
             // [ovl-2] librats: what was sent on the replaced route may not have arrived. Ask again for
             // what is still unanswered (duplicates are harmless: answers are matched by request id)
-            for (auto it = m_browse.begin(); it != m_browse.end(); ++it)
-                if (it->nodeId == id && it->got == 0) {
-                    QJsonObject q;
-                    q[QStringLiteral("t")] = QStringLiteral("browse_req");
-                    q[QStringLiteral("v")] = kWireVersion;
-                    q[QStringLiteral("rid")] = it->rid;
-                    sendRaw(id, q);
-                }
+            QStringList rids;   // sent after the loop: a send can end a link (I2P), which reaches m_browse
+            for (auto it = m_browse.cbegin(); it != m_browse.cend(); ++it)
+                if (it->nodeId == id && it->got == 0) rids << it->rid;
+            for (const QString &rid : std::as_const(rids)) {
+                QJsonObject q;
+                q[QStringLiteral("t")] = QStringLiteral("browse_req");
+                q[QStringLiteral("v")] = kWireVersion;
+                q[QStringLiteral("rid")] = rid;
+                sendRaw(id, q);
+            }
             for (const WhoisReq &w : std::as_const(m_whois))
                 if (nodeForUser(w.user.id) == id) {
                     QJsonObject q;
@@ -498,7 +502,8 @@ void OverlayPlugin::start()
                     q[QStringLiteral("rid")] = w.rid;
                     sendRaw(id, q);
                 }
-            for (auto &src : m_sources)
+            const auto moved = m_sources.values();   // over a copy, as a source may close itself
+            for (const auto &src : moved)
                 if (src && src->nodeId() == id) src->linkMoved();
             // [bw-2] and our own answers to it (the asker drops duplicates)
             for (const SentAnswer &a : std::as_const(m_sentAnswers))
@@ -567,9 +572,9 @@ void OverlayPlugin::stop()
     m_running = false;
     m_tick.stop();
     finishSearches(true);
-    for (auto it = m_browse.begin(); it != m_browse.end(); ++it)
+    const auto browse = std::exchange(m_browse, {});   // taken first: a slot of browseFailed may start a browse
+    for (auto it = browse.cbegin(); it != browse.cend(); ++it)
         Q_EMIT browseFailed(it.key(), it->user, MX_TR("Disconnected"));
-    m_browse.clear();
     m_whois.clear();
     for (auto &list : m_pending)
         for (Pending &p : list)
@@ -577,7 +582,8 @@ void OverlayPlugin::stop()
     m_pending.clear();
     const QList<UploadSession *> ups = m_uploads.values();
     for (UploadSession *s : ups) closeUpload(s, QStringLiteral("stopped"), false);
-    for (auto &src : m_sources)
+    const auto sources = m_sources.values();   // a failed source takes itself out of m_sources at once
+    for (const auto &src : sources)
         if (src) src->fail(MX_TT("Disconnected"));
     if (m_node) m_node->stop();
     m_peers.clear();
@@ -660,7 +666,9 @@ void OverlayPlugin::dropPeer(const QString &nodeId, const QString &)
         }
     }
     dropPeerUploads(nodeId);
-    for (auto &src : m_sources)
+    // over a copy: a source that fails closes and takes itself out of m_sources (unregisterSource) at once
+    const auto gone = m_sources.values();
+    for (const auto &src : gone)
         if (src && src->nodeId() == nodeId) src->peerGone();
     // [ovl-2] a browse that got nothing yet: ask once more (reconnecting, connect-back, relay)
     QList<quint32> again;
@@ -673,7 +681,7 @@ void OverlayPlugin::dropPeer(const QString &nodeId, const QString &)
     Q_EMIT serversChanged();
 }
 
-QStringList OverlayPlugin::ourAddresses() const
+QStringList OverlayPlugin::ourAddresses(mx::netpolicy::TellTo to) const
 {
     QStringList out;
     if (!m_node || !m_testOpts.advertise) return out;
@@ -683,16 +691,66 @@ QStringList OverlayPlugin::ourAddresses() const
     if (!m_testOpts.publicFirst.isEmpty()) out << m_testOpts.publicFirst;
     for (const QString &a : m_node->observedAddresses())
         if (!out.contains(a)) out << a;
-    QStringList loop;
-    for (const QHostAddress &ha : QNetworkInterface::allAddresses()) {
-        if (ha.protocol() != QAbstractSocket::IPv4Protocol) continue;
-        const QString s = QStringLiteral("%1:%2").arg(ha.toString()).arg(port);
-        if (ha.isLoopback()) loop << s;
-        else if (!out.contains(s)) out << s;
+    // [addr-618] the node's sockets listen only where they are bound: with an adapter chosen, its address alone (never the
+    // addresses of the other adapters, the home address beside a VPN); otherwise the interfaces' IPv4 addresses without
+    // link-local ones, loopback last (another OctoMX on this computer)
+    for (const QHostAddress &ha : mx::netpolicy::announceAddresses(m_boundAddress, QNetworkInterface::allAddresses(), false)) {
+        const QString s = (ha.protocol() == QAbstractSocket::IPv6Protocol ? QStringLiteral("[%1]:%2") : QStringLiteral("%1:%2"))
+                              .arg(ha.toString(), QString::number(port));
+        if (!out.contains(s)) out << s;
     }
-    out += loop;
+    // [addr-618] the addresses of this computer's own networks (private, link-local, shared carrier space, loopback) and of
+    // the adapters of virtual machines, containers and tunnels go to a peer on such an address only, never to the whole
+    // mesh: presence, relay requests and lookups are flooded to everyone; a link over I2P hears only the I2P destination
+    QList<QHostAddress> virt;
+    if (to == mx::netpolicy::TellTo::Mesh) {
+        const QHostAddress bound(m_boundAddress);
+        for (const QNetworkInterface &i : QNetworkInterface::allInterfaces()) {
+            const QList<QNetworkAddressEntry> entries = i.addressEntries();
+            bool chosen = false;
+            for (const QNetworkAddressEntry &e : entries) chosen |= !bound.isNull() && e.ip().isEqual(bound);
+            if (chosen || !mx::netpolicy::virtualAdapter(i.name(), i.humanReadableName(), i.type() == QNetworkInterface::Virtual)) continue;
+            for (const QNetworkAddressEntry &e : entries) virt << e.ip();
+        }
+    }
+    out = mx::netpolicy::addressesToTell(out, to, virt, m_loopbackMesh);
     while (out.size() > 8) out.removeLast();
     return out;
+}
+
+mx::netpolicy::TellTo OverlayPlugin::tellToPeer(const QString &nodeId) const   // [addr-618]
+{
+    const auto it = m_peers.constFind(nodeId);
+    if (it == m_peers.constEnd() || it->transport == QLatin1String("relay")) return mx::netpolicy::TellTo::Mesh;
+    if (it->transport == QLatin1String("i2p")) return mx::netpolicy::TellTo::I2pLink;
+    const QHostAddress h = mx::netpolicy::endpointHost(it->address);
+    return !h.isNull() && mx::netpolicy::localOnlyAddress(h) ? mx::netpolicy::TellTo::LanPeer : mx::netpolicy::TellTo::Mesh;
+}
+
+// [addr-618] what is flooded to the whole mesh (presence, relay requests, lookups): the clear-net addresses, also in
+// "Also over I2P" mode (as 6.17: a clear-net user dials, browses and messages a user in that mode from its presence).
+// Only a link that itself runs over I2P hears the I2P destination alone, in its hello (tellToPeer); hidden mode tells
+// the destination alone everywhere (ourAddresses)
+mx::netpolicy::TellTo OverlayPlugin::tellToEveryone() const
+{
+    return mx::netpolicy::TellTo::Mesh;
+}
+
+void OverlayPlugin::setPrivateTorrents(const QSet<QByteArray> &btihs)   // [priv-618]
+{
+    m_privateBtihs = btihs;
+    // links learned or made before the torrent was known to be private (an earlier run, the metadata of a magnet link):
+    // gone from the cache that answers others, and from the links waiting to be published
+    const qsizetype before = m_hashLinks.size();
+    m_hashLinks.erase(std::remove_if(m_hashLinks.begin(), m_hashLinks.end(),
+                                     [this](const HashLink &l) { return isPrivateTorrent(l.h.btih); }),
+                      m_hashLinks.end());
+    if (m_hashLinks.size() != before) m_hashLinksDirty = true;
+    for (qsizetype i = m_hlHeld.size() - 1; i >= 0; --i) {
+        if (!isPrivateTorrent(m_hlHeld.at(i).h.btih)) continue;
+        m_hlHeldKeys.remove(m_hlHeld.at(i).h.btih + m_hlHeld.at(i).h.ed2k + m_hlHeld.at(i).h.sha1);
+        m_hlHeld.removeAt(i);
+    }
 }
 
 void OverlayPlugin::rememberAnswer(const QString &nodeId, const QJsonObject &msg)
@@ -706,13 +764,17 @@ void OverlayPlugin::rememberAnswer(const QString &nodeId, const QJsonObject &msg
 void OverlayPlugin::sendRaw(const QString &nodeId, const QJsonObject &msg)
 {
     if (!m_node || !speaks(jStr(msg, "t", 32))) return;
-    m_node->sendBytes(nodeId, QString::fromLatin1(kCtlChannel), encodeControl(msg));
+    const QByteArray bytes = encodeControl(msg);
+    m_node->sendBytes(nodeId, QString::fromLatin1(kCtlChannel), bytes);
+    noteHanded(nodeId, bytes.size());   // [upspeed-618] r2
 }
 
 void OverlayPlugin::sendUrgent(const QString &nodeId, const QJsonObject &msg)
 {
     if (!m_node || !speaks(jStr(msg, "t", 32))) return;
-    m_node->sendBytesUrgent(nodeId, QString::fromLatin1(kCtlChannel), encodeControl(msg));
+    const QByteArray bytes = encodeControl(msg);
+    m_node->sendBytesUrgent(nodeId, QString::fromLatin1(kCtlChannel), bytes);
+    noteHanded(nodeId, bytes.size());   // [upspeed-618] r2 (it goes ahead of what is queued: a few bytes counted late)
 }
 
 void OverlayPlugin::sendHello(const QString &nodeId)
@@ -731,11 +793,11 @@ void OverlayPlugin::sendHello(const QString &nodeId)
     h[QStringLiteral("ts")] = static_cast<double>(ts);
     h[QStringLiteral("client")] = m_ctx.clientName.isEmpty() ? QStringLiteral("OctoMX") : m_ctx.clientName;
     h[QStringLiteral("ver")] = m_ctx.clientVersion.isEmpty() ? QStringLiteral(MX_VERSION_STRING) : m_ctx.clientVersion;
-    h[QStringLiteral("files")] = m_shared.size();
+    h[QStringLiteral("files")] = filesToAnnounce();   // [chatfiles-618]
     h[QStringLiteral("conn")] = connectionLabel();
     h[QStringLiteral("since")] = static_cast<double>(m_onlineSinceMs);
     QJsonArray addrs;
-    for (const QString &a : ourAddresses()) addrs << a;
+    for (const QString &a : ourAddresses(tellToPeer(nodeId))) addrs << a;   // [addr-618]
     h[QStringLiteral("addrs")] = addrs;
     h[QStringLiteral("caps")] = ourCaps();   // [ovl-2]
     const QByteArray toSign = QStringLiteral("hello\n%1\n%2\n%3\n%4").arg(node, x, m_displayName).arg(ts).toUtf8();
@@ -795,12 +857,18 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
     u.lastSeenMs = nowMs();
     u.direct = true;
     u.pingSentMs = 0;
+    // u and pit are not used below: the calls that follow can add users (a presence sync among the early messages)
+    // or drop links, which moves m_users and m_peers in memory
+    const QStringList addrs = u.addrs;
     setUserOnline(user, true);
     pmRetryFor(user);   // [ovl-2] a fresh direct link: undelivered messages go now
     Q_UNUSED(old)
     // messages that arrived before the hello
-    const QList<QByteArray> early = pit->early;
-    pit->early.clear();
+    QList<QByteArray> early;
+    if (const auto p = m_peers.find(nodeId); p != m_peers.end()) {
+        early = p->early;
+        p->early.clear();
+    }
     for (const QByteArray &b : early) {
         QJsonObject m;
         if (decodeControl(b, &m)) handleControl(nodeId, m);
@@ -808,7 +876,7 @@ void OverlayPlugin::onHello(const QString &nodeId, const QJsonObject &o)
     flushPending(nodeId);
     flushPending(nodeId, QStringLiteral("u:") + user);   // [ovl-2] queued before its node was known
     if (before != nodeId && !m_peers.contains(before)) flushPending(nodeId, before);
-    for (const QString &a : std::as_const(u.addrs)) m_node->learnAddress(a);
+    for (const QString &a : addrs) m_node->learnAddress(a);
     if (firstHello) sendPresenceSync(nodeId);   // [i2p-3]
     Q_EMIT serversChanged();
 }
@@ -861,7 +929,7 @@ bool OverlayPlugin::sendToUser(const QString &userId, const QJsonObject &msg, st
             QJsonObject x;
             x[QStringLiteral("node")] = m_node->nodeId();
             QJsonArray addrs;
-            for (const QString &a : ourAddresses()) addrs << a;
+            for (const QString &a : ourAddresses(tellToEveryone())) addrs << a;   // [addr-618]
             x[QStringLiteral("addrs")] = addrs;
             publishRelay("reach", userId.toLower(), x);
         }
@@ -878,6 +946,7 @@ void OverlayPlugin::flushPending(const QString &nodeId, const QString &key)
     m_pending.erase(it);
     for (const Pending &p : list) {
         m_node->sendBytes(nodeId, QString::fromLatin1(kCtlChannel), p.bytes);
+        noteHanded(nodeId, p.bytes.size());   // [upspeed-618] r2
         if (p.done) p.done(true);
     }
 }
@@ -1114,9 +1183,10 @@ void OverlayPlugin::announcePresence()
     b[QStringLiteral("node")] = m_node->nodeId();
     b[QStringLiteral("x")] = QString::fromLatin1(m_id.boxPublicKey().toHex());
     QJsonArray addrs;
-    for (const QString &a : ourAddresses()) addrs << a;
+    for (const QString &a : ourAddresses(tellToEveryone())) addrs << a;   // [addr-618]
     b[QStringLiteral("addrs")] = addrs;
-    b[QStringLiteral("files")] = m_shared.size();
+    m_presenceFiles = filesToAnnounce();   // [chatfiles-618]
+    b[QStringLiteral("files")] = m_presenceFiles;
     b[QStringLiteral("conn")] = connectionLabel();
     b[QStringLiteral("client")] = m_ctx.clientName.isEmpty() ? QStringLiteral("OctoMX") : m_ctx.clientName;
     b[QStringLiteral("ver")] = m_ctx.clientVersion.isEmpty() ? QStringLiteral(MX_VERSION_STRING) : m_ctx.clientVersion;
@@ -1173,13 +1243,16 @@ void OverlayPlugin::sendPresenceSync(const QString &nodeId)
 
 void OverlayPlugin::onPresenceSync(const QString &nodeId, const QJsonObject &o)
 {
-    auto pit = m_peers.find(nodeId);
-    if (pit == m_peers.end()) return;
+    if (!m_peers.contains(nodeId)) return;
     const QString topic = QString::fromLatin1(kTopicPresence);
     const QJsonArray items = jArr(o, "items", 16), ages = jArr(o, "ages", 16);
     const qint64 maxAge = 2LL * m_t.presenceMs + 30000;
     for (int i = 0; i < items.size(); ++i) {
         const QJsonValue v = items.at(i);
+        // found again for each item: onPresence below can reach the node (I2P: an address learnt, a link opened),
+        // which can change m_peers
+        const auto pit = m_peers.find(nodeId);
+        if (pit == m_peers.end()) return;
         if (pit->presenceSyncLeft <= 0) return;   // a link brings this many, once
         --pit->presenceSyncLeft;
         if (!v.isString() || v.toString().size() > 2 * maxBytesForTopic(topic)) continue;
@@ -1354,6 +1427,7 @@ void OverlayPlugin::checkLinks()
 {
     const qint64 now = nowMs();
     QStringList dead;
+    QList<QPair<QString, QJsonObject>> pings;   // sent after the loop: a send can end a link (I2P), which changes m_peers
     for (auto it = m_peers.begin(); it != m_peers.end(); ++it) {
         if (!it->hello) continue;
         const qint64 quiet = (now - it->lastRxMs) / (it->transport == QLatin1String("i2p") ? 8 : 1);   // [i2p-1] slow links
@@ -1366,9 +1440,10 @@ void OverlayPlugin::checkLinks()
             p[QStringLiteral("v")] = kWireVersion;
             // [i2p-2] hidden: a number that counts up, not a time (the pong only echoes it)
             p[QStringLiteral("ts")] = static_cast<double>(hiddenMode() ? ++m_pingCount : wireNow());
-            sendRaw(it.key(), p);
+            pings.append({it.key(), p});
         }
     }
+    for (const auto &ping : std::as_const(pings)) sendRaw(ping.first, ping.second);
     for (const QString &id : dead) {
         qCDebug(lcOverlay) << "peer" << id.left(8) << "silent for" << m_t.linkDeadMs / 1000 << "s: dropping the link";
         if (m_node) m_node->disconnectPeer(id);
@@ -1410,7 +1485,7 @@ void OverlayPlugin::requestReach(const QString &nodeId)
         QJsonObject x;
         x[QStringLiteral("node")] = m_node->nodeId();
         QJsonArray addrs;
-        for (const QString &a : ourAddresses()) addrs << a;
+        for (const QString &a : ourAddresses(tellToEveryone())) addrs << a;   // [addr-618]
         x[QStringLiteral("addrs")] = addrs;
         publishRelay("reach", uid, x);
     }
@@ -1424,8 +1499,8 @@ void OverlayPlugin::onReachRequest(const QString &fromUser, const QJsonObject &b
     if (m_peers.contains(node) && m_peers.value(node).hello) return;   // a verified link exists already
     const qint64 now = nowMs();
     if (now - m_reachServedMs.value(fromUser, 0) < 5000) return;   // one connect-back per 5 s per user
+    if (m_reachServedMs.size() >= 512) m_reachServedMs.clear();   // before the insert: the requester's 5 s stay
     m_reachServedMs.insert(fromUser, now);
-    if (m_reachServedMs.size() > 512) m_reachServedMs.clear();
     UserInfo &u = m_users[fromUser];
     if (u.name.isEmpty()) u.name = cleanText(jStr(b, "name", 48), 48);
     if (!u.direct) u.nodeId = node;
@@ -1529,6 +1604,7 @@ QList<ServerEntry> OverlayPlugin::servers() const
         e.net = Net::Overlay;
         e.id = b;
         e.name = MX_TR("Bootstrap peer");
+        e.ownName = true;   // [lang-1] a text of ours, translated where it is shown (it names no peer: no ID in it)
         e.address = b;
         e.state = ConnState::Disconnected;
         e.isStatic = true;
@@ -1613,6 +1689,7 @@ void OverlayPlugin::tick()
         for (Room &r : m_rooms)
             if (r.joined) roomHeartbeat(r);
     }
+    tellChangedFiles(now);   // [chatfiles-618] after the heartbeats of this tick: one per room at most
     if (now - m_lastDirectoryMs >= m_t.directoryMs) {
         m_lastDirectoryMs = now;
         announceRooms();
@@ -1666,7 +1743,7 @@ void OverlayPlugin::updateStatus(bool force)
     } else {
         const int peers = m_node ? m_node->peerCount() : 0;
         int online = 0;
-        qint64 files = m_shared.size();
+        qint64 files = filesToAnnounce();   // [chatfiles-618] ours as the others are told
         for (const UserInfo &u : m_users)
             if (u.online) { ++online; files += u.files; }
         st.peers = peers;

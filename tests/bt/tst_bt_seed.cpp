@@ -486,12 +486,37 @@ void TstBtSeed::privateTorrentThatLeftTheSession()
     a.plugin->setSharedFiles(sharedList(one.files + QStringList{controlFile(lib, 1), c2, c3, c4}));
     QVERIFY(waitSeeded(a, c4));
     QVERIFY2(ownTorrentsOf(a, one.files).isEmpty(), "a change ended the note of a private torrent's file");
-    // deleted: the entry goes
     const QString priv = prof + QStringLiteral("/bt/private-files.json");
     QVERIFY(readJson(priv).value(QStringLiteral("files")).toArray().size() == 1);
+    // [i77c-618] review L2: deleted, and put back before the next look (a list without it, then one with it again):
+    // its note stays, it never gets a torrent of OctoMX
+    {
+        QFile f(one.files.first());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray bytes = f.readAll();
+        const QDateTime at = f.fileTime(QFileDevice::FileModificationTime);
+        f.close();
+        QVERIFY(QFile::remove(one.files.first()));
+        a.plugin->setSharedFiles(sharedList({controlFile(lib, 1), c2, c3, c4}));
+        QTest::qWait(1000);   // its look found it deleted
+        QFile back(one.files.first());
+        QVERIFY(back.open(QIODevice::WriteOnly));
+        back.write(bytes);
+        QVERIFY(back.setFileTime(at, QFileDevice::FileModificationTime));
+        back.close();
+        const QString c5 = controlFile(lib, 5);
+        a.plugin->setSharedFiles(sharedList(one.files + QStringList{controlFile(lib, 1), c2, c3, c4, c5}));
+        QVERIFY(waitSeeded(a, c5));
+        QTest::qWait(4000);   // the look after it
+        qInfo("put back after its look: noted %d, torrents of OctoMX for it %lld", QFileInfo::exists(priv) ? 1 : 0,
+              qint64(ownTorrentsOf(a, one.files).size()));
+        QVERIFY2(QFileInfo::exists(priv), "the note of a private torrent's file put back went");
+        QVERIFY2(ownTorrentsOf(a, one.files).isEmpty(), "a private torrent's file put back got a torrent of OctoMX");
+    }
+    // deleted: the entry goes (when the next look finds it deleted too)
     QVERIFY(QFile::remove(one.files.first()));
     a.plugin->setSharedFiles(sharedList({controlFile(lib, 1), c2, c3, c4}));
-    QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(priv); }, 5000), "the entry of a deleted file stays");
+    QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(priv); }, 12000), "the entry of a deleted file stays");
 #endif
 }
 
@@ -1176,6 +1201,9 @@ void TstBtSeed::thousandTorrentsLeaveNothingBehind()
         QVERIFY2(QTest::qWaitFor([&] { return a.be->torrents().isEmpty(); }, 30000),
                  qPrintable(QStringLiteral("torrents left after the start: %1").arg(a.be->torrents().size())));
         QTest::qWait(1500);
+        // [i77c-618] review L2: a note of a private file goes when two sweeps of this session found the file deleted (the
+        // first at this start's list, the next privateSweepAgainMs() later, 3 s): waited for, far over two sweeps
+        (void)QTest::qWaitFor([&] { return !QFileInfo::exists(prof + QStringLiteral("/bt/private-files.json")); }, 30000);
         a.plugin->stop();
     }
     const QStringList records = filesUnder(prof + QStringLiteral("/bt/torrents"));

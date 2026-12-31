@@ -20,6 +20,8 @@ add_library(mxhash STATIC
     links.cpp
     mxhash/blake3.h
     blake3.cpp
+    mxhash/ed3k_blocks.h
+    ed3k_blocks.cpp
     blake3/blake3.c
     blake3/blake3_dispatch.c
     blake3/blake3_portable.c

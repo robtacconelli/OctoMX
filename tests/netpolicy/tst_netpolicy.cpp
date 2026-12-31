@@ -19,18 +19,25 @@
 #include "gnut_plugin_impl.h"
 #include "http_plugin.h"
 #include "overlay_plugin.h"
+#include "ovl_test_support.h"   // [addr-618] a bare node that listens (FakePeer)
+#include "../i2p/fake_sam.h"     // [addr-618] round 3: a user "also over I2P"
 #include "web_plugin.h"
 
 #include "core/network_manager.h"
 #include "fake_plugin.h"
+#include "mx/i2p.h"
 #include "mx/net_policy.h"
 #include "mx/plugin.h"
 #include "mx/settings_keys.h"
 #include "mx/simple_settings.h"
 #include "mx/update_check.h"
 
+#include <QtCore/QJsonArray>
+#include <QtCore/QJsonDocument>
 #include <QtCore/QTemporaryDir>
+#include <atomic>
 #include <QtNetwork/QHostInfo>
+#include <QtNetwork/QNetworkInterface>
 #include <QtNetwork/QNetworkAccessManager>
 #include <QtNetwork/QNetworkReply>
 #include <QtNetwork/QTcpServer>
@@ -122,6 +129,7 @@ class TstNetPolicy : public QObject {
     Q_OBJECT
 private slots:
     void init() { np::setAdapterResolver({}); }
+    void timedOutReplyReadsNothing();   // [pub-618] issue 78's "device not open"
     void cleanup() { np::setAdapterResolver({}); }
 
     void policyFromSettings();
@@ -141,6 +149,12 @@ private slots:
     void proxyNamesAndCredentials();
     void ed2kConnectionPacing();
     void ed2kCompressUploads();
+    void announcedAddressesFollowTheChosenAdapter();
+    void overlayBoundTellsOnlyItsAddress();
+    void localAddressesToldToNoMesh();
+    void overlayTellsLocalAddressesToLocalPeersOnly();
+    void overlayTellsPublicPeerNoLocalAddress();
+    void clearNetUserReachesAUserAlsoOverI2p();
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -912,6 +926,470 @@ void TstNetPolicy::ed2kCompressUploads()
         seed.stop();
         dl.stop();
     }
+}
+
+// [addr-618] the own addresses a network tells others it listens at: bound to an adapter, that adapter's address alone (the
+// home line beside a VPN was told as well before); otherwise every interface address but link-local ones, IPv6 only
+// when asked, loopback last
+void TstNetPolicy::announcedAddressesFollowTheChosenAdapter()
+{
+    const QList<QHostAddress> all{QHostAddress(QStringLiteral("127.0.0.1")),      QHostAddress(QStringLiteral("192.0.2.7")),
+                                  QHostAddress(QStringLiteral("169.254.10.20")),  QHostAddress(QStringLiteral("198.51.100.7")),
+                                  QHostAddress(QStringLiteral("2001:db8::7")),    QHostAddress(QStringLiteral("fe80::7")),
+                                  QHostAddress(QStringLiteral("::1"))};
+    auto texts = [](const QList<QHostAddress> &l) {
+        QStringList t;
+        for (const QHostAddress &a : l) t << a.toString();
+        return t;
+    };
+    // bound to the VPN's address: nothing else
+    QCOMPARE(texts(np::announceAddresses(QStringLiteral("198.51.100.7"), all, true)), QStringList{QStringLiteral("198.51.100.7")});
+    QCOMPARE(texts(np::announceAddresses(QStringLiteral("2001:db8::7"), all, true)), QStringList{QStringLiteral("2001:db8::7")});
+    // IPv6 off ("0.0.0.0"): IPv4 only, never link-local, loopback last
+    QCOMPARE(texts(np::announceAddresses(QStringLiteral("0.0.0.0"), all, true)),
+             (QStringList{QStringLiteral("192.0.2.7"), QStringLiteral("198.51.100.7"), QStringLiteral("127.0.0.1")}));
+    // no adapter chosen: the same, IPv6 ones only when asked
+    QCOMPARE(texts(np::announceAddresses(QString(), all, false)),
+             (QStringList{QStringLiteral("192.0.2.7"), QStringLiteral("198.51.100.7"), QStringLiteral("127.0.0.1")}));
+    QCOMPARE(texts(np::announceAddresses(QString(), all, true)),
+             (QStringList{QStringLiteral("192.0.2.7"), QStringLiteral("198.51.100.7"), QStringLiteral("2001:db8::7"),
+                          QStringLiteral("127.0.0.1"), QStringLiteral("::1")}));
+}
+
+// [addr-618] an OctoMX node bound to the chosen adapter (here the second loopback address as the "VPN") told every peer, in
+// its hello, in its source lookups and (librats) in its identify frame, the addresses of every other interface as well
+// (here 127.0.0.1 and ::1; on a computer with a VPN the home line). Only the chosen adapter's address may be told
+void TstNetPolicy::overlayBoundTellsOnlyItsAddress()
+{
+    if (!haveSecondLoopback()) QSKIP("no second loopback address here");
+    qputenv("MX_OVERLAY_DISCOVERY", "0");
+    SimpleSettings s;
+    s.setValue(QString(keys::connection::BindInterface), kAdapter);
+    s.setValue(QString(keys::connection::TcpPort), 0);
+    s.setValue(QString(keys::identity::ScreenName), QStringLiteral("SampleUser"));
+    QTemporaryDir dir;
+    NetworkPlugin *o = createOverlayPlugin();
+    o->init(contextFor(&s, dir.path(), "overlay"));
+    o->start();
+    // [winrows-618] on a system with an internet route the program refuses the overlay on this adapter, which does not carry
+    // it (the rule and its words: overlayAndRatsWithProxyOrAdapter). Only that refusal skips the row
+    QTRY_VERIFY_WITH_TIMEOUT(o->status().state == ConnState::Error || o->status().listenPort > 0, 10000);
+    if (o->status().state == ConnState::Error) {
+        const QString said = o->status().statusText;
+        o->stop();
+        delete o;
+        QVERIFY2(said.contains(QLatin1String("only while the internet route goes through it"))
+                     && !np::localAddressTowards(QHostAddress(QStringLiteral("198.51.100.1"))).isNull(), qPrintable(said));
+        QSKIP(qPrintable(QStringLiteral("this system has an internet route, which does not go through the second loopback address: ") + said));
+    }
+    auto *ov = static_cast<mx::ovl::OverlayPlugin *>(o);
+    const quint16 port = o->status().listenPort;
+
+    ovltest::FakePeer ear;   // shares nothing, asks nothing: it listens
+    QVERIFY(ear.start(dir.path() + QStringLiteral("/ear")));
+    QList<QJsonObject> heard;   // the source lookups it hears
+    connect(&ear.node, &mx::ovl::RatsNode::topicMessage, this, [&heard](const QString &, const QString &, const QByteArray &d) {
+        const QJsonObject b = QJsonDocument::fromJson(d.mid(98)).object();   // 'S', version, key (32), signature (64), body
+        if (b.value(QStringLiteral("t")).toString() == QLatin1String("src_q")) heard << b;
+    });
+    ear.node.connectTo(QStringLiteral("%1:%2").arg(kAdapter, QString::number(port)));
+    QVERIFY(ovltest::waitFor([&] { return ear.node.peerCount() == 1; }, 15000));
+    ear.hello(ov->nodeId());
+    ear.node.subscribe(QStringLiteral("mx/search"));
+    QTest::qWait(2500);
+    FileHashes h;
+    h.sha1 = QByteArray(20, '\x5a');
+    o->findSources(QStringLiteral("dl-1"), h, 1000000, QStringLiteral("Sample Show.mkv"));
+    QVERIFY2(ovltest::waitFor([&] { return !heard.isEmpty(); }, 15000), "no source lookup heard");
+
+    QStringList told;   // every address the node told about itself
+    for (const QJsonObject &m : std::as_const(ear.received))
+        if (m.value(QStringLiteral("t")).toString() == QLatin1String("hello"))
+            for (const QJsonValue &v : m.value(QStringLiteral("addrs")).toArray()) told << QStringLiteral("hello ") + v.toString();
+    for (const QJsonValue &v : heard.first().value(QStringLiteral("addrs")).toArray()) told << QStringLiteral("src_q ") + v.toString();
+    for (const mx::ovl::RatsPeer &p : ear.node.peers())
+        for (const QString &a : p.addresses) told << QStringLiteral("identify ") + a;
+    qInfo().noquote() << "the bound node told:" << told.join(QStringLiteral(", "));
+    QVERIFY2(!told.filter(QStringLiteral("hello ")).isEmpty() && !told.filter(QStringLiteral("identify ")).isEmpty(),
+             qPrintable(told.join(QLatin1Char(' '))));
+    for (const QString &t : std::as_const(told))
+        QVERIFY2(t.section(QLatin1Char(' '), 1).startsWith(kAdapter + QLatin1Char(':')),
+                 qPrintable(QStringLiteral("another interface's address was told: ") + t));
+    ear.node.stop();
+    o->stop();
+    delete o;
+}
+
+// [addr-618] The addresses of this computer's own networks (private 10/8, 172.16/12, 192.168/16, link-local, shared carrier
+// space 100.64/10, unique-local IPv6, loopback) and of virtual adapters reached every OctoMX user: a node's presence, its
+// relay requests and its searches and lookups are flooded or relayed to the whole mesh, and they carried all of them.
+// They may go to a peer that is itself on such an address only; over I2P only the I2P destination
+void TstNetPolicy::localAddressesToldToNoMesh()
+{
+    for (const char *a : {"10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.1.20", "100.64.0.1", "100.127.255.254", "169.254.10.20",
+                          "127.0.0.1", "127.8.9.1", "::1", "fe80::7", "fd00::7", "fc12::1", "::ffff:192.168.1.20", "::ffff:127.0.0.1"})
+        QVERIFY2(np::localOnlyAddress(QHostAddress(QString::fromLatin1(a))), a);
+    for (const char *a : {"192.0.2.7", "198.51.100.7", "203.0.113.9", "172.32.0.1", "172.15.255.1", "100.128.0.1", "100.63.255.1",
+                          "11.1.2.3", "2001:db8::7", "::ffff:198.51.100.7"})
+        QVERIFY2(!np::localOnlyAddress(QHostAddress(QString::fromLatin1(a))), a);
+
+    QVERIFY(np::virtualAdapter(QStringLiteral("docker0"), QStringLiteral("docker0"), false));
+    QVERIFY(np::virtualAdapter(QStringLiteral("vboxnet0"), QString(), false));
+    QVERIFY(np::virtualAdapter(QStringLiteral("virbr0"), QString(), false));
+    QVERIFY(np::virtualAdapter(QStringLiteral("veth1a2b"), QString(), false));
+    QVERIFY(np::virtualAdapter(QStringLiteral("tun0"), QString(), false));
+    QVERIFY(np::virtualAdapter(QStringLiteral("ethernet_32775"), QStringLiteral("VirtualBox Host-Only Ethernet Adapter"), false));
+    QVERIFY(np::virtualAdapter(QStringLiteral("ethernet_32776"), QStringLiteral("vEthernet (WSL)"), false));
+    QVERIFY(np::virtualAdapter(QStringLiteral("whatever"), QStringLiteral("whatever"), true));   // the system says so
+    QVERIFY(!np::virtualAdapter(QStringLiteral("eth0"), QStringLiteral("eth0"), false));
+    QVERIFY(!np::virtualAdapter(QStringLiteral("wlan0"), QStringLiteral("wlan0"), false));
+    QVERIFY(!np::virtualAdapter(QStringLiteral("ethernet_7"), QStringLiteral("Ethernet"), false));
+    QVERIFY(!np::virtualAdapter(QStringLiteral("enp3s0"), QStringLiteral("enp3s0"), false));
+
+    QCOMPARE(np::endpointHost(QStringLiteral("192.0.2.7:4662")), QHostAddress(QStringLiteral("192.0.2.7")));
+    QCOMPARE(np::endpointHost(QStringLiteral("[2001:db8::7]:4662")), QHostAddress(QStringLiteral("2001:db8::7")));
+    QVERIFY(np::endpointHost(QStringLiteral("abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst.b32.i2p")).isNull());
+
+    const QString b32 = QStringLiteral("abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst.b32.i2p");
+    const QStringList own{b32,
+                          QStringLiteral("198.51.100.7:4700"),    // observed by a peer on the Internet
+                          QStringLiteral("192.168.1.20:4700"),    // the home network
+                          QStringLiteral("10.8.0.2:4700"),        // a VPN's inner address
+                          QStringLiteral("100.64.3.4:4700"),      // the carrier's shared space
+                          QStringLiteral("169.254.10.20:4700"),
+                          QStringLiteral("[fd00::7]:4700"),
+                          QStringLiteral("[fe80::7]:4700"),
+                          QStringLiteral("203.0.113.9:4700"),     // a virtual adapter's public address
+                          QStringLiteral("[2001:db8::7]:4700"),
+                          QStringLiteral("127.0.0.1:4700"),
+                          QStringLiteral("[::1]:4700")};
+    const QList<QHostAddress> virt{QHostAddress(QStringLiteral("203.0.113.9"))};
+    // the whole mesh (presence, relay requests, searches, source and hash link lookups): the public ones and the I2P
+    // destination, in their order
+    QCOMPARE(np::addressesToTell(own, np::TellTo::Mesh, virt),
+             (QStringList{b32, QStringLiteral("198.51.100.7:4700"), QStringLiteral("[2001:db8::7]:4700")}));
+    // a hello to a peer that is itself on a local-only address: all
+    QCOMPARE(np::addressesToTell(own, np::TellTo::LanPeer, virt), own);
+    // a link over I2P: the I2P destination alone
+    QCOMPARE(np::addressesToTell(own, np::TellTo::I2pLink, virt), QStringList{b32});
+    // tests with every node on one computer: loopback for the mesh as well, nothing else of the local ones
+    QCOMPARE(np::addressesToTell(own, np::TellTo::Mesh, virt, true),
+             (QStringList{b32, QStringLiteral("198.51.100.7:4700"), QStringLiteral("[2001:db8::7]:4700"), QStringLiteral("127.0.0.1:4700"),
+                          QStringLiteral("[::1]:4700")}));
+}
+
+namespace {
+// [addr-618] an OctoMX node with default settings (no adapter chosen, no test options) and a bare peer that dials it at
+// `at` and listens to everything the node tells: its hello, its presence, its relay requests, its searches and lookups
+struct AddressEar {
+    QTemporaryDir dir;
+    SimpleSettings s;
+    NetworkPlugin *o = nullptr;
+    mx::ovl::OverlayPlugin *ov = nullptr;
+    ovltest::FakePeer ear;
+    QMultiMap<QString, QString> told;   // message kind → an address told
+    QSet<QString> kinds;                // the kinds of the flooded messages heard (also those that told no address)
+    QStringList identify;               // what the node's librats said in its identify frame
+    QString dialled;                    // the address the bare peer dialled (librats lists it beside the identify's)
+    quint16 port = 0;
+    ~AddressEar()
+    {
+        ear.node.stop();
+        if (o) o->stop();
+        delete o;
+    }
+    // earFrom: the address the bare peer's sockets use (its own address as the node sees it; "" the system's choice)
+    bool start(const QString &earFrom = QString())
+    {
+        qputenv("MX_OVERLAY_DISCOVERY", "0");
+        s.setValue(QString(keys::connection::TcpPort), 0);
+        s.setValue(QString(keys::identity::ScreenName), QStringLiteral("SampleUser"));
+        o = createOverlayPlugin();
+        o->init(contextFor(&s, dir.path(), "overlay"));
+        o->start();
+        if (!QTest::qWaitFor([&] { return o->status().state == ConnState::Error || o->status().listenPort > 0; }, 10000)) return false;
+        ov = static_cast<mx::ovl::OverlayPlugin *>(o);
+        port = o->status().listenPort;
+        if (earFrom.isEmpty() ? !ear.start(dir.path() + QStringLiteral("/ear")) : !startEarFrom(earFrom)) return false;
+        QObject::connect(&ear.node, &mx::ovl::RatsNode::topicMessage, &ear.node, [this](const QString &, const QString &, const QByteArray &d) {
+            const QJsonObject b = QJsonDocument::fromJson(d.mid(98)).object();   // 'S', version, key (32), signature (64), body
+            kinds.insert(b.value(QStringLiteral("t")).toString());
+            for (const QJsonValue &v : b.value(QStringLiteral("addrs")).toArray()) told.insert(b.value(QStringLiteral("t")).toString(), v.toString());
+        });
+        return true;
+    }
+    // as FakePeer::start, its sockets bound to `from` (tests keep every node to the loopback: this one dials it from a
+    // public test address of this computer, so the node sees a peer on the Internet)
+    bool startEarFrom(const QString &from)
+    {
+        const QString d = dir.path() + QStringLiteral("/ear");
+        if (!ear.id.loadOrCreate(d + QStringLiteral("/id"))) return false;
+        mx::ovl::RatsNodeConfig c;
+        c.protocol = QString::fromLatin1(mx::ovl::kOverlayProtocol);
+        c.dht = c.mdns = c.reconnect = c.pex = false;
+        c.json = false;
+        c.pubsub = true;
+        c.channels = {QStringLiteral("mx"), QStringLiteral("mxd")};
+        c.dataDir = d;
+        c.bindAddress = from;
+        QObject::connect(&ear.node, &mx::ovl::RatsNode::bytesReceived, &ear.node, [this](const QString &, const QString &ch, const QByteArray &b) {
+            QJsonObject o;
+            if (ch == QLatin1String("mx") && mx::ovl::decodeControl(b, &o)) ear.received << o;
+        });
+        return ear.node.start(c);
+    }
+    bool dial(const QString &host)
+    {
+        dialled = QStringLiteral("%1:%2").arg(host, QString::number(port));
+        ear.node.connectTo(dialled);
+        if (!ovltest::waitFor([&] { return ear.node.peerCount() == 1; }, 15000)) return false;
+        ear.hello(ov->nodeId());
+        for (const char *t : {"mx/search", "mx/presence", "mx/relay"}) ear.node.subscribe(QString::fromLatin1(t));
+        QTest::qWait(2500);
+        return true;
+    }
+    // every message that tells the node's addresses, once
+    void provoke()
+    {
+        SearchQuery q;
+        q.text = QStringLiteral("sample show");
+        q.id = 7;
+        o->search(q);
+        FileHashes h;
+        h.sha1 = QByteArray(20, '\x5a');
+        o->findSources(QStringLiteral("dl-1"), h, 1000000, QStringLiteral("Sample Show.mkv"));
+        FileHashes k;
+        k.sha1 = QByteArray(20, '\x5b');
+        o->lookupHashLinks(k, 1000001);
+        s.setValue(QString(keys::identity::ScreenName), QStringLiteral("SampleUser2"));   // a new presence
+        // a user whose node is not linked: a browse of its files asks the mesh to reach it ("reach")
+        mx::ovl::Identity other;
+        other.loadOrCreate(dir.path() + QStringLiteral("/other"));
+        QJsonObject b;
+        b[QStringLiteral("t")] = QStringLiteral("presence");
+        b[QStringLiteral("v")] = 1;
+        b[QStringLiteral("id")] = QStringLiteral("0123456789abcdef");
+        b[QStringLiteral("ts")] = double(QDateTime::currentMSecsSinceEpoch());
+        b[QStringLiteral("name")] = QStringLiteral("SampleOther");
+        b[QStringLiteral("node")] = QString(64, QLatin1Char('e'));
+        b[QStringLiteral("x")] = QString::fromLatin1(other.boxPublicKey().toHex());
+        b[QStringLiteral("addrs")] = QJsonArray();
+        const QByteArray body = QJsonDocument(b).toJson(QJsonDocument::Compact);
+        QByteArray env("S");
+        env.append(char(1));
+        env.append(other.publicKey());
+        env.append(other.sign(QByteArray(mx::ovl::kOverlayProtocol) + QByteArrayLiteral("\nmx/presence\n") + body));
+        env.append(body);
+        ear.node.publish(QStringLiteral("mx/presence"), env);
+        QTest::qWait(1500);
+        UserRef u;
+        u.net = Net::Overlay;
+        u.id = other.userId();
+        u.name = QStringLiteral("SampleOther");
+        ov->browse(9, u);
+    }
+    void collect()
+    {
+        for (const QJsonObject &m : std::as_const(ear.received))
+            if (m.value(QStringLiteral("t")).toString() == QLatin1String("hello"))
+                for (const QJsonValue &v : m.value(QStringLiteral("addrs")).toArray()) told.insert(QStringLiteral("hello"), v.toString());
+        for (const mx::ovl::RatsPeer &p : ear.node.peers())
+            for (const QString &a : p.addresses)
+                if (a != dialled) identify << a;
+    }
+    QString dump() const
+    {
+        QStringList l;
+        for (auto it = told.cbegin(); it != told.cend(); ++it) l << it.key() + QLatin1Char(' ') + it.value();
+        for (const QString &a : identify) l << QStringLiteral("identify ") + a;
+        return l.join(QStringLiteral(", "));
+    }
+};
+bool haveAddress(const char *a)
+{
+    return QNetworkInterface::allAddresses().contains(QHostAddress(QString::fromLatin1(a)));
+}
+bool localOnlyEndpoint(const QString &e)
+{
+    const QHostAddress h = np::endpointHost(e);
+    return !h.isNull() && np::localOnlyAddress(h);
+}
+} // namespace
+
+// [addr-618] a peer on this computer (loopback, a local-only address) hears the node's local addresses in its hello; the
+// presence, the relay request and the searches and lookups (heard by every user of the mesh) carry none
+void TstNetPolicy::overlayTellsLocalAddressesToLocalPeersOnly()
+{
+    AddressEar e;
+    QVERIFY(e.start());
+    if (e.o->status().state == ConnState::Error) QSKIP("the overlay does not start here");
+    QVERIFY(e.dial(QStringLiteral("127.0.0.1")));
+    e.provoke();
+    const QStringList kinds{QStringLiteral("q"), QStringLiteral("src_q"), QStringLiteral("hl_q"), QStringLiteral("presence"), QStringLiteral("reach")};
+    // every kind was sent (an empty list of addresses is a message too: it is seen through its kind)
+    QVERIFY2(ovltest::waitFor([&] { for (const QString &k : kinds) if (!e.kinds.contains(k)) return false; return true; }, 15000),
+             qPrintable(QStringLiteral("heard only: ") + QStringList(e.kinds.begin(), e.kinds.end()).join(QLatin1Char(' '))));
+    e.collect();
+    qInfo().noquote() << "the node told a peer on this computer:" << e.dump();
+    const QString loop = QStringLiteral("127.0.0.1:%1").arg(e.port);
+    QVERIFY2(e.told.values(QStringLiteral("hello")).contains(loop), qPrintable(e.dump()));
+    for (const QString &k : kinds)
+        for (const QString &a : e.told.values(k)) QVERIFY2(!localOnlyEndpoint(a), qPrintable(k + QStringLiteral(" told the mesh ") + a));
+    if (haveAddress("192.0.2.1")) {   // [addr-618] a public address of this computer (the namespace's test address)
+        const QString pub = QStringLiteral("192.0.2.1:%1").arg(e.port);
+        for (const QString &k : kinds)
+            QVERIFY2(e.told.values(k).contains(pub), qPrintable(k + QStringLiteral(" lacks the public address: ") + e.dump()));
+    }
+}
+
+// [addr-618] a peer on the Internet (here: a public test address of this computer) hears no local address of the node,
+// neither in its hello nor in the identify frame of the node's librats
+void TstNetPolicy::overlayTellsPublicPeerNoLocalAddress()
+{
+    if (!haveAddress("192.0.2.1")) QSKIP("no public test address 192.0.2.1 here (ip addr add 192.0.2.1/32 dev lo in the test namespace)");
+    AddressEar e;
+    QVERIFY(e.start(QStringLiteral("192.0.2.1")));
+    if (e.o->status().state == ConnState::Error) QSKIP("the overlay does not start here");
+    QVERIFY(e.dial(QStringLiteral("127.0.0.1")));   // from 192.0.2.1 (the nodes of tests listen on the loopback only)
+    e.provoke();
+    QTest::qWait(3000);
+    e.collect();
+    qInfo().noquote() << "the node told a peer on the Internet:" << e.dump();
+    const QString pub = QStringLiteral("192.0.2.1:%1").arg(e.port);
+    QVERIFY2(e.told.values(QStringLiteral("hello")).contains(pub), qPrintable(e.dump()));
+    QVERIFY2(!e.ear.node.peers().isEmpty(), "the identify frame was not heard");
+    for (auto it = e.told.cbegin(); it != e.told.cend(); ++it)
+        QVERIFY2(!localOnlyEndpoint(it.value()), qPrintable(it.key() + QStringLiteral(" told a peer on the Internet ") + it.value()));
+    for (const QString &a : std::as_const(e.identify)) QVERIFY2(!localOnlyEndpoint(a), qPrintable(QStringLiteral("identify told ") + a));
+}
+
+// [addr-618] round 3: a user "also over I2P" is a clear-net user as well: its presence carries its clear-net addresses
+// (only a link that runs over I2P hears its I2P destination alone). A clear-net user who knows it from a presence
+// relayed by a third one browses its files, sends it a private message and downloads a file from it
+void TstNetPolicy::clearNetUserReachesAUserAlsoOverI2p()
+{
+    mx::registerMetaTypes();
+    i2ptest::FakeSam sam;
+    std::unique_ptr<mx::I2p> i2p;
+    ovltest::Instance also(QStringLiteral("SampleAlso"), QString(), 0, [&](mx::PluginContext &ctx, mx::SimpleSettings &s) {
+        s.setValue(QString(keys::i2p::Enabled), true);
+        s.setValue(QString(keys::i2p::OwnRouter), sam.address());
+        s.setValue(QString(keys::i2p::Trackers), QStringList());
+        s.setValue(QString(keys::i2p::OverlayMode), QStringLiteral("also"));
+        s.setValue(QString(keys::i2p::OverlayTrackers), false);
+        i2p = std::make_unique<mx::I2p>(&s, ctx.profileDir);
+        i2p->setActive(true);
+        ctx.i2p = i2p.get();
+    });
+    ovltest::Instance relay(QStringLiteral("SampleRelay")), open(QStringLiteral("SampleOpen"));
+    const mx::SharedFile f = also.library.addGenerated(also.profile, QStringLiteral("Sample Show.bin"), 300 * 1024 + 7, 61);
+    for (ovltest::Instance *i : {&also, &relay, &open}) i->start();
+    also.setShared();
+    QVERIFY(ovltest::waitFor([&] { return also.plugin->node() && !also.plugin->node()->i2pAddress().isEmpty(); }, 15000));
+    QVERIFY(ovltest::link(relay, open));
+    QVERIFY(ovltest::link(relay, also));
+    QVERIFY2(ovltest::waitFor([&] { return open.plugin->isUserOnline(also.me()); }, 20000), "the presence of the user also over I2P did not come");
+    // its presence names where to dial it on the clear net (it named the I2P destination alone, and the clear-net user
+    // reached it only through the third one's relay)
+    const auto *held = open.plugin->user(also.me().id);
+    QVERIFY(held);
+    QStringList clearNet = held->addrs;
+    clearNet.removeIf([](const QString &a) { return a.endsWith(QLatin1String(".i2p")); });
+    qInfo().noquote() << "the presence held by the clear-net user names" << held->addrs.join(QStringLiteral(", "));
+    QVERIFY2(!clearNet.isEmpty(), qPrintable(QStringLiteral("no clear-net address in the presence: ") + held->addrs.join(QLatin1Char(' '))));
+    // browse
+    QSignalSpy browsed(open.plugin, &NetworkPlugin::browseResults);
+    open.plugin->browse(5, also.me());
+    const auto listed = [&] {
+        for (const auto &a : browsed)
+            for (const BrowseEntry &e : a.at(2).value<QList<BrowseEntry>>())
+                if (e.path.endsWith(QLatin1String("Sample Show.bin"))) return true;
+        return false;
+    };
+    QVERIFY2(ovltest::waitFor(listed, 20000), "no browse answer from the user also over I2P");
+    // a private message
+    QSignalSpy rx(also.events, &mx::ChatEvents::messageReceived);
+    open.chat->sendPrivateMessage(also.me(), QStringLiteral("hello from the clear net"));
+    const auto heard = [&] {
+        for (const auto &a : rx)
+            if (a.first().value<mx::ChatMessage>().text == QLatin1String("hello from the clear net")) return true;
+        return false;
+    };
+    QVERIFY2(ovltest::waitFor(heard, 20000), "the private message did not arrive");
+    // a download
+    mx::SearchSource src;
+    src.net = Net::Overlay;
+    src.user = also.me();
+    src.extra.insert(QStringLiteral("node"), also.plugin->nodeId());
+    FileHashes h;
+    h.sha1 = f.hashes.sha1;
+    std::unique_ptr<RangeSource> rs(open.plugin->openSource(QStringLiteral("dl-also"), h, f.size, src));
+    QVERIFY(rs);
+    QByteArray got;
+    bool failed = false;
+    QObject::connect(rs.get(), &RangeSource::data, rs.get(), [&](qint64 off, const QByteArray &b) {
+        if (off != got.size()) failed = true;
+        got.append(b);
+    });
+    QObject::connect(rs.get(), &RangeSource::requestFinished, rs.get(), [&](qint64, qint64, bool ok, const QString &) { failed |= !ok; });
+    rs->open();
+    QVERIFY2(ovltest::waitFor([&] { return rs->state() == RangeSource::Ready || rs->state() == RangeSource::Failed; }, 20000), "the source did not open");
+    QCOMPARE(rs->state(), RangeSource::Ready);
+    rs->request(0, f.size);
+    QVERIFY2(ovltest::waitFor([&] { return failed || got.size() == f.size; }, 30000), qPrintable(QString::number(got.size())));
+    QVERIFY(!failed);
+    QCOMPARE(QCryptographicHash::hash(got, QCryptographicHash::Sha1), f.hashes.sha1);
+    QVERIFY2(open.plugin->node()->isConnected(also.plugin->nodeId()), "the clear-net user has no direct link to the user also over I2P");
+    qInfo("the clear-net user browsed, messaged and downloaded %lld bytes from the user also over I2P (I2P address %s)",
+          static_cast<long long>(got.size()), qPrintable(also.plugin->node()->i2pAddress().left(12)));
+    rs->close();
+    rs.release()->deleteLater();   // as the engine does
+}
+
+namespace {
+std::atomic<int> g_notOpen{0};
+QtMessageHandler g_before = nullptr;
+void notOpenHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+{
+    if (msg.contains(QLatin1String("device not open"))) ++g_notOpen;
+    if (g_before) g_before(type, ctx, msg);
+}
+} // namespace
+
+// [pub-618] A server that takes the connection and never answers: Qt's transfer timeout ends the reply, and closes it
+// before it says finished. A handler that reads it then printed "QIODevice::read (...): device not open" (issue 78's
+// report, from a list of caches, servers or the router asked in the background); replyBody() reads nothing then
+void TstNetPolicy::timedOutReplyReadsNothing()
+{
+    QTcpServer silent;
+    QVERIFY(silent.listen(QHostAddress::LocalHost));
+    QList<QTcpSocket *> held;
+    connect(&silent, &QTcpServer::newConnection, this, [&] { while (QTcpSocket *t = silent.nextPendingConnection()) held << t; });
+    QNetworkAccessManager nam;
+    nam.setProxy(QNetworkProxy::NoProxy);
+    QNetworkRequest req(QUrl(QStringLiteral("http://127.0.0.1:%1/list").arg(silent.serverPort())));
+    req.setTransferTimeout(400);
+    QNetworkReply *r = nam.get(req);
+    bool openAtFinish = true;
+    QByteArray body("x"), plain;
+    g_notOpen = 0;
+    g_before = qInstallMessageHandler(notOpenHandler);
+    connect(r, &QNetworkReply::finished, this, [&] {
+        openAtFinish = r->isOpen();
+        body = np::replyBody(r, 4096);
+        const int before = g_notOpen.load();
+        plain = r->readAll();   // what the handlers did
+        qInfo("a timed-out reply read as before: %d warning(s)", g_notOpen.load() - before);
+    });
+    QTRY_VERIFY_WITH_TIMEOUT(r->isFinished(), 10000);
+    const int warnings = g_notOpen.load();
+    qInstallMessageHandler(g_before);
+    QCOMPARE(r->error(), QNetworkReply::TimeoutError);
+    QVERIFY(!openAtFinish);   // closed before finished: the cause
+    QVERIFY(body.isEmpty());
+    QCOMPARE(warnings, 1);    // only the plain read warned
+    r->deleteLater();
+    qDeleteAll(held);
 }
 
 QTEST_GUILESS_MAIN(TstNetPolicy)

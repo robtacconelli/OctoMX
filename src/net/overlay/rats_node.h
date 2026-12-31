@@ -42,6 +42,7 @@ struct RatsNodeConfig {
     bool    mdns = true;               // LAN discovery
     bool    pex = true;                // peer exchange
     int     peerTarget = 30;           // PEX stops dialing above this many peers (0 = no target)
+    bool    pexPublicOnly = true;      // [addr-618] PEX tells peers only internet addresses of others (LAN peers: mDNS)
     bool    reconnect = true;          // persisted peer book + re-dial with backoff
     bool    holePunch = true;          // hole punch + relayed circuits (client; serving: relayServe)
     bool    punch = true;              // [ovl-2] false: relayed circuits only (tests: a NAT punching cannot open)

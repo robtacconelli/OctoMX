@@ -4,7 +4,7 @@
 find_package(Qt6 REQUIRED COMPONENTS Core Network Test)
 find_package(LibtorrentRasterbar 2.1 CONFIG REQUIRED)
 
-foreach(t transfer inject restart pacing library trackers autotrackers rename parent dht seed drop frag_origin record partfile written map readd webtorrent)   # [maps-1] map; [readd-617] readd; [wt-617] webtorrent; [iss-12] rename
+foreach(t transfer inject restart pacing library trackers autotrackers rename parent dht seed drop frag_origin record partfile written map readd webtorrent listturns cmdorder onepass)   # [onepass-618] onepass; [maps-1] map; [readd-617] readd; [wt-617] webtorrent; [iss-12] rename; [i77-618] listturns; [i77c-618] cmdorder
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tst_bt_${t}.cpp)
         add_executable(tst_bt_${t} tst_bt_${t}.cpp bt_test_util.h)
         target_link_libraries(tst_bt_${t} PRIVATE mxnet_bt mxapi Qt6::Core Qt6::Network Qt6::Test
@@ -15,6 +15,9 @@ foreach(t transfer inject restart pacing library trackers autotrackers rename pa
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
 endforeach()
+if(TARGET tst_bt_onepass)   # [onepass-618] the pieces a library's read gives (mx::hash::MultiHasher, btAutoPieceLength)
+    target_link_libraries(tst_bt_onepass PRIVATE mxhash)
+endif()
 if(TEST bt_seed)   # [seed-611] 1,000 torrents in one function: measured 200 s on a quiet machine, near 300 s beside other builds
     set_tests_properties(bt_seed PROPERTIES TIMEOUT 2400)
     set_property(TEST bt_seed APPEND PROPERTY ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=900000")
@@ -27,15 +30,37 @@ if(TARGET tst_bt_drop AND TARGET mxcore)   # [frag-611] partialNameTaken scans t
     target_link_libraries(tst_bt_drop PRIVATE mxcore)
     target_compile_definitions(tst_bt_drop PRIVATE MX_HAVE_CORE=1)
 endif()
+# [pub-618] issue 78: a library seed of a 1 GiB file leaves next to nothing in the disk cache. Linux only (mincore), and
+# review 6: it writes a gigabyte, so it runs only with MX_REV_LIMIT set, as the long uplimit rows (else it skips)
+if(TEST bt_library AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME bt_library_cache COMMAND tst_bt_library librarySeedLeavesNoDiskCache)
+    set_tests_properties(bt_library_cache PROPERTIES TIMEOUT 900
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_BT_CACHE_ROW=1;QTEST_FUNCTION_TIMEOUT=840000")
+endif()
+if(TEST bt_library)   # [btaway-618] round 8: 265 s alone, timed out at 300 beside another suite
+    set_tests_properties(bt_library PROPERTIES TIMEOUT 600)
+endif()
 if(TARGET tst_bt_library AND TARGET mxcore)   # [seedkeep-617] the library tells the files away below a shared folder
     target_link_libraries(tst_bt_library PRIVATE mxcore)
     target_compile_definitions(tst_bt_library PRIVATE MX_HAVE_CORE=1)
 endif()
 if(TEST bt_drop)   # [frag-611] 26 functions, many with a kill and a restart: about 5 minutes here, beyond the 300 s of the others
-    set_tests_properties(bt_drop PROPERTIES TIMEOUT 1200)
+    set_tests_properties(bt_drop PROPERTIES TIMEOUT 2700)   # [btaway-618] round 8: about 27 to 30 minutes at -j2 now
+endif()
+if(TARGET tst_bt_drop AND MX_TEST_HOOKS)   # [btaway-618] r8b review: the proof's seams (MX_TEST_PROOF_*; else those rows skip)
+    target_compile_definitions(tst_bt_drop PRIVATE MX_TEST_HOOKS=1)
 endif()
 if(TARGET tst_bt_readd AND MX_TEST_HOOKS)   # [readd-617] its first row uses BtPlugin::setLateRemovalsForTests (dev builds)
     target_compile_definitions(tst_bt_readd PRIVATE MX_TEST_HOOKS=1)
+endif()
+if(TARGET tst_bt_listturns AND MX_TEST_HOOKS)   # [i77-618] BtPlugin::setSlowPathsForTests (dev builds; else it skips)
+    target_compile_definitions(tst_bt_listturns PRIVATE MX_TEST_HOOKS=1)
+endif()
+if(TARGET tst_bt_cmdorder)
+    set_tests_properties(bt_cmdorder PROPERTIES TIMEOUT 1200)   # [btfix11-618] many rows now: over 300 s under a full ctest
+endif()
+if(TARGET tst_bt_cmdorder AND MX_TEST_HOOKS)   # [i77c-618] BtPlugin::knownForTests (dev builds; else it skips)
+    target_compile_definitions(tst_bt_cmdorder PRIVATE MX_TEST_HOOKS=1)
 endif()
 if(TEST bt_readd)   # [readd-617] r5: 62 functions, many with a kill and a restart: 141 s here, beyond the 300 s of the others when loaded
     set_tests_properties(bt_readd PROPERTIES TIMEOUT 900)

@@ -4,6 +4,8 @@
 #include <QtTest/QTest>
 
 #include "core/dao.h"
+#include "mx/file_fate.h"
+#include <QtCore/QCborValue>
 #include "engine_env.h"
 #include "core/net_library.h"
 #include "mxhash/ed2k.h"
@@ -57,6 +59,34 @@ private slots:
     void corruptWithoutFineHashes();
     void queuePauseResumeCancelPriority();
     void restartResumes();
+    void partFolderAwayAtStart();   // [btaway-618]
+    void partFolderOtherDriveAtStart();   // [btaway-618]
+    void partDriveNotedAtFirstStart();    // [btaway-618]
+    void partFolderAwayVerifyKeeps();     // [btaway-618] review
+    void partGoneDuringVerifyKeeps();     // [btaway-618] round 3
+    void partOnOtherDriveCheckedAgain();  // [btaway-618] round 3
+    void partAwayDeleteWaitsForItsDrive_data();
+    void partAwayDeleteWaitsForItsDrive();   // [btaway-618] round 3
+    void heldDeleteSharedFolder_data();      // [btaway-618] review r3
+    void heldDeleteSharedFolder();           // [btaway-618] review r3
+    void partUnreadableUnitFetchedAgain();   // [btaway-618] review r3 (needs the seam MX_TEST_PART_READ_FAIL)
+    void partUnreadableGoneKeeps();          // [btaway-618] review r3 (needs the seam MX_TEST_PART_READ_FAIL)
+    void partOtherDriveDeleteTouchesNothing();   // [btaway-618] review
+    void partTakenInAnotherFolder();         // [btaway-618] round 6: Change Destination on a held row
+    void partTakenEmptyFolder();             // [btaway-618] round 6
+    void partDeleteAfterTaken();             // [btaway-618] round 6
+    void partMissingAmongOthersGoes();       // [i77b-618] r5 (the update test's s15)
+    void partAllMissingWait_data();
+    void partAllMissingWait();               // [i77b-618] r5
+    void partSingleMissingByItsDrive_data();
+    void partSingleMissingByItsDrive();      // [i77b-618] r5; [partfix-618] its noted drive tells gone from away
+    void partOldRecordFolderMadeAgain();     // [i77b-618] r5: s15 as the engine sees it
+    void partNotedNothingClaimedWaits();     // [i77b-618] r5
+    void streamNotMadeThroughAwayFolder();   // [i77b-618] r5
+    void finishedFileWaitsForIncoming_data();
+    void finishedFileWaitsForIncoming();     // [i77b-618] r5
+    void partIdentityOfAnotherKind_data();
+    void partIdentityOfAnotherKind();        // [i77b-618] r5 (the review: "fsid:" noted, "uuid:" read)
     void killRestartLosesLittle();
     void unknownSizeHttp();
     void sequentialOnlySource();
@@ -349,6 +379,1225 @@ void TstEngine::restartResumes()
     env.engineUp();
     QCOMPARE(env.info(id2).state, TransferState::Paused);
     QCOMPARE(env.info(id).state, TransferState::Completed);
+}
+
+// [btaway-618] the folder of the partial files is away at a start (a drive not mounted): the download waits for it, makes
+// nothing at that place and keeps what it had; back, it goes on without fetching again what it had
+void TstEngine::partFolderAwayAtStart()
+{
+    Env env(QStringLiteral("part-away"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 12345, 16);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://away"), c, QStringLiteral("3.3.3.5:4662"));
+    env.engineUp();
+    const QString inc = env.engine->incompleteDir();
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E05.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 2 * P; }, 20000));
+    env.engineDown(true);
+    const QString away = env.root + QStringLiteral("/incomplete-away");
+    QVERIFY(QDir().rename(inc, away));
+    const int before = ed->stats.size();
+    env.engineUp();
+    QCOMPARE(env.engine->downloads().size(), 1);
+    const qint64 had = env.info(id).done;
+    QVERIFY(had >= 2 * P);
+    QTest::qWait(3000);
+    qInfo("while away: %s, done %lld", qPrintable(QString(env.info(id).statusText)), env.info(id).done);
+    QVERIFY2(!QFileInfo::exists(inc), "the folder of the partial files was made again at its place");
+    QVERIFY2(QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")), qPrintable(QString(env.info(id).statusText)));
+    QVERIFY2(env.info(id).done >= had, "what it had was dropped while its folder is away");
+    QVERIFY(QDir().rename(away, inc));
+    QVERIFY2(env.waitDone(id, 40000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    for (int i = before; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests)
+            QVERIFY2(r.first >= had / P * P || r.first + r.second <= 0, "what it had was requested again");
+}
+
+namespace {
+// [btaway-618] the engine state of a stored download, read and written while the engine is down
+QVariantMap storedState(Database *db, const QString &id)
+{
+    for (const DownloadRecord &r : DownloadsDao(db).all())
+        if (r.id == id) return QCborValue::fromCbor(r.engineState).toVariant().toMap();
+    return {};
+}
+bool writeState(Database *db, const QString &id, const QVariantMap &m)
+{
+    DownloadsDao dao(db);
+    for (DownloadRecord r : dao.all()) {
+        if (r.id != id) continue;
+        r.engineState = QCborValue::fromVariant(m).toCbor();
+        return dao.upsert(r);
+    }
+    return false;
+}
+} // namespace
+
+// [btaway-618] the folder of the partial files is there at a start but on another drive than the one its data was
+// written on, without its file (the mount point of a drive not mounted, as the delete rules' rows model another drive
+// in its place: the drive noted is not the one there now): it waits as for a folder not there, makes nothing there and
+// keeps what it had; with its file back (the drive mounted) it goes on without fetching again what it had
+void TstEngine::partFolderOtherDriveAtStart()
+{
+    Env env(QStringLiteral("part-other-drive"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 12345, 17);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://other"), c, QStringLiteral("3.3.3.6:4662"));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E06.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 2 * P; }, 20000));
+    env.engineDown(true);
+    QVariantMap st = storedState(env.db.get(), id);
+    qInfo() << "noted:" << st.value(QStringLiteral("partDrive")) << st.value(QStringLiteral("partDriveOf"));
+    QCOMPARE(st.value(QStringLiteral("partDriveOf")).toString(), inc);
+    QCOMPARE(st.value(QStringLiteral("partDrive")).toString(), mx::storageRootOf(inc + QStringLiteral("/.")));
+    // the drive taken out: its mount point stays, empty; the drive noted is one mounted at that folder
+    const QString away = env.root + QStringLiteral("/incomplete-drive");
+    QVERIFY(QDir().rename(inc, away));
+    QVERIFY(QDir().mkpath(inc));
+    st.insert(QStringLiteral("partDrive"), inc + QStringLiteral("|uuid:0C7A-B618"));
+    QVERIFY(writeState(env.db.get(), id, st));
+    const int before = ed->stats.size();
+    env.engineUp();
+    const qint64 had = env.info(id).done;
+    QVERIFY(had >= 2 * P);
+    QTest::qWait(3000);
+    qInfo("on the other drive: %s, done %lld", qPrintable(QString(env.info(id).statusText)), env.info(id).done);
+    QVERIFY2(QDir(inc).isEmpty(), "a partial file was made on the other drive");
+    QVERIFY2(QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")), qPrintable(QString(env.info(id).statusText)));
+    QVERIFY2(env.info(id).done >= had, "what it had was dropped while its drive is away");
+    QVERIFY(QDir().rmdir(inc));
+    QVERIFY(QDir().rename(away, inc));   // its file at that path, still on another drive than the noted one
+    // [btaway-618] round 6 (the stricter rule): the drive noted is away: it stays held, also with its file at that path
+    const QString part = QDir(inc).filePath(QFileInfo(st.value(QStringLiteral("partPath")).toString()).fileName());
+    const QByteArray was = readFile(part);
+    QTest::qWait(12000);   // more than a look of its folder
+    QVERIFY2(QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")), qPrintable(QString(env.info(id).statusText)));
+    QCOMPARE(readFile(part), was);
+    QVERIFY(env.info(id).waitingFolder == inc);
+    // the way out: Change Destination to that very folder ("the files are here now"): what it had is checked, not fetched
+    QVERIFY(env.engine->setDownloadTarget(id, inc));
+    QVERIFY2(env.waitDone(id, 40000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    for (int i = before; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests)
+            QVERIFY2(r.first >= had / P * P || r.first + r.second <= 0, "what it had was requested again");
+}
+
+// [btaway-618] a download of 6.17 (no drive noted): the first start that finds its partial file there notes its drive
+void TstEngine::partDriveNotedAtFirstStart()
+{
+    Env env(QStringLiteral("part-drive-note"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 999, 18);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://note"), c, QStringLiteral("3.3.3.7:4662"));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E07.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= P; }, 20000));
+    env.engineDown(true);
+    QVariantMap st = storedState(env.db.get(), id);
+    st.remove(QStringLiteral("partDrive"));
+    st.remove(QStringLiteral("partDriveOf"));
+    QVERIFY(writeState(env.db.get(), id, st));
+    env.engineUp();
+    env.engine->pause(id);
+    QTest::qWait(1500);
+    env.engineDown(true);
+    st = storedState(env.db.get(), id);
+    QCOMPARE(st.value(QStringLiteral("partDriveOf")).toString(), inc);
+    QCOMPARE(st.value(QStringLiteral("partDrive")).toString(), mx::storageRootOf(inc + QStringLiteral("/.")));
+}
+
+// [btaway-618] review: Verify File on a download that waits for its folder (the user tries to get it going): its folder
+// cannot be read, so nothing is judged; what it had stays claimed and is not fetched again when the folder is back
+void TstEngine::partFolderAwayVerifyKeeps()
+{
+    Env env(QStringLiteral("part-away-verify"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 12345, 19);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://awayv"), c, QStringLiteral("3.3.3.8:4662"));
+    env.engineUp();
+    const QString inc = env.engine->incompleteDir();
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E09.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 2 * P; }, 20000));
+    env.engineDown(true);
+    const QString away = env.root + QStringLiteral("/incomplete-away");
+    QVERIFY(QDir().rename(inc, away));
+    const int before = ed->stats.size();
+    env.engineUp();
+    const qint64 had = env.info(id).done;
+    QVERIFY(had >= 2 * P);
+    QVERIFY(QTest::qWaitFor([&] { return QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")); }, 5000));
+    env.engine->verifyDownload(id);
+    QTest::qWait(3000);
+    qInfo("after Verify while away: %s, done %lld (had %lld)", qPrintable(QString(env.info(id).statusText)), env.info(id).done, had);
+    QVERIFY2(!QFileInfo::exists(inc), "the folder of the partial files was made again at its place");
+    // review finding (fixed in round 3): Verify File read the part file that is away and dropped every claim
+    QVERIFY2(env.info(id).done >= had, "Verify File dropped what it had while its folder is away");
+    QVERIFY(QDir().rename(away, inc));
+    QVERIFY2(env.waitDone(id, 40000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    for (int i = before; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests)
+            QVERIFY2(r.first >= had / P * P || r.first + r.second <= 0, "what it had was requested again");
+}
+
+// [btaway-618] round 3 (review): Remove with Delete Files of a download that waits because the drive of its folder is away:
+// nothing is deleted now and the user is told so (the text of a delete whose drive is away); the delete waits written down
+// as one of the last session does, and the next start with the drive there deletes the part file. "same session": the
+// drive is back before that start; "over a restart": a start with the drive still away keeps it waiting. (A drive away
+// is a folder whose parent cannot be looked into here: mx::fileFate tells "away", not "deleted"). Round 4: "through a
+// link": its folder is reached through a link to the drive (dangling while the drive is away): the delete notes the place
+// the link points to and is carried out at the next start; "expired": the delete is older than 7 days at that start: it
+// is dropped, the part file stays, not shared, and the user is told where it is
+void TstEngine::partAwayDeleteWaitsForItsDrive_data()
+{
+    QTest::addColumn<QString>("mode");
+    QTest::newRow("same session") << QStringLiteral("same");
+    QTest::newRow("over a restart") << QStringLiteral("restart");
+    QTest::newRow("through a link") << QStringLiteral("link");
+    QTest::newRow("expired") << QStringLiteral("expired");
+}
+
+void TstEngine::partAwayDeleteWaitsForItsDrive()
+{
+#ifdef Q_OS_WIN
+    QSKIP("a folder that cannot be looked into is made with POSIX permissions");
+#else
+    QFETCH(QString, mode);
+    const bool overRestart = mode == QLatin1String("restart");
+    Env env(QStringLiteral("part-away-del-") + mode);
+    const QString mnt = env.root + QStringLiteral("/mnt");
+    const QString drive = mnt + QStringLiteral("/drive");
+    const QString reach = mode == QLatin1String("link") ? env.root + QStringLiteral("/link") : drive;   // the way to the drive
+    if (mode == QLatin1String("link")) {
+        QVERIFY(QDir().mkpath(drive));
+        QVERIFY(QFile::link(drive, reach));
+    }
+    env.settings.setValue(QString(keys::transfers::IncompleteDir), reach + QStringLiteral("/incomplete"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 4321, 23);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://awaydel"), c, QStringLiteral("3.3.3.11:4662"));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    QCOMPARE(inc, reach + QStringLiteral("/incomplete"));
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E14.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 2 * P; }, 20000));
+    env.engineDown(true);
+    const QVariantMap st = storedState(env.db.get(), id);
+    QVERIFY2(!st.value(QStringLiteral("partDrive")).toString().isEmpty(), "no drive noted");
+    const QString partName = QFileInfo(st.value(QStringLiteral("partPath")).toString()).fileName();
+    const QString away = env.root + QStringLiteral("/drive-away");
+    const QString partAway = away + QStringLiteral("/incomplete/") + partName;
+    const QString part = inc + QLatin1Char('/') + partName;
+    auto driveAway = [&] {
+        QVERIFY(QDir().rename(drive, away));
+        QVERIFY(QFile::setPermissions(mnt, QFileDevice::WriteOwner | QFileDevice::ExeOwner));   // cannot be looked into
+    };
+    auto driveBack = [&] {
+        QVERIFY(QFile::setPermissions(mnt, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        QVERIFY(QDir().rename(away, drive));
+    };
+    const auto restore = qScopeGuard([&] { QFile::setPermissions(mnt, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner); });
+    QVERIFY(QFileInfo::exists(part));
+    driveAway();
+    QVERIFY(QFileInfo::exists(partAway));
+    env.engineUp();
+    QVERIFY(QTest::qWaitFor([&] { return QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")); }, 5000));
+    QSignalSpy told(env.engine.get(), &TransferService::downloadFilesDeleted);
+    env.engine->removeDownload(id, FileRemoval::Delete);
+    QVERIFY(QTest::qWaitFor([&] { return !told.isEmpty(); }, 10000));
+    QVERIFY(told.first().at(3).toStringList().isEmpty());
+    const QString why = told.first().at(5).toStringList().join(QLatin1Char('\n'));
+    qInfo("told: %s", qPrintable(why));
+    QVERIFY2(why.contains(QStringLiteral("its drive is not connected")), qPrintable(why));
+    QVERIFY2(why.startsWith(QStringLiteral("\"Sample Show S01E14.bin\" was not deleted")), qPrintable(why));   // its name, not its folder
+    QVERIFY(QString::fromUtf8(readFile(env.root + QStringLiteral("/pending-deletes.json"))).contains(id));
+    if (mode == QLatin1String("expired")) {   // written 8 days ago
+        env.engineDown(true);
+        const QString journal = env.root + QStringLiteral("/pending-deletes.json");
+        QVariantMap doc = QJsonDocument::fromJson(readFile(journal)).toVariant().toMap();
+        QVariantList l = doc.value(QStringLiteral("deletes")).toList();
+        QCOMPARE(l.size(), 1);
+        QVariantMap e = l.first().toMap();
+        const qint64 old = QDateTime::currentMSecsSinceEpoch() - 8LL * 24 * 3600 * 1000;
+        e.insert(QStringLiteral("at"), old);
+        e.insert(QStringLiteral("bornBy"), old);
+        l[0] = e;
+        doc.insert(QStringLiteral("deletes"), l);
+        QFile f(journal);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument::fromVariant(doc).toJson(QJsonDocument::Compact));
+        f.close();
+        driveBack();
+        env.engineUp();
+        QSignalSpy left(env.engine.get(), &TransferService::downloadFilesLeft);
+        QVERIFY2(QTest::qWaitFor([&] { return !left.isEmpty(); }, 10000), "the user was not told where its files stay");
+        qInfo("left: %s: %s", qPrintable(left.first().at(2).toStringList().join(QLatin1Char('|'))), qPrintable(left.first().at(3).toString()));
+        QCOMPARE(left.first().at(2).toStringList(), QStringList{inc});
+        QVERIFY(QFileInfo::exists(part));
+        QTRY_VERIFY_WITH_TIMEOUT(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(partName), 10000);
+        env.engineDown(true);
+        return;
+    }
+    if (overRestart) {
+        env.engineDown(true);
+        env.engineUp();   // the drive is still away: it waits
+        QTest::qWait(3000);
+        QVERIFY2(QFileInfo::exists(partAway), "deleted while its drive was away");
+        QVERIFY(QString::fromUtf8(readFile(env.root + QStringLiteral("/pending-deletes.json"))).contains(id));
+    }
+    driveBack();
+    QTest::qWait(2000);
+    QVERIFY2(QFileInfo::exists(part), "deleted in this session (a waiting delete is carried out at a start)");
+    env.engineDown(true);
+    env.engineUp();
+    QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(part); }, 15000), "the part file stayed once its drive was back");
+    QTRY_VERIFY_WITH_TIMEOUT(!QString::fromUtf8(readFile(env.root + QStringLiteral("/pending-deletes.json"))).contains(id), 10000);
+    env.engineDown(true);
+#endif
+}
+
+// [btaway-618] review r3: Remove with Delete Files of one of two downloads whose part files share a folder on a drive that
+// is away; the user's own file is in that folder too. The delete waits; at the next start with the drive there:
+//   "carried out": only the deleted download's part file goes; the other download's part file and the user's file stay,
+//      and the other download completes;
+//   "expired": the delete is older than 7 days by then: nothing is deleted (its part file stays);
+//   "no identity": the drive was noted without an identity (a share, FUSE) and the drive back has one (the row cannot
+//      take the identity away from the drive there): nothing is deleted, the delete keeps waiting. (Both without one: a
+//      later start keeps its files as unproven and tells the user, runDispose job.resumed: read, not run)
+void TstEngine::heldDeleteSharedFolder_data()
+{
+    QTest::addColumn<QString>("mode");
+    QTest::newRow("carried out") << QStringLiteral("carried out");
+    QTest::newRow("expired") << QStringLiteral("expired");
+    QTest::newRow("no identity") << QStringLiteral("no identity");
+}
+
+void TstEngine::heldDeleteSharedFolder()
+{
+#ifdef Q_OS_WIN
+    QSKIP("a folder that cannot be looked into is made with POSIX permissions");
+#else
+    QFETCH(QString, mode);
+    Env env(QStringLiteral("held-del-shared-") + QString(mode).replace(QLatin1Char(' '), QLatin1Char('-')));
+    const QString mnt = env.root + QStringLiteral("/mnt");
+    const QString drive = mnt + QStringLiteral("/drive");
+    env.settings.setValue(QString(keys::transfers::IncompleteDir), drive + QStringLiteral("/incomplete"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray dataA = randomBytes(3 * P + 4321, 31), dataB = randomBytes(3 * P + 1234, 32);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(dataA)) << qMakePair(P, ed2kParts(dataB));
+    SourceConfig ca, cb;
+    ca.data = dataA;
+    cb.data = dataB;
+    ca.bytesPerSec = cb.bytesPerSec = 8 << 20;
+    ca.pref = cb.pref = 512 * 1024;
+    const SearchSource sa = ed->addSource(QStringLiteral("ed2k://shareda"), ca, QStringLiteral("3.3.3.21:4662"));
+    const SearchSource sb = ed->addSource(QStringLiteral("ed2k://sharedb"), cb, QStringLiteral("3.3.3.22:4662"));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    const QString a = env.engine->download(req(QStringLiteral("Sample Show S02E01.bin"), dataA, hashesOf(dataA, 2), {sa}));
+    const QString b = env.engine->download(req(QStringLiteral("Sample Show S02E02.bin"), dataB, hashesOf(dataB, 2), {sb}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(a).done >= 2 * P && env.info(b).done >= 2 * P; }, 30000));
+    env.engine->pause(b);   // b stays partial
+    QTest::qWait(500);
+    env.engineDown(true);
+    QVariantMap sta = storedState(env.db.get(), a);
+    const QVariantMap stb = storedState(env.db.get(), b);
+    QVERIFY2(!sta.value(QStringLiteral("partDrive")).toString().isEmpty(), "no drive noted");
+    if (mode == QLatin1String("no identity")) {
+        sta.insert(QStringLiteral("partDrive"), mx::normalizedRoot(sta.value(QStringLiteral("partDrive")).toString()));
+        QVERIFY(writeState(env.db.get(), a, sta));
+    }
+    const QString partA = inc + QLatin1Char('/') + QFileInfo(sta.value(QStringLiteral("partPath")).toString()).fileName();
+    const QString partB = inc + QLatin1Char('/') + QFileInfo(stb.value(QStringLiteral("partPath")).toString()).fileName();
+    const QString users = inc + QStringLiteral("/my notes.txt");
+    {
+        QFile f(users);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("the user's own");
+    }
+    const QByteArray bHad = readFile(partB);
+    QVERIFY(QFileInfo::exists(partA) && !bHad.isEmpty());
+    const QString away = env.root + QStringLiteral("/drive-away");
+    const auto restore = qScopeGuard([&] { QFile::setPermissions(mnt, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner); });
+    QVERIFY(QDir().rename(drive, away));
+    QVERIFY(QFile::setPermissions(mnt, QFileDevice::WriteOwner | QFileDevice::ExeOwner));   // cannot be looked into
+    env.engineUp();
+    QVERIFY(QTest::qWaitFor([&] { return QString(env.info(a).statusText).contains(QStringLiteral("Waiting for its folder")); }, 5000));
+    QSignalSpy told(env.engine.get(), &TransferService::downloadFilesDeleted);
+    env.engine->removeDownload(a, FileRemoval::Delete);
+    QVERIFY(QTest::qWaitFor([&] { return !told.isEmpty(); }, 10000));
+    QVERIFY(told.first().at(3).toStringList().isEmpty());
+    env.engineDown(true);
+    const QString pd = env.root + QStringLiteral("/pending-deletes.json");
+    QVERIFY(QString::fromUtf8(readFile(pd)).contains(a));
+    if (mode == QLatin1String("expired")) {   // the delete written 8 days ago
+        QVariantMap doc = QJsonDocument::fromJson(readFile(pd)).toVariant().toMap();
+        QVariantList l = doc.value(QStringLiteral("deletes")).toList();
+        for (QVariant &v : l) {
+            QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("id")).toString() == a) m.insert(QStringLiteral("at"), QDateTime::currentMSecsSinceEpoch() - 8LL * 24 * 3600 * 1000);
+            v = m;
+        }
+        doc.insert(QStringLiteral("deletes"), l);
+        QFile f(pd);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QJsonDocument::fromVariant(doc).toJson(QJsonDocument::Compact));
+    }
+    QVERIFY(QFile::setPermissions(mnt, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+    QVERIFY(QDir().rename(away, drive));
+    env.engineUp();
+    QSignalSpy leftSpy(env.engine.get(), &TransferService::downloadFilesLeft);
+    if (mode == QLatin1String("no identity")) QTest::qWait(4000);   // it waits (the drive there has an identity, the noted none)
+    else QTRY_VERIFY_WITH_TIMEOUT(!QString::fromUtf8(readFile(pd)).contains(a), 15000);
+    QTest::qWait(1500);
+    qInfo("%s: part file of the deleted one there %d, the other's %d, the user's file %d; told left %d",
+          qPrintable(mode), int(QFileInfo::exists(partA)), int(QFileInfo::exists(partB)), int(QFileInfo::exists(users)), int(leftSpy.size()));
+    QVERIFY2(QFileInfo::exists(users), "the user's file in that folder was deleted");
+    QVERIFY2(QFileInfo::exists(partB), "the other download's part file was deleted");
+    if (mode == QLatin1String("carried out")) QVERIFY2(!QFileInfo::exists(partA), "the deleted download's part file stayed");
+    else QVERIFY2(QFileInfo::exists(partA), "deleted although the delete expired or its drive cannot be told");
+    env.engine->resume(b);
+    QVERIFY2(env.waitDone(b, 40000), qPrintable(env.info(b).statusText));
+    QCOMPARE(readFile(env.info(b).savePath), dataB);
+    env.engineDown(true);
+#endif
+}
+
+// [btaway-618] round 3 (review): the part file is there, on another drive than the one its data was written on (a copy on
+// another disk at the same place, a drive mounted over the noted one): its verified marks go, every unit is hashed again
+// before it counts; a unit that differs (here one byte of a verified part) is fetched again; the drive there is noted
+void TstEngine::partOnOtherDriveCheckedAgain()
+{
+    Env env(QStringLiteral("part-other-again"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 555, 22);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://again"), c, QStringLiteral("3.3.3.10:4662"));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E13.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 2 * P; }, 20000));
+    env.engine->pause(id);
+    QTest::qWait(500);
+    env.engineDown(true);
+    QVariantMap st = storedState(env.db.get(), id);
+    const QString part = QDir(inc).filePath(QFileInfo(st.value(QStringLiteral("partPath")).toString()).fileName());
+    QVERIFY2(QFileInfo(part).size() >= 2 * P, qPrintable(part));
+    {   // the copy on the other drive differs in one byte of the first part
+        QFile f(part);
+        QVERIFY(f.open(QIODevice::ReadWrite) && f.seek(1000));
+        const char x = char(data.at(1000) ^ 0x5a);
+        QVERIFY(f.write(&x, 1) == 1);
+    }
+    const QString root = mx::storageRootOf(inc + QStringLiteral("/."));
+    // [winrows-618] another drive: the kind of identity this system reads ("guid:" on Windows) with another value; one of
+    // another kind cannot be told from the drive there, and its file is opened (partIdentityOfAnotherKind)
+    const QString ident = mx::volumeIdentityOf(root);
+    if (ident.isEmpty()) QSKIP("the drive of the test folder has no identity here");
+    st.insert(QStringLiteral("partDrive"), mx::normalizedRoot(root) + QLatin1Char('|') + ident.left(ident.indexOf(QLatin1Char(':')) + 1)
+                                               + QStringLiteral("0C7A-C0FE"));
+    QVERIFY(writeState(env.db.get(), id, st));
+    const int before = ed->stats.size();
+    env.engineUp();
+    // [btaway-618] round 6 (the stricter rule): its noted drive is away: held, though its file is at that path; Change
+    // Destination to the same folder takes it there and checks again what it had
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).waitingFolder == inc; }, 5000));   // (paused: its status says so)
+    QVERIFY(env.engine->setDownloadTarget(id, inc));
+    env.engine->resume(id);
+    QVERIFY2(env.waitDone(id, 40000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    bool refetched = false;
+    for (int i = before; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests)
+            refetched = refetched || (r.first <= 1000 && r.first + r.second > 1000);
+    QVERIFY2(refetched, "the part that differs on the other drive was not fetched again");
+}
+
+namespace {
+// [btaway-618] round 6: a part-file download with two of its parts, running, the engine down; its folder taken away (a
+// drive not connected) to `away`; the engine up again: it waits for its folder
+struct HeldPart {
+    QString id, inc, partName;
+    qint64 had = 0;
+    int before = 0;
+};
+} // namespace
+
+static bool heldPart(Env &env, TestPlugin *ed, const QByteArray &data, const QString &name, const QString &away, HeldPart &h)
+{
+    env.engineUp();
+    h.inc = QDir::cleanPath(env.engine->incompleteDir());
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://") + name, c, QStringLiteral("3.3.3.40:4662"));
+    h.id = env.engine->download(req(name, data, hashesOf(data, 2), {s}));
+    if (!QTest::qWaitFor([&] { return env.info(h.id).done >= 2 * P; }, 20000)) {
+        qWarning("not downloaded: %lld, %s", env.info(h.id).done, qPrintable(QString(env.info(h.id).statusText)));
+        return false;
+    }
+    env.engineDown(true);   // running: the next start opens its part file (a paused one is opened when it runs again)
+    h.partName = QFileInfo(storedState(env.db.get(), h.id).value(QStringLiteral("partPath")).toString()).fileName();
+    if (!QDir().rename(h.inc, away)) return false;
+    h.before = ed->stats.size();
+    env.engineUp();
+    h.had = env.info(h.id).done;
+    const bool held = QTest::qWaitFor([&] { return env.info(h.id).waitingFolder == h.inc
+                                                   && QString(env.info(h.id).statusText).contains(QStringLiteral("Waiting for its folder")); }, 5000);
+    if (!held) qWarning("not held: \"%s\" (%s), %s", qPrintable(env.info(h.id).waitingFolder), qPrintable(h.inc), qPrintable(QString(env.info(h.id).statusText)));
+    return held;
+}
+
+// [btaway-618] round 6: "the files are here now" for a part-file download: its drive away, the user copied its folder to
+// another place and chooses it with Change Destination. Its part file is looked for there under its own name, opened
+// there, what it had is checked again (not fetched), the finished file goes where it went ([i77b-618] r5); the folder of before, back later
+// with a file at the part file's name, is never touched
+void TstEngine::partTakenInAnotherFolder()
+{
+    Env env(QStringLiteral("part-taken"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 2468, 30);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    const QString now = env.root + QStringLiteral("/copied");
+    HeldPart h;
+    QVERIFY(heldPart(env, ed, data, QStringLiteral("Sample Show S01E30.bin"), now, h));
+    QVERIFY(h.had >= 2 * P);
+    {   // the copy differs in one byte of its second part: what it had is checked again there, that part fetched again
+        QFile f(QDir(now).filePath(h.partName));
+        QVERIFY(f.open(QIODevice::ReadWrite) && f.seek(P + 1000));
+        const char x = char(data.at(P + 1000) ^ 0x5a);
+        QVERIFY(f.write(&x, 1) == 1);
+    }
+    QVERIFY(env.engine->setDownloadTarget(h.id, now));
+    QTRY_VERIFY_WITH_TIMEOUT(env.info(h.id).waitingFolder.isEmpty(), 5000);
+    // the folder of before comes back with a file at the part file's name (the user's): never touched
+    QVERIFY(QDir().mkpath(h.inc));
+    {
+        QFile u(QDir(h.inc).filePath(h.partName));
+        QVERIFY(u.open(QIODevice::WriteOnly) && u.write(QByteArray(1000, 'u')) == 1000);
+    }
+    QVERIFY2(env.waitDone(h.id, 40000), qPrintable(env.info(h.id).statusText));
+    // [i77b-618] r5 (the review's decision): the take changes where the part file is, not where the finished file goes
+    const QString incoming = QDir::cleanPath(env.engine->incomingDir());
+    QVERIFY2(env.info(h.id).savePath.startsWith(incoming + QLatin1Char('/')), qPrintable(env.info(h.id).savePath));
+    QCOMPARE(readFile(env.info(h.id).savePath), data);
+    bool second = false;
+    for (int i = h.before; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests) {
+            QVERIFY2(r.first >= P, "its first part, as it was, was requested again");
+            second = second || (r.first <= P + 1000 && r.first + r.second > P + 1000);
+        }
+    QVERIFY2(second, "the part that differs in the copy was not checked again (taken on trust)");
+    QCOMPARE(readFile(QDir(h.inc).filePath(h.partName)), QByteArray(1000, 'u'));
+}
+
+// [btaway-618] round 6: Change Destination of a held part-file download to an empty folder: it starts there from nothing
+// (what the record claimed is not taken on trust); the finished file goes where it went ([i77b-618] r5)
+void TstEngine::partTakenEmptyFolder()
+{
+    Env env(QStringLiteral("part-taken-empty"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 1357, 31);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    HeldPart h;
+    QVERIFY(heldPart(env, ed, data, QStringLiteral("Sample Show S01E31.bin"), env.root + QStringLiteral("/away"), h));
+    const QString empty = env.root + QStringLiteral("/empty");
+    QVERIFY(QDir().mkpath(empty));
+    QVERIFY(env.engine->setDownloadTarget(h.id, empty));
+    QVERIFY2(env.waitDone(h.id, 40000), qPrintable(env.info(h.id).statusText));
+    QVERIFY2(env.info(h.id).savePath.startsWith(QDir::cleanPath(env.engine->incomingDir()) + QLatin1Char('/')), qPrintable(env.info(h.id).savePath));   // [i77b-618] r5
+    QCOMPARE(readFile(env.info(h.id).savePath), data);
+    bool fromStart = false;
+    for (int i = h.before; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests)
+            fromStart = fromStart || r.first == 0;
+    QVERIFY2(fromStart, "what the record claimed was taken on trust");
+    QVERIFY(QFileInfo::exists(env.root + QStringLiteral("/away/") + h.partName));   // the folder of before: as it was
+}
+
+// [btaway-618] round 6: after "the files are here now" the drive noted is the new folder's: Remove with Delete Files
+// deletes the part file there; the copy in the folder of before (back again) is never deleted
+void TstEngine::partDeleteAfterTaken()
+{
+    Env env(QStringLiteral("part-taken-del"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 999, 32);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    const QString away = env.root + QStringLiteral("/away");
+    const QString now = env.root + QStringLiteral("/copied");
+    HeldPart h;
+    QVERIFY(heldPart(env, ed, data, QStringLiteral("Sample Show S01E32.bin"), away, h));
+    QVERIFY(QDir().mkpath(now));
+    QVERIFY(QFile::copy(QDir(away).filePath(h.partName), QDir(now).filePath(h.partName)));
+    QVERIFY(env.engine->setDownloadTarget(h.id, now));
+    QTRY_VERIFY_WITH_TIMEOUT(env.info(h.id).waitingFolder.isEmpty(), 5000);
+    env.engine->pause(h.id);   // it does not finish before the delete
+    QTest::qWait(1500);   // opened there, its drive noted
+    QVERIFY(QDir().rename(away, h.inc));   // the folder of before is back
+    QSignalSpy told(env.engine.get(), &TransferService::downloadFilesDeleted);
+    env.engine->removeDownload(h.id, FileRemoval::Delete);
+    QVERIFY(QTest::qWaitFor([&] { return !told.isEmpty(); }, 10000));
+    qInfo() << "deleted:" << told.first().at(3).toStringList() << "why not:" << told.first().at(5).toStringList();
+    QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(QDir(now).filePath(h.partName)); }, 10000), "the part file in the folder taken stayed");
+    QVERIFY2(QFileInfo::exists(QDir(h.inc).filePath(h.partName)), "the copy in the folder of before was deleted");
+}
+
+namespace {
+// [i77b-618] r5: a part-file download of `data` that holds two parts or more (verified when the source gives the part
+// hashes), running; its id and its part file
+struct Running2 {
+    QString id, part, uri, addr;
+    SourceConfig cfg;
+};
+// (its source stops after a bit more than two parts: it does not finish before the stop)
+bool runTwoParts(Env &env, TestPlugin *ed, const QByteArray &data, const QString &name, const QString &addr, Running2 &r)
+{
+    SourceConfig &c = r.cfg;
+    c.data = data;
+    c.bytesPerSec = 4 << 20;
+    c.pref = 512 * 1024;
+    c.stallAfterBytes = true;
+    c.stallAt = 2 * P + 1024 * 1024;
+    r.uri = QStringLiteral("ed2k://") + name;
+    r.addr = addr;
+    const SearchSource s = ed->addSource(r.uri, c, addr);
+    r.id = env.engine->download(req(name, data, hashesOf(data, 2), {s}));
+    if (!QTest::qWaitFor([&] { return env.engine->debugInfo(r.id).value(QStringLiteral("writtenBytes")).toLongLong() >= 2 * P; }, 30000)) {
+        qWarning("not downloaded: %s", qPrintable(QString(env.info(r.id).statusText)));
+        return false;
+    }
+    return true;
+}
+// its source sends to the end from now on
+void flowAgain(TestPlugin *ed, Running2 &r)
+{
+    r.cfg.stallAfterBytes = false;
+    ed->addSource(r.uri, r.cfg, r.addr);
+}
+qint64 heldOf(Env &env, const QString &id) { return env.engine->debugInfo(id).value(QStringLiteral("writtenBytes")).toLongLong(); }
+bool waitsForFolder(Env &env, const QString &id) { return QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")); }
+bool requestedBelow(TestPlugin *ed, int from, const QString &uri, qint64 below)
+{
+    for (int i = from; i < ed->stats.size(); ++i)
+        if (ed->stats[i]->uri == uri)
+            for (const auto &q : ed->stats[i]->requests)
+                if (q.first < below && q.second > 0) return true;
+    return false;
+}
+} // namespace
+
+// [i77b-618] r5: one part file deleted by hand in a folder where the part file of another download of the list is: the
+// folder is the real one, its claims go (as before), it is fetched again from the start; the other goes on with its own
+void TstEngine::partMissingAmongOthersGoes()
+{
+    Env env(QStringLiteral("part-missing-one"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray a = randomBytes(3 * P + 111, 51), b = randomBytes(3 * P + 222, 52);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(a)) << qMakePair(P, ed2kParts(b));
+    env.engineUp();
+    Running2 ra, rb;
+    QVERIFY(runTwoParts(env, ed, a, QStringLiteral("Sample Show S02E01.bin"), QStringLiteral("3.3.3.51:4662"), ra));
+    QVERIFY(runTwoParts(env, ed, b, QStringLiteral("Sample Show S02E02.bin"), QStringLiteral("3.3.3.52:4662"), rb));
+    env.engineDown(true);
+    flowAgain(ed, ra);
+    flowAgain(ed, rb);
+    const QString partA = storedState(env.db.get(), ra.id).value(QStringLiteral("partPath")).toString();
+    const QString partB = storedState(env.db.get(), rb.id).value(QStringLiteral("partPath")).toString();
+    QVERIFY(QFileInfo(partB).size() > 0);
+    QVERIFY(QFile::remove(partA));
+    const int before = ed->stats.size();
+    env.engineUp();
+    QVERIFY2(env.waitDone(ra.id, 40000), qPrintable(QString(env.info(ra.id).statusText)));
+    QVERIFY2(env.waitDone(rb.id, 40000), qPrintable(QString(env.info(rb.id).statusText)));
+    QCOMPARE(readFile(env.info(ra.id).savePath), a);
+    QCOMPARE(readFile(env.info(rb.id).savePath), b);
+    QVERIFY2(requestedBelow(ed, before, ra.uri, P), "the deleted part file's claims were kept");
+    QVERIFY2(!requestedBelow(ed, before, rb.uri, P), "the other download fetched again what it had");
+}
+
+// [i77b-618] r5: every part file of the folder not there, the folder there (empty: made again at the place of a drive
+// not mounted, the update test's s15), no drive noted (records of 6.17): nothing proves that they were deleted. Both wait for their folder, keep what they
+// had (verified or not), make nothing there; back, they go on without fetching it again
+void TstEngine::partAllMissingWait_data()
+{
+    QTest::addColumn<bool>("verified");
+    QTest::newRow("verified") << true;
+    QTest::newRow("not verified") << false;
+}
+
+void TstEngine::partAllMissingWait()
+{
+    QFETCH(bool, verified);
+    Env env(QStringLiteral("part-all-missing"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray a = randomBytes(3 * P + 333, 53), b = randomBytes(3 * P + 444, 54);
+    if (verified) ed->hashSetOnFind << qMakePair(P, ed2kParts(a)) << qMakePair(P, ed2kParts(b));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    Running2 ra, rb;
+    QVERIFY(runTwoParts(env, ed, a, QStringLiteral("Sample Show S02E03.bin"), QStringLiteral("3.3.3.53:4662"), ra));
+    QVERIFY(runTwoParts(env, ed, b, QStringLiteral("Sample Show S02E04.bin"), QStringLiteral("3.3.3.54:4662"), rb));
+    if (verified) QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(ra.id).value(QStringLiteral("verified")).toLongLong() >= P, 10000);
+    env.engineDown(true);
+    flowAgain(ed, ra);
+    flowAgain(ed, rb);
+    const QVariantMap sa = storedState(env.db.get(), ra.id);
+    if (verified) QVERIFY(!sa.value(QStringLiteral("verified")).toList().isEmpty());
+    // [partfix-618] records of 6.17 (no drive noted: the update test's s15). With the drive noted the folder made again
+    // here is on that very drive (a test cannot take a drive away): its part files would be gone, not away
+    for (const QString &id : {ra.id, rb.id}) {
+        QVariantMap st = storedState(env.db.get(), id);
+        st.remove(QStringLiteral("partDrive"));
+        st.remove(QStringLiteral("partDriveOf"));
+        QVERIFY(writeState(env.db.get(), id, st));
+    }
+    const QString stash = env.root + QStringLiteral("/stash");
+    QVERIFY(QDir().rename(inc, stash));
+    QVERIFY(QDir().mkpath(inc));   // the folder made again at its place, empty
+    if (!verified) ed->hashSetOnFind << qMakePair(P, ed2kParts(a)) << qMakePair(P, ed2kParts(b));   // they come now
+    const int before = ed->stats.size();
+    env.engineUp();
+    const qint64 hadA = heldOf(env, ra.id), hadB = heldOf(env, rb.id);
+    QVERIFY(hadA >= 2 * P && hadB >= 2 * P);
+    QTRY_VERIFY_WITH_TIMEOUT(waitsForFolder(env, ra.id) && waitsForFolder(env, rb.id), 5000);
+    QTest::qWait(2000);
+    QVERIFY2(QDir(inc).isEmpty(), "a part file was made in the folder made again");
+    QCOMPARE(env.info(ra.id).waitingFolder, inc);
+    QVERIFY(heldOf(env, ra.id) >= hadA && heldOf(env, rb.id) >= hadB);
+    QVERIFY(QDir().rmdir(inc));
+    QVERIFY(QDir().rename(stash, inc));   // the drive is back
+    QVERIFY2(env.waitDone(ra.id, 60000), qPrintable(QString(env.info(ra.id).statusText)));
+    QVERIFY2(env.waitDone(rb.id, 60000), qPrintable(QString(env.info(rb.id).statusText)));
+    QCOMPARE(readFile(env.info(ra.id).savePath), a);
+    QCOMPARE(readFile(env.info(rb.id).savePath), b);
+    QVERIFY2(!requestedBelow(ed, before, ra.uri, 2 * P) && !requestedBelow(ed, before, rb.uri, 2 * P), "what they had was fetched again");
+}
+
+// [partfix-618] the only download, its part file deleted (the user, a cleaner, an antivirus) in its folder, which is there.
+// Its drive noted as the program notes it, the same identity read now: the part file is gone, not away: it starts again
+// from nothing at once (as 6.17 did), never "Waiting for its folder". Another identity noted (a drive at the same place
+// that is not the one its data was written on): it waits, makes nothing there; the user's ways out act on the waiting
+// row: Restart Download (from zero), or Change Destination to that folder ("the files are here": nothing there, it starts
+// there from nothing)
+void TstEngine::partSingleMissingByItsDrive_data()
+{
+    QTest::addColumn<bool>("sameDrive");
+    QTest::addColumn<bool>("restart");
+    QTest::addColumn<bool>("noNote");
+    QTest::newRow("its drive: starts again") << true << false << false;
+    QTest::newRow("another drive: Restart Download") << false << true << false;
+    QTest::newRow("another drive: Change Destination") << false << false << false;
+    // [winrows-618] no drive could be noted: one the system does not tell at all (storageRootOf empty, as wine's Z: below
+    // its root), or a record of 6.17
+    QTest::newRow("no drive noted: Restart Download") << false << true << true;
+}
+
+void TstEngine::partSingleMissingByItsDrive()
+{
+    QFETCH(bool, sameDrive);
+    QFETCH(bool, restart);
+    QFETCH(bool, noNote);
+    Env env(QStringLiteral("part-single-missing"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 555, 55);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    Running2 r;
+    QVERIFY(runTwoParts(env, ed, data, QStringLiteral("Sample Show S02E05.bin"), QStringLiteral("3.3.3.55:4662"), r));
+    env.engineDown(true);
+    flowAgain(ed, r);
+    QVariantMap st = storedState(env.db.get(), r.id);
+    const QString now = mx::storageRootOf(inc + QStringLiteral("/."));
+    QCOMPARE(st.value(QStringLiteral("partDrive")).toString(), now);   // noted by the program at its first open
+    if (noNote) {
+        st.remove(QStringLiteral("partDrive"));
+        st.remove(QStringLiteral("partDriveOf"));
+        QVERIFY(writeState(env.db.get(), r.id, st));
+    } else if (!sameDrive) {   // another drive of the same kind at the same place
+        const QString id = mx::volumeIdentityOf(now);
+        if (id.isEmpty()) QSKIP("the drive of the test folder has no identity here");
+        const QString kind = id.left(id.indexOf(QLatin1Char(':')) + 1);
+        st.insert(QStringLiteral("partDrive"), mx::normalizedRoot(now) + QLatin1Char('|') + kind + QStringLiteral("0C7A-B618"));
+        QVERIFY(writeState(env.db.get(), r.id, st));
+    }
+    const QString part = st.value(QStringLiteral("partPath")).toString();
+    QVERIFY(QFile::remove(part));
+    const int before = ed->stats.size();
+    env.engineUp();
+    if (sameDrive) {
+        const bool waited = QTest::qWaitFor([&] { return waitsForFolder(env, r.id); }, 3000);
+        QVERIFY2(!waited, "a part file gone on its own drive waits for its folder");
+    } else {
+        QTRY_VERIFY_WITH_TIMEOUT(waitsForFolder(env, r.id), 5000);
+        QTest::qWait(1500);
+        QVERIFY2(!QFileInfo::exists(part), "its part file was made again on another drive");
+        QVERIFY(heldOf(env, r.id) >= 2 * P);
+        if (restart) {
+            QString why;
+            QVERIFY2(env.engine->canRestartDownload(r.id, &why), qPrintable(why));
+            QVERIFY(env.engine->restartDownload(r.id));
+        } else {
+            QVERIFY(env.engine->setDownloadTarget(r.id, inc));
+        }
+    }
+    QVERIFY2(env.waitDone(r.id, 40000), qPrintable(QString(env.info(r.id).statusText)));
+    QCOMPARE(readFile(env.info(r.id).savePath), data);
+    QVERIFY2(requestedBelow(ed, before, r.uri, P), "what the record claimed was taken on trust");
+}
+
+// [i77b-618] r5: the update test's s15 in the engine: a record of 6.17 (no drive noted), its folder away at the start and
+// made again at its place (empty): it waits, keeps what it had, notes no drive there; back, it goes on, notes its drive
+// and fetches nothing again
+void TstEngine::partOldRecordFolderMadeAgain()
+{
+    Env env(QStringLiteral("part-old-record"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 666, 56);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    Running2 r;
+    QVERIFY(runTwoParts(env, ed, data, QStringLiteral("Sample Show S02E06.bin"), QStringLiteral("3.3.3.56:4662"), r));
+    env.engineDown(true);
+    flowAgain(ed, r);
+    QVariantMap st = storedState(env.db.get(), r.id);
+    st.remove(QStringLiteral("partDrive"));
+    st.remove(QStringLiteral("partDriveOf"));
+    QVERIFY(writeState(env.db.get(), r.id, st));
+    const QString away = env.root + QStringLiteral("/incomplete-away");
+    QVERIFY(QDir().rename(inc, away));
+    QVERIFY(QDir().mkpath(inc));
+    const int before = ed->stats.size();
+    env.engineUp();
+    const qint64 had = heldOf(env, r.id);
+    QVERIFY(had >= 2 * P);
+    QTRY_VERIFY_WITH_TIMEOUT(waitsForFolder(env, r.id), 5000);
+    QTest::qWait(1500);
+    QVERIFY(heldOf(env, r.id) >= had);
+    env.engineDown(true);
+    st = storedState(env.db.get(), r.id);
+    QVERIFY2(st.value(QStringLiteral("partDrive")).toString().isEmpty(), "a drive was noted for the folder made again");
+    QVERIFY(engine::RangeSet::fromVariant(st.value(QStringLiteral("held")).toList(), -1).total() >= had);
+    QVERIFY(QDir().rmdir(inc));
+    QVERIFY(QDir().rename(away, inc));
+    env.engineUp();
+    QTRY_VERIFY_WITH_TIMEOUT(env.info(r.id).waitingFolder.isEmpty(), 5000);
+    env.engine->pause(r.id);
+    QTest::qWait(1500);
+    env.engineDown(true);
+    st = storedState(env.db.get(), r.id);
+    QCOMPARE(st.value(QStringLiteral("partDriveOf")).toString(), inc);
+    QCOMPARE(st.value(QStringLiteral("partDrive")).toString(), mx::storageRootOf(inc + QStringLiteral("/.")));
+    env.engineUp();
+    env.engine->resume(r.id);
+    QVERIFY2(env.waitDone(r.id, 40000), qPrintable(QString(env.info(r.id).statusText)));
+    QCOMPARE(readFile(env.info(r.id).savePath), data);
+    QVERIFY2(!requestedBelow(ed, before, r.uri, 2 * P), "what it had was fetched again");
+}
+
+// [i77b-618] r5: a download with its drive noted and nothing claimed waits for a folder that is not there (nothing is made
+// at the place of a drive not mounted); back, it goes on
+void TstEngine::partNotedNothingClaimedWaits()
+{
+    Env env(QStringLiteral("part-noted-nothing"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(P / 2, 57);
+    SourceConfig c;
+    c.data = data;
+    c.openDelayMs = 3600000;   // never answers
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://nothing"), c, QStringLiteral("3.3.3.57:4662"));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S02E07.bin"), data, hashesOf(data, 2), {s}));
+    QTest::qWait(1500);   // its store opened: its drive noted
+    env.engineDown(true);
+    QCOMPARE(storedState(env.db.get(), id).value(QStringLiteral("partDriveOf")).toString(), inc);
+    const QString away = env.root + QStringLiteral("/incomplete-away");
+    QVERIFY(QDir().rename(inc, away));
+    env.engineUp();
+    QTRY_VERIFY_WITH_TIMEOUT(waitsForFolder(env, id), 5000);
+    QTest::qWait(1500);
+    QVERIFY2(!QFileInfo::exists(inc), "the folder was made at the place of its drive");
+    QVERIFY(QDir().rename(away, inc));
+    QTRY_VERIFY_WITH_TIMEOUT(!waitsForFolder(env, id), 15000);
+}
+
+// [i77b-618] r5: a stream is not started through an incomplete folder that is not there while a download of the list has
+// its data in it (the folder would be made at the place of a drive not mounted)
+void TstEngine::streamNotMadeThroughAwayFolder()
+{
+    Env env(QStringLiteral("stream-away"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 777, 58);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    HeldPart h;
+    QVERIFY(heldPart(env, ed, data, QStringLiteral("Sample Show S02E08.bin"), env.root + QStringLiteral("/away"), h));
+    const QByteArray clip = randomBytes(P / 4, 59);
+    SourceConfig c;
+    c.data = clip;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://clip"), c, QStringLiteral("3.3.3.58:4662"));
+    env.engine->setNextStream(-1, env.engine->streamCacheRoot());
+    const QString id = env.engine->download(req(QStringLiteral("Clip.mkv"), clip, hashesOf(clip, 2), {s}));
+    env.engine->clearNextStream();
+    QVERIFY2(id.isEmpty(), "a stream was started");
+    QTest::qWait(500);
+    QVERIFY2(!QFileInfo::exists(h.inc), "the incomplete folder was made at the place of its drive");
+}
+
+// [i77b-618] r5: the folder its finished file goes to, on the drive noted for it, is away when the download finishes:
+// its mount point there (another drive), or not there with nothing of that drive there. Nothing is moved or made: it waits
+// for its folder (Change Destination: another folder, the file goes there). Not there on its own drive (deleted): made
+void TstEngine::finishedFileWaitsForIncoming_data()
+{
+    QTest::addColumn<int>("kind");
+    QTest::newRow("its mount point there") << 0;
+    QTest::newRow("not there, its drive not mounted") << 1;
+    QTest::newRow("deleted on its drive") << 2;
+}
+
+void TstEngine::finishedFileWaitsForIncoming()
+{
+    QFETCH(int, kind);
+    Env env(QStringLiteral("incoming-away"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 888, 60);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    env.engineUp();
+    const QString incoming = QDir::cleanPath(env.engine->incomingDir());
+    QVERIFY(QDir().mkpath(incoming));   // there when its store opens: its drive is noted
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 4 << 20;
+    c.stallAfterBytes = true;
+    c.stallAt = 2 * P + 4096;
+    const QString uri = QStringLiteral("ed2k://incoming");
+    const SearchSource s = ed->addSource(uri, c, QStringLiteral("3.3.3.60:4662"));
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S02E09.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return heldOf(env, id) >= 2 * P; }, 30000));
+    env.engineDown(true);
+    QVariantMap st = storedState(env.db.get(), id);
+    QCOMPARE(st.value(QStringLiteral("targetDriveOf")).toString(), incoming);
+    QCOMPARE(st.value(QStringLiteral("targetDrive")).toString(), mx::storageRootOf(incoming + QStringLiteral("/.")));
+    if (kind != 2) {   // the drive noted is one mounted at the incoming folder, not mounted now
+        st.insert(QStringLiteral("targetDrive"), incoming + QStringLiteral("|uuid:0C7A-B618"));
+        QVERIFY(writeState(env.db.get(), id, st));
+    }
+    if (kind != 0) QVERIFY(QDir().rmdir(incoming));
+    c.stallAfterBytes = false;
+    ed->addSource(uri, c, QStringLiteral("3.3.3.60:4662"));
+    env.engineUp();
+    if (kind == 2) {
+        QVERIFY2(env.waitDone(id, 40000), qPrintable(QString(env.info(id).statusText)));
+        QVERIFY(env.info(id).savePath.startsWith(incoming + QLatin1Char('/')));
+        QCOMPARE(readFile(env.info(id).savePath), data);
+        return;
+    }
+    QVERIFY(QTest::qWaitFor([&] { return heldOf(env, id) >= data.size() || waitsForFolder(env, id); }, 40000));
+    QTRY_VERIFY_WITH_TIMEOUT(waitsForFolder(env, id), 30000);
+    QCOMPARE(env.info(id).waitingFolder, incoming);
+    QTest::qWait(1500);
+    QVERIFY(env.info(id).state != TransferState::Completed);
+    if (kind == 0) QVERIFY2(QDir(incoming).isEmpty(), "the finished file was moved to the mount point");
+    else QVERIFY2(!QFileInfo::exists(incoming), "the incoming folder was made at the place of its drive");
+    const QString other = env.root + QStringLiteral("/other");
+    QVERIFY(QDir().mkpath(other));
+    QVERIFY(env.engine->setDownloadTarget(id, other));
+    QVERIFY2(env.waitDone(id, 20000), qPrintable(QString(env.info(id).statusText)));
+    QVERIFY2(env.info(id).savePath.startsWith(other + QLatin1Char('/')), qPrintable(env.info(id).savePath));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+}
+
+// [i77b-618] r5 (the review): the drive noted with an identity of one kind ("fsid:", statvfs) and read now in another
+// ("uuid:", /dev/disk/by-uuid; or none): it cannot be told, the rule before the stricter one holds: its part file there
+// releases it (and the note is written again in the kind read now); not there (another part file there proves the folder),
+// it waits for its drive
+void TstEngine::partIdentityOfAnotherKind_data()
+{
+    QTest::addColumn<bool>("fileThere");
+    QTest::newRow("its part file there") << true;
+    QTest::newRow("its part file not there") << false;
+}
+
+void TstEngine::partIdentityOfAnotherKind()
+{
+    QFETCH(bool, fileThere);
+    Env env(QStringLiteral("part-id-kind"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray a = randomBytes(3 * P + 999, 61), b = randomBytes(3 * P + 1999, 62);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(a)) << qMakePair(P, ed2kParts(b));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    Running2 ra, rb;
+    QVERIFY(runTwoParts(env, ed, a, QStringLiteral("Sample Show S02E10.bin"), QStringLiteral("3.3.3.61:4662"), ra));
+    if (!fileThere) QVERIFY(runTwoParts(env, ed, b, QStringLiteral("Sample Show S02E11.bin"), QStringLiteral("3.3.3.62:4662"), rb));
+    env.engineDown(true);
+    flowAgain(ed, ra);
+    if (!fileThere) flowAgain(ed, rb);
+    const QString now = mx::storageRootOf(inc + QStringLiteral("/."));
+    const bool uuidNow = mx::volumeIdentityOf(now).startsWith(QLatin1String("uuid:"));
+    const QString noted = mx::normalizedRoot(now) + (uuidNow ? QStringLiteral("|fsid:5eed618") : QStringLiteral("|uuid:0C7A-B618"));
+    qInfo() << "read now:" << now << "noted:" << noted;
+    QVariantMap st = storedState(env.db.get(), ra.id);
+    st.insert(QStringLiteral("partDrive"), noted);
+    st.insert(QStringLiteral("partDriveOf"), inc);
+    QVERIFY(writeState(env.db.get(), ra.id, st));
+    const QString part = st.value(QStringLiteral("partPath")).toString();
+    const QString stash = env.root + QStringLiteral("/stash.part");
+    if (!fileThere) QVERIFY(QFile::rename(part, stash));
+    const int before = ed->stats.size();
+    env.engineUp();
+    if (!fileThere) {
+        QTRY_VERIFY_WITH_TIMEOUT(waitsForFolder(env, ra.id), 5000);
+        QTest::qWait(1500);
+        QVERIFY2(!QFileInfo::exists(part), "a part file was made where its drive cannot be told");
+        QVERIFY(heldOf(env, ra.id) >= 2 * P);
+        QVERIFY(!waitsForFolder(env, rb.id));
+        return;
+    }
+    QTest::qWait(1500);
+    QVERIFY2(!waitsForFolder(env, ra.id), qPrintable(QString(env.info(ra.id).statusText)));
+    env.engine->pause(ra.id);
+    QTest::qWait(1000);
+    env.engineDown(true);
+    QCOMPARE(storedState(env.db.get(), ra.id).value(QStringLiteral("partDrive")).toString(), now);   // noted in the kind read now
+    env.engineUp();
+    env.engine->resume(ra.id);
+    QVERIFY2(env.waitDone(ra.id, 40000), qPrintable(QString(env.info(ra.id).statusText)));
+    QCOMPARE(readFile(env.info(ra.id).savePath), a);
+    QVERIFY2(!requestedBelow(ed, before, ra.uri, 2 * P), "what it had was fetched again");
+}
+
+// [btaway-618] round 3: the folder of the partial file goes away while Verify File reads it (a drive pulled, a share gone):
+// the blocks that cannot be read are not damaged ones: the check ends, nothing of what it had is dropped or fetched again
+void TstEngine::partGoneDuringVerifyKeeps()
+{
+    Env env(QStringLiteral("part-gone-verify"));
+    env.tuning.verifyBlockPauseMs = 1500;   // each part takes a while to check
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(4 * P + 777, 21);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://gonev"), c, QStringLiteral("3.3.3.9:4662"));
+    env.engineUp();
+    const QString inc = env.engine->incompleteDir();
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E10.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 3 * P; }, 20000));
+    env.engine->pause(id);
+    QTest::qWait(500);
+    const qint64 had = env.info(id).done;
+    const int before = ed->stats.size();
+    QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+    QVERIFY(env.engine->verifyDownload(id));
+    QTest::qWait(700);   // the first part is being checked
+    const QString away = env.root + QStringLiteral("/incomplete-gone");
+    QVERIFY(QDir().rename(inc, away));
+    QVERIFY(QTest::qWaitFor([&] { return !notices.isEmpty(); }, 20000));
+    const QString text = notices.last().at(1).toString();
+    qInfo("the check: %s; done %lld (had %lld)", qPrintable(text), env.info(id).done, had);
+    QVERIFY2(text.contains(QStringLiteral("Nothing was changed")), qPrintable(text));
+    QVERIFY2(env.info(id).done >= had, "the blocks that could not be read were dropped");
+    QVERIFY(QDir().rename(away, inc));
+    env.engine->resume(id);
+    QVERIFY2(env.waitDone(id, 40000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    for (int i = before; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests)
+            QVERIFY2(r.first >= had / P * P || r.first + r.second <= 0, "what it had was requested again");
+}
+
+// [btaway-618] review r3: a complete part of the part file cannot be read while the file, its folder and its drive are
+// there (a bad sector; the seam MX_TEST_PART_READ_FAIL makes the read fail once): damage of the disk, as before round 3:
+// the part is fetched again (the write over it heals a bad sector), nobody is blamed (the only source stays), the download
+// completes; it does not stop in error
+void TstEngine::partUnreadableUnitFetchedAgain()
+{
+    Env env(QStringLiteral("part-unreadable"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 999, 41);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://unread"), c, QStringLiteral("3.3.3.31:4662"));
+    qputenv("MX_TEST_PART_READ_FAIL", "0:eio-" + QByteArray::number(QDateTime::currentMSecsSinceEpoch()));
+    const auto unset = qScopeGuard([] { qunsetenv("MX_TEST_PART_READ_FAIL"); });
+    env.engineUp();
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S03E01.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY2(QTest::qWaitFor([&] { return env.info(id).state == TransferState::Completed || env.info(id).state == TransferState::Error; }, 40000),
+             qPrintable(env.info(id).statusText));
+    qInfo("state %d: %s", int(env.info(id).state), qPrintable(QString(env.info(id).statusText)));
+    QVERIFY2(env.info(id).state == TransferState::Completed, qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    int asked0 = 0;   // the first part was asked for again
+    for (int i = 0; i < ed->stats.size(); ++i)
+        for (const auto &r : ed->stats[i]->requests)
+            if (r.first < P && r.first + r.second > 0) ++asked0;
+    qInfo("requests in the first part: %d", asked0);
+    QVERIFY2(asked0 > int((P + c.pref - 1) / c.pref), "the part that could not be read was not fetched again");
+    env.engineDown(true);
+}
+
+// [btaway-618] review r3: a complete part cannot be read and the folder of the part file is not there (a drive pulled
+// during the download; the seam makes the read fail, the folder is renamed): its bytes stay claimed, the store stops;
+// with the folder back, Resume completes the download without fetching what it had again
+void TstEngine::partUnreadableGoneKeeps()
+{
+    Env env(QStringLiteral("part-unreadable-gone"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 888, 42);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 1 << 20;   // [btaway-618] round 4: the stop comes long before the end (not the last check's)
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://unreadgone"), c, QStringLiteral("3.3.3.32:4662"));
+    // the first check of a part reads after 6 s, and its read fails
+    qputenv("MX_TEST_PART_READ_FAIL", "any:gone-" + QByteArray::number(QDateTime::currentMSecsSinceEpoch()) + ":6000");
+    const auto unset = qScopeGuard([] { qunsetenv("MX_TEST_PART_READ_FAIL"); });
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S03E02.bin"), data, hashesOf(data, 2), {s}));
+    QString part;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QStringList l = QDir(inc).entryList({QStringLiteral("*.part")}, QDir::Files);
+        part = l.isEmpty() ? QString() : inc + QLatin1Char('/') + l.first();
+        return !part.isEmpty() && QFileInfo(part).size() >= P;
+    }, 20000));
+    const QString away = env.root + QStringLiteral("/incomplete-pulled");
+    QVERIFY(QDir().rename(inc, away));   // its open file is still written to (Linux)
+    QList<int> before;   // what each connection had asked for by then
+    for (int i = 0; i < ed->stats.size(); ++i) before << int(ed->stats[i]->requests.size());
+    QVERIFY2(QTest::qWaitFor([&] { return env.info(id).state == TransferState::Error || !QString(env.info(id).statusText).startsWith(QStringLiteral("Transferring")); }, 30000),
+             qPrintable(env.info(id).statusText));
+    QTest::qWait(500);
+    qInfo("stopped: state %d, %s; %lld of %lld bytes served", int(env.info(id).state), qPrintable(QString(env.info(id).statusText)),
+          ed->served(QStringLiteral("ed2k://unreadgone")), qint64(data.size()));
+    QVERIFY2(ed->served(QStringLiteral("ed2k://unreadgone")) < data.size(), "it did not stop when the read failed");
+    QVERIFY2(QString(env.info(id).statusText).contains(QStringLiteral("Cannot read the downloaded file")), qPrintable(env.info(id).statusText));
+    // [puk-618] today's rule: Resume replaces the store that stopped, and the new one claims what the old one had synced by
+    // then. Bytes whose sync had not come back yet are fetched again (nothing is lost or written wrong): a Resume at once
+    // fetched up to 6.8 MB of the 16 MB written here again, because the seam keeps the failed check on the store's queue for
+    // 6 s and the syncs of that time wait behind it (in real use about one sync, 1 s of transfer). The row is about what
+    // the download had: it waits until those syncs have come back, then nothing it had may be requested again
+    const QVariantMap atStop = env.engine->debugInfo(id);
+    QVERIFY2(QTest::qWaitFor([&] {
+        const QVariantMap m = env.engine->debugInfo(id);
+        return m.value(QStringLiteral("syncedBytes")).toLongLong() >= m.value(QStringLiteral("writtenBytes")).toLongLong();
+    }, 30000), "the syncs of the stopped store did not come back");
+    qInfo("at the stop: %lld bytes written, %lld synced; before Resume: %lld synced",
+          atStop.value(QStringLiteral("writtenBytes")).toLongLong(), atStop.value(QStringLiteral("syncedBytes")).toLongLong(),
+          env.engine->debugInfo(id).value(QStringLiteral("syncedBytes")).toLongLong());
+    env.engine->pause(id);
+    QTest::qWait(500);
+    QVERIFY(QDir().rename(away, inc));
+    env.engine->resume(id);
+    QVERIFY2(env.waitDone(id, 40000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    int again = 0;
+    for (int i = 0; i < ed->stats.size(); ++i)
+        for (int k = int(before.value(i)); k < ed->stats[i]->requests.size(); ++k) {
+            const auto &r = ed->stats[i]->requests.at(k);
+            if (r.first < P && r.first + r.second > 0) ++again;
+        }
+    qInfo("requests in the first part after it could not be read: %d", again);
+    QVERIFY2(again == 0, "the part it kept was requested again");
+    env.engineDown(true);
+}
+
+// [btaway-618] review: Remove with Delete Files of a download that waits because another drive is at the place of its
+// folder: nothing on that other drive is deleted (a file there at the part file's name is not ours), and the part file
+// on the real drive is not touched either (it is away)
+void TstEngine::partOtherDriveDeleteTouchesNothing()
+{
+    Env env(QStringLiteral("part-other-del"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(3 * P + 4321, 20);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 8 << 20;
+    c.pref = 512 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k://otherdel"), c, QStringLiteral("3.3.3.9:4662"));
+    env.engineUp();
+    const QString inc = QDir::cleanPath(env.engine->incompleteDir());
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show S01E10.bin"), data, hashesOf(data, 2), {s}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= 2 * P; }, 20000));
+    env.engineDown(true);
+    QVariantMap st = storedState(env.db.get(), id);
+    const QString part = st.value(QStringLiteral("partPath")).toString().isEmpty()
+                             ? QDir(inc).filePath(id + QStringLiteral(".part"))
+                             : st.value(QStringLiteral("partPath")).toString();
+    const QString away = env.root + QStringLiteral("/incomplete-drive");
+    QVERIFY(QDir().rename(inc, away));
+    QVERIFY(QDir().mkpath(inc));
+    // a file of the other drive's own beside where the part file would be (a user's file in that folder)
+    const QString usersFile = QDir(inc).filePath(QStringLiteral("notes.txt"));
+    {
+        QFile f(usersFile);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("the user's");
+    }
+    st.insert(QStringLiteral("partDrive"), inc + QStringLiteral("|uuid:0C7A-B618"));
+    QVERIFY(writeState(env.db.get(), id, st));
+    env.engineUp();
+    QVERIFY(QTest::qWaitFor([&] { return QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")); }, 5000));
+    // [btaway-618] round 3: a file of the other drive at the part file's name, put there after the download held
+    const QString atPartName = QDir(inc).filePath(QFileInfo(part).fileName());
+    {
+        QFile f(atPartName);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(randomBytes(2 * P, 33));
+    }
+    QSignalSpy told(env.engine.get(), &TransferService::downloadFilesDeleted);
+    env.engine->removeDownload(id, FileRemoval::Delete);
+    QTest::qWait(3000);
+    QVERIFY2(QFileInfo::exists(atPartName), "the file at the part file's name on the other drive was deleted");
+    QVERIFY2(!told.isEmpty() && told.first().at(5).toStringList().join(QString()).contains(QStringLiteral("another drive is in its place")),
+             "the user was not told that nothing was deleted");
+    QVERIFY2(QFileInfo::exists(usersFile), "a file on the other drive was deleted");
+    QVERIFY2(QFileInfo::exists(inc), "the folder on the other drive was deleted");
+    QVERIFY2(QFileInfo::exists(QDir(away).filePath(QFileInfo(part).fileName())), "the part file on the real drive went");
+    env.engineDown(true);
 }
 
 void TstEngine::killRestartLosesLittle()

@@ -94,6 +94,23 @@ std::string diskPath(const lt::file_storage &fs, const QMap<int, QString> &names
     return QDir::toNativeSeparators(QDir(QString::fromStdString(save)).filePath(it.value())).toStdString();
 }
 
+QStringList otherNamesIn(const lt::file_storage &fs, const QMap<int, QString> &names, int except, const QString &dir, const std::string &save)
+{
+    QStringList out;
+    const QString d = QDir::cleanPath(dir);
+    for (int j = 0; j < fs.num_files(); ++j) {
+        if (j == except || fs.pad_file_at(lt::file_index_t(j)))
+            continue;
+        const QString p = QDir::cleanPath(QDir::fromNativeSeparators(QString::fromStdString(diskPath(fs, names, lt::file_index_t(j), save))));
+        if (!p.startsWith(d + QLatin1Char('/')))
+            continue;
+        const QString first = p.mid(d.size() + 1).section(QLatin1Char('/'), 0, 0);
+        if (!first.isEmpty() && !out.contains(first))
+            out << first;
+    }
+    return out;
+}
+
 QString shownName(const lt::file_storage &fs, const QMap<int, QString> &names)
 {
     if (fs.num_files() <= 0)
@@ -380,12 +397,8 @@ void Worker::applyNamesAt(Torrent &t, lt::add_torrent_params &atp)
             } else if (x && x->inSession && x->rec.heldRun) {   // not started: the run state comes back now
                 const int run = std::exchange(x->rec.heldRun, 0);
                 writeRecordSynced(m_dataDir, x->id, x->rec);
-                if (run == 2 && !x->leavingOnly) {   // [readd-617] r5: one that only leaves stays paused (quietToLeave)
-                    x->h.set_flags(lt::torrent_flags::auto_managed);
-                    x->h.resume();
-                } else if (run == 1 && !x->leavingOnly) {
-                    x->h.resume();
-                }
+                if (!x->leavingOnly)   // [readd-617] r5: one that only leaves stays paused (quietToLeave)
+                    runBack(*x, run, "the end of a rename");
             }
         });
     }
@@ -501,7 +514,7 @@ void Worker::renameFiles(const QString &id, const QMap<int, QString> &paths, boo
             r->heldPause = true;
             r->wasAuto = autoManaged;
             r->waitingPause = !paused;
-            t->rec.heldRun = autoManaged ? 2 : 1;
+            t->rec.heldRun = t->pauseAfterCheck ? 3 : autoManaged ? 2 : 1;   // [btfix11-618] 3: it ran only for its check (runBack)
         } else if (t->rec.heldRun) {   // the rest of a rename a stop cut: added held (applyNamesAt), the state is in the record
             r->heldPause = true;
             r->wasAuto = t->rec.heldRun == 2;
@@ -560,6 +573,17 @@ void Worker::renameNext(Torrent &t)
         qCWarning(lcBt) << "MX_TEST_RENAME_CRASH_AFTER: the process ends in the middle of a rename";
         std::_Exit(3);
     }
+#ifdef MX_TEST_HOOKS
+    // [btfix11-618] tests: a rename whose last step comes that much later (a slow disk)
+    if (const int ms = qEnvironmentVariableIntValue("MX_TEST_RENAME_SLOW_MS"); ms > 0 && r.todo.empty() && !r.seamWaited) {
+        r.seamWaited = true;
+        QTimer::singleShot(ms, this, [this, id = t.id] {
+            if (Torrent *x = find(id))
+                renameNext(*x);
+        });
+        return;
+    }
+#endif
     if (r.todo.empty())
         return finishRename(t);
 #ifdef MX_TEST_HOOKS
@@ -670,6 +694,7 @@ void Worker::onFileRenamed(const lt::torrent_handle &h, int index, const QString
         else
             t->rec.names.insert(index, np);
         t->sharingChecked = false;
+        shareNoteFollows(*t, index);   // [btfix11-618]
         if (!ours) {   // not one of ours (libtorrent's own): kept
             writeRecordSynced(m_dataDir, t->id, t->rec);
             return;
@@ -733,14 +758,8 @@ void Worker::finishRename(Torrent &t)
     if (t.inSession) {
         t.resumeDirty = true;   // libtorrent's own copy of the names, in the resume data
         requestResume(t, true);
-        if (r->heldPause && !r->cut && !t.leavingOnly) {   // it runs again as before (or as the user asked meanwhile: run 3 = paused). [readd-617] r5: quietToLeave
-            if (run == 2) {
-                t.h.set_flags(lt::torrent_flags::auto_managed);
-                t.h.resume();
-            } else if (run == 1) {
-                t.h.resume();
-            }
-        }
+        if (r->heldPause && !r->cut && !t.leavingOnly)   // it runs again as before (or as the user asked meanwhile: run 3 = paused). [readd-617] r5: quietToLeave
+            runBack(t, run, "the end of a rename");
         t.sharingChecked = false;
         checkSharing(t);
         flushHeld(t);   // pieces of other networks that waited
@@ -951,6 +970,26 @@ void Worker::restoreNamesState(Torrent &t, lt::add_torrent_params &atp)
         holdForNames(t, atp);
         return;
     }
+    if (atp.file_priorities.empty() && t.rec.wantFiles.isEmpty() && t.rec.wishKnown && atp.ti && atp.ti->is_valid()
+        && [&] {   // a wish that leaves a file out (every file wanted: libtorrent's default, nothing to give)
+               const lt::file_storage &fs = atp.ti->layout();
+               for (int i = 0; i < fs.num_files(); ++i)
+                   if (!fs.pad_file_at(lt::file_index_t(i)) && !t.rec.wish.contains(i))
+                       return true;
+               return false;
+           }()) {
+        // [btaway-618] round 6: no priorities from a resume data (none there, or lost: a power cut, a profile restored;
+        // a resume data of every file wanted has none either): the wish of the last session (Record::wish), not every file
+        const int files = atp.ti->num_files();
+        atp.file_priorities.assign(std::size_t(files), lt::dont_download);
+        for (int i : std::as_const(t.rec.wish))
+            if (i >= 0 && i < files)
+                atp.file_priorities[std::size_t(i)] = lt::default_priority;
+        atp.flags |= lt::torrent_flags::default_dont_download;
+        qCInfo(lcBt) << "torrent" << t.id.left(8) << "has no file priorities in its resume data: the files wanted are those of its last wish:"
+                     << t.rec.wish.size() << "of" << files;
+        return;
+    }
     if (!atp.file_priorities.empty() || t.rec.wantFiles.isEmpty())
         return;
     int n = atp.ti && atp.ti->is_valid() ? atp.ti->num_files() : 0;
@@ -1142,6 +1181,7 @@ void Worker::namesApplied(Torrent &t)
         }
         t.partsCheck = false;
         const lt::queue_position_t place = st.queue_position;
+        bookForgetWritten(t);   // [i77-618] its pieces are counted again
         t.h.force_recheck();
         if (place >= lt::queue_position_t{0})
             t.h.queue_position_set(place);
@@ -1282,7 +1322,18 @@ void BtPlugin::checkOrphans()
                 const QString dirRel = f.second.contains(QLatin1Char('/')) ? f.second.section(QLatin1Char('/'), 0, -2) : QString();
                 const QString dir = dirRel.isEmpty() ? save : save + QLatin1Char('/') + dirRel;
                 const QString leaf = f.second.section(QLatin1Char('/'), -1);
-                const QString free = names::freeName(dir, leaf);
+                // [btaway-618] never the name of another file of the torrent in that folder, nor one given here before
+                QStringList taken;
+                for (const auto &o : files) {
+                    const QString od = o.second.contains(QLatin1Char('/')) ? o.second.section(QLatin1Char('/'), 0, -2) : QString();
+                    if (o.first != f.first && od == dirRel)
+                        taken << o.second.section(QLatin1Char('/'), -1);
+                    else if (o.first != f.first && (dirRel.isEmpty() ? !o.second.isEmpty() : o.second.startsWith(dirRel + QLatin1Char('/'))))
+                        taken << o.second.mid(dirRel.isEmpty() ? 0 : dirRel.size() + 1).section(QLatin1Char('/'), 0, 0);
+                }
+                for (auto it = names.cbegin(); it != names.cend(); ++it)
+                    taken << it.value().section(QLatin1Char('/'), -1);
+                const QString free = names::freeName(dir, leaf, taken);
                 if (free != leaf)
                     names.insert(f.first, dirRel.isEmpty() ? free : dirRel + QLatin1Char('/') + free);
             }

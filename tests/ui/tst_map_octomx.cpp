@@ -8,6 +8,7 @@
 // Every map of a test is made by the builders at the top: the one place that knows the fields of the model.
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QRegularExpression>
+#include <QtCore/QScopeGuard>
 #include <QtCore/QTemporaryDir>
 #include <QtTest/QSignalSpy>
 #include <QtTest/QtTest>
@@ -27,12 +28,16 @@
 #include "mx/settings_keys.h"
 #include "ui/dialogs/browse_window.h"
 #include "ui/dialogs/user_windows.h"
+#include "ui/kit/address_privacy.h"
 #include "ui/kit/format.h"
 #include "ui/kit/list_view.h"
 #include "ui/kit/scale.h"
 #include "ui/kit/selection_menu.h"
 #include "ui/kit/theme.h"
 #include "ui/kit/theme_manager.h"
+#include "ui/kit/translation.h"
+#include "ui/models/network_tree_model.h"
+#include "ui/models/server_model.h"
 #include "ui/pages/chat_page.h"
 #include "ui/pages/maps/map_canvas.h"
 #include "ui/pages/maps/map_pane.h"
@@ -688,6 +693,56 @@ private slots:
         QVERIFY2(lies.isEmpty(), qPrintable(lies));
     }
 
+    // [webtext2-618] the bootstrap peer the user added (a row named by a text of ours, as OverlayPlugin::servers() names it)
+    // in the language shown, with the real Italian catalogue: translated in the list of the tab and in the tree of Protocol
+    // Networks; under Hide Addresses its name stays (it holds no ID and no address), its address does not. A peer named
+    // by a text of ours with its ID in it ("OctoMX peer 1a2b3c4d") is hidden whole, as before
+    void bootstrapRowInTheLanguageShown()
+    {
+        const QString boot = QStringLiteral("198.51.100.240:6699");
+        const ServerModel *m = tab()->model();
+        int nameCol = -1, addressCol = -1;
+        for (int c = 0; c < m->columnCount(); ++c) {
+            const QString title = m->headerData(c, Qt::Horizontal, Qt::DisplayRole).toString();
+            if (title == QLatin1String("Name")) nameCol = c;
+            if (title == QLatin1String("Address")) addressCol = c;
+        }
+        QVERIFY(nameCol >= 0 && addressCol >= 0);
+        const QModelIndex row = m->indexOf(boot);
+        QVERIFY(row.isValid());
+        QCOMPARE(row.siblingAtColumn(nameCol).data().toString(), QStringLiteral("Bootstrap peer"));
+        auto restore = qScopeGuard([this] {
+            m_app.core->settings()->setValue(keys::ui::NetworkMapHideAddresses, false);
+            translation::setLanguage(QStringLiteral("en"));
+        });
+        QVERIFY(translation::setLanguage(QStringLiteral("it")));
+        NetRow peer;
+        peer.net = Net::Overlay;
+        peer.id = QStringLiteral("5eed5eed5eed");
+        peer.hasServer = true;
+        peer.server.net = Net::Overlay;
+        peer.server.id = peer.id;
+        peer.server.address = QStringLiteral("203.0.113.201:50931");
+        peer.server.name = QStringLiteral("OctoMX peer 5eed5eed");
+        peer.server.ownName = true;   // as the plugin names a peer without a user
+        for (const bool hide : {false, true}) {
+            m_app.core->settings()->setValue(keys::ui::NetworkMapHideAddresses, hide);
+            QCOMPARE(hideAddresses(), hide);
+            const NetRow r = m->rowAt(m->indexOf(boot));
+            const QString name = row.siblingAtColumn(nameCol).data().toString();
+            const QString address = row.siblingAtColumn(addressCol).data().toString();
+            const QString tree = NetworkTreeModel::serverRowText(r);
+            qInfo().noquote() << "hide" << hide << "| name:" << name << "| address:" << address << "| tree:" << tree
+                              << "| peer:" << ServerModel::rowName(peer);
+            QCOMPARE(name, QStringLiteral("Peer iniziale"));
+            QCOMPARE(address, hide ? QStringLiteral("nascosto") : boot);
+            QVERIFY2(tree.startsWith(QStringLiteral("[Peer iniziale]  %1  ").arg(hide ? QStringLiteral("nascosto") : boot)), qPrintable(tree));
+            QCOMPARE(tree.contains(QLatin1String("198.51.100.240")), !hide);
+            if (hide) QCOMPARE(ServerModel::rowName(peer), QStringLiteral("nascosto"));
+            else QVERIFY2(ServerModel::rowName(peer).contains(QLatin1String("5eed5eed")), qPrintable(ServerModel::rowName(peer)));
+        }
+    }
+
     // [maps-3] Hide Addresses in all four places, on the demo map of the core (maptest::hiddenLies)
     void hiddenInAllFourPlaces()
     {
@@ -891,6 +946,10 @@ private slots:
             QTest::qWait(20);
             for (MapPane *p : tab()->findChildren<MapPane *>())
                 QVERIFY2(p->legendFits(), qPrintable(QStringLiteral("%1 at %2, 800 wide: %3").arg(p->caption()).arg(scale).arg(p->width())));
+            if (scale != 1.25) {                                       // [kadfit-618] the low windows (maptest::lowWindowLies), at 100, 150 and 200 %
+                const QString low = maptest::lowWindowLies(m_app.mw, tab());
+                QVERIFY2(low.isEmpty(), qPrintable(low));
+            }
             m_app.stop();
         }
         setUiScale(1.0);

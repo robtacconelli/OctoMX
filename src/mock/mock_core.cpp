@@ -529,8 +529,27 @@ public:
                 e.state = st;
         emit serversChanged(n);
     }
+    // [localidx-618] as WebSearchPlugin: the answer is taken for a row that waits and is still the definition asked
+    // about; yes: the row is used (on, unless it was off: AskBeforeOn), no: it stays off and Switch On asks again
+    void answerLocalIndexes(Net n, const QMap<QString, QString> &keyById, bool allow) override
+    {
+        for (ServerEntry &e : m_servers) {
+            if (e.net != n || e.localAsk == LocalAsk::None || keyById.value(e.id) != e.localAskKey || e.localAskKey.isEmpty())
+                continue;
+            if (allow && e.localAsk == LocalAsk::AskNow)
+                e.state = ConnState::Connected;
+            e.localAsk = allow ? LocalAsk::None : LocalAsk::AskBeforeOn;
+            e.localAskRefused = !allow;   // [localidx-618] review
+            if (allow)
+                e.localAskKey.clear();
+        }
+        emit serversChanged(n);
+    }
     void connectServer(Net n, const QString &id) override
     {
+        for (const ServerEntry &e : std::as_const(m_servers))
+            if (e.net == n && e.id == id && e.localAsk != LocalAsk::None)
+                return;   // [localidx-618] as WebSearchPlugin: only the user's yes switches it on
         setServerState(n, id, ConnState::Connecting);
         if (m_frozen)
             setServerState(n, id, ConnState::Connected);
@@ -1701,6 +1720,18 @@ public:
     bool setDownloadTarget(const QString &id, const QString &dir, const QString &name) override
     {
         TransferInfo *t = find(id);
+        if (t && !t->isUpload && !t->waitingFolder.isEmpty() && !t->waitingTakeable)
+            return false;   // [btaway-618] 6.18: a torrent held for its folder is not taken somewhere else
+        if (t && !t->isUpload && !t->waitingFolder.isEmpty() && name.isEmpty()) {   // [btaway-618] round 6: "the files are here now"
+            // (native separators, as the engine shows a path)
+            t->savePath = QDir::toNativeSeparators(QDir(dir).filePath(QFileInfo(QDir::fromNativeSeparators(t->savePath)).fileName()));
+            t->waitingFolder.clear();
+            t->waitingTakeable = false;
+            t->diagnosis = ShownText();
+            t->statusText = mx::transferStateTyped(transfersFinished(*t) ? TransferState::Completed : TransferState::Verifying);
+            emit transferChanged(*t);
+            return true;
+        }
         if (!t || t->isUpload || transfersFinished(*t) || (!t->hashes.btih.isEmpty() && t->state == TransferState::Transferring))
             return false;
         const QString n = name.isEmpty() ? QFileInfo(t->savePath).fileName() : name;
@@ -1782,7 +1813,7 @@ public:
     bool setI2pMode(const QString &id, int mode) override   // [i2p-616] as the engine: one that ran openly too (the page asks first)
     {
         TransferInfo *t = find(id);
-        if (!t || t->i2pMode < 0 || mode < 0 || mode > 2)
+        if (!t || t->i2pMode < 0 || t->i2pLocked || mode < 0 || mode > 2)
             return false;
         if (t->i2pMode == 2 && mode != 2) t->i2pOnlyClosed = true;   // it runs on the normal network from now on
         t->i2pMode = mode;
@@ -3349,7 +3380,9 @@ public:
                 MX_TR("%1 in a row: %2").arg(countNoun(1, MX_TR("failure")), QStringLiteral("connection refused")),
                 MX_TR("This torrent index does not answer: it may be down or blocked by your provider. The other indexes still work."))});
         for (const TransferInfo &t : m_tr->downloads()) {
-            if (t.diagnosis.isEmpty()) continue;
+            // as the real one (DiagnosticsManager::downloadGroups): a finished download is no group, also when its status
+            // tip has a sentence (the held seed d21: "Sharing goes on by itself when the folder is back")
+            if (t.diagnosis.isEmpty() || t.state == TransferState::Completed || t.state == TransferState::Seeding) continue;
             DiagGroup d;
             d.id = diagGroupIdForDownload(t.id);
             d.title = t.name;

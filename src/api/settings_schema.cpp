@@ -443,6 +443,7 @@ QList<SettingDef> buildSchema()
     B.b(web::LocalIndex, true, "Keep a local torrent index"); B.hide();   // [ui-h] nothing reads it: off the UI
     B.s(web::UserAgent, QString(), "Web search user agent (empty = built-in)");
     B.map(web::ProviderEnabled, "Enabled web indexes (per provider)");
+    B.map(web::LocalIndexAnswers, "Web indexes of your own network you allowed or refused"); B.hide();   // [localidx-618] asked in the window only
     B.sl(web::AdultKeywords, QStringList(), "Adult filter keywords (empty = built-in list)");
     B.i(web::TimeoutSec, 25, 3, 300, "Web search timeout (seconds)");
     B.b(web::ProbeOnStart, true, "Check web indexes on start");
@@ -742,7 +743,7 @@ QList<SettingDef> buildSchema()
     B.b(ui::ChatHoldOpenAfterPart, false, "Keep a chat room window open after leaving the room");
     B.b(ui::ChatWarningDisabled, false, "Do not show the chat room warning");
     B.s(ui::LastShareDir, QString(), "Last folder chosen in Share Folder");
-    B.e(ui::SharedShow, QStringLiteral("all"), L({"all", "shared", "unshared"}), "Files shown on the Shared Files page");   // [unshared-617]
+    B.e(ui::SharedShow, QStringLiteral("all"), L({"all", "shared", "unshared", "hashed", "waiting"}), "Files shown on the Shared Files page");   // [unshared-617] [hashview-618] hashed, waiting
     B.hide();   // (chosen in the page's own menu, Show)
     // [ui-e]
     B.e(ui::Scale, QStringLiteral("auto"), L({"auto", "100", "125", "150", "175", "200", "250", "300"}),

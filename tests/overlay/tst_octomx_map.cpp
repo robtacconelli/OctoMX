@@ -149,6 +149,23 @@ private slots:
         QVERIFY(A->plugin->networkMap().nodes.isEmpty() && A->plugin->networkMap().detail.isEmpty());
     }
 
+    // [webtext2-618] a bootstrap peer the user added is a row named by a text of ours (translated where it is shown, and
+    // readable under Hide Addresses: it holds no ID), a static row; while it does not run too
+    void bootstrapRowIsATextOfOurs()
+    {
+        auto A = node(QStringLiteral("Alice"));
+        A->settings.setValue(QString(mx::keys::overlay::BootstrapPeers), QStringList{QStringLiteral("198.51.100.240:6699")});
+        const QList<mx::ServerEntry> rows = A->plugin->servers();
+        QCOMPARE(rows.size(), 1);
+        const mx::ServerEntry &e = rows.first();
+        QCOMPARE(e.id, QStringLiteral("198.51.100.240:6699"));
+        QCOMPARE(e.address, e.id);
+        QCOMPARE(e.name, QStringLiteral("Bootstrap peer"));
+        QVERIFY(e.ownName);
+        QVERIFY(e.isStatic);
+        QCOMPARE(e.state, mx::ConnState::Disconnected);
+    }
+
     // A - B - C: A is linked to B and knows C through B. B called A, C called B
     void threeInARow()
     {

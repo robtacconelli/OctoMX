@@ -30,3 +30,6 @@ target_link_libraries(mxnet_web PUBLIC mxapi Qt6::Core Qt6::Network PRIVATE Qt6:
 set(MX_WEB_DEFAULT_PROFILE "standard" CACHE STRING "Default-enabled web index set (providers.json \"defaults\"): standard | conservative")
 set_property(CACHE MX_WEB_DEFAULT_PROFILE PROPERTY STRINGS standard conservative)
 target_compile_definitions(mxnet_web PRIVATE MX_WEB_DEFAULT_PROFILE="${MX_WEB_DEFAULT_PROFILE}")
+if(MX_TEST_HOOKS)   # [macsafe-618] mx::web::setLookUpForTests does something only in dev builds
+    target_compile_definitions(mxnet_web PRIVATE MX_TEST_HOOKS=1)
+endif()

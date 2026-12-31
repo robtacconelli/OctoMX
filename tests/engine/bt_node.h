@@ -24,7 +24,11 @@ struct BtNode {
     QString profile;
 
     // library: [mine-614b] the library the plugin reads (which of its files a download holds), as in the program
-    explicit BtNode(const QString &prof, bool limitLan = false, LibraryAccess *library = nullptr) : profile(prof)
+    // streamDir: [ghost-618] the stream caches' folder told before init(), as the program does (empty: not told)
+    // [ghost-618] expectRows: as RealCore, the backend is told before its records are read that an engine tells the rows
+    explicit BtNode(const QString &prof, bool limitLan = false, LibraryAccess *library = nullptr, const QString &streamDir = QString(),
+                    bool expectRows = false)
+        : profile(prof)
     {
         namespace k = keys;
         settings.setValue(QString(k::bt::Dht), false);
@@ -49,6 +53,10 @@ struct BtNode {
         ctx.clientName = QStringLiteral("OctoMX");
         ctx.clientVersion = QStringLiteral(MX_VERSION_STRING);
         ctx.library = library;
+        if (!streamDir.isEmpty())
+            be->setStreamCacheDir(streamDir);
+        if (expectRows)
+            be->expectRows();
         plugin->init(ctx);
     }
     // [eng-1] an engine that runs on this plugin is shut down first (plugin_users.h)
@@ -74,5 +82,21 @@ struct BtNode {
     }
     QString endpoint() const { return QStringLiteral("127.0.0.1:%1").arg(plugin->status().listenPort); }
 };
+
+// [i77-618] a shared list as the library gives it, and the wait until the plugins have taken it (the paths of a list are
+// asked off the window's thread: a removal right after it would still be judged by the list before)
+// [i77c-618] as the library pushes a list: the next step follows at once (what the engine asks right after a push must
+// not depend on when BitTorrent's look at the list's paths answers). shareAndSettle: for a row about something else
+// that needs the list taken first
+inline void shareNow(NetworkPlugin &p, const QList<SharedFile> &files)
+{
+    p.setSharedFiles(files);
+}
+inline void shareAndSettle(NetworkPlugin &p, const QList<SharedFile> &files)
+{
+    p.setSharedFiles(files);
+    if (!QTest::qWaitFor([] { return btListsWaitingForTests() == 0; }, 20000))
+        qWarning("the shared list was not taken in 20 s");
+}
 
 } // namespace mx::etest

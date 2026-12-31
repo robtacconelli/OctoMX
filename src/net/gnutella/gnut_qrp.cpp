@@ -25,9 +25,14 @@ quint32 qrpHash(const QString &s, int bits)
 
 QStringList qrpWordsForName(const QString &fileName)
 {
+    return qrpWordsForKeywords(splitKeywords(fileName));
+}
+
+QStringList qrpWordsForKeywords(const QStringList &keywords)
+{
     QStringList out;
     QSet<QString> seen;
-    for (const QString &w : splitKeywords(fileName)) {
+    for (const QString &w : keywords) {
         if (w.size() > 64) continue;
         if (!seen.contains(w)) { seen.insert(w); out << w; }
         QString cut = w;
@@ -61,6 +66,11 @@ void QrpTable::addWord(const QString &w)
 void QrpTable::addFileName(const QString &name)
 {
     for (const QString &w : qrpWordsForName(name)) addWord(w);
+}
+
+void QrpTable::addKeywords(const QStringList &keywords)
+{
+    for (const QString &w : qrpWordsForKeywords(keywords)) addWord(w);
 }
 
 void QrpTable::addUrn(const QString &urn) { addWord(urn); }

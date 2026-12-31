@@ -89,12 +89,12 @@ class TstBtFragOrigin : public QObject {
         Made pack;
     };
     // size0: file 0's size (2 MiB and 123 bytes: its last piece is shared with file 1)
-    Setup make(const QString &name, qint64 size0 = 2 * 1024 * 1024 + 123)
+    Setup make(const QString &name, qint64 size0 = 2 * 1024 * 1024 + 123, qint64 size1 = 40001)
     {
         Setup s;
         s.root = freshDir(name);
         s.pack = makeData(s.root + QStringLiteral("/src"), QStringLiteral("pack"),
-                          {{QStringLiteral("a-big.bin"), size0}, {QStringLiteral("b-small.bin"), 40001}}, 711);
+                          {{QStringLiteral("a-big.bin"), size0}, {QStringLiteral("b-small.bin"), size1}}, 711);
         s.aSave = s.root + QStringLiteral("/a-data");
         s.f0 = s.aSave + QStringLiteral("/pack/a-big.bin");
         s.f1 = s.aSave + QStringLiteral("/pack/b-small.bin");
@@ -254,13 +254,16 @@ private slots:
     // it stays only if the file is unchanged since the change time written
     void notSettledAtStart()
     {
-        Setup s = make(QStringLiteral("frag-killed"));
+        // (24 MiB at 150 KB/s: the note of file 1 may take 30 s, and the torrent must not be complete at the close. One that is
+        // goes another way at the start: its changed file is kept as changed, Record::changedKept, with nothing taken away)
+        Setup s = make(QStringLiteral("frag-killed"), 16 * 1024 * 1024 + 123, 8 * 1024 * 1024 + 1);
         auto seed = seedOf(s);
         QVERIFY(seed);
         {
             Node a(s.prof, /*limitLan*/ true);
             QVERIFY2(begin(a, s, *seed), "file 0 did not begin, or no origin");
-            QVERIFY(QTest::qWaitFor([&] { return !originOf(s.prof, s.pack.id, 1).isEmpty(); }, 30000));
+            QVERIFY(QTest::qWaitFor([&] { return !originOf(s.prof, s.pack.id, 1).isEmpty(); }, 60000));
+            QVERIFY2(a.snap(s.pack.id).totalDone < 20 * 1024 * 1024, "the torrent is nearly complete: not what this row is about");
             a.plugin->stop();
         }
         seed.reset();

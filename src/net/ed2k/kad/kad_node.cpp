@@ -21,6 +21,7 @@
 #include <QtCore/QSaveFile>
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace mx::ed2k::kad {
 
@@ -188,9 +189,9 @@ void KadNode::stop()
     m_storeJobs.clear();
     m_buddyOffers.clear();
     m_buddyConnectPending = false;
-    for (auto it = m_queries.begin(); it != m_queries.end(); ++it)
-        if (!it->done) { it->done = true; emit searchDone(it.key()); }
-    m_queries.clear();
+    const auto queries = std::exchange(m_queries, {});   // taken first: the slots of searchDone may end searches
+    for (auto it = queries.cbegin(); it != queries.cend(); ++it)
+        if (!it->done) emit searchDone(it.key());
     m_pendingKeywordLookups.clear();
     traceStop();   // [maps-1]
     qDeleteAll(m_lookups);
@@ -2006,8 +2007,11 @@ void KadNode::processKeywordResult(Lookup &l, const KadPeer *from, const SearchR
     if (!title.isEmpty()) s.extra.insert(QStringLiteral("title"), title);
     h.sources.append(s);
     emit searchHits(l.queryId, {h});
-    if (q.hits >= qMin(q.q.maxResults > 0 ? q.q.maxResults : 2000, m_cfg.maxSearchResults))
-        for (quint32 lid : std::as_const(q.lookups))
+    qit = m_queries.find(l.queryId);   // looked up again: the slots of the hits may have changed m_queries
+    if (qit == m_queries.end()) return;
+    const Query &now = *qit;
+    if (now.hits >= qMin(now.q.maxResults > 0 ? now.q.maxResults : 2000, m_cfg.maxSearchResults))
+        for (quint32 lid : std::as_const(now.lookups))
             for (Lookup *x : std::as_const(m_lookups)) if (x->id() == lid) x->prepareToStop(m_host->kadNowSecs());
 }
 
@@ -2051,7 +2055,9 @@ void KadNode::processSourceResult(Lookup &l, const SearchResEntry &e)
     l.addAnswers();
     if (!d || d->known.contains(s.userHash) || d->known.size() >= 2000) return;
     d->known.insert(s.userHash);
-    emit sourcesFound(d->id, d->hash, {s});
+    const QString id = d->id;   // copies: the slots get no reference into m_downloads, which they may change
+    const QByteArray hash = d->hash;
+    emit sourcesFound(id, hash, {s});
 }
 
 // ---------------------------------------------------------------- searches API

@@ -498,7 +498,7 @@ void TstEngineRename::multiNetworkRenamedMidway()
     BtNode b(env.root + QStringLiteral("/nodeB"));
     QVERIFY(b.start());
     auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
-    auto *links = env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
+    env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
     ed->hashSetOnFind << qMakePair(P, ed2kParts(data));
     SourceConfig c;
     c.data = data;
@@ -518,10 +518,9 @@ void TstEngineRename::multiNetworkRenamedMidway()
     // renamed mid-way, while eD2k fetches it
     QVERIFY2(env.engine->renameDownload(id, QStringLiteral("Lecture Notes (week 3).mkv"), QString(), &err), qPrintable(err));
     QCOMPARE(env.info(id).name, QStringLiteral("Lecture Notes (week 3).mkv"));
-    // BitTorrent joins (the hash links name the torrent): its file takes the new name
-    FileHashes all = r.hashes;
-    all.btih = QByteArray::fromHex(tid.toLatin1());
-    links->emitHashLinks(r.hashes, all, data.size());
+    // BitTorrent joins (a link of this program's library names the torrent; one only another party named is a hint and
+    // never takes a download over): its file takes the new name
+    libraryNamesTorrent(env, id, tid);
     QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(tid); }, 10000));
     b.ctl->addPeer(tid, a.endpoint());
     QVERIFY2(env.waitDone(id, 120000), qPrintable(env.info(id).statusText));

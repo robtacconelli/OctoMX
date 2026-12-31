@@ -339,6 +339,96 @@ private slots:
         qInfo("%d wrapped statuses of %d names: 0 altered, each shown in Italian", checked, int(names.size()));
         translation::setLanguage(QStringLiteral("en"));
     }
+
+    // [uifix-618] a download's status and error are stored in the database as plain English and read back as strings at the
+    // next start (DownloadsDao): every one that is composed (download.cpp, setState / setError / endVerify, of a
+    // download that does not run) is shown then as it was shown typed, in the running session. The templates read back are the
+    // collector's (tools/lang/collect.py, STORED): one taken for "only ever typed" stayed English after a restart
+    void storedStatusReadsBack_data()
+    {
+        QTest::addColumn<QString>("lang");
+        for (const translation::Language &l : translation::shippedLanguages())
+            if (l.code != QLatin1String("en"))
+                QTest::newRow(qPrintable(l.code)) << l.code;
+    }
+    void storedStatusReadsBack()
+    {
+        QFETCH(QString, lang);
+        const TypedText done = transferStateTyped(TransferState::Completed);
+        const TypedText changed = MX_TT("a file was changed");
+        const TypedText missing = MX_TT("its files are not all in its folder (Resume downloads what is missing)");
+        const TypedText note = MX_TT("the %1 copy was not the same file (its %2 hash differs; this file is complete by %3)")
+                                   .arg(MX_TT("other network's")).user(QStringLiteral("SHA1")).arg(MX_TT("its hash"));
+        QList<TypedText> all = {
+            MX_TT("%1, but %2: Verify File repairs it").arg(done).arg(changed),
+            MX_TT("%1, but %2: Restart Download fetches it again").arg(done).arg(changed),
+            MX_TT("%1, but %2: Restart Download fetches it again").arg(done).arg(MX_TT("a file is gone")),
+            MX_TT("%1, but damaged: Restart Download fetches it again").arg(done),
+            MX_TT("%1, but the file is gone: Restart Download fetches it again").arg(done),
+            MX_TT("%1, but the file was changed: Restart Download fetches it again").arg(done),
+            MX_TT("%1, but its file cannot be read").arg(done),
+            MX_TT("%1, but %2").arg(done).arg(changed),
+            MX_TT("%1, but %2").arg(done).arg(note),
+            MX_TT("%1, cannot be verified: no checksum known").arg(done),
+            MX_TT("%1, verified intact").arg(done),
+            MX_TT("Complete, waiting for the preview player to close the file..."),
+            MX_TT("Waiting for its folder"),
+            MX_TT("Waiting: its files are not confirmed"),
+            MX_TT("Waiting: choose its files"),
+            MX_TT("Waiting: a file of this name is in its folder"),
+            MX_TT("Damaged: asking the networks for block hashes to find the damaged parts..."),
+            MX_TT("Verified: %1 differs (%2), and its file was changed after it finished: nothing was repaired and it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.")
+                .user(QStringLiteral("'Sample Coastal Paths'")).arg(typedNoun(3, QStringLiteral("piece"))),
+        };
+        const QList<TypedText> errors = {
+            MX_TT("File Mismatch (002/004)"),
+            MX_TT("File Mismatch: the torrent's file does not match the file you asked for"),
+            MX_TT("File Mismatch: every source sent bad data or the wrong file"),
+            MX_TT("File/User Unavailable: every source failed"),
+            MX_TT("Disk full"),
+            MX_TT("Low disk space"),
+            MX_TT("Torrent removed"),
+            MX_TT("Cannot read the downloaded file"),
+            MX_TT("Cannot move to the incoming folder: %1").maybe(QStringLiteral("Disk full")),
+            MX_TT("Cannot fetch .torrent: %1").maybe(QStringLiteral("Disk full")),
+        };
+        all << errors;
+        for (const TypedText &e : errors)
+            all << MX_TT("Paused (%1)").arg(e);
+        for (const int n : {1, 3, 22})   // the check's outcome of a paused download (damagedNote): counted
+            for (const TypedText &d : {MX_TN("%n block damaged, downloaded again on resume", "%n blocks damaged, downloaded again on resume", n),
+                                       MX_TN("%n part damaged, downloaded again on resume", "%n parts damaged, downloaded again on resume", n),
+                                       MX_TN("%n piece damaged, downloaded again on resume", "%n pieces damaged, downloaded again on resume", n)})
+                all << MX_TT("Paused (%1)").arg(d);
+        // made at each look or at each start, never read back (Download::info, the states of a running download): typed only
+        const QList<TypedText> shownOnly = {
+            MX_TT("%1, waiting to verify").arg(done),
+            MX_TT("%1, seeding what it has: %2").arg(done).arg(missing),
+            MX_TT("%1, not seeding: %2").arg(done).arg(missing),
+            MX_TT("%1, paused").arg(done),
+            MX_TT("%1, seeding").arg(done),
+            MX_TT("Waiting to verify (%1)").arg(transferStateTyped(TransferState::Queued)),
+            MX_TT("Remotely Queued (%1)").num(12),
+            MX_TT("Finding sources... - %1").arg(MX_TT("looking for peers (DHT, trackers)")),
+            MX_TT("Timed Out (Waiting for Network Reply) - %1").arg(MX_TT("looking for peers (DHT, trackers)")),
+        };
+        translation::setLanguage(lang);
+        coretext::clearCache();
+        QStringList wrong;
+        for (const TypedText &t : std::as_const(all)) {
+            const QString typed = coreText(t), stored = coreText(t.english());
+            if (stored != typed || typed == t.english())
+                wrong << QStringLiteral("en: %1\n   typed:  %2\n   stored: %3").arg(t.english(), typed, stored);
+        }
+        for (const TypedText &t : shownOnly) {
+            const QString typed = coreText(t);
+            for (const char *w : {"verify", "Complete", "seeding", "paused", "files", "Queued", "Finding", "looking"})
+                if (typed.contains(QLatin1String(w)))
+                    wrong << QStringLiteral("en: %1\n   typed:  %2 (\"%3\")").arg(t.english(), typed, QString::fromLatin1(w));
+        }
+        translation::setLanguage(QStringLiteral("en"));
+        QVERIFY2(wrong.isEmpty(), qPrintable(QStringLiteral("%1 of %2 stored texts differ after a restart:\n").arg(wrong.size()).arg(all.size()) + wrong.join(QLatin1Char('\n'))));
+    }
 };
 
 QTEST_MAIN(TstLangValues)

@@ -360,7 +360,7 @@ void TstNetSettingsOvl::overlayShareHashLinksAnswersAndGossip()
     B->settings.setValue(QString(mx::keys::overlay::ShareHashLinks), true);
     QCOMPARE(lookup(ed2kOnly(f.hashes), f.size, 8000).sha1, f.hashes.sha1);
     // a set another user publishes and then goes offline (it keeps its own copy, so only what the
-    // holder kept can answer): kept and given on only while both share hash links
+    // holder kept could answer): never given on as the holder's own, whatever the setting
     mx::FileHashes pub;
     pub.btih = QByteArray::fromHex("dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c");
     pub.btFileIndex = 0;
@@ -383,8 +383,10 @@ void TstNetSettingsOvl::overlayShareHashLinksAnswersAndGossip()
     QVERIFY(lookup(ed2kOnly(pub), size, 4000).btih.isEmpty());
     publish(QStringLiteral("Publisher2"), false);   // the publisher (off) sends none
     QVERIFY(lookup(ed2kOnly(pub), size, 4000).btih.isEmpty());
-    publish(QStringLiteral("Publisher3"), true);    // both on: kept by the holder, answered
-    QCOMPARE(lookup(ed2kOnly(pub), size, 8000).btih, pub.btih);
+    // both on: kept by the holder for its own downloads, but not answered to others as its own: a link the holder
+    // only heard is another user's word (a torrent named for a file's real hash reached every asker as proved)
+    publish(QStringLiteral("Publisher3"), true);
+    QVERIFY(lookup(ed2kOnly(pub), size, 4000).btih.isEmpty());
 }
 
 // rats/listenPort: the Rats node listens on the port set, a peer that dials it links; a busy port

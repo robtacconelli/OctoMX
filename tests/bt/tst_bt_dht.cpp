@@ -209,6 +209,20 @@ void TstBtDht::librarySeedsLeaveRoomForAnswers()
     qInfo("traces: %d seeds with their next turn, %d announced with it", due, last);
     QCOMPARE(due, n);
     QVERIFY2(last >= libAnnounced, qPrintable(QStringLiteral("%1 %2").arg(last).arg(libAnnounced)));
+    // [pub-618] issue 79: "announced to the DHT" (Sent) only for a seed whose own turn came; the others are seeded and
+    // known to whoever has their hash (In your list)
+    int sentShown = 0, listedShown = 0, wrong = 0;
+    for (const SharedFile &f : lib) {
+        const QString id = a.seeded.value(QFileInfo(f.path).canonicalFilePath());
+        const PublishInfo pi = a.plugin->publishInfo(f);
+        const bool announced = bt->torrentTrace(id).libAnnouncedMs > 0;
+        if (pi.state == PublishState::Sent) ++sentShown;
+        else if (pi.state == PublishState::InOurList) ++listedShown;
+        if (pi.reason != PublishReason::BtLibrarySeed || (pi.state == PublishState::Sent) != announced) ++wrong;
+    }
+    qInfo("the Published column: %d library seeds announced to the DHT, %d waiting for their turn", sentShown, listedShown);
+    QCOMPARE(wrong, 0);
+    QVERIFY(sentShown > 0 && listedShown > 0);
 }
 
 QTEST_GUILESS_MAIN(TstBtDht)

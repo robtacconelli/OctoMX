@@ -21,10 +21,12 @@ function(mx_engine_test name)
 endfunction()
 
 mx_engine_test(tst_engine)
+set_tests_properties(engine_engine PROPERTIES TIMEOUT 1500)   # [i77b-618] r5 about 580 s here under a full ctest (the rows of folders and drives away)
 if(WIN32)
     mx_engine_test(proven_remove_win_check)   # [after2] the delete of a proven leftover through one handle (Windows)
 endif()
 mx_engine_test(tst_engine_torrent)
+mx_engine_test(tst_engine_private)   # [priv-618] a private torrent is told to no network but its own swarm
 mx_engine_test(tst_engine_sources)   # [engine-4] source rows, discovery, per-download AFS/AEQ
 mx_engine_test(tst_engine_order)     # [dl-1] sequential / first and last pieces first, preview
 mx_engine_test(tst_engine_userstate) # [iss-3] a state chosen in the menu is reported at once, per network
@@ -34,6 +36,18 @@ mx_engine_test(tst_engine_join)      # [eng-1] torrents that hold the same file:
 mx_engine_test(tst_engine_folder)    # [ui-l] a folder for one download; what was uploaded of a file, counted once
 mx_engine_test(tst_engine_load)      # [load-604] the tick's cost with 10,000 library seeds and 300 rows (MX_LOAD_MEASURE=1)
 mx_engine_test(tst_engine_remove)    # [ui-j] removing a download: keep the file (and resume it) or delete it
+set_tests_properties(engine_engine_remove PROPERTIES TIMEOUT 660)   # [i77c-618] round 4: 304 s alone (Linux), about twice that
+# [i77-review-r3] a kill right after Remove "keep" while the disposer writes the delete list (one row, alone)
+add_test(NAME engine_engine_remove_keptkill COMMAND tst_engine_remove keptSurvivesAKillWhileADeleteRuns)
+set_tests_properties(engine_engine_remove_keptkill PROPERTIES
+    ENVIRONMENT "MX_PORT_MAPPING=0;TMPDIR=${MX_ENGINE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root"
+    TIMEOUT 300)
+# [i77c-review] "Close now" while the list writer syncs a list (one row, alone)
+add_test(NAME engine_engine_remove_closenow COMMAND tst_engine_remove closeNowWhileAListIsWritten)
+set_tests_properties(engine_engine_remove_closenow PROPERTIES
+    ENVIRONMENT "MX_TEST_CLOSENOW=1;MX_PORT_MAPPING=0;TMPDIR=${MX_ENGINE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root"
+    TIMEOUT 300)
+mx_engine_test(tst_engine_listkill)   # [i77c-618] a kill right after removals: what the lists say of a removed download is on the disk before its row goes
 mx_engine_test(tst_engine_remove_finishing)   # [api-2] removing a download in its final check or its move
 mx_engine_test(tst_engine_dropask)   # [drop-612] the engine's asks to drop unwanted files (fake backend)
 # [api-2] the same with the move to the incoming folder as a copy (another volume, MX_TEST_COPY_MOVE)
@@ -57,6 +71,9 @@ mx_engine_test(tst_set1_engine)      # [set-1] the File Transfers settings, each
 set_tests_properties(engine_set1_engine PROPERTIES TIMEOUT 1800)   # [i2p-2] at least 3 times what it needs on a slow machine (measured here under a full ctest: 106 s)
 mx_engine_test(tst_engine_seedlinks)  # [iss-9] a library seeded as torrents is linked with one lookup per file
 mx_engine_test(tst_engine_verify)    # [ver-1] Verify File (damaged blocks only) and Restart Download
+mx_engine_test(tst_engine_turns)     # [i77] the engine's thread turns while the disk takes long to sync a part file
+mx_engine_test(tst_engine_close)     # [i77b-618] closing, removing and letting go of a part file: no wait for its queue on that thread
+set_tests_properties(engine_engine_close PROPERTIES TIMEOUT 600)   # [i77b-618] r4 about 260 s here (the slow syncs only where a row needs them)
 mx_engine_test(tst_engine_aich)      # [aich-616] AICH recovery of a failed eD2k part: only the bad blocks again
 set_tests_properties(engine_engine_aich PROPERTIES TIMEOUT 3000)   # [aich-616] r4 the MX_AICH_RED=1 run waits out its rows (500 s and more); [aich-617] r4 about 650 s here, 1070 s beside other builds
 mx_engine_test(tst_engine_i2p)       # [i2p-1] a torrent "only over I2P": no other network hears of it
@@ -75,6 +92,11 @@ if(TARGET mxnet_overlay)
     set_property(TEST engine_engine_verify_net APPEND PROPERTY ENVIRONMENT "MX_OVERLAY_DISCOVERY=0")
 endif()
 mx_engine_test(tst_engine_safe)      # [safe-1] synced records, interrupted moves, the unclean-stop mark, the database copy
+# [small-618] a quit on a disk whose every sync takes 1.2 s: its line names the stages and their ms (the hook is read once per process)
+add_test(NAME engine_engine_safe_slow_sync COMMAND tst_engine_safe quitLineNamesSlowStage)
+set_tests_properties(engine_engine_safe_slow_sync PROPERTIES
+    ENVIRONMENT "MX_TEST_SLOW_SYNC_MS=1200;MX_PORT_MAPPING=0;TMPDIR=${MX_ENGINE_TEST_TMP};QT_QPA_PLATFORM=offscreen;HOME=${MX_TEST_HOME};XDG_DOWNLOAD_DIR=${MX_TEST_HOME}/Downloads;XDG_CONFIG_HOME=${MX_TEST_HOME}/.config;XDG_DATA_HOME=${MX_TEST_HOME}/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root"
+    TIMEOUT 600)
 if(TARGET mxnet_bt)
     mx_engine_test(tst_engine_bt)
     target_link_libraries(tst_engine_bt PRIVATE mxnet_bt)
@@ -99,6 +121,19 @@ if(TARGET mxnet_bt)
         target_compile_definitions(tst_engine_btlink PRIVATE MX_TEST_TMP="${MX_BTLINK_TMP}")
         set_property(TEST engine_engine_btlink APPEND PROPERTY ENVIRONMENT "MX_OVERLAY_DISCOVERY=0")
         set_tests_properties(engine_engine_btlink PROPERTIES TIMEOUT 900)
+        # a torrent named beside a file's real hash by another OctoMX user is a hint, never the download's judge; a file
+        # finished by a torrent's pieces is checked against the identity the download was started for
+        mx_engine_test(tst_engine_hashtrust bt_node.h ${CMAKE_SOURCE_DIR}/tests/bt/fake_dht.h ${CMAKE_SOURCE_DIR}/tests/overlay/ovl_test_support.h)
+        target_link_libraries(tst_engine_hashtrust PRIVATE mxnet_bt mxnet_overlay Qt6::Network LibtorrentRasterbar::torrent-rasterbar)
+        target_include_directories(tst_engine_hashtrust PRIVATE ${CMAKE_SOURCE_DIR}/tests/bt ${CMAKE_SOURCE_DIR}/tests/overlay ${CMAKE_SOURCE_DIR}/src/net/overlay)
+        set(MX_HASHTRUST_TMP ${MX_ENGINE_TEST_TMP}/hashtrust)
+        file(MAKE_DIRECTORY ${MX_HASHTRUST_TMP})
+        target_compile_definitions(tst_engine_hashtrust PRIVATE MX_TEST_TMP="${MX_HASHTRUST_TMP}")
+        set_property(TEST engine_engine_hashtrust APPEND PROPERTY ENVIRONMENT "MX_OVERLAY_DISCOVERY=0")
+        set_tests_properties(engine_engine_hashtrust PROPERTIES TIMEOUT 900)
+        # a tiger tree root only one Gnutella servent vouches for never judges sources or offers blocks
+        mx_engine_test(tst_engine_tthclaim)
+        set_tests_properties(engine_engine_tthclaim PROPERTIES TIMEOUT 1500)
     endif()
     mx_engine_test(tst_engine_rename bt_node.h)   # [iss-12] Rename... of downloads (#43), with the real BitTorrent plugin
     target_link_libraries(tst_engine_rename PRIVATE mxnet_bt LibtorrentRasterbar::torrent-rasterbar)
@@ -148,7 +183,36 @@ if(TARGET mxnet_bt)
     # [seed-611] a finished torrent goes on without its row: the owner's case, re-adding, lost notes, auto-clear
     mx_engine_test(tst_engine_rowless bt_node.h)
     target_link_libraries(tst_engine_rowless PRIVATE mxnet_bt LibtorrentRasterbar::torrent-rasterbar)
+    if(MX_TEST_HOOKS)   # [i77c-618] BtPlugin::hangWorkerForTests
+        target_compile_definitions(tst_engine_rowless PRIVATE MX_TEST_HOOKS=1)
+    endif()
     set_tests_properties(engine_engine_rowless PROPERTIES TIMEOUT 1800)
+    # [ghost-618] issue 73: nothing without a row fetches data at a start (a rowless torrent without its film, a stream's
+    # torrent of an earlier run), measured against a second node that seeds
+    # [ghost-618] two entries of about 6 minutes each: the ways of issue 73 (engine_engine_ghost) and the guard's rows
+    # (engine_engine_ghost_guard: its functions named here)
+    set(_ghost_guard guardPartFileRowTakenAway guardTorrentRowTakenAway guardHoldUndone guardLateBlockNotWritten guardHoldAtOnceGivesBack guardReleaseKeepsUserPause guardPauseNotSavedAsUsers guardRemovalLate guardDamagedRecord guardManyRows guardEndgameChild guardEndgameDoesNotHang guardStartWindow guardDoesNotSlow)
+    file(READ tst_engine_ghost.cpp _ghost_src)
+    string(REGEX MATCHALL "\n    void [A-Za-z0-9]+\\(\\);" _ghost_all "${_ghost_src}")
+    list(TRANSFORM _ghost_all REPLACE "\n    void ([A-Za-z0-9]+).*" "\\1")
+    list(REMOVE_DUPLICATES _ghost_all)
+    foreach(f IN LISTS _ghost_guard)
+        if(NOT f IN_LIST _ghost_all)
+            message(FATAL_ERROR "tst_engine_ghost has no function ${f} (tests/engine/CMakeLists.txt, _ghost_guard)")
+        endif()
+    endforeach()
+    set(MX_ENGINE_TEST_FUNCTIONS ${_ghost_all})
+    list(REMOVE_ITEM MX_ENGINE_TEST_FUNCTIONS ${_ghost_guard} initTestCase cleanupTestCase init cleanup)
+    mx_engine_test(tst_engine_ghost bt_node.h)
+    unset(MX_ENGINE_TEST_FUNCTIONS)
+    target_link_libraries(tst_engine_ghost PRIVATE mxnet_bt LibtorrentRasterbar::torrent-rasterbar)
+    if(MX_TEST_HOOKS)   # [ghost-618] r6 BtPlugin::setRemoveDelayForTests
+        target_compile_definitions(tst_engine_ghost PRIVATE MX_TEST_HOOKS=1)
+    endif()
+    get_test_property(engine_engine_ghost ENVIRONMENT _ghost_env)
+    add_test(NAME engine_engine_ghost_guard COMMAND tst_engine_ghost ${_ghost_guard})
+    set_tests_properties(engine_engine_ghost_guard PROPERTIES ENVIRONMENT "${_ghost_env}")
+    set_tests_properties(engine_engine_ghost engine_engine_ghost_guard PROPERTIES TIMEOUT 1200)
     # [mine-614] a torrent added again while it seeds without its row: what it seeds and shares meanwhile
     # [tests-614] three entries of a few minutes each (one of 15 minutes made a part of the macOS run late and came near its
     # limit under load): the functions named here in engine_engine_again_rule and engine_engine_again_unshare, every other
@@ -225,12 +289,27 @@ if(TARGET mxnet_bt)
     target_link_libraries(tst_engine_crash PRIVATE mxcore mxnet_bt Qt6::Test)
     target_include_directories(tst_engine_crash PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/tests/core)
     add_dependencies(tst_engine_crash crash_child)
-    set(_crash_tests movekill throughput)
-    foreach(m quit slowquit closenow term kill cut lie)
+    set(_crash_tests movekill throughput listkill)   # [i77c-618] listkill
+    foreach(m quit slowquit closenow term kill cut lie liedone liecomplete)   # [crashlie-618] liedone liecomplete
         foreach(st ed2k tth whole torrent merged)
             list(APPEND _crash_tests "${m}:${st}")
         endforeach()
     endforeach()
+    list(APPEND _crash_tests lierecord:torrent lierecordcomplete:torrent)   # [crashlie-618] the BitTorrent record zeroed by the cut
+    list(APPEND _crash_tests honestcomplete:ed2k honestcomplete:torrent)    # [crashlie-618] the price on an honest disk: one check
+    list(APPEND _crash_tests lieaway:torrent)   # [crashlie-618] a held torrent: its check waits for its folder
+    # [crashrev-618] review: the mark without the note or empty, the finished file deleted by the user
+    # [crashlie-618] r2: the file edited after it finished, three unclean starts, Clear completed at the start
+    # [crashrev2-618] lieskew, [crashlie-618] r2m: the file's time later (zeros / intact), a quit during the check
+    foreach(m lienote liemarkempty liegone lieedit liethrice lieclear lieskew lieskewok liequitcheck)
+        list(APPEND _crash_tests "${m}:torrent" "${m}:ed2k")
+    endforeach()
+    list(APPEND _crash_tests liemarkcut:ed2k)   # [crashlie-618] r2: a start ends in its own write of the running mark
+    list(APPEND _crash_tests lieslownote:ed2k)   # [crashlie-618] r2m: the mark's sync slower than the 5 s bound
+    list(APPEND _crash_tests lieskewrestart:torrent)   # [crashlie-618] r2n: a changed torrent after a restart, Pause and Resume
+    list(APPEND _crash_tests lieskewrestartnoresume:torrent)   # [btaway-618] round 8c: the same, its resume data gone before the start
+    list(APPEND _crash_tests lieeditredo:torrent lieeditredo:ed2k)   # [btaway-618] round 8c: lieedit, then Restart Download
+    list(APPEND _crash_tests lieeditrun:torrent)   # [btaway-618] round 8d: lieedit, then the backend asked to run it
     foreach(t ${_crash_tests})
         string(REPLACE ":" "_" tn "engine_crash_${t}")
         add_test(NAME ${tn} COMMAND tst_engine_crash ${t})
@@ -275,3 +354,22 @@ if(TARGET mxnet_bt AND TARGET mxnet_ed2k AND TARGET mxnet_http AND TARGET ed2k_t
     target_link_libraries(bw_slice_probe PRIVATE mxcore mxnet_bt mxnet_ed2k mxnet_http ed2k_test_support Qt6::Network Qt6::Test)
     target_include_directories(bw_slice_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endif()
+
+# [i77c-618] issue 77: the window's thread at a start with 48,000 shared files, step by step (a long row: MX_TEST_BIG=1)
+if(TARGET mxnet_bt AND TARGET mxnet_ed2k AND TARGET mxnet_ed3k AND TARGET mxnet_gnutella AND TARGET mxnet_soulseek
+   AND TARGET mxnet_overlay AND TARGET mxui)
+    mx_engine_test(tst_start_48k)
+    target_link_libraries(tst_start_48k PRIVATE mxnet_bt mxnet_ed2k mxnet_ed3k mxnet_gnutella mxnet_soulseek mxnet_overlay mxui
+                          Qt6::Widgets)
+    string(REPLACE "tst_" "engine_" _t48 tst_start_48k)
+    set_tests_properties(${_t48} PROPERTIES TIMEOUT 1500)
+    set_property(TEST ${_t48} APPEND PROPERTY ENVIRONMENT "MX_TEST_BIG=1")
+endif()
+# [i77b-618] r4: in these tests a part store whose verified bytes are not all held aborts (PartStore::heldCheck); elsewhere,
+# also in a build from source with the test hooks, it says so once and goes on
+get_property(mx_engine_dir_tests DIRECTORY PROPERTY TESTS)
+foreach(t IN LISTS mx_engine_dir_tests)
+    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT "MX_TEST_HOLDS_ABORT=1")
+    # [ghost-618] r6 the backend's guard on, as in the program (engine_env.h: Env::engineUp asks it of a real backend)
+    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT "MX_TEST_EXPECT_ROWS=1")
+endforeach()

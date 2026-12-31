@@ -5,6 +5,10 @@
 // only shared, only not shared) works, says itself in the status bar and is kept across a restart; the counts are of
 // the shared files only; Del and the Delete entries never touch a greyed row; sorting by every column with greyed rows
 // stays a strict weak order; the model of 2,000 greyed and 2,000 shared rows is built in a bounded time in each Show.
+// [hashview-618] Show by the library's own pass: Only Hashed Files and Only Files Waiting To Be Hashed show exactly their
+// files (no greyed row), the file being read says "Hashing", the list follows the hashing in place (no reset, the
+// selection and the row at the top stay), the choice is kept across a restart; 50,000 files: the switch and the cost
+// of each hashed file measured.
 #include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
@@ -12,6 +16,7 @@
 #include <QtTest/QSignalSpy>
 #include <QtWidgets/QHeaderView>
 #include <QtWidgets/QMenu>
+#include <QtWidgets/QScrollBar>
 
 #include "mock/mock_data.h"
 #include "mx/settings_keys.h"
@@ -82,6 +87,45 @@ private:
             l->selectionModel()->select(viewOf(s), QItemSelectionModel::Select | QItemSelectionModel::Rows);
     }
     QAction *named(QMenu *m, const char *name) const { return m ? m->findChild<QAction *>(QString::fromLatin1(name)) : nullptr; }
+
+    // [hashview-618] a library of n files, 20 to a folder below /lib, every waitEvery-th one waiting to be hashed (sorted by
+    // path, as the library gives them)
+    static SharedPage::Content library(int n, int waitEvery)
+    {
+        SharedPage::Content c;
+        SharedFolder r;
+        r.path = QStringLiteral("/lib");
+        c.roots << r;
+        for (int i = 0; i < n; ++i) {
+            SharedFile f;
+            f.name = QStringLiteral("Track %1.mp3").arg(i, 5, 10, QLatin1Char('0'));
+            f.path = QStringLiteral("/lib/Artist %1/").arg(i / 20, 4, 10, QLatin1Char('0')) + f.name;
+            f.size = 3000000 + i;
+            f.bitrateKbps = 192;
+            f.hashed = i % waitEvery != 0;
+            c.files << f;
+        }
+        return c;
+    }
+    static QString artist(int i) { return QStringLiteral("/lib/Artist %1").arg(i, 4, 10, QLatin1Char('0')); }
+    // the paths of the file rows of a model, in order; folders: the folder rows' keys
+    static QStringList fileRows(const SharedFilesModel *m, QStringList *folders = nullptr)
+    {
+        QStringList l;
+        for (int r = 0; r < m->rowCount(); ++r) {
+            const QModelIndex f = m->index(r, 0);
+            if (folders) *folders << m->folderKey(f);
+            for (int k = 0; k < m->rowCount(f); ++k)
+                l << m->index(k, 0, f).data(IdRole).toString();
+        }
+        return l;
+    }
+    static QStringList selectedIds(const MxListView *l)
+    {
+        QStringList ids;
+        for (const QModelIndex &s : l->selectedSourceRows()) ids << s.data(IdRole).toString();
+        return ids;
+    }
 
 private slots:
     void initTestCase()
@@ -185,11 +229,14 @@ private slots:
         auto showOk = [&](QMenu *m) {
             QAction *show = named(m, "actShow");
             if (!show || !show->menu() || m->actions().constLast() != show) return false;
-            const QStringList want{QStringLiteral("All Files"), QStringLiteral("Only Shared Files"), QStringLiteral("Only Files Not Shared")};
+            // [hashview-618] two more after a line: by the library's own pass
+            const QStringList want{QStringLiteral("All Files"), QStringLiteral("Only Shared Files"), QStringLiteral("Only Files Not Shared"),
+                                   QStringLiteral("-"), QStringLiteral("Only Hashed Files"), QStringLiteral("Only Files Waiting To Be Hashed")};
             if (texts(show->menu()) != want) return false;
             int checked = 0;
             for (QAction *a : show->menu()->actions()) checked += a->isCheckable() && a->isChecked();
-            return checked == 1 && show->menu()->actions().at(p->show())->isChecked();
+            const int at = p->show() + (p->show() >= int(SharedFilesModel::Show::Hashed) ? 1 : 0);   // (the line)
+            return checked == 1 && show->menu()->actions().at(at)->isChecked();
         };
         // a shared file alone: as before, Show at the end, no Share Again
         selectOnly({sKeep});
@@ -635,6 +682,398 @@ private slots:
         uib::closeMenus();
         QVERIFY2(ms < 150, qPrintable(QString::number(ms)));   // (7 ms here; one walk of the folder rows per folder: 375 ms)
         a.stop();
+    }
+
+    // [hashview-618] Only Hashed Files / Only Files Waiting To Be Hashed: exactly their files, each in its folder, a folder row
+    // only where such a file is; no greyed row (its record has no hashes); the counts are of every shared file
+    void hashedAndWaitingShowExactlyTheirFiles()
+    {
+        SharedPage::Content c = library(200, 7);
+        for (int i = 0; i < 3; ++i) {   // a folder whose files all wait
+            SharedFile f;
+            f.name = QStringLiteral("New %1.mp3").arg(i);
+            f.path = QStringLiteral("/lib/Zz New/") + f.name;
+            f.size = 10 + i;
+            c.files << f;
+        }
+        UnsharedPath g;
+        g.path = artist(1) + QStringLiteral("/Greyed.mp3");
+        g.size = 5;
+        UnsharedPath gf;
+        gf.path = QStringLiteral("/lib/Greyed Folder");
+        gf.folder = true;
+        c.unshared << g << gf;
+        int hashed = 0;
+        for (const SharedFile &f : std::as_const(c.files)) hashed += f.hashed;
+        SharedFilesModel m;
+        for (SharedFilesModel::Show s : {SharedFilesModel::Show::Hashed, SharedFilesModel::Show::Waiting}) {
+            m.setContent(c.roots, c.files, c.unshared, s);
+            QStringList want;
+            for (const SharedFile &f : std::as_const(c.files))
+                if (f.hashed == (s == SharedFilesModel::Show::Hashed)) want << f.path;
+            QStringList folders;
+            QStringList got = fileRows(&m, &folders);
+            std::sort(want.begin(), want.end());
+            std::sort(got.begin(), got.end());
+            QCOMPARE(got, want);
+            for (int r = 0; r < m.rowCount(); ++r) {
+                const QModelIndex f = m.index(r, 0);
+                QVERIFY(!m.isUnsharedRow(f));
+                QVERIFY(m.rowCount(f) > 0);
+                for (int k = 0; k < m.rowCount(f); ++k) {
+                    QVERIFY(!m.isUnsharedRow(m.index(k, 0, f)));
+                    QCOMPARE(m.fileAt(m.index(k, 0, f))->hashed, s == SharedFilesModel::Show::Hashed);
+                }
+            }
+            QVERIFY(!folders.contains(QStringLiteral("/lib")));   // the root holds no file of its own
+            QCOMPARE(folders.contains(QStringLiteral("/lib/Zz New")), s == SharedFilesModel::Show::Waiting);
+            QVERIFY(!m.fileIndex(g.path).isValid());
+            QVERIFY(!m.folderIndex(gf.path).isValid());
+            QCOMPARE(m.fileCount(), int(c.files.size()));
+            QCOMPARE(m.hashedCount(), hashed);
+            QCOMPARE(m.unsharedCount(), 2);
+            // a folder row's tool tip: all its shared files (20), whatever is shown
+            QVERIFY(m.folderIndex(artist(2)).data(Qt::ToolTipRole).toString().startsWith(QStringLiteral("20 file")));
+            QCOMPARE(m.show(), s);
+            QCOMPARE(SharedFilesModel::showFromId(SharedFilesModel::showId(s)), s);
+        }
+    }
+
+    // [hashview-618] Show > Only Files Waiting To Be Hashed follows the hashing in place: a file whose hashing ended leaves
+    // (its folder row with its last such file), no reset, the selection and the row at the top of the view stay; under
+    // Only Hashed Files it comes in at its place (with a new folder row); anything else is rebuilt as before
+    void waitingFollowsHashingInPlace()
+    {
+        SharedPage *p = page();
+        SharedFilesModel *mo = p->model();
+        MxListView *l = p->list();
+        SharedPage::Content c = library(2000, 3);
+        SharedPage::s_contentHook = [&c] { return c; };
+        const auto restore = qScopeGuard([p] {
+            SharedPage::s_contentHook = nullptr;
+            p->setShow(int(SharedFilesModel::Show::All));
+            p->reload();
+        });
+        p->setShow(int(SharedFilesModel::Show::Waiting));
+        QCOMPARE(fileRows(mo).size(), 667);
+        l->expandAll();
+        // a row far down selected and scrolled to the top of the view
+        const QString keep = c.files.at(1503).path;
+        const QModelIndex vKeep = l->mapFromSource(mo->fileIndex(keep));
+        QVERIFY(vKeep.isValid());
+        l->selectionModel()->setCurrentIndex(vKeep, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        l->scrollTo(vKeep, QAbstractItemView::PositionAtTop);
+        QCoreApplication::processEvents();
+        const QString topId = l->indexAt(QPoint(1, 1)).data(IdRole).toString();
+        QVERIFY(!topId.isEmpty());
+        const int scroll = l->verticalScrollBar()->value();
+        QVERIFY(scroll > 0);
+        QSignalSpy reset(mo, &QAbstractItemModel::modelReset), removed(mo, &QAbstractItemModel::rowsRemoved),
+            inserted(mo, &QAbstractItemModel::rowsInserted);
+        auto keptPlace = [&] {
+            QCoreApplication::processEvents();
+            return selectedIds(l) == QStringList{keep} && l->currentIndex().data(IdRole).toString() == keep
+                && l->indexAt(QPoint(1, 1)).data(IdRole).toString() == topId;
+        };
+        // a waiting file above the view is hashed
+        c.files[30].hashed = true;
+        p->refresh();
+        QVERIFY(p->lastRefreshInPlace());
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(removed.count(), 1);
+        QVERIFY(!mo->fileIndex(c.files.at(30).path).isValid());
+        QVERIFY(keptPlace());
+        // the last waiting files of a folder: its row goes too
+        for (int i = 100; i < 120; ++i) c.files[i].hashed = true;
+        p->refresh();
+        QVERIFY(p->lastRefreshInPlace());
+        QVERIFY(!mo->folderIndex(artist(5)).isValid());
+        QVERIFY(mo->folderIndex(artist(6)).isValid());
+        QCOMPARE(reset.count(), 0);
+        QVERIFY(keptPlace());
+        QCOMPARE(fileRows(mo).size(), 667 - 1 - 6);
+        // a file the library reads again (it changed): back in its place, in its folder
+        c.files[105].hashed = false;
+        p->refresh();
+        QVERIFY(p->lastRefreshInPlace());
+        QVERIFY(mo->folderIndex(artist(5)).isValid());
+        QCOMPARE(mo->rowCount(mo->folderIndex(artist(5))), 1);
+        QCOMPARE(reset.count(), 0);
+        QVERIFY(inserted.count() >= 1);
+        QVERIFY(keptPlace());
+        // the other Shows: nothing moves, the row is redrawn
+        p->setShow(int(SharedFilesModel::Show::All));
+        reset.clear();
+        removed.clear();
+        inserted.clear();
+        QSignalSpy changed(mo, &QAbstractItemModel::dataChanged);
+        c.files[3].hashed = true;
+        p->refresh();
+        QVERIFY(p->lastRefreshInPlace());
+        QCOMPARE(reset.count() + removed.count() + inserted.count(), 0);
+        QVERIFY(changed.count() >= 1);
+        QVERIFY(mo->fileAt(mo->fileIndex(c.files.at(3).path))->hashed);
+        // Only Hashed Files: a file hashed comes in at its place among the names
+        p->setShow(int(SharedFilesModel::Show::Hashed));
+        reset.clear();
+        inserted.clear();
+        c.files[6].hashed = true;
+        p->refresh();
+        QVERIFY(p->lastRefreshInPlace());
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(inserted.count(), 1);
+        const QModelIndex six = mo->fileIndex(c.files.at(6).path);
+        QVERIFY(six.isValid());
+        QCOMPARE(six.siblingAtRow(six.row() - 1).data(IdRole).toString(), c.files.at(5).path);
+        QCOMPARE(six.siblingAtRow(six.row() + 1).data(IdRole).toString(), c.files.at(7).path);
+        // a folder whose files all wait has no row there; its first hashed file brings it, in the order of the folders
+        for (int i = 140; i < 160; ++i) c.files[i].hashed = false;
+        p->reload();
+        QVERIFY(!mo->folderIndex(artist(7)).isValid());
+        inserted.clear();
+        c.files[150].hashed = true;
+        p->refresh();
+        QVERIFY(p->lastRefreshInPlace());
+        const QModelIndex seven = mo->folderIndex(artist(7));
+        QVERIFY(seven.isValid());
+        QCOMPARE(mo->rowCount(seven), 1);
+        QCOMPARE(mo->index(seven.row() - 1, 0).data(IdRole).toString(), artist(6));
+        QCOMPARE(mo->index(seven.row() + 1, 0).data(IdRole).toString(), artist(8));
+        QCOMPARE(mo->fileIndex(c.files.at(150).path).parent(), seven);
+        QCOMPARE(mo->fileIndex(c.files.at(170).path).parent(), mo->folderIndex(artist(8)));   // (the rows below it: their folder)
+        // anything else than new records: rebuilt as before
+        SharedFile extra;
+        extra.name = QStringLiteral("Extra.mp3");
+        extra.path = artist(1) + QStringLiteral("/Extra.mp3");
+        c.files << extra;
+        p->refresh();
+        QVERIFY(!p->lastRefreshInPlace());
+    }
+
+    // [hashview-618] the file the library reads now says "Hashing" in its Published cell (by its path, or by its name as the
+    // real library gives it; a name two waiting files have marks none); when its hashing ends nothing says it
+    void fileBeingHashedSaysHashing()
+    {
+        SharedPage *p = page();
+        SharedFilesModel *mo = p->model();
+        LibraryService *lib = m_app.core->library();
+        SharedPage::Content c = library(100, 4);
+        c.files[16].name = c.files.at(12).name;   // two waiting files of one name
+        SharedPage::s_contentHook = [&c] { return c; };
+        const auto restore = qScopeGuard([p, lib] {
+            emit lib->scanProgress(lib->fileCount(), lib->fileCount(), QString());
+            SharedPage::s_contentHook = nullptr;
+            p->setShow(int(SharedFilesModel::Show::All));
+            p->reload();
+        });
+        p->setShow(int(SharedFilesModel::Show::Waiting));
+        auto published = [&](int i) { return mo->fileIndex(c.files.at(i).path).siblingAtColumn(shared::Published).data().toString(); };
+        auto marked = [&] {
+            QStringList m;
+            for (const QString &path : fileRows(mo))
+                if (mo->isHashingNow(mo->fileIndex(path))) m << path;
+            return m;
+        };
+        emit lib->scanProgress(25, 100, c.files.at(4).path);
+        QCOMPARE(published(4), QStringLiteral("Hashing"));
+        QCOMPARE(marked(), QStringList{c.files.at(4).path});
+        QVERIFY(published(8) != QStringLiteral("Hashing"));
+        QVERIFY(p->statusFields().contains(QStringLiteral("Hashing 26 of 100: Track 00004.mp3")));
+        emit lib->scanProgress(26, 100, c.files.at(8).name);   // the real library: the name
+        QCOMPARE(marked(), QStringList{c.files.at(8).path});
+        QVERIFY(published(4) != QStringLiteral("Hashing"));
+        emit lib->scanProgress(27, 100, c.files.at(12).name);   // two of that name
+        QCOMPARE(marked(), QStringList());
+        emit lib->scanProgress(27, 100, c.files.at(8).name);
+        c.files[8].hashed = true;   // its hashing ended
+        p->refresh();
+        QVERIFY(!mo->fileIndex(c.files.at(8).path).isValid());
+        QCOMPARE(marked(), QStringList());
+        // in Show > All Files the hashed file is a full row, nothing says Hashing
+        p->setShow(int(SharedFilesModel::Show::All));
+        QVERIFY(published(8) != QStringLiteral("Hashing"));
+        emit lib->scanProgress(27, 100, c.files.at(4).path);
+        QCOMPARE(published(4), QStringLiteral("Hashing"));
+        emit lib->scanProgress(100, 100, QString());
+        QVERIFY(published(4) != QStringLiteral("Hashing"));
+    }
+
+    // [hashview-618] the two entries from the menu: their files, said in the status bar, kept across a restart, the verb
+    void hashShowsFromTheMenuAndKept()
+    {
+        SharedPage *p = page();
+        SharedFilesModel *mo = p->model();
+        const auto all = qScopeGuard([this] { m_app.core->settings()->setValue(keys::ui::SharedShow, QStringLiteral("all")); });
+        auto pick = [&](const char *name) {
+            QMenu *m = menuOn(QModelIndex());
+            QAction *a = named(m, "actShow") ? named(m, "actShow")->menu()->findChild<QAction *>(QString::fromLatin1(name)) : nullptr;
+            if (!a) return false;
+            a->trigger();
+            uib::closeMenus();
+            return true;
+        };
+        // the frozen demo has hashed everything
+        QVERIFY(pick("actShowWaiting"));
+        QCOMPARE(m_app.core->settings()->s(keys::ui::SharedShow), QStringLiteral("waiting"));
+        QCOMPARE(mo->show(), SharedFilesModel::Show::Waiting);
+        QCOMPARE(mo->rowCount(), 0);
+        QCOMPARE(p->statusFields().constLast(), QStringLiteral("Only files waiting to be hashed are shown, and there are none"));
+        QVERIFY(pick("actShowHashed"));
+        QCOMPARE(m_app.core->settings()->s(keys::ui::SharedShow), QStringLiteral("hashed"));
+        QCOMPARE(fileRows(mo).size(), m_app.core->library()->fileCount());
+        const QString one = m_app.core->library()->files().constFirst().path;
+        QVERIFY(mo->fileIndex(one).isValid());
+        for (const UnsharedPath &u : m_app.core->library()->unsharedPaths())
+            QVERIFY(!mo->fileIndex(u.path).isValid() && !mo->folderIndex(u.path).isValid());
+        QCOMPARE(p->statusFields().constLast(), QStringLiteral("Only hashed files are shown"));
+        // kept across a restart
+        m_app.stop();
+        m_app.start(profile());
+        m_app.mw->showPage(QStringLiteral("shared"));
+        p = page();
+        mo = p->model();
+        QCOMPARE(mo->show(), SharedFilesModel::Show::Hashed);
+        QTRY_VERIFY(mo->fileIndex(one).isValid());
+        QCOMPARE(p->statusFields().constLast(), QStringLiteral("Only hashed files are shown"));
+        QString err;
+        QVERIFY(p->scriptCommand(QStringLiteral("shared-show"), {QStringLiteral("waiting")}, &err));
+        QVERIFY(err.isEmpty());
+        QCOMPARE(p->show(), int(SharedFilesModel::Show::Waiting));
+        QVERIFY(pick("actShowAll"));
+        QCOMPARE(p->show(), int(SharedFilesModel::Show::All));
+    }
+
+    // [hashview-618] with the demo's hasher (not frozen): new files wait in Only Files Waiting To Be Hashed, and leave one by
+    // one as they are hashed: no reset, the selected file stays selected while it waits; at the end the list is empty
+    void waitingListFollowsTheHasher()
+    {
+        QTemporaryDir d;
+        const QString root = QDir::cleanPath(d.filePath(QStringLiteral("Fresh")));
+        QStringList fresh;
+        for (int i = 0; i < 24; ++i) {
+            const QString f = root + QStringLiteral("/Sub %1/f %2.mp3").arg(i / 8).arg(i % 8, 2, 10, QLatin1Char('0'));
+            touch(f, 500 + i);
+            fresh << QDir::toNativeSeparators(f);
+        }
+        uib::App a;
+        a.start(d.filePath(QStringLiteral("p")), false);
+        Settings *st = a.core->settings();
+        st->setValue(keys::library::HashPaused, true);   // they wait until the row lets the hasher go
+        st->setValue(keys::ui::SharedShow, QStringLiteral("waiting"));
+        a.mw->showPage(QStringLiteral("shared"));
+        auto *p = qobject_cast<SharedPage *>(a.mw->page(QStringLiteral("shared")));
+        SharedFilesModel *mo = p->model();
+        QString err;
+        QVERIFY(p->scriptCommand(QStringLiteral("share-folder"), {QDir::toNativeSeparators(root)}, &err));
+        auto waitingShown = [&] {
+            const QStringList rows = fileRows(mo);
+            for (const QString &f : std::as_const(fresh))
+                if (!rows.contains(f)) return false;
+            return true;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(waitingShown(), 15000);
+        for (const QString &path : fileRows(mo))
+            QVERIFY(!mo->fileAt(mo->fileIndex(path))->hashed);
+        p->list()->expandAll();
+        const QString last = fresh.constLast();   // the hasher takes it last
+        p->list()->selectionModel()->select(p->list()->mapFromSource(mo->fileIndex(last)), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        QSignalSpy reset(mo, &QAbstractItemModel::modelReset), removed(mo, &QAbstractItemModel::rowsRemoved);
+        const int before = int(fileRows(mo).size());
+        st->setValue(keys::library::HashPaused, false);
+        QElapsedTimer t;
+        t.start();
+        int seen = before, steps = 0;
+        bool selectionKept = true;
+        qint64 told = 0;
+        while (t.elapsed() < 40000) {
+            QTest::qWait(50);
+            if (t.elapsed() - told >= 500) {   // as the real library says it every 500 ms while it hashes (the demo's seldom)
+                told = t.elapsed();
+                emit a.core->library()->filesChanged();
+            }
+            const int now = int(fileRows(mo).size());
+            if (now != seen) {
+                ++steps;
+                seen = now;
+                if (mo->fileIndex(last).isValid())
+                    selectionKept = selectionKept && selectedIds(p->list()) == QStringList{last};
+            }
+            if (now == 0) break;
+        }
+        qInfo("%d files waited, left in %d steps, %d rows removed, %d resets", before, steps, int(removed.count()), int(reset.count()));
+        QCOMPARE(seen, 0);
+        QVERIFY(steps >= 2);   // one by one as the hasher went, not all at the end
+        QCOMPARE(reset.count(), 0);
+        QVERIFY(selectionKept);
+        QTRY_COMPARE(p->statusFields().constLast(), QStringLiteral("Only files waiting to be hashed are shown, and there are none"));
+        st->setValue(keys::ui::SharedShow, QStringLiteral("all"));
+        a.stop();
+    }
+
+    // [hashview-618] 50,000 files in 2,500 folders, all expanded, half of them waiting: the switch of the Show (a rebuild),
+    // and each hashed file while Only Files Waiting To Be Hashed is shown (in place), with the window's events after it
+    void fiftyThousandFilesStayFast()
+    {
+        SharedPage *p = page();
+        SharedFilesModel *mo = p->model();
+        MxListView *l = p->list();
+        SharedPage::Content c = library(50000, 2);
+        SharedPage::s_contentHook = [&c] { return c; };
+        // (the demo core's answers for the Published column are not the library's: their cost is not the page's)
+        l->header()->hideSection(shared::Published);
+        const auto restore = qScopeGuard([p, l] {
+            SharedPage::s_contentHook = nullptr;
+            l->header()->showSection(shared::Published);
+            p->setShow(int(SharedFilesModel::Show::All));
+            p->reload();
+        });
+        p->setShow(int(SharedFilesModel::Show::All));
+        p->reload();
+        l->expandAll();
+        QCoreApplication::processEvents();
+        auto timed = [&](const std::function<void()> &f) {
+            QElapsedTimer t;
+            t.start();
+            f();
+            QCoreApplication::processEvents();   // the view's layout and paint of the change
+            return t.elapsed();
+        };
+        QList<qint64> switches;
+        for (SharedFilesModel::Show s : {SharedFilesModel::Show::Waiting, SharedFilesModel::Show::Hashed, SharedFilesModel::Show::All,
+                                         SharedFilesModel::Show::Waiting}) {
+            switches << timed([&] { p->setShow(int(s)); });
+            qInfo("50,000 files, switch to %s: %lld ms (%d rows)", qPrintable(SharedFilesModel::showId(s)), switches.constLast(),
+                  int(fileRows(mo).size()));
+        }
+        QCOMPARE(fileRows(mo).size(), 25000);
+        // (the demo core writes its settings file, synced to the disk, half a second after the choice, on this thread: up to
+        // a second here when the disk is busy. The program's own settings are written by another thread)
+        m_app.core->settings()->sync();
+        l->expandAll();
+        l->scrollTo(l->mapFromSource(mo->fileIndex(c.files.at(30000).path)), QAbstractItemView::PositionAtTop);
+        QCoreApplication::processEvents();
+        QSignalSpy reset(mo, &QAbstractItemModel::modelReset);
+        QList<qint64> each;
+        for (int k = 0; k < 40; ++k) {
+            const int i = (k * 1250) % 50000;   // waiting ones (even), above, inside and below the view
+            QVERIFY(!c.files.at(i).hashed);
+            c.files[i].hashed = true;
+            each << timed([p] { p->refresh(); });
+            QVERIFY(p->lastRefreshInPlace());
+        }
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(fileRows(mo).size(), 25000 - 40);
+        // twenty files at once (a burst of small files between two refreshes)
+        for (int i = 2; i < 42; i += 2) c.files[i].hashed = true;
+        const qint64 burst = timed([p] { p->refresh(); });
+        std::sort(each.begin(), each.end());
+        const qint64 p90 = each.at(each.size() * 9 / 10);
+        qInfo("50,000 files, Waiting: one hashed file %lld ms (median), %lld ms (9 of 10), %lld ms (most); 20 at once %lld ms",
+              each.at(each.size() / 2), p90, each.constLast(), burst);
+        // (in place, no reset: checked above; the times with some room for a machine that runs other work too)
+        QVERIFY2(p90 < 100, qPrintable(QString::number(p90)));
+        QVERIFY2(burst < 200, qPrintable(QString::number(burst)));
+        QVERIFY2(*std::max_element(switches.begin(), switches.end()) < 3000, "a switch of the Show takes too long");
     }
 
     // [unshared-617] the bounded-cost row of the page: 2,000 greyed and 2,000 shared rows in 40 folders, built in each Show

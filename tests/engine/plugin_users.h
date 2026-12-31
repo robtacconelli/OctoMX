@@ -4,6 +4,8 @@
 // returns early (a failed QVERIFY, a timed-out wait) destroys its locals in reverse order: the nodes declared after
 // the Env went first and the Env's engine called into a plugin that was gone (SIGSEGV in Download::stopFindSources).
 // The real program shuts the engine down before it deletes the plugins (RealCore::shutdown, ~RealCore).
+// [i77f-618] The same for a fake TorrentBackend (FakeTorrentBackend): a row that declares it after the Env destroyed it
+// first and the Env's shutdown asked it for the word of a torrent that was leaving (leftWord: SIGSEGV)
 #pragma once
 
 #include <functional>
@@ -12,11 +14,13 @@
 
 namespace mx {
 class NetworkPlugin;
+class TorrentBackend;
 }
 
 namespace mx::etest {
 
-using PluginUsers = std::multimap<const NetworkPlugin *, std::pair<const void *, std::function<void()>>>;
+// keyed by the plugin (NetworkPlugin *) or the backend (TorrentBackend *) as the engine was given it
+using PluginUsers = std::multimap<const void *, std::pair<const void *, std::function<void()>>>;
 
 inline PluginUsers &pluginUsers()
 {
@@ -31,6 +35,13 @@ inline void usePlugin(const NetworkPlugin *plugin, const void *owner, std::funct
         pluginUsers().emplace(plugin, std::make_pair(owner, std::move(before)));
 }
 
+// [i77f-618] `owner` uses the backend `backend`: `before` runs before it goes
+inline void useBackend(const TorrentBackend *backend, const void *owner, std::function<void()> before)
+{
+    if (backend)
+        pluginUsers().emplace(static_cast<const void *>(backend), std::make_pair(owner, std::move(before)));
+}
+
 // `owner` does not use any plugin any more
 inline void releasePlugins(const void *owner)
 {
@@ -39,12 +50,12 @@ inline void releasePlugins(const void *owner)
         it = it->second.first == owner ? u.erase(it) : std::next(it);
 }
 
-// the plugin goes: its users let it go first (each callback runs once)
-inline void pluginGoes(const NetworkPlugin *plugin)
+// the plugin (or backend) goes: its users let it go first (each callback runs once)
+inline void usersLetGo(const void *used)
 {
     PluginUsers &u = pluginUsers();
     for (;;) {
-        auto it = u.find(plugin);
+        auto it = u.find(used);
         if (it == u.end())
             return;
         std::function<void()> before = std::move(it->second.second);
@@ -53,5 +64,10 @@ inline void pluginGoes(const NetworkPlugin *plugin)
             before();
     }
 }
+
+inline void pluginGoes(const NetworkPlugin *plugin) { usersLetGo(plugin); }
+
+// [i77f-618] the backend goes (FakeTorrentBackend's destructor, before any of its members goes)
+inline void backendGoes(const TorrentBackend *backend) { usersLetGo(backend); }
 
 } // namespace mx::etest

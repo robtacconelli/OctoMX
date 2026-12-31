@@ -84,8 +84,12 @@ private slots:
         QVERIFY(d);
         QVERIFY(QTest::qWaitForWindowExposed(d));
         QStandardItemModel *m = d->model();
-        // General, BitTorrent, eD2k, Kad, Gnutella, OctoMX, Web + three downloads
-        QCOMPARE(m->rowCount(), 10);
+        // General, BitTorrent, eD2k, Kad, Gnutella, OctoMX, Web + four downloads (d3 debian-13, d6 Sintel, d8 Elephants
+        // Dream, and since 6.18 [btaway-618] round 6 d20, the download that waits for its folder); the finished seed that
+        // waits for its folder (d21) is no group, as no finished download is in the real one (DiagnosticsManager)
+        QCOMPARE(m->rowCount(), 11);
+        QVERIFY(rowById(m, QStringLiteral("dl.d20")).isValid());
+        QVERIFY(!rowById(m, QStringLiteral("dl.d21")).isValid());
         QCOMPARE(m->columnCount(), 3);
         QCOMPARE(m->headerData(0, Qt::Horizontal).toString(), QStringLiteral("Check"));
         QCOMPARE(m->headerData(1, Qt::Horizontal).toString(), QStringLiteral("Result"));

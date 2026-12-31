@@ -330,6 +330,18 @@ bool Download::rename(const QString &newNameIn, const QString &inner, QString *e
     const QString to = QDir(dir).filePath(newName);
     if (takenByOther(to))
         return fail(names::problemText(names::Problem::Taken, newName));
+    // [i77b-618] the part store of a repair in place that was given up (giveUpRepair) may still close the file on its queue
+    // (Windows: a file still open is not renamed): the rename once its last task has ended
+    if (PartStore::pathBusy(from)) {
+        m_renameWaiting = true;
+        PartStore::afterPathFree(from, this, [this, newNameIn, inner, oldLeaf] {
+            m_renameWaiting = false;
+            QString err;
+            if (!rename(newNameIn, inner, &err))
+                m_host->renamed(this, false, MX_TR("Cannot rename %1: %2. Nothing was changed.").arg(outsideText(quoted(oldLeaf)), programText(err)));
+        });
+        return true;   // the answer comes with renamed()
+    }
     // [hash-614] the library may be reading the file (hashing it): it lets go first
     if (!letReadersGo({from, to}, [this, from, to] {
             bool ok = false;

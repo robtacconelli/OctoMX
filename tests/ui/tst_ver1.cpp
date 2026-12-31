@@ -11,8 +11,12 @@
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
+#include <QtWidgets/QToolTip>
+#include <QtGui/QHelpEvent>
 
 #include "uib_helpers.h"
+#include "mock/mock_core.h"
+#include "ui/kit/core_text.h"
 #include "mx/trash.h"
 #include "ui/kit/list_view.h"
 #include "ui/pages/transfers_page.h"
@@ -77,6 +81,29 @@ class TstVer1 : public QObject {
         if (wait) QTest::qWait(10);
     }
     QString notice() const { return page()->statusFields().join(QLatin1Char('|')); }
+    // [btfix10-618] (4) the tip the menu shows on each greyed entry (a help event on it, as the pointer resting there):
+    // none, or a text; never an empty window. Change Destination... has none (no text gives its reason)
+    void greyedTips(QMenu *m, const QString &row)
+    {
+        m->setActiveAction(nullptr);
+        for (QAction *a : m->actions()) {
+            if (a->isSeparator() || a->isEnabled() || a->menu()) continue;
+            const QPoint at = m->actionGeometry(a).center();
+            QToolTip::hideText();
+            QTRY_VERIFY(!QToolTip::isVisible());   // (it hides after a moment)
+            QHelpEvent he(QEvent::ToolTip, at, m->mapToGlobal(at));
+            QApplication::sendEvent(m, &he);
+            const QString shown = QToolTip::isVisible() ? QToolTip::text() : QString();
+            qInfo("%s greyed: '%s' shows '%s'", qPrintable(row), qPrintable(a->text()), qPrintable(shown.left(60)));
+            QVERIFY2(!QToolTip::isVisible() || !shown.trimmed().isEmpty(), qPrintable(a->text()));
+            QString name = a->text();
+            name.remove(QLatin1String("...")).remove(QLatin1Char('&'));
+            QVERIFY2(shown.trimmed() != name.trimmed(), qPrintable(row + QStringLiteral(": ") + a->text()));   // only its own name
+            if (a->objectName() == QLatin1String("actChangeDestination"))
+                QVERIFY2(shown.isEmpty(), qPrintable(shown));
+        }
+        QToolTip::hideText();
+    }
 
 private slots:
     void initTestCase()
@@ -259,6 +286,154 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!done2.isEmpty(), 10000);
         QVERIFY(drv2.errors().isEmpty());
         QCOMPARE(info(QStringLiteral("Marigold")).done, qint64(0));
+    }
+
+    // [btfix10-618] a finished torrent kept as changed (a file of it was changed after it finished): (2a) its Status tip
+    // says why under the status line; (2b) Verify File asks first (No: nothing; Yes: verified; the real box's default is
+    // No); (3) Select Files... is greyed with the same reason; (4) a greyed entry without a reason has no empty tip
+    void keptChangedRow()
+    {
+        QTest::qWait(8200);
+        TransferInfo t;
+        t.id = QStringLiteral("ver1-kept");
+        t.name = QStringLiteral("Sample Coastal Paths");
+        t.size = t.done = 3000000;
+        t.state = TransferState::Completed;
+        t.statusText = MX_TT("%1, but %2: Verify File repairs it").arg(transferStateTyped(TransferState::Completed)).arg(MX_TT("a file was changed"));
+        t.keptChanged = MX_TT("A file of it was changed after it finished, so it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.");
+        t.diagnosis = t.keptChanged;
+        t.isBundle = true;
+        t.hashes.btih = QByteArray(20, '\x5c');
+        t.networks = {Net::BitTorrent};
+        t.i2pMode = 0;        // [uifix-618] as the engine says it: a torrent whose I2P mode cannot be changed now
+        t.i2pLocked = true;
+        t.savePath = m_dir.filePath(QStringLiteral("Sample Coastal Paths"));
+        for (int i = 0; i < 3; ++i) {
+            BundleFile f;
+            f.index = i;
+            f.path = QStringLiteral("Part %1.mkv").arg(i + 1);
+            f.size = 1000000;
+            f.wanted = true;
+            f.done = f.size;
+            t.files << f;
+        }
+        mockInsertDownload(m_app.core, t);
+        QTest::qWait(50);
+        // (2a) the Status tip
+        const QModelIndex row = rowOf(QStringLiteral("Sample Coastal Paths"));
+        QVERIFY(row.isValid());
+        bool statusTip = false;
+        for (int c = 0; c < downloads()->model()->columnCount(); ++c) {
+            const QString x = downloads()->model()->index(row.row(), c).data(Qt::ToolTipRole).toString();
+            if (x.startsWith(QStringLiteral("Complete, but a file was changed")))
+                statusTip = x.contains(QStringLiteral("so it is not shared. Verify File repairs it")) && x.indexOf(QStringLiteral("so it is not shared")) > x.indexOf(QLatin1Char('\n'));
+        }
+        QVERIFY2(statusTip, "the Status tip of the kept row does not say why under its status line");
+        // (3) Select Files... greyed with the reason; (4) no greyed entry with an empty tip
+        QMenu *m = menuFor({QStringLiteral("Sample Coastal Paths")});
+        QVERIFY(m);
+        QAction *files = nullptr;
+        for (QAction *a : m->actions())
+            if (a->text() == QStringLiteral("Select Files...")) files = a;
+        QVERIFY(files);
+        QVERIFY(!files->isEnabled());
+        QVERIFY2(files->toolTip().simplified().contains(QStringLiteral("so it is not shared. Verify File repairs it")), qPrintable(files->toolTip()));
+        greyedTips(m, QStringLiteral("kept"));
+        // [uifix-618] the greyed Pause: a torrent that does not seed now, with its status; no I2P menu, also with I2P on
+        const auto pauseTip = [](QMenu *menu) {
+            QAction *p = action(menu, QStringLiteral("actPause"));
+            return p && !p->isEnabled() ? p->toolTip().simplified() : QStringLiteral("(no greyed Pause)");
+        };
+        QCOMPARE(pauseTip(m), QStringLiteral("Nothing to pause: the torrent does not seed now (Complete, but a file was changed: Verify File repairs it)."));
+        closeMenus();
+        const bool i2pWas = m_app.core->settings()->b(keys::i2p::Enabled);
+        m_app.core->settings()->setValue(keys::i2p::Enabled, true);
+        m = menuFor({QStringLiteral("Sample Coastal Paths")});
+        QVERIFY(!m->findChild<QMenu *>(QStringLiteral("i2pMenu")));
+        closeMenus();
+        m = menuFor({QStringLiteral("Elephants Dream")});
+        QVERIFY(m->findChild<QMenu *>(QStringLiteral("i2pMenu")));
+        closeMenus();
+        m_app.core->settings()->setValue(keys::i2p::Enabled, i2pWas);
+        // the seed held for its folder: the torrent's tip too; a finished eD2k file keeps the other one
+        m = menuFor({QStringLiteral("Sample Mountain Rail Journey (2019)")});
+        QCOMPARE(pauseTip(m), QStringLiteral("Nothing to pause: the torrent does not seed now (Waiting for its folder)."));
+        closeMenus();
+        TransferInfo e;
+        e.id = QStringLiteral("ver1-ed2k");
+        e.name = QStringLiteral("Sample Paper Boats.mp3");
+        e.size = e.done = 1000000;
+        e.state = TransferState::Completed;
+        e.statusText = transferStateTyped(TransferState::Completed);
+        e.hashes.ed2k = QByteArray(16, '\x3a');
+        e.networks = {Net::ED2K};
+        e.savePath = m_dir.filePath(e.name);
+        mockInsertDownload(m_app.core, e);
+        QTest::qWait(50);
+        m = menuFor({QStringLiteral("Sample Paper Boats")});
+        QVERIFY2(pauseTip(m).startsWith(QStringLiteral("Nothing to pause: a finished file of eD2k, Gnutella, OctoMX or Soulseek")), qPrintable(pauseTip(m)));
+        closeMenus();
+        m = menuFor({QStringLiteral("Sample Coastal Paths")});
+        // (2b) Verify File asks; No does nothing
+        m_asked.clear();
+        m_answer = QMessageBox::No;
+        QAction *v = action(m, QStringLiteral("actVerifyFile"));
+        QVERIFY(v && v->isEnabled());
+        v->trigger();
+        closeMenus(false);
+        QCOMPARE(m_asked.size(), 1);
+        QCOMPARE(m_asked.first(), QStringLiteral("Verify File|Verify File will write this download's data over the change made to its file. "
+                                                 "To keep the changed file, move it away first. Repair it now?"));
+        QCOMPARE(m_app.core->transfers()->transfer(t.id).state, TransferState::Completed);
+        // a row that is not kept is not asked about
+        m_asked.clear();
+        m = menuFor({QStringLiteral("Elephants Dream")});
+        action(m, QStringLiteral("actVerifyFile"))->trigger();
+        closeMenus(false);
+        QVERIFY(m_asked.isEmpty());
+        QTest::qWait(1500);
+        // the real box: No is its default
+        TransfersPage::s_askHook = {};
+        bool sawBox = false, defaultNo = false;
+        QTimer::singleShot(200, this, [&] {
+            for (QWidget *w : QApplication::topLevelWidgets()) {
+                auto *box = qobject_cast<QMessageBox *>(w);
+                if (!box || box->objectName() != QStringLiteral("verifyKeptQuestion")) continue;
+                sawBox = true;
+                defaultNo = box->defaultButton() == box->button(QMessageBox::No);
+                QTest::keyClick(box, Qt::Key_Return);
+            }
+        });
+        m = menuFor({QStringLiteral("Sample Coastal Paths")});
+        action(m, QStringLiteral("actVerifyFile"))->trigger();
+        closeMenus();
+        QTRY_VERIFY(sawBox);
+        QVERIFY(defaultNo);
+        QCOMPARE(m_app.core->transfers()->transfer(t.id).state, TransferState::Completed);
+        TransfersPage::s_askHook = [this](const QString &title, const QString &text) {
+            m_asked << title + QLatin1Char('|') + text;
+            return m_answer;
+        };
+        // Yes: verified
+        m_answer = QMessageBox::Yes;
+        m = menuFor({QStringLiteral("Sample Coastal Paths")});
+        action(m, QStringLiteral("actVerifyFile"))->trigger();
+        m_answer = QMessageBox::No;
+        QCOMPARE(m_app.core->transfers()->transfer(t.id).state, TransferState::Verifying);
+        closeMenus();
+    }
+
+    // [btfix10-618] (4) rows of the demo in several states (the held ones wait for their folder): no greyed entry shows an
+    // empty tip, nor only its own name
+    void heldRowsNoEmptyTip()
+    {
+        for (const QString &n : {QStringLiteral("Sample Mountain Rail Journey (2019)"), QStringLiteral("Sample Harbour Lights - Episode 04"),
+                                 QStringLiteral("Big Buck Bunny"), QStringLiteral("Sintel"), QStringLiteral("Marigold")}) {
+            QMenu *m = menuFor({n});
+            QVERIFY2(m, qPrintable(n));
+            greyedTips(m, n);
+            closeMenus();
+        }
     }
 };
 

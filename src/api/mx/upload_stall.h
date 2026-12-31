@@ -14,7 +14,12 @@
 #pragma once
 
 #include <QtCore/QList>
+#include <QtCore/QString>
 #include <QtCore/QtGlobal>
+
+#ifdef MX_UNSENT_TEST_HOOKS
+#include <functional>
+#endif
 
 class QAbstractSocket;
 
@@ -68,6 +73,37 @@ public:
 
 private:
     qint64 m_lastMs = -1, m_taken = 0, m_bps = 0;
+};
+
+// [stall-618] What a downloader took of one connection, as the rules read it (StallWatch, SlowWatch, TakenRate, eD2k's
+// stalled()): the bytes `written` to it (handed to its socket) less those that still `wait` for it (in the socket's own
+// buffer, and the system's queue as far as systemUnsent() tells), never less than it was. Linux and macOS tell what
+// the system holds unsent and unacknowledged: written less that is what the downloader acknowledged, and it never goes
+// back. Where the system tells nothing, written less the socket's buffer never goes back either. Windows tells only the
+// part in flight (SIO_TCP_INFO's BytesInFlight): written less that is the acknowledged bytes plus the system's unsent
+// ones, and it goes back each time the downloader's window opens and unsent bytes go into flight (by up to its window,
+// every round trip: issue 69 on Windows, the slow rule's window started again at every fall, and a downloader that
+// held back its acknowledgements was credited twice what it took). The highest figure so far is never below what was
+// acknowledged, and never above it by more than what the system holds for the connection now (all written to it only
+// grows), so by Qmax at most (its send buffer; on Windows, which the program does not size, the ideal send backlog). The
+// count given must be of the connection, all written to it: never one that starts again while the connection goes
+// on (Gnutella's per file did, [stall-618] r2). So a window's rise is what was taken in it,
+// give or take Qmax, and over the windows of one connection the figure leads by Qmax at most in all: a downloader that
+// takes nothing gets that once, not once a window (docs/ARCHITECTURE.md, "Uploads that take nothing or very little").
+// A count of `written` that went back is a new count (what was dropped taken off, as Soulseek does before it dials again): the
+// figure starts again from it
+class TakenMeter {
+public:
+    qint64 taken(qint64 written, qint64 wait)
+    {
+        const qint64 now = written - wait;
+        if (written < m_written || now > m_taken) m_taken = now;
+        m_written = written;
+        return m_taken;
+    }
+
+private:
+    qint64 m_written = -1, m_taken = -(qint64(1) << 62);
 };
 
 // the link held the data back for `linkMs` of a window of `spanMs`: enough of it to be the downloader's doing
@@ -239,10 +275,11 @@ private:
 // The bytes of a connected TCP socket in the system's send queue: not sent yet, or sent and not acknowledged (Linux:
 // SIOCOUTQ; macOS: SO_NWRITE); on Windows (10 1703 and later) only those sent and not acknowledged (SIO_TCP_INFO's
 // BytesInFlight; the system tells nothing of the unsent ones); 0 where the system tells nothing. The downloader took
-// what was written to the socket less this and less what still waits in the socket's own buffer (bytesToWrite()). What
-// the system does not tell counts as taken: on Windows a downloader that stops reading is seen once the system's
-// unsent part is full (its own size, about a round trip of what the line took): when that part is 60 KiB or more the
-// window starts once more, and the slot goes up to one window (60 s) later. Where it tells nothing at all, below
+// what was written to the socket less this and less what still waits in the socket's own buffer (bytesToWrite()), as
+// TakenMeter keeps it. What the system does not tell counts as taken: on Windows a downloader that stops reading is
+// seen once the system's unsent part is full (its own size, about a round trip of what the line took): the window
+// starts once more for each kStallBytes of it, once per connection ([stall-618] TakenMeter: before, the in-flight part
+// swinging every round trip started the windows again and again). Where it tells nothing at all, below
 qint64 systemUnsent(const QAbstractSocket *s);
 // [upwin-617] the system tells nothing of what waits in it: Windows before 10 1703, a layered provider or a Windows API
 // emulation that refuses SIO_TCP_INFO (Wine answers WSAEOPNOTSUPP), a system without a call for it. Known after the
@@ -255,7 +292,28 @@ qint64 systemUnsent(const QAbstractSocket *s);
 // whichever comes first); one that reads its blocks slower than its part goes by the slow rule. While anything it
 // asked for is still ours to send nothing waits for it, however long a block takes at its part
 bool systemTellsNothing();
+// [up0-618] what the system tells of a connected TCP socket's link, for the upload lines of the log: the receive window the
+// peer last advertised (what may be sent to it now: 0 while it reads nothing), and since the connection began the bytes
+// sent again and the retransmission timeouts (both only grow). They tell a downloader that does not read (its window
+// closed, nothing sent again) from a path that loses packets (bytes sent again, timeouts). -1 for a figure the system
+// does not tell: Windows (SIO_TCP_INFO, 10 1703 and later) tells all three; Linux the window from 5.4 and the timeouts
+// from 6.7 (TCP_INFO: the running kernel fills what it has); macOS and others none
+struct LinkFigures {
+    qint64 peerWindow = -1, retransmitted = -1, timeouts = -1;
+};
+LinkFigures linkFigures(const QAbstractSocket *s);
+// [up0-618] those figures for a log line, numbers only: ", its window N KiB, sent again N KiB, retransmission timeouts N"
+// (the two counts since `last`: the figures at the line before on the same connection, LinkFigures() for its first
+// line), each left out where the system does not tell it: empty where it tells none (the line as before)
+QString linkFiguresText(const LinkFigures &now, const LinkFigures &last);
 // (tests) systemUnsent() 0 and systemTellsNothing() true: a system that tells nothing, on any system
 void setSystemUnsentHiddenForTests(bool hidden);
+#ifdef MX_UNSENT_TEST_HOOKS
+// [stall-618] (tests) where the system tells, systemUnsent() answers what `model` makes of the system's own answer for
+// that socket (Linux, macOS: unsent and not acknowledged), as another system would: a Windows connection tells only the
+// part in flight, and that part swings by up to a window each round trip. Empty: the system's answer. The networks'
+// thread only
+void setSystemUnsentModelForTests(std::function<qint64(const QAbstractSocket *s, qint64 told)> model);
+#endif
 
 } // namespace mx

@@ -46,6 +46,19 @@ QString storageRootOf(const QString &path);
 // ("e:" -> "E:/"); the identity part, empty when none was noted
 QString normalizedRoot(const QString &noted);
 QString volumeIdentityOf(const QString &noted);
+// [btaway-618] the drive noted for a download's folder (storageRootOf when its data was written) is not the one under
+// that folder now (storageRootOf now; empty: it cannot be told): the same root with another identity (another stick at
+// the same letter, another disk at the same place), or a root above the noted one (the noted drive is not mounted and
+// the folder is a plain one of the drive below: a mount point, a folder made again there). A drive mounted over the
+// noted place (a root below the noted one) is not: what the folder holds then is checked as it is. false when nothing
+// was noted. The identities are compared as the delete rules compare them (one noted without one: by the root alone)
+bool notedDriveGone(const QString &noted, const QString &now);
+// [i77b-618] r5: the identities of two noted drives (storageRootOf), compared only when they are of one kind ("uuid:",
+// "fsid:", "guid:"): Linux reads one drive as "fsid:" (statvfs) or as "uuid:" (/dev/disk/by-uuid) by what it can see at
+// that moment (udev late at boot or just after a stick is plugged in, a sandbox or container without /dev/disk, a
+// device-mapper or loop mount not linked there). Kinds that differ, or one not read: CannotTell
+enum class IdentityMatch { Same, Different, CannotTell };
+IdentityMatch compareIdentities(const QString &noted, const QString &now);
 
 // The names in a folder, read whole: false when it cannot be listed (no folder, no permission, an error while it is
 // read). "Not there" is a name that a folder that could be listed does not hold; a file that is there and cannot be

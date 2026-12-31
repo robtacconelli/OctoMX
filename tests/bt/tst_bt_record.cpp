@@ -239,6 +239,8 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return logCount(QStringLiteral("is written now")) == 1; }, 10000));
 #else
         QCOMPARE(logCount(QStringLiteral("cannot write the record")), 0);   // replaced under the reader
+        // [i77c-618] written by the worker in its turn (a loaded machine: later than the 2.5 s above); no signal says so
+        QVERIFY(QTest::qWaitFor([&] { return priorityIn(r.record) == -1; }, 15000));
 #endif
         QCOMPARE(priorityIn(r.record), -1);
     }

@@ -983,11 +983,46 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>%1 %2</source>
+        <extracomment>Transfers, a tip of two sentences: %1 the first, %2 the second</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>%1 is a built-in index: a file from outside cannot change it</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
         <source>%1 is defined twice in this file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 is not there now (a drive that is not connected?). Sharing goes on by itself when the folder is back.</source>
+        <extracomment>Transfers, the tip of the Status column of a finished torrent (it shares) that waits for its folder. %1 the folder</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 is not there now (a drive that is not connected?). The download goes on by itself when the folder is back.</source>
+        <extracomment>Transfers, the tip of the Status column of a download that waits for its folder. %1 the folder</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 is there, but OctoMX could not confirm that the files in it belong to this download, so it does not write into them. If they do, choose Verify File to check them again.</source>
+        <extracomment>Transfers, the tip of the Status column of a download (also a finished one that shares) held for its folder: the folder is there, but its files were read and did not prove to be this download&apos;s (another drive than before, or one that cannot be recognised). %1 the folder. &quot;Verify File&quot; is the entry of the Transfers menu</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1 is there, but on another drive than before, or on one OctoMX cannot recognise. Its files are checked first, and the download goes on when they prove to be its own.</source>
+        <extracomment>Transfers, the tip of the Status column of a download (also a finished one that shares) held for its folder: the folder is there, on another drive than before or one that cannot be recognised; its files wait to be read, or are being read, before anything is written. %1 the folder</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1, but %2: Verify File repairs it</source>
+        <extracomment>[btaway-618] Transfers, Status column: a finished download whose file was changed after it finished (beside &quot;%1, but %2&quot;; %1 is &quot;Complete&quot;, %2 &quot;a file was changed&quot;)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>%1, seeding what it has: %2</source>
+        <extracomment>Transfers, the Status of a finished torrent whose files are not all there and that uploads the whole pieces it still has. %1 is &quot;Complete&quot;, %2 says why (beside &quot;%1, not seeding: %2&quot;). PROVISIONAL</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -1008,6 +1043,16 @@
     </message>
     <message>
         <source>%1: the path is longer than Windows allows (%2 characters)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>A file of it was changed after it finished, so it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.</source>
+        <extracomment>[btaway-618] Transfers, why a finished download&apos;s seeding cannot be paused or resumed, nor files of its torrent added: a file of it was changed after it finished (found at a start or by the check after OctoMX was not closed properly). Verify File writes the download&apos;s data over the change; Restart Download is not offered for it</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>A file of this download was changed after it finished, and Restart Download would write into it. Use Verify File, after moving the changed file away if you want to keep it.</source>
+        <extracomment>[btaway-618] Transfers, why Restart Download is not offered (and Verify File&apos;s answer when it cannot read such a file): a finished download whose file was changed after it finished (the restart would write the download&apos;s data into it or over it). Verify File writes over the change too: moving the changed file away first keeps it</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -1473,6 +1518,10 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>File Mismatch: found by a hash that proved to be another file&apos;s</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>File Mismatch: proven to have sent corrupt data</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1482,6 +1531,10 @@
     </message>
     <message>
         <source>File Mismatch: the parts it sent and its part hash set describe another file</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>File Mismatch: the torrent&apos;s file does not match the file you asked for</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -1670,6 +1723,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>If the files are somewhere else now, choose Change Destination.</source>
+        <extracomment>Transfers, the tip of a download that waits for its folder, the sentence after &quot;... goes on by itself when the folder is back.&quot;: the way out when the files are on another drive or in another folder now. PROVISIONAL</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>If you chose Don&apos;t Allow, port mapping (UPnP / NAT-PMP) and peers on your own network fail: allow OctoMX in System Settings &gt; Privacy &amp; Security &gt; Local Network.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1770,6 +1828,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>It is damaged and cannot be repaired, so it is not shared: Restart Download fetches it again.</source>
+        <extracomment>[crashlie-618] Transfers, why a finished torrent&apos;s seeding cannot be paused or resumed: it is damaged and the damage could not be repaired</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>It is damaged and waits for block hashes from the networks to find the damage.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -1823,6 +1886,10 @@
     </message>
     <message>
         <source>Its files are not in one folder: rename them one by one (Select Files...).</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Its folder is not there (%1): nothing of it can be read now.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -2254,6 +2321,10 @@
     </message>
     <message>
         <source>Not used: its hash values were for another size</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Not used: nothing proves this torrent holds the file you asked for</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -3429,6 +3500,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Verified: %1 differs (%2), and its file was changed after it finished: nothing was repaired and it is not shared. Verify File repairs it and overwrites the change: to keep the changed file, move it away first.</source>
+        <extracomment>[btaway-618] Notice after Verify File or the check after OctoMX was not closed properly: %1 the download&apos;s name, %2 what differs (pieces and bytes). Verify File writes the download&apos;s data over the change; Restart Download is not offered</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Verified: %1 is damaged (its %2 checksum differs), and only checksums of the whole file are known, so the damage cannot be located yet. OctoMX asks the networks for block hashes (an eD2k part hash set, a tiger tree) to download only the damaged parts again; if none can be had, Restart Download fetches it again.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3453,6 +3529,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Waiting for its folder</source>
+        <extracomment>Transfers, Status column: a download whose folder is not there now (a drive that is not connected); it goes on by itself when the folder is back</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Waiting for its turn at this user</source>
         <translation type="unfinished"></translation>
     </message>
@@ -3466,6 +3547,11 @@
     </message>
     <message>
         <source>Waiting: choose its files</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Waiting: its files are not confirmed</source>
+        <extracomment>[btfix10-618] Transfers, Status column: a download (also a finished one that shares) held for its folder: the folder is there, but its files were read and did not prove to be this download&apos;s, so nothing is written into them (the tip says more; Verify File checks them again). Beside &quot;Waiting: choose its files&quot;</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -4987,6 +5073,11 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>its files are not all in its folder (Resume downloads what is missing)</source>
+        <extracomment>Transfers, why a finished torrent does not download by itself (after &quot;Complete, not seeding: &quot; or &quot;Complete, seeding what it has: &quot;): files of it were deleted, shortened or changed; Resume downloads the rest. PROVISIONAL</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>its files were in its folder already, and they did not come over I2P: started, it may take them up, and the others in the torrent would see them at once. Move them away, or remove it and add it again into another folder</source>
         <translation type="unfinished"></translation>
     </message>
@@ -5217,6 +5308,10 @@
     </message>
     <message>
         <source>not again in this session</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>not allowed by you</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -5829,6 +5924,10 @@
     </message>
     <message>
         <source>virtual</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>waits for your answer</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -16741,6 +16840,14 @@ OctoMX offers the update again at the next check.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>OctoMX cannot open its database for writing:
+%1
+
+Nothing was changed. Check that this file can be written, that no other program is using it and that the disk has free space, then start OctoMX again.</source>
+        <extracomment>At start, before any window: the database of the profile cannot be opened for writing (a read-only file, another program holds it, the disk is full); the program ends. %1 the database file</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>OctoMX stopped unexpectedly the last time. Nothing is lost.</source>
         <translation type="unfinished"></translation>
     </message>
@@ -18001,6 +18108,10 @@ Close it and start it again to see the new language.</source>
     </message>
     <message>
         <source>Enabled web indexes (per provider)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Web indexes of your own network you allowed or refused</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -21929,6 +22040,54 @@ Resume continues this download from its data (its link is known).</source>
     </message>
 </context>
 <context>
+    <name>mx::ui::LocalIndexQuestion</name>
+    <message>
+        <source>The search index %1 sends its requests to devices in your own network. Use it only if you made it or trust who did.</source>
+        <extracomment>Web search indexes: the question before an index of the user&apos;s files is used whose requests all go to this computer or other devices of the user&apos;s home or office network (a router, a NAS). %1: the index&apos;s name and, in brackets, the address its requests go to</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>These search indexes send their requests to devices in your own network:</source>
+        <extracomment>Web search indexes: the question before several indexes of the user&apos;s files are used whose requests all go to this computer or other devices of the user&apos;s home or office network. Their names follow, one a line</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Use them only if you made them or trust who did.</source>
+        <extracomment>Web search indexes: the question about several indexes, after their names</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Changed since you allowed it: %1</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: one of them was allowed by the user before its definition file changed. %1: its name and, in brackets, the address its requests go to now</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Changed since you allowed them:</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: these were allowed by the user before their definition files changed. Their names follow, one a line</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Use this index?</source>
+        <extracomment>Web search indexes: the last line of the question about one index of the user&apos;s own network</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Use these indexes?</source>
+        <extracomment>Web search indexes: the last line of the question about several indexes of the user&apos;s own network</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Use in searches. OctoMX asks again only when a definition changes.</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: the tip of Yes</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Leave off. The definition files are kept, and Switch On asks again.</source>
+        <extracomment>Web search indexes, the question about indexes of the user&apos;s own network: the tip of No. &quot;Switch On&quot;: the action of the Web list that switches an index on</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
     <name>mx::ui::MainWindow</name>
     <message>
         <source>Upload slots, downloads and queue set for a %1 connection.</source>
@@ -23636,11 +23795,6 @@ Published tool tip, ed3k: its source record is stored (again) at the time given 
         </translation>
     </message>
     <message>
-        <source>waiting for its BLAKE3 tree to be read</source>
-        <extracomment>Published tool tip, ed3k: the file is read once more for its BLAKE3 tree before it is published</extracomment>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
         <source>listed by name only: your node is not reachable</source>
         <extracomment>Published tool tip, ed3k: the node is not reachable from outside: others find the file by its name only</extracomment>
         <translation type="unfinished"></translation>
@@ -23859,6 +24013,11 @@ a folder&apos;s tool tip, one line per network: %1 the network (&quot;Kad&quot;)
     <message>
         <source>not seeding: its torrent ended when its row was removed from Transfers, because it also holds &quot;%1&quot;, which is not shared. A torrent goes on without its row only while all of its files are shared.</source>
         <extracomment>Published tool tip, BitTorrent: the user removed the row of this file&apos;s torrent from Transfers; the torrent did not go on seeding without its row because another file of it (%1, its name) is not shared (another folder, a type or name that is not shared)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>waiting to be read for ed3k</source>
+        <extracomment>Published tool tip, ed3k: the file was hashed by an earlier version and still has to be read once for ed3k before it is published there</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -25512,6 +25671,21 @@ The networks you switched off for them and the files you un-shared in them are f
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Only hashed files are shown</source>
+        <extracomment>[hashview-618] Shared Files, status bar while Show &gt; Only Hashed Files is chosen in the list&apos;s context menu</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only files waiting to be hashed are shown</source>
+        <extracomment>[hashview-618] Shared Files, status bar while Show &gt; Only Files Waiting To Be Hashed is chosen in the list&apos;s context menu</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only files waiting to be hashed are shown, and there are none</source>
+        <extracomment>[hashview-618] the same, when every shared file is hashed (the list is empty)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Show</source>
         <extracomment>[unshared-617] Shared Files, context menu: the sub menu that chooses which rows the list shows</extracomment>
         <translation type="unfinished"></translation>
@@ -25529,6 +25703,16 @@ The networks you switched off for them and the files you un-shared in them are f
     <message>
         <source>Only Files Not Shared</source>
         <extracomment>[unshared-617] Shared Files &gt; Show: only the greyed rows, the files and folders the user stopped sharing</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only Hashed Files</source>
+        <extracomment>[hashview-618] Shared Files &gt; Show: only the files the library has read for their hashes (other users can get them)</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Only Files Waiting To Be Hashed</source>
+        <extracomment>[hashview-618] Shared Files &gt; Show: only the files not read for their hashes yet (the one being read now among them)</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -26311,6 +26495,21 @@ The networks you switched off for them and the files you un-shared in them are f
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Where Are the Files Now?</source>
+        <extracomment>Transfers, the title of the folder chooser of Change Destination for a download that waits for its folder (its drive is not connected): the user shows where its files are now. PROVISIONAL</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OctoMX looks at the files in %1 and goes on from what it finds there. Nothing is moved or copied, and files that do not belong to this download are not touched.</source>
+        <extracomment>Transfers, asked after a folder was chosen for a download that waits for its folder (Change Destination): the folder is taken as where its files are now. %1 the folder. PROVISIONAL</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>OctoMX looks at the files in %1 and goes on from what it finds there. Nothing is moved or copied, and files that do not belong to these downloads are not touched.</source>
+        <extracomment>Transfers, as the one above for several downloads that wait for the same folder. %1 the folder. PROVISIONAL</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>The destination of &apos;%1&apos; cannot be changed (finished downloads and running torrents keep their place).</source>
         <translation type="unfinished"></translation>
     </message>
@@ -26383,6 +26582,11 @@ The file is larger than the download, cannot be read, or is already used by anot
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Verify File will write this download&apos;s data over the change made to its file. To keep the changed file, move it away first. Repair it now?</source>
+        <extracomment>Transfers, the question before Verify File on a finished download a file of which was changed after it finished (its Status: &quot;Complete, but a file was changed: Verify File repairs it&quot;). Yes repairs, No does nothing</extracomment>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>its file is not on the disk any more, nothing is deleted</source>
         <translation type="unfinished"></translation>
     </message>
@@ -26412,6 +26616,11 @@ Everything is then downloaded again from zero, with the same sources, folder, na
     </message>
     <message>
         <source>Restart Download</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Change Destination of %1 Downloads...</source>
+        <extracomment>Transfers, the menu entry for several selected downloads: %1 how many (more than one)</extracomment>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -26599,10 +26808,6 @@ Everything is then downloaded again from zero, with the same sources, folder, na
     </message>
     <message>
         <source>Ask the trackers of the torrent and the DHT for peers now. A tracker is asked when its minimum interval since the last request is over; the status line says what was done</source>
-        <translation type="unfinished"></translation>
-    </message>
-    <message>
-        <source>Change Destination of %1...</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

@@ -1393,7 +1393,7 @@ void PortMapper::soapTo(const QString &controlUrl, const QString &serviceType, c
     connect(r, &QNetworkReply::finished, this, [this, r, done, epoch] {
         r->deleteLater();
         if (epoch != m_epoch) return;
-        const QByteArray data = r->readAll();
+        const QByteArray data = netpolicy::replyBody(r);   // [pub-618] not after its timeout closed it
         const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QString reason = r->attribute(QNetworkRequest::HttpReasonPhraseAttribute).toString();
         const QHash<QString, QString> leaves = leafTexts(data);

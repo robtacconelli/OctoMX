@@ -46,7 +46,8 @@ public:
     bool isRunning(Net n) const;
     // Plugins that are enabled AND started, optionally filtered by capability.
     QList<NetworkPlugin *> activePlugins(int capability = 0) const;
-    void setSharedFiles(const QList<SharedFile> &files);   // forwards to CanServe plugins
+    void setSharedFiles(const QList<SharedFile> &files, quint64 number = 0);   // forwards to CanServe plugins
+                                                                              // (number: Library::listsMade())
     int sharedFileCount() const { return m_haveShared ? int(m_lastShared.size()) : -1; }   // [fw-ui] -1: not known yet
     void setSourceCounter(std::function<int()> fn) { m_sourceCounter = std::move(fn); }
     // [engine-4] "S=" / secondary connections: peers we exchange data or queue slots with
@@ -77,6 +78,7 @@ public:
     void removeServer(Net n, const QString &id) override;
     void connectServer(Net n, const QString &id) override;
     void disconnectServer(Net n, const QString &id) override;
+    void answerLocalIndexes(Net n, const QMap<QString, QString> &keyById, bool allow) override;   // [localidx-618]
     QString screenName() const override;
     void setScreenName(const QString &name) override;
     QString titleSummary() const override;
@@ -118,12 +120,20 @@ private:
     QHash<NetworkPlugin *, bool> m_running;
     bool m_inited = false;
     UploadSlots *m_uploadSlots = nullptr;   // [net-3]
+    bool m_ending = false;   // [i77-618] stopAll(): the program ends
     bool m_online = false;               // user wants to be connected (Connect pressed / auto)
     std::function<int()> m_sourceCounter;
     std::function<int()> m_secondaryCounter;
     QString m_lastOverall;
     QList<SharedFile> m_lastShared;
+    quint64 m_lastSharedNo = 0;   // [onepass-618] r3
     bool m_haveShared = false;
+    // [i77c-618] the list goes to one network per turn of the event loop (48,000 files: eD2k 190 ms, Gnutella 170 ms, the
+    // others less; all in one turn stood the window still half a second). [i77d-618] A newer list goes on in the round
+    // that runs, then one more round (m_shareAgain) for the networks passed; the list each network has: m_sharedGiven
+    bool m_sharing = false, m_shareAgain = false;
+    QHash<NetworkPlugin *, QList<SharedFile>> m_sharedGiven;
+    void shareTo(qsizetype at);
     // [net-611] the library as each network sees it (core/net_library.h), by its FolderNets bits
     std::map<quint32, std::unique_ptr<LibraryAccess>> m_views;
     LibraryAccess *viewFor(Net n, LibraryAccess *library);

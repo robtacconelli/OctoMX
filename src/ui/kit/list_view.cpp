@@ -9,6 +9,7 @@
 #include <QtCore/QAbstractProxyModel>
 #include <QtCore/QTimer>
 #include <QtGui/QKeyEvent>
+#include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
 #include <QtGui/QShortcut>
 #include <QtWidgets/QLineEdit>
@@ -1602,30 +1603,43 @@ void MxListView::finishFilter(int shown, int total)
     emit filterApplied(shown, total);
 }
 
+// the tip of a cell: the model's, and the full text when the cell shows it elided ("...")
+QString MxListView::tipFor(const QModelIndex &idx) const
+{
+    const QString tip = idx.data(Qt::ToolTipRole).toString();
+    const QString text = oneLine(idx.data(Qt::DisplayRole).toString());   // [iss-13] a name: one line
+    bool elided = false;
+    if (!text.isEmpty() && !idx.data(ProgressRole).isValid()) {
+        const QRect r = visualRect(idx);
+        int avail = r.width() - S(4);
+        if (idx.column() == 0 && m_treeMode)
+            avail -= S(m_treeMargin);
+        if (idx.data(Qt::DecorationRole).isValid())
+            avail -= S(16) + S(m_iconGap);
+        elided = QFontMetrics(font()).horizontalAdvance(text) > avail;
+    }
+    if (elided && !tip.contains(text))
+        return tip.isEmpty() ? text : text + QLatin1Char('\n') + tip;
+    return tip;
+}
+
 bool MxListView::viewportEvent(QEvent *e)
 {
     if (e->type() == QEvent::ToolTip) {
         auto *he = static_cast<QHelpEvent *>(e);
         const QModelIndex idx = indexAt(he->pos());
+        m_tipIndex = QPersistentModelIndex();
         if (idx.isValid()) {
-            const QString tip = idx.data(Qt::ToolTipRole).toString();
-            const QString text = oneLine(idx.data(Qt::DisplayRole).toString());   // [iss-13] a name: one line
-            // the full text when the cell shows it elided ("...")
-            bool elided = false;
-            if (!text.isEmpty() && !idx.data(ProgressRole).isValid()) {
-                const QRect r = visualRect(idx);
-                int avail = r.width() - S(4);
-                if (idx.column() == 0 && m_treeMode)
-                    avail -= S(m_treeMargin);
-                if (idx.data(Qt::DecorationRole).isValid())
-                    avail -= S(16) + S(m_iconGap);
-                elided = QFontMetrics(font()).horizontalAdvance(text) > avail;
-            }
-            QString show = tip;
-            if (elided && !tip.contains(text))
-                show = tip.isEmpty() ? text : text + QLatin1Char('\n') + tip;
+            const QString show = tipFor(idx);
             if (!show.isEmpty()) {
                 tips::show(he->globalPos(), show, viewport(), visualRect(idx));   // [iss-13] plain
+                if (QToolTip::isVisible()) {   // [uprow-618] followed while it is up (followTip)
+                    m_tipIndex = idx;
+                    m_tipText = QToolTip::text();
+                    m_tipGlobal = he->globalPos();
+                    m_tipAt = he->pos();
+                    m_tipClock.start();
+                }
                 return true;
             }
         }
@@ -1633,7 +1647,72 @@ bool MxListView::viewportEvent(QEvent *e)
         e->ignore();
         return true;
     }
+    if (m_tipIndex.isValid()) {
+        // [uprow-618] what makes Qt take the tip away (at once, or after a moment in which it is still up): from here
+        // on it is not this list's to change
+        switch (e->type()) {
+        case QEvent::MouseMove:
+            if (indexAt(static_cast<QMouseEvent *>(e)->position().toPoint()) == m_tipIndex)
+                break;
+            Q_FALLTHROUGH();
+        case QEvent::Leave:
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseButtonDblClick:
+        case QEvent::Wheel:
+        case QEvent::Hide:
+            m_tipIndex = QPersistentModelIndex();
+            break;
+        default:
+            break;
+        }
+    }
     return QTreeView::viewportEvent(e);
+}
+
+void MxListView::dataChanged(const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles)
+{
+    QTreeView::dataChanged(topLeft, bottomRight, roles);
+    if (m_tipIndex.isValid())   // (no tip of this list is up: nothing is looked at)
+        followTip(topLeft, bottomRight);
+}
+
+// [uprow-618] A tip stays up for about ten seconds while the pointer rests, and Qt asks for its text once: the Size tip
+// of an upload that had just begun said "0 bytes of N bytes" beside a cell that counted megabytes. While the tip of a
+// cell is up, a change of that cell puts the new text into it: the same tip at the same place until the time it would
+// have gone anyway. A tip that went is never shown again, another tip is never touched, and a tip whose cell is no
+// longer under the place it was asked at (the rows moved) is taken away.
+void MxListView::followTip(const QModelIndex &topLeft, const QModelIndex &bottomRight)
+{
+    if (!QToolTip::isVisible() || QToolTip::text() != m_tipText) {   // it went, or the tip of something else is up
+        m_tipIndex = QPersistentModelIndex();
+        return;
+    }
+    const QModelIndex cell = indexAt(m_tipAt);
+    if (cell != m_tipIndex) {
+        m_tipIndex = QPersistentModelIndex();
+        QToolTip::hideText();
+        return;
+    }
+    if (topLeft.parent() != cell.parent() || cell.row() < topLeft.row() || cell.row() > bottomRight.row()
+        || cell.column() < topLeft.column() || cell.column() > bottomRight.column())
+        return;
+    const QString tip = tipFor(cell);
+    if (tip.isEmpty()) {
+        m_tipIndex = QPersistentModelIndex();
+        QToolTip::hideText();
+        return;
+    }
+    if (tips::bounded(tip) == m_tipText)
+        return;
+    // Qt's own time for a tip: 10 s, and 40 ms more for every character over a hundred
+    const qint64 left = 10000 + 40 * qMax<qint64>(0, m_tipText.size() - 100) - m_tipClock.elapsed();
+    if (left <= 0) {   // its time is over (Qt takes it away within a moment): not kept up by a new text
+        m_tipIndex = QPersistentModelIndex();
+        return;
+    }
+    tips::show(m_tipGlobal, tip, viewport(), visualRect(cell), int(left));
+    m_tipText = QToolTip::text();
 }
 
 QModelIndex MxListView::rowIndexAt(const QPoint &viewportPos) const

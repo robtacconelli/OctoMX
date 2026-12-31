@@ -6,6 +6,7 @@
 #include "ed2k_opcodes.h"
 #include "ed2k_tags.h"
 #include "mx/log_text.h"
+#include "mx/net_policy.h"   // [pub-618] replyBody
 #include "mx/ui_text.h"
 
 #include <QtCore/QDateTime>
@@ -406,6 +407,7 @@ void ServerManager::stop()
     m_srcQueue.clear();
     m_udpSrcQueue.clear();
     m_offered.clear();
+    m_goneOffered.clear();
     save();
     emit connectedChanged();
     emit changed();
@@ -576,7 +578,7 @@ void ServerManager::fetchServerList(const QString &urls)
             QList<ServerInfo> list;
             QString err;
             int refused = 0;
-            const QByteArray body = reply->readAll();
+            const QByteArray body = mx::netpolicy::replyBody(reply);   // [pub-618] not after its timeout closed it
             const bool read = reply->error() == QNetworkReply::NoError && parseServerMetDownload(body, &list, &err, &refused);
             if (refused)   // [maps-3] review M2
                 emit log(QStringLiteral("%1 servers of the list had a host name that cannot be one and were left out").arg(QString::number(refused)));
@@ -698,6 +700,7 @@ void ServerManager::disconnectServer(const QString &id)
     if (any) {
         m_manualDisconnect = true;
         m_offered.clear();
+        m_goneOffered.clear();
         emit connectedChanged();
         emit changed();
     }
@@ -853,6 +856,7 @@ void ServerManager::onLoggedIn(ServerConnection *c)
     m_consecutiveFailures = 0;
     if (fresh) {
         m_offered.clear();
+        m_goneOffered.clear();
         m_lastOfferMs = 0;
         m_loginAtMs = QDateTime::currentMSecsSinceEpoch();   // [maps-1]
         m_capLogged = false;
@@ -874,6 +878,7 @@ void ServerManager::onClosed(ServerConnection *c, const QString &reason)
     if (wasCurrent) {
         m_current = nullptr;
         m_offered.clear();
+        m_goneOffered.clear();
         emit log(QStringLiteral("disconnected from %1: %2").arg(userText(name), reason));
         if (m_tcpActive) finishTcpSearch(m_tcpActive);
         m_nextAutoConnectMs = m_clock.elapsed() + 10000;
@@ -1091,6 +1096,7 @@ void ServerManager::pumpUdpSearch()
 
 void ServerManager::emitHits(ServerSearch &s, const QList<SearchResultEntry> &r, const QString &server, bool tcp)
 {
+    const quint32 qid = s.queryId;   // s is not used after a signal: its slots may change m_searches
     QList<mx::SearchHit> hits;
     for (const SearchResultEntry &e : r) {
         if (s.results >= s.maxResults) {
@@ -1111,8 +1117,8 @@ void ServerManager::emitHits(ServerSearch &s, const QList<SearchResultEntry> &r,
         hits.append(toSearchHit(e, s.queryId));
         ++s.results;
     }
-    m_recorder.answered(s.queryId, server, tcp, int(r.size()), int(hits.size()));   // [maps-1]
-    if (!hits.isEmpty()) emit searchHits(s.queryId, hits);
+    m_recorder.answered(qid, server, tcp, int(r.size()), int(hits.size()));   // [maps-1]
+    if (!hits.isEmpty()) emit searchHits(qid, hits);
 }
 
 void ServerManager::onSearchResults(const QList<SearchResultEntry> &r, bool more)
@@ -1122,7 +1128,13 @@ void ServerManager::onSearchResults(const QList<SearchResultEntry> &r, bool more
     auto it = m_searches.find(m_tcpActive);
     if (it == m_searches.end()) { m_tcpActive = 0; return; }
     const QString from = m_current->id();   // [maps-1]
+    const quint32 qid = m_tcpActive;
     emitHits(*it, r, from, true);
+    it = m_searches.find(qid);   // looked up again: the slots of the hits may have changed m_searches
+    if (it == m_searches.end()) {
+        if (m_tcpActive == qid) m_tcpActive = 0;
+        return;
+    }
     ServerConnection *c = current();
     if (more && c && !it->full && it->results < it->maxResults && it->moreRequests < 5) {   // [search-1] full
         ++it->moreRequests;
@@ -1233,8 +1245,10 @@ bool ServerManager::requestCallback(quint32 lowId, quint32 serverIp, quint16 ser
 void ServerManager::publishFiles(const QList<mx::SharedFile> &files)
 {
     m_shared.clear();
+    m_shared.reserve(files.size());   // [i77c-618]
     m_overNetworkLimit = 0;   // [maps-1]
     QSet<QByteArray> present;
+    present.reserve(files.size() + m_partial.size());
     for (const mx::SharedFile &f : files) {
         if (f.hashes.ed2k.size() != 16 || f.size <= 0 || present.contains(f.hashes.ed2k)) continue;
         present.insert(f.hashes.ed2k);   // [maps-3] review L2: a file is counted once, also one over the limit
@@ -1244,17 +1258,22 @@ void ServerManager::publishFiles(const QList<mx::SharedFile> &files)
     ++m_listGen;   // [share-ed2k] round 2
     // [share-ed2k] a file still downloading is in the other list (setPartialFiles) and counts as present here
     for (const mx::SharedFile &f : std::as_const(m_partial)) present.insert(f.hashes.ed2k);
-    // [net-3] a file offered to the server is no longer shared: the protocol has no "remove", so the
-    // whole list is offered again. Asked for it anyway, we answer "no such file".
-    // [share-ed2k] (eMule does not do this: it removes the file from its own list only, SharedFileList.cpp RemoveFile;
-    // a server keeps what each OP_OFFERFILES brought, as eMule sends 200 more each minute)
-    bool removed = false;
-    for (auto it = m_offered.cbegin(); it != m_offered.cend(); ++it)
-        if (!present.contains(it.key())) { removed = true; break; }
+    // [pub-618] review 1: a file gone and back is held by the server once: in the list again, it is no longer gone
+    for (auto it = m_goneOffered.begin(); it != m_goneOffered.end();)
+        if (present.contains(*it)) it = m_goneOffered.erase(it); else ++it;
+    // [net-3] a file offered to the server is no longer shared: the protocol has no "remove". Asked for it anyway, we
+    // answer "no such file". [pub-618] Forgotten here only, as eMule does (SharedFileList.cpp RemoveFile): a server keeps
+    // what each OP_OFFERFILES brought, so the others are not offered again (6.17 offered the whole list again from the
+    // first file, at 200 a minute: issue 79). It still counts toward the server's limit until the next login
+    int removed = 0;
+    for (auto it = m_offered.begin(); it != m_offered.end();) {
+        if (present.contains(it.key())) { ++it; continue; }
+        m_goneOffered.insert(it.key());
+        it = m_offered.erase(it);
+        ++removed;
+    }
     if (removed) {
-        m_offered.clear();
-        m_lastOfferMs = 0;
-        emit log(QStringLiteral("a shared file was removed: offering the list again"));
+        emit log(QStringLiteral("%1 offered file(s) no longer shared: forgotten here, the others stay offered").arg(QString::number(removed)));
         ServerConnection *c = current();
         if (m_shared.isEmpty() && m_partial.isEmpty() && c && c->connectedForMs() >= 2000) c->sendOfferFiles({}, true);   // nothing shared any more
     }
@@ -1273,11 +1292,19 @@ void ServerManager::setPartialFiles(const QList<mx::SharedFile> &files)
         present.insert(f.hashes.ed2k);
         m_partial.append(f);
     }
+    // [pub-618] review 1: a gone file listed again (here or complete) is held by the server once: no longer gone
+    for (auto it = m_goneOffered.begin(); it != m_goneOffered.end();)
+        if (present.contains(*it) || complete.contains(*it)) it = m_goneOffered.erase(it); else ++it;
     // [share-ed2k] 1a a download that left the list (cancelled, or no longer served) is forgotten: not offered again,
     // also not after a new login; the server cannot be told (no "remove"), and asked for it we answer "no such file".
     // eMule the same (RemoveFile on cancel, nothing to the server). One that completed is in the complete list.
     for (auto it = m_offered.begin(); it != m_offered.end();)
-        if (!it->complete && !present.contains(it.key()) && !complete.contains(it.key())) it = m_offered.erase(it); else ++it;
+        if (!it->complete && !present.contains(it.key()) && !complete.contains(it.key())) {
+            m_goneOffered.insert(it.key());   // [pub-618] the server still counts it
+            it = m_offered.erase(it);
+        } else {
+            ++it;
+        }
     ++m_listGen;
     pumpOffers();
 }
@@ -1369,13 +1396,13 @@ void ServerManager::pumpOffers()
             if (it->complete || !o.complete) continue;
             if (!marks) { m_offered[o.file.hashes.ed2k].complete = true; continue; }
         } else {
-            if (cap && int(m_offered.size()) + fresh >= cap) continue;
+            if (cap && int(m_offered.size() + m_goneOffered.size()) + fresh >= cap) continue;
             ++fresh;
         }
         batch.append(o.file);
         complete.append(o.complete);
     }
-    if (cap && int(all.size()) > cap && int(m_offered.size()) + fresh >= cap && !m_capLogged) {
+    if (cap && int(all.size()) > cap && int(m_offered.size() + m_goneOffered.size()) + fresh >= cap && !m_capLogged) {
         m_capLogged = true;
         emit log(QStringLiteral("the server takes at most %1 files of one user: %2 of %3 are offered")
                      .arg(QString::number(cap), QString::number(cap), QString::number(all.size())));
@@ -1406,7 +1433,7 @@ void ServerManager::refreshOfferPlan()
     PlanKey key;
     key.c = c;
     key.lists = m_listGen;
-    key.offered = m_offered.size();
+    key.offered = m_offered.size() + m_goneOffered.size();
     if (c) {
         key.clientId = c->clientId();
         key.cap = fileCap();
@@ -1421,7 +1448,7 @@ void ServerManager::refreshOfferPlan()
     for (const OfferCandidate &o : offerCandidates(c)) {
         const QByteArray &h = o.file.hashes.ed2k;
         if (m_offered.contains(h) || m_queuePos.contains(h)) continue;
-        const bool over = key.cap && int(m_offered.size()) + k >= key.cap;
+        const bool over = key.cap && int(m_offered.size() + m_goneOffered.size()) + k >= key.cap;
         m_queuePos.insert(h, over ? -1 : k);
         if (!over) ++k;
     }
@@ -1555,7 +1582,7 @@ void ServerManager::handleUdp(quint32 ip, quint16 port, const QByteArray &d)
         break;
     }
     case OP_GLOBFOUNDSOURCES: {
-        const ServerInfo &s = m_servers[idxAny];
+        const ServerInfo s = m_servers[idxAny];   // a copy: the slots of sourcesFound below may change m_servers
         for (;;) {
             const QByteArray hash = r.hash16();
             const quint8 count = r.u8();

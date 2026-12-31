@@ -7,11 +7,15 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QJsonArray>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
 #include <QtCore/QMutex>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QUuid>
 #include <QtTest/QtTest>
 
+#include <atomic>
 #include <memory>
 
 #include "mx/plugin.h"
@@ -42,7 +46,8 @@ public:
     QList<mx::SharedFile> files;
     QList<QByteArray> offHereSha1;   // [net-611] content whose every copy lies in a folder switched off for this network
     bool offHere(const mx::FileHashes &h) const override { return !h.sha1.isEmpty() && offHereSha1.contains(h.sha1); }
-    QList<mx::SharedFile> sharedFiles() const override { return files; }
+    mutable std::atomic<int> listings{0};   // [chatfiles-618] sharedFiles() calls
+    QList<mx::SharedFile> sharedFiles() const override { ++listings; return files; }
     bool findByHash(const mx::FileHashes &h, mx::SharedFile *out) const override
     {
         for (const auto &f : files)
@@ -265,7 +270,7 @@ struct FakePeer {
         return node.start(c);
     }
     QString userId() const { return id.userId(); }
-    void hello(const QString &to)
+    void hello(const QString &to, const QJsonObject &extra = {})   // extra: unsigned fields of the hello (addrs, files, ...)
     {
         const qint64 ts = QDateTime::currentMSecsSinceEpoch();
         const QString x = QString::fromLatin1(id.boxPublicKey().toHex());
@@ -279,11 +284,30 @@ struct FakePeer {
         h[QStringLiteral("ts")] = double(ts);
         h[QStringLiteral("sig")] = QString::fromLatin1(
             id.sign(QStringLiteral("hello\n%1\n%2\n%3\n%4").arg(node.nodeId(), x, name).arg(ts).toUtf8()).toHex());
+        for (auto it = extra.begin(); it != extra.end(); ++it) h.insert(it.key(), it.value());
         send(to, h);
     }
     void send(const QString &to, const QJsonObject &o) { node.sendBytes(to, QStringLiteral("mx"), mx::ovl::encodeControl(o)); }
     void sendRaw(const QString &to, const QString &ch, const QByteArray &b) { node.sendBytes(to, ch, b); }
 };
+
+// a presence of `who` signed as its user signs it, as a peer holds it for "pres_sync" (and as the mesh carries it)
+inline QByteArray presenceEnvelope(const mx::ovl::Identity &who, const QString &name, qint64 ts, const QStringList &addrs = {})
+{
+    const QString topic = QString::fromLatin1(mx::ovl::kTopicPresence);
+    QJsonObject b;
+    b[QStringLiteral("t")] = QStringLiteral("presence");
+    b[QStringLiteral("v")] = 1;
+    b[QStringLiteral("id")] = QString::fromLatin1(QUuid::createUuid().toRfc4122().toHex());
+    b[QStringLiteral("ts")] = static_cast<double>(ts);
+    b[QStringLiteral("name")] = name;
+    b[QStringLiteral("node")] = QString::fromLatin1(QCryptographicHash::hash(who.publicKey(), QCryptographicHash::Sha256).toHex());
+    b[QStringLiteral("x")] = QString::fromLatin1(who.boxPublicKey().toHex());
+    b[QStringLiteral("addrs")] = QJsonArray::fromStringList(addrs);
+    b[QStringLiteral("pi")] = 60;
+    const QByteArray body = QJsonDocument(b).toJson(QJsonDocument::Compact);
+    return QByteArray("S\x01", 2) + who.publicKey() + who.sign(QByteArray(mx::ovl::kOverlayProtocol) + '\n' + topic.toUtf8() + '\n' + body) + body;
+}
 
 inline bool waitFor(const std::function<bool()> &cond, int timeoutMs = 10000)
 {

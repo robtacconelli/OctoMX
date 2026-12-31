@@ -6,6 +6,7 @@
 #include <QtCore/QFileInfo>
 #include <QtCore/QHash>
 #include <QtCore/QObject>
+#include <QtCore/QPointer>
 #include <QtCore/QSet>
 
 #include <functional>
@@ -18,6 +19,7 @@
 #include "core/diag/diag_rules.h"
 #include "core/engine/disposer.h"
 #include "core/engine/engine_types.h"
+#include "core/engine/identity_check.h"
 #include "core/engine/part_store.h"
 #include "core/engine/torrent_store.h"
 #include "core/engine/verify_job.h"
@@ -34,6 +36,8 @@ class HashLinksDao;
 
 namespace mx::engine {
 
+class Download;   // [ghost-618] EngineHost::inList
+
 // What a Download needs from the engine (implemented by DownloadEngine::Private).
 class EngineHost {
 public:
@@ -43,6 +47,12 @@ public:
     virtual HashLinksDao *links() const = 0;
     virtual Library *library() const = 0;
     virtual TorrentBackend *backend() const = 0;
+    // [ghost-618] issue 73: the engine's list holds this download now (a row in Transfers, or a stream's while its
+    // stream lives): no file data is asked for or taken in otherwise (Download::issue, Download::onSourceData)
+    virtual bool inList(const Download *d) const { Q_UNUSED(d) return true; }
+    // [ghost-618] r2 its torrent is known now (added, or its .torrent fetched by the backend): the rows are told at once,
+    // not at the next tick (the backend's guard holds a torrent no tell names)
+    virtual void torrentKnown(const Download *d) { Q_UNUSED(d) }
     virtual QList<NetworkPlugin *> plugins() const = 0;
     virtual bool pluginUsable(NetworkPlugin *p) const = 0;     // enabled + not Disabled
     virtual NetworkPlugin *pluginFor(Net n) const = 0;        // CanFetchRanges plugin of that net
@@ -58,6 +68,12 @@ public:
     virtual void changed(class Download *d, bool important) = 0;   // → transferChanged (throttled)
     virtual void finished(class Download *d) = 0;                  // completed: frees a queue slot
     virtual void completedFile(class Download *d) = 0;             // downloadCompleted
+    // [crashlie-618] it becomes complete in this session (its completion begins, or its record says Complete)
+    virtual void noteFinishing(class Download *d) = 0;
+    // [crashlie-618] r2: that note is in the running mark on the disk (or there is none to wait for); its check after a stop
+    // without the close ended (it need not be named in the mark any more)
+    virtual bool noteSynced(const class Download *d) const = 0;
+    virtual void checkedAfterUnclean(class Download *d) = 0;
     virtual void notice(class Download *d, const QString &text) = 0;   // [ver-1] → downloadNotice
     virtual void sharingChanged() = 0;                             // [ver-1] busy paths / partial sharing: now
     // [iss-10] issue #41: one of these files is seeded as a torrent of the library now (bt/seedLibrary, or seeded
@@ -136,6 +152,11 @@ public:
     bool isActive() const { return m_active; }
     int sourceSlotCount() const { return int(m_slots.size()); }   // [iss-11] the memory line
     bool wantsToRun() const;          // not paused, not finished, not errored
+    // [btaway-618] the folder this download waits for (its part file's, or its torrent's save path held by the backend at
+    // the start): not there now, a drive not mounted. Empty: none
+    QString folderWaitingFor() const { return !m_folderAway.isEmpty() ? m_folderAway : m_torrentFolderWait; }
+    // [i77b-618] r5: also the folder its finished file waits for (shown; not a folder its data is in)
+    QString folderShownWaiting() const { return !folderWaitingFor().isEmpty() ? folderWaitingFor() : m_targetAway; }
     QString torrentId() const { return m_torrentId; }
     QString originalUri() const { return m_rec.uri; }
     QString partPath() const;
@@ -149,6 +170,22 @@ public:
     // ---- [i2p-1] how it uses I2P. What "only over I2P" may touch is decided in one place: i2p_view.h
     I2pMode i2pMode() const;
     bool hidden() const;              // a torrent "only over I2P"
+    // [priv-618] its torrent (running, or the one a promotion fetches) is private: nothing of it goes to any network but
+    // BitTorrent (its own trackers and peers): no source lookup by its hashes, no hash link, no search by its name, no
+    // partial sharing. Once seen, kept for the session
+    bool privateTorrent() const;
+    // [priv-618] a torrent of it whose flag is not known yet (no file list seen in this session, none saved)
+    bool privacyUnknown() const;
+    QString nameForOthers() const;
+    FileHashes onlyForOthers(const FileHashes &given) const;   // [priv-618] the only name of it that goes to another party
+    FileHashes ownForRestart() const;
+    bool ownKind(QByteArray FileHashes::*k) const;
+    bool learnedSetJudges() const;
+    bool namesNothing() const;
+    // [priv-618] the other networks hear nothing of it: a private torrent, or a torrent only download (no file hash of
+    // its own) whose flag is not known yet
+    bool otherNetsWait() const;
+    bool usesI2pMode() const;         // [uifix-618] a torrent (not a shared file seeded as one), also while its mode cannot be changed
     bool canSetI2pMode() const;       // a torrent, also one that finished in an earlier session
     bool onlyAllowed() const;         // it never ran openly ([i2p-616] else "only" asks first: TransferInfo::i2pOnlyClosed)
     bool setI2pMode(I2pMode mode);    // false: not a torrent
@@ -203,7 +240,27 @@ public:
     // resume data in the profile goes). Nothing is deleted here.
     // [seed-611] torrentStays: its torrent goes on in the backend without this row (TorrentBackend::keepWithoutRow):
     // the row lets go of it, the backend keeps it
-    void stopForRemoval(bool keepData, bool torrentStays = false);
+    // [i77b-618] nothing waits for the disk: the part store is let go of at once and closes on its queue (keep: its writes
+    // written and synced first); the part file is closed when PartStore::afterPathFree(partPath()) says so. keptState
+    // (keep): on the main thread then, the ranges on the disk, synced (what the kept record may claim; until then it
+    // claims what was synced at the click), and whether the closing sync failed. Not called when there was no part store
+    using KeptState = std::function<void(const PartStore::Closed &closed)>;
+    // [i77b-618] a saved state (saveState()) whose part file claims held / verified instead
+    static QByteArray stateWithClaims(const QByteArray &state, const RangeSet &held, const RangeSet &verified);
+    // [i77b-618] keep: what its store had written at the removal (held, verified), synced by the closing or not yet
+    RangeSet writtenAtRemoval() const { return m_writtenHeld; }
+    RangeSet writtenVerifiedAtRemoval() const { return m_writtenVerified; }
+    // [i77b-618] the closing those bytes wait for: 0 this removal's own (it had a part store), else the earlier one it
+    // was taken up from (taken up again and removed before its store was made)
+    quint64 writtenOf() const { return m_part ? 0 : m_earlierClose; }
+    // [i77b-618] a kept download taken up while the closing of its old store still runs (closeOf: which closing): what that
+    // store had written is held at once (its file is the same, and this store runs after that one's last task), claimed
+    // once this store synced; earlierCloseDone() says how that closing ended
+    void setWrittenClaims(const RangeSet &held, const RangeSet &verified, quint64 closeOf);
+    // [i77b-618] its sync failed: those bytes are fetched again (the pages may be lost, a later sync of the file would not
+    // tell); it synced: claimed. No part store yet (taken up paused): the claims of the record, or nothing
+    void earlierCloseDone(quint64 closeOf, const PartStore::Closed &closed);
+    void stopForRemoval(bool keepData, bool torrentStays = false, QObject *ctx = nullptr, KeptState keptState = {});
     // [api-2] removing a download that is finishing (a part file: the final check, then the move to
     // the target folder). FinalCheck: the check is cancelled (cancelFinalCheck), the download is
     // removed as a partial one (its data is the part file). Moving: the move is never cut; the removal
@@ -212,7 +269,9 @@ public:
     // and removed as a partial one. A torrent's completion (its files stay where they are): None.
     enum class Finishing { None, FinalCheck, Moving, RetryWait };
     Finishing finishing() const { return m_completing ? m_finishPhase : Finishing::None; }
-    void cancelFinalCheck(int waitMs);   // the running check stops (waits at most waitMs for it), its result is dropped
+    // the running check stops, its result is dropped. [i77b-618] nothing waits for it (waitMs is not used): the removal's
+    // close comes behind it on the part file's queue
+    void cancelFinalCheck(int waitMs);
     // [api-2] the removal runs once the move's outcome is applied. Its mode is stored with the
     // download's state at once (a quit before the move ends: the removal runs at the next start,
     // pendingRemoval()); the status text says that it was taken.
@@ -239,6 +298,9 @@ public:
     QList<int> wantedNow() const;
     void wishGivenAgain(TorrentBackend *be, const QString &id);   // [part-612] a tick the session's torrent did not take
     QList<int> missingFiles(const QList<int> &want) const;
+    // [btfix11-618] every file of `asked` (empty = the whole torrent) is one this row has: known, from the torrent's file
+    // list, or without one (its torrent left the session) from the one file the record names. Not known: false
+    bool hasAsked(const QList<int> &asked) const;
     bool widen(const QList<int> &add, const QList<SearchSource> &sources);
     // [bundle-1] a file of the torrent by its path inside it (as BundleFile::path); -1 = none
     int torrentFileIndex(const QString &bundlePath) const;
@@ -281,6 +343,7 @@ public:
     // wrote is unproven); stored, shown in the status text, cleared when a check ran: a torrent's
     // recheck through the backend, the whole-file check at completion (and Verify File, step D)
     bool checkFirst() const { return m_checkFirst; }
+    bool noteMissing() const { return m_noteMissing; }   // [crashlie-618] r2m: see m_noteMissing
     void setCheckFirst(bool on);
     // [ui-k] called once when the download is restored: one that is finished now is not news in this
     // session (TransferInfo::finishedBefore), until it is downloaded again and finishes again
@@ -337,6 +400,9 @@ public:
     PreviewInfo previewInfo() const;
     QString preparePreview(int fileIndex, QString *error);
     void dropPreview();               // remove the preview link / copy (best effort)
+    // [i77b-618] once more when the part file is really closed (its store's last task; on Windows the link goes only
+    // then), also when the download is gone by then
+    void dropPreviewAfterClose(const QString &partFile);
     static QString previewDirOf(const QString &incompleteDir);
     static void cleanPreviews(const QString &incompleteDir);   // [del-611] at the start: only what OctoMX made there
 
@@ -378,6 +444,15 @@ public:
     bool verifyWanted() const { return m_verifyWanted; }
     bool awaitsBlockHashes() const { return m_repairWhole; }
     bool canRestart(QString *why) const;
+    static QString restartWouldWriteText();   // [btaway-618] round 8c
+    static QString keptChangedText();         // [btaway-618] round 8c: why it is not shared, nor widened
+    // [btaway-618] round 8c: kept as changed (m_damaged + m_keptChanged) and a file of it at its name: Restart Download would
+    // write into it or over it (a torrent: the delete rules keep it and the new torrent takes it; a part file: the new
+    // download's file takes its place), so it is refused; Verify File and Remove. With no file of it there: allowed
+    bool keptChangedNoRestart() const;
+    bool keptChangedState() const { return isFinished() && m_damaged && m_keptChanged; }
+    // [btfix11-618] finished, its files there and as they finished ("here already": DownloadEngine::hereFor)
+    bool filesHere() const { return isFinished() && !keptChangedState() && !m_filesMissing; }
     // the record and the engine-state blob the restarted download starts from: identity, place,
     // priority, wanted files, per-download options and the trusted block hashes; nothing of its data
     DownloadRecord restartRecord() const;
@@ -387,7 +462,6 @@ public:
     // [ed3k-1] the size of the link (or record) the download was made with, for its whole life; the hashes
     // that came with it
     qint64 linkSize() const { return m_linkSize > 0 ? m_linkSize : m_rec.size; }
-    FileHashes linkHashes() const { return m_linkHashes.isEmpty() ? m_rec.hashes : m_linkHashes; }
     // why the download may not start again with `size` now (empty: it may); asked by noteSize and again by
     // the host when it acts
     QString sizeSwitchRefused(qint64 size) const;
@@ -396,7 +470,10 @@ public:
     bool ownPart(const QString &path) const { return ownPartFile(path); }
     // stop everything for a restart: sources, checks, the part file (closed, pending writes dropped);
     // keepTorrent: the torrent stays in the backend, paused (its files are disposed of, then rechecked)
+    // [i77b-618] the part file closes on its queue (nothing waits here); retirePart() lets go of the store once the
+    // restart's record is taken: PartStore::afterPathFree(partPath()) says when its last task has ended
     void stopForRestart(bool keepTorrent);
+    void retirePart() { m_part.reset(); }
     // a restarted torrent download waits until its old files are gone (persisted)
     void setRestartPending(bool on);
     bool restartPending() const { return m_restartPending; }
@@ -495,6 +572,7 @@ public:
         int btFile = -1;   // a single-file torrent: its file's index
     };
     ServeView serveView() const;
+    FileHashes hashesForOthers() const;   // the only hashes of it that leave this program
     quint32 folderNetsOff() const;   // [net-611] the networks switched off for the folder it is saved into
     // [share-ed2k] round 2 a download restored paused or queued, a part file with verified data and nothing of a
     // torrent: its part file is opened now (as activate() would), so serveView() serves it. true: opened.
@@ -513,6 +591,9 @@ public:
     // disk before it, not larger than the torrent's file, not a torrent seeded in place): the backend takes them off the
     // disk. Asked when the row completes and once a session for a finished row (a profile of 6.02 with such files).
     // complete: also unwanted files that are complete (Select Files, its tick box). true when it asked the backend
+    void refusedNow(const TorrentSnapshot &sn);   // [btfix11-618]
+    bool m_refusedAll = false;                    // [btfix11-618] every file it wants was refused: paused
+    void sayNotDownloaded(const QStringList &names, const QString &savePath);   // [btfix11-618]
     bool dropUnwantedFiles(bool complete = false);
     void lookForUnwanted();   // [after2] once, when the backend says that the torrent is finished
     QList<int> unwantedFiles(bool complete) const;   // what dropUnwantedFiles() would name now
@@ -582,6 +663,48 @@ private:
     void endCutWait(const QString &to);   // [net-611] a cut move that waited for its drive is settled
     std::vector<std::function<void()>> m_afterTorrentMove;
     bool m_cutWaiting = false;
+    QString m_folderAway;          // [btaway-618] PartStore::folderAwayNow
+    QString m_torrentFolderWait;   // [btaway-618] TorrentSnapshot::folderWaiting
+    // [btaway-618] round 6 (the general rule): TorrentSnapshot::filesMissing of its finished torrent, and whether it has
+    // whole pieces to seed (and seeds them)
+    bool m_filesMissing = false, m_missingSeeds = false;
+    void filesMissingNow(const TorrentSnapshot &sn);
+    void changedKeptNow(const TorrentSnapshot &sn);   // [btaway-618] round 8c
+    void markKeptChanged();                           // [btaway-618] round 8c (keepChanged, changedKeptNow)
+    bool m_damagedPauseAsked = false;                 // [btaway-618] round 8c (changedKeptNow)
+    bool m_folderProving = false, m_folderNotProven = false;   // [btaway-618] round 8: TorrentSnapshot::folderProving, folderNotProven
+    void folderProofNow(const TorrentSnapshot &sn);
+    QString m_torrentFolderDrive;  // [btaway-618] TorrentSnapshot::folderDrive
+    bool m_torrentTakeJudging = false;   // [btaway-618] review r6 re-check: TorrentSnapshot::takeJudging
+    QString m_partDrive, m_partDriveOf;   // [btaway-618] PartStore::setNotedDrive: the drive of its part file's folder, and that folder
+    QTimer *m_folderLook = nullptr;   // [btaway-618] opens the part file again every 10 s while its folder is away
+    void folderWaitChanged(bool back);
+    bool takeHeldAt(const QString &dir);   // [btaway-618] round 6
+    bool heldTakeable() const;   // [btaway-618] 6.18: takeHeldAt can take it (not a torrent held by the backend)
+    void seedFolderWaitNow();              // [btaway-618] round 6
+    QString unreadableWhy() const;   // [btaway-618]
+    // [i77b-618] r5: the next store is a take (takeHeldAt): PartStore::setRecheckOnOpen before its open
+    bool m_takeNext = false;
+    // [i77b-618] r5: the drive of the folder its finished file goes to (PartStore::setTargetFolder), and that folder
+    QString m_targetDrive, m_targetDriveOf;
+    // [i77b-618] r5: the finished file waits for that folder (PartStore::targetAway): shown as waiting for its folder,
+    // the move is asked again every 10 s (m_targetLook) or at once for the folder Change Destination gives
+    QString m_targetAway;
+    QTimer *m_targetLook = nullptr;
+    std::function<void()> m_finishAgain;
+    bool m_moveAsked = false;   // a moveTo() of its finished file has not answered yet
+    void onTargetAway(const QString &dir);
+    void setFolderWaitState();   // the status "Waiting for its folder"
+    QString m_claimsAt;   // [i77b-618] r5: its part file as PartStore::noteClaims has it
+    void noteClaimsAt(const QString &path);
+public:
+    // [btaway-618] the drive its data was on (noted) while it waits for its folder; empty: none noted
+    QString heldDrive() const
+    {
+        if (!m_folderAway.isEmpty()) return m_partDriveOf == m_folderAway ? m_partDrive : QString();
+        return m_torrentFolderWait.isEmpty() ? QString() : m_torrentFolderDrive;
+    }
+private:
     bool m_cutWaitUserPaused = false;   // [net-611] the user paused it (before or during the wait): it stays paused after it
     // [net-612] the program had paused it with this reason when the wait began (setError(..., true)): paused again for it
     // after the wait, unless the user paused or resumed it meanwhile; empty: not paused by the program
@@ -625,6 +748,13 @@ private:
     void createPartStore();
     void resetBrokenStore();
     bool startTorrent(QString *error);
+    bool m_unsureAsked = false;   // [i77-618] the backend's answer on files of a rowless torrent taken up is awaited
+    // [i77c-618] for which torrent, and the question again (a later start of the same torrent asks it again: the answer
+    // of the first may never come, the session having been stopped; the first answer that comes is taken)
+    QString m_unsureId;
+    std::function<void()> m_unsureAgain;
+    void takeUnsureFiles(const QString &id, const QList<int> &unsure, const QList<int> &foreign, const QList<int> &real,
+                         const QList<int> &now, const QList<int> &setNow, const QString &savePath, const QStringList &paths);   // [i77-618]
     void attachStore(Store *s);
     Store *store() const;
     bool isTorrent() const { return m_torrent != nullptr; }
@@ -656,7 +786,8 @@ private:
     // scheduling
     void schedule();
     bool pickChunk(SourceSlot *s, const RangeSet &freeSet, const RangeSet &inflight, bool endgame, Request *out);
-    void issue(SourceSlot *s, const Request &r);
+    bool issue(SourceSlot *s, const Request &r);   // [ghost-618] r2 false: nothing was asked (not in the list)
+    void goQuiet(SourceSlot *s, const QString &action);   // [ghost-618] r2 not in the list: its sources let go
     void checkTimeouts(qint64 now);
     void replaceSlowSources(qint64 now);
     void cancelRedundant();
@@ -709,6 +840,18 @@ private:
     void completeAt(const QString &path, const FileHashes &all, const QList<QByteArray> &ed2kParts, const QList<QByteArray> &aichParts,
                     bool haveAll);
     void completeTorrentSynced();      // [safe-1] completeTorrent() after the files were synced
+    // [crashlie-618] r2: the record says Complete only once its note is in the running mark on the disk: false = go on now,
+    // true = `then` runs again in a moment (at most 5 s in all, then it goes on with one log line)
+    bool waitForNote(std::function<void()> then);
+    qint64 m_noteWaitSinceMs = 0;
+    // [crashlie-618] r2m: that wait gave up (the note may never have got to the disk): stored with the record that says
+    // Complete; the next start checks it, after a proper end too (DownloadEngine::start); gone when its check ended
+    bool m_noteMissing = false;
+    // [crashlie-618] r2: an automatic check of a finished download (after a stop without the close): its file's time is
+    // later than its completion (a margin for coarse file times). r2m: the time never replaces the read: it decides only
+    // what damage the check found means (changed after it finished: kept as it is, keepChanged)
+    bool changedSinceComplete(const QFileInfo &fi) const;
+    void keepChanged(const QString &found);
     void wholeFileFailed(const QStringList &mismatch);
     // [ver-1] Verify File
     struct VerifyRun {
@@ -728,6 +871,8 @@ private:
         int checksBefore = 0;
         qint64 startedMs = 0;
         bool readded = false;          // [iss-5] the torrent had left the session: taken back paused for the check
+        bool changedLater = false;     // [crashlie-618] r2m: the check after an unclean stop; a file's time later than its completion
+        bool wasKept = false;          // [crashlie-618] r2m: a finished torrent kept as changed (m_damaged): intact, it seeds again
     };
     void beginPartCheck();
     void beginFileCheck();
@@ -756,6 +901,13 @@ private:
     void publishLinks(const FileHashes &all);
     // promotion part → torrent
     void considerPromotion();
+    // a torrent nobody proved runs as this download's judge (the marks its taking over left): set aside for good, back to
+    // the identity the download was started with
+    bool unprovenTorrentRuns() const;
+    void dropUnprovenTorrent(const QString &why);
+    void dropClaimedTree(const QString &why);
+    bool libraryVouchesTth() const;
+    void releaseClaimHolds();
     bool canFallBackToPart() const;
     void fallBackToPart();
     void tryPromote();
@@ -776,6 +928,32 @@ private:
     EngineHost *m_host;                 // the view
     DownloadRecord m_rec;
     FileHashes m_hinted;                       // unconfirmed hash-link hints (not trusted)
+    // the hashes of the file the user chose (the request, a request joined to it), without its torrent: a file finished
+    // by another judge completes only with all of them (identity_check.h); persisted ("startId")
+    FileHashes m_started;
+    FileHashes m_ownKinds;      // the kinds of the user's own request (hashesForOthers)
+    FileHashes m_proven;        // what the read of the finished file computed (hashesForOthers, ownKind); empty: not proved
+    FileHashes m_repairProven;  // m_proven when the file was found damaged: judges its repair (ownKind), names nothing
+    mutable QHash<QByteArray, bool> m_vouched;   // ownKind(): what this program's library's links said, per value asked
+    bool m_startedChecked = false;             // the finished torrent's file was checked against m_started
+    FileCheck m_startedCheck;                  // and what that pass found (handed to the library)
+    std::shared_ptr<std::atomic_bool> m_startedStop = std::make_shared<std::atomic_bool>(false);
+    QSet<QString> m_bannedUnderTorrent;   // keys banned while a torrent nobody proved judged (lifted when it is set aside)
+    bool m_banMarksKnown = true;          // false: a record of an earlier version (its bans of that time are not marked)
+    bool m_keptFromTorrent = false;       // the part file holds a set-aside torrent's bytes, unverified (m_suspect)
+    bool m_freeRoundGiven = false;     // the free round after a dropped claimed tree was given (once per download, saved)
+    FileHashes withoutRejected(const FileHashes &in) const;
+    void giveFreeRound();
+    bool m_claimTreeDropped = false;   // a claimed tiger tree was dropped: the next whole-file failure blames nobody (saved)
+    void noteKeptDiscarded();
+    bool m_unprovenAtStart = false;   // restored running as a torrent nobody proved: set aside before its store is made
+    // a tiger tree root that came with the request from Gnutella servents only, fewer than two of them: a claim. Its tree
+    // bans nobody and makes nothing servable; a second servent naming it, or the whole file matching the SHA-1, decides
+    bool m_tthClaim = false;
+    bool m_tthClaimLooked = false;
+    int m_tthClaimFailures = 0;
+    QHash<QString, int> m_tthClaimFailedBy;   // sender → blocks it alone sent that failed the claimed tree
+    QSet<QString> m_tthClaimHeld;             // senders kept out a while for those failures (not struck)
     // [core-5] a TTH tree that arrived for a hinted (not trusted) TTH root: kept until the root is
     // trusted, never used to judge data before that
     qint64 m_hintTthUnit = 0;
@@ -837,7 +1015,7 @@ private:
     qint64 m_failedUnitBytes = 0;              // bytes of failed units = what had to be fetched again
     qint64 m_tthUnit = 0;
     QList<QByteArray> m_tthLeaves;             // validated TTH level
-    std::unique_ptr<PartStore> m_part;
+    PartStore::Ptr m_part;   // [i77b-618] let go of (reset, replaced, the download's end): PartStore::retire
     // [ver-1]
     VerifyRun m_verify;
     std::unique_ptr<VerifyJob> m_verifyJob;
@@ -845,9 +1023,14 @@ private:
     qint64 m_verifyNoteUntilMs = 0;            // ... of a running download: shown this long
     QString m_repairPath;                      // a finished file being repaired in place (persisted)
     bool m_damaged = false;                    // finished, known damaged, could not be repaired (persisted): not shared
+    bool m_keptChanged = false;                // [crashlie-618] r2n: that by keepChanged (changed after it finished), not giveUpRepair (persisted)
     bool m_finishedBefore = false;             // [ui-k] finished in an earlier session ...
     QDateTime m_completedBefore;               // ... at this time
     bool m_noChecksum = false;                 // completed without any checksum known before (persisted)
+    mutable bool m_privateSeen = false;        // [priv-618] privateTorrent() saw a private torrent
+    mutable QHash<QByteArray, bool> m_privacy; // [priv-618] saved: info-hash -> private, as a file list said
+    FileHashes m_linksWaitFlag;   // [priv-618] links published without name and btih: again once the flag shows public (saved)
+    mutable bool m_otherNetsHeld = false;      // [priv-618] a lookup waited for the flag: asked when it is known
     bool m_repairWhole = false;                // ... the repair of damage only the whole-file checksum shows (persisted)
     qint64 m_awaitSetsUntil = 0;               // ... it waits for block hashes from the networks until then
     bool m_restartPending = false;             // restarted torrent: its old files go first (persisted)
@@ -920,6 +1103,9 @@ private:
     QHash<QString, int> m_strikes;             // persisted per source key
     QSet<QString> m_banned;
     RangeSet m_restoreHeld, m_restoreVerified;  // from the blob until the part store exists
+    // [i77b-618] written by the store before (a kept removal whose closing still syncs them): held, claimed once synced
+    RangeSet m_writtenHeld, m_writtenVerified;
+    quint64 m_earlierClose = 0;              // [i77b-618] the closing what it holds from a take-up waits for (see writtenOf)
     bool m_active = false;
     bool m_userPaused = false;
     bool m_errorState = false;
@@ -939,6 +1125,7 @@ private:
     bool m_quitting = false;                  // [safe-1] beginShutdown() ran
     bool m_checkFirst = false;                // [safe-1] see checkFirst()
     bool m_checkFirstRun = false;             // [safe-1] the check running now is the one after an unclean stop
+    void endCheckFirstHere(const QString &text);   // [crashlie-618] r2: that check ends without a run (a file gone, changed)
     bool m_verifyWanted = false;              // [iss-11] Verify File asked for, waiting for its turn (stored)
     // [safe-1] bytes held from before an unclean stop that no check proved yet (in units not complete
     // then): a unit with them that fails its check is the disk's fault, nobody is blamed (persisted)
@@ -1046,6 +1233,7 @@ private:
     qint64 m_btBytesAtStart = -1;
     QSet<QString> m_publishedLinks;
     bool m_schedPending = false;
+    bool m_quiet = false;   // [ghost-618] r2 not in the engine's list: its sources were let go (goQuiet)
     qint64 m_errorAtMs = 0;
     int m_retryAttempts = 0;
     // failed units with several contributors are re-fetched from ONE source ("isolated"), so a

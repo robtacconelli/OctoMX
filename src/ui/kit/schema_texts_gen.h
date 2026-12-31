@@ -202,6 +202,7 @@ static const char *const kSchemaTexts[] = {
     QT_TRANSLATE_NOOP("Settings", "Keep a local torrent index"),
     QT_TRANSLATE_NOOP("Settings", "Web search user agent (empty = built-in)"),
     QT_TRANSLATE_NOOP("Settings", "Enabled web indexes (per provider)"),
+    QT_TRANSLATE_NOOP("Settings", "Web indexes of your own network you allowed or refused"),
     QT_TRANSLATE_NOOP("Settings", "Adult filter keywords (empty = built-in list)"),
     QT_TRANSLATE_NOOP("Settings", "Web search timeout (seconds)"),
     QT_TRANSLATE_NOOP("Settings", "Web search timeout"),

@@ -27,6 +27,7 @@ private slots:
     void replaced();
     void everyShapeOfALine();
     void sameTextSameNumber();
+    void stallReportKept();
     void crashFileLines();
     void settings();
     void window();
@@ -147,6 +148,36 @@ void TstProblemReport::sameTextSameNumber()
     QCOMPARE(a, QString("connected to <address 1>"));
     QCOMPARE(b, QString("connected to <address 2>"));
     QCOMPARE(c, a);
+}
+
+// [i77-618] a stall report survives the scrubber whole (it is what tells where the window's thread stood); a path, a
+// name or an address put into a line of that look is still scrubbed: only the exact form is kept
+void TstProblemReport::stallReportKept()
+{
+    const QStringList kept = {
+        "octomx: stall: build: linux-x86_64 4e6e28df5866b62d79a3cb562ebc9f09c9411d66",
+        "octomx: stall: thread \"octomx\" 4242 (the window's thread): state D, wait folio_wait_bit_common, system call 74: "
+        "octomx+0x12e135 libc.so.6+0x45f60 libQt6Core.so.6+0x35f2b5 0x7f00aa12",
+        "octomx: stall: thread \"QThread\" 4250: state S, wait futex_do_wait, system call 202",
+        "octomx: stall: thread \"mx.netpolicy.re\" 4251: state S, wait do_epoll_wait, system call 232",
+        "octomx: stall: thread \"octomx\" 4242 (the window's thread): state S, wait 0, system call 0: (no answer: it waits in the system)",
+        "octomx: stall: the window's thread: KERNELBASE.dll+0x2a1f3",
+        "octomx: stall: thread 4260: not looked at (the look ended)",
+    };
+    for (const QString &l : kept) QCOMPARE(Scrubber().message(l), l);
+    const QStringList smuggled = {
+        "octomx: stall: thread \"octomx\" 4242 (the window's thread): state D, wait x, system call 74: /home/quentin/bunny.mkv+0x1",
+        "octomx: stall: thread \"octomx\" 4242: state S, wait x, system call 0: octomx+0x1 Big Buck Bunny",
+        "octomx: stall: thread \"Quentin77 bunny\" 4242: state S, wait 0, system call 0",
+        "octomx: stall: the window's thread: 192.0.2.99:80",
+        "octomx: stall: build: linux-x86_64 quentin@example.org",
+        "octomx: stall: thread \"octomx\" 4242: state S, wait 0, system call 0: C:\\quentin\\bunny.txt+0x1",
+    };
+    for (const QString &l : smuggled) {
+        const QString out = Scrubber().message(l);
+        for (const char *w : {"quentin", "Quentin77", "Bunny", "192.0.2.99", "example.org"})
+            QVERIFY2(!out.contains(QLatin1String(w), Qt::CaseInsensitive), qPrintable(l + "\n  -> " + out));
+    }
 }
 
 void TstProblemReport::crashFileLines()

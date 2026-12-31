@@ -22,10 +22,12 @@ add_library(mxnet_bt STATIC
     bt_rename.h
     bt_rename.cpp
     bt_norow.cpp   # [seed-611]
+    bt_guard.cpp   # [ghost-618] issue 73: no file data without a row in Transfers
     bt_drop.cpp   # [frag-611]
     bt_probe.cpp   # [parent-files]
     bt_map.h
     bt_map.cpp   # [maps-1]
+    bt_file_pass.cpp   # [onepass-618]
 )
 target_include_directories(mxnet_bt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if(MX_TEST_HOOKS)   # [readd-617] BtPlugin::setLateRemovalsForTests does something only in dev builds

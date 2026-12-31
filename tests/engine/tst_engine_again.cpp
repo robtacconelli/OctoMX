@@ -172,7 +172,7 @@ private slots:
         SharedFile sf;
         QVERIFY(QTest::qWaitFor([&] { return lib->sharedFileAt(path(0), &sf) && sf.hashed && lib->sharedFileAt(path(1), &sf) && sf.hashed; }, 60000));
         const QDateTime t0 = QFileInfo(path(0)).lastModified();
-        b.plugin->setSharedFiles(lib->files());   // as the core gives the library's list to the networks
+        shareNow(*b.plugin, lib->files());   // as the core gives the library's list to the networks
         QVERIFY2(lib->files().size() >= 2, qPrintable(QString::number(lib->files().size())));
         if (!keepRow) {
             env.engine->removeDownload(id1, FileRemoval::Keep);
@@ -350,7 +350,7 @@ private slots:
                  qPrintable(env.info(id).statusText));
         SharedFile sf;
         QVERIFY(QTest::qWaitFor([&] { return lib->sharedFileAt(p0, &sf) && sf.hashed && lib->sharedFileAt(p1, &sf) && sf.hashed; }, 60000));
-        b.plugin->setSharedFiles(lib->files());
+        shareNow(*b.plugin, lib->files());
         // Select Files...: file 0 unticked, it stays on the disk, complete; the torrent has it whole
         env.engine->setWantedFiles(id, {1});
         QVERIFY(QTest::qWaitFor([&] {
@@ -441,7 +441,7 @@ private slots:
         QVERIFY2(QTest::qWaitFor([&] { peerA(); return env.info(id).state == TransferState::Completed; }, 120000), qPrintable(env.info(id).statusText));
         SharedFile sf;
         QVERIFY(QTest::qWaitFor([&] { return lib->sharedFileAt(path(0), &sf) && sf.hashed && lib->sharedFileAt(path(1), &sf) && sf.hashed; }, 60000));
-        b.plugin->setSharedFiles(lib->files());
+        shareNow(*b.plugin, lib->files());
         QTest::qWait(1500);
         QVERIFY(!b.be->snapshot(tid).paused);
         // Select Files...: file 2 as well, slowly
@@ -545,7 +545,7 @@ private slots:
         auto peerA = [&] { if (tick++ % 100 == 0 && b.be->torrents().contains(tid)) b.ctl->addPeer(tid, a.endpoint()); };
         QVERIFY2(QTest::qWaitFor([&] { peerA(); return env.info(id).state == TransferState::Completed; }, 120000), qPrintable(env.info(id).statusText));
         QVERIFY(QTest::qWaitFor([&] { return listed(0) && listed(1); }, 60000));
-        b.plugin->setSharedFiles(lib->files());
+        shareNow(*b.plugin, lib->files());
         QTest::qWait(1500);
         QVERIFY(!b.be->snapshot(tid).paused);
         // a piece of file 0 goes bad on the disk (its time as it was: the library sees nothing); Verify File repairs it
@@ -647,7 +647,7 @@ private slots:
         QVERIFY2(QTest::qWaitFor([&] { peerA(); return env.info(id).state == TransferState::Completed; }, 120000), qPrintable(env.info(id).statusText));
         SharedFile sf;
         QVERIFY(QTest::qWaitFor([&] { return lib->sharedFileAt(path(0), &sf) && sf.hashed && lib->sharedFileAt(path(1), &sf) && sf.hashed; }, 60000));
-        b.plugin->setSharedFiles(lib->files());
+        shareNow(*b.plugin, lib->files());
         QTest::qWait(1500);
         QVERIFY(!b.be->snapshot(tid).paused);
         // Select Files...: file 2 as well, slowly
@@ -826,7 +826,7 @@ private slots:
         QVERIFY2(QTest::qWaitFor([&] { peerA(); return env.info(id).state == TransferState::Completed; }, 120000), qPrintable(env.info(id).statusText));
         SharedFile sf;
         QVERIFY(QTest::qWaitFor([&] { return lib->sharedFileAt(path(0), &sf) && sf.hashed && lib->sharedFileAt(path(1), &sf) && sf.hashed; }, 60000));
-        b.plugin->setSharedFiles(lib->files());
+        shareNow(*b.plugin, lib->files());
         QTest::qWait(1500);
         QVERIFY(!b.be->snapshot(tid).paused);
         // Select Files...: file 2 as well, slowly
@@ -945,7 +945,7 @@ private slots:
         }, 120000));
         SharedFile sf;
         QVERIFY(QTest::qWaitFor([&] { return lib->sharedFileAt(path(0), &sf) && sf.hashed && lib->sharedFileAt(path(1), &sf) && sf.hashed; }, 60000));
-        b.plugin->setSharedFiles(lib->files());
+        shareNow(*b.plugin, lib->files());
         QTest::qWait(3000);   // recorded as shared (checkSharing)
         auto state = [&] {
             const TorrentSnapshot sn = b.be->snapshot(tid);
@@ -1060,7 +1060,7 @@ private slots:
         QVERIFY2(QTest::qWaitFor([&] { peerA(); return env.info(id).state == TransferState::Completed; }, 120000), qPrintable(env.info(id).statusText));
         SharedFile sf;
         QVERIFY(QTest::qWaitFor([&] { return lib->sharedFileAt(path(0), &sf) && sf.hashed && lib->sharedFileAt(path(1), &sf) && sf.hashed; }, 60000));
-        b->plugin->setSharedFiles(lib->files());
+        shareNow(*b->plugin, lib->files());
         QTest::qWait(3000);   // noted as shared
         QVERIFY(!b->be->snapshot(tid).paused);
         if (during) {
@@ -1082,7 +1082,7 @@ private slots:
         lib = env.library.get();
         QVERIFY(up());
         QVERIFY(QTest::qWaitFor([&] { return lib->scanComplete() && lib->sharedFileAt(path(1), nullptr); }, 60000));
-        b->plugin->setSharedFiles(lib->files());
+        shareNow(*b->plugin, lib->files());
         QTest::qWait(8000);
         const TorrentSnapshot sn = b->be->snapshot(tid);
         qInfo("%s: after the start: paused %d notSeeding '%s' prio %s; row: %s; file 0 listed %d", QTest::currentDataTag(), int(sn.paused),
@@ -1111,6 +1111,142 @@ private slots:
             const TorrentSnapshot s2 = b->be->snapshot(tid);
             return !s2.paused && s2.notSeeding.isEmpty() && lib->sharedFileAt(path(0), nullptr);
         }, 30000));
+        QCOMPARE(readFile(path(2)), data.at(2));
+    }
+
+    // [btfix10-618] (7) a file of a finished torrent deleted while OctoMX was closed is not a file the user unshared: the
+    // torrent goes on seeding what is there and shared ("Complete, seeding what it has": upload only, nothing fetched, the
+    // gone file not made again); a third node gets file 0 from it alone. A file the user unshares then still stops it.
+    // The real library. Red before: "not seeding: no longer shared" for the gone file, nothing served
+    // "a remaining file unshared": file 2 also unshared while closed: nothing of it is served, and the torrent does not
+    // seed at all (as for any unshared file of it: "if you don't want to seed, you unshare"); a third node gets nothing
+    void goneIsNotUnshared_data()
+    {
+        QTest::addColumn<bool>("otherUnshared");
+        QTest::newRow("the rest shared") << false;
+        QTest::newRow("a remaining file unshared") << true;
+    }
+    void goneIsNotUnshared()
+    {
+        QFETCH(bool, otherUnshared);
+        Env env(QStringLiteral("again-gone-") + QString::number(int(otherUnshared)), true);
+        env.settings.setValue(QString(keys::transfers::ShareCompleted), true);
+        BtNode a(env.root + QStringLiteral("/nodeA"));
+        QVERIFY(a.start());
+        const QString seed = env.root + QStringLiteral("/seed/") + kPack;
+        QStringList names;
+        QList<QByteArray> data;
+        for (int i = 0; i < 3; ++i) {   // file 0 of whole pieces (16 KiB): a third node can have all of it from B
+            names << QStringLiteral("Sample Gone %1.bin").arg(i + 1);
+            data << randomBytes((i < 2 ? 2 : 3) * 1024 * 1024 + 7919 * i, quint32(6190 + i));
+            writeFile(seed + QLatin1Char('/') + names.last(), data.last());
+        }
+        const QByteArray tor = makeTorrent(seed);
+        const QString tid = idOf(tor);
+        const QString torrentFile = env.root + QStringLiteral("/torrents/gone.torrent");
+        writeFile(torrentFile, tor);
+        QString err;
+        QCOMPARE(a.be->addTorrent(QString(), tor, env.root + QStringLiteral("/seed"), false, {}, &err), tid);
+        QVERIFY(QTest::qWaitFor([&] { return a.be->snapshot(tid).finished; }, 60000));
+        const QString folder = env.root + QStringLiteral("/incoming/") + kPack;
+        auto path = [&](int i) { return folder + QLatin1Char('/') + names.at(i); };
+        std::unique_ptr<BtNode> b;
+        QMetaObject::Connection listConn;
+        auto up = [&] {
+            b = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeB"), true, env.library.get());
+            if (!b->start()) return false;
+            env.engineUp(b->be, b->plugin.get());
+            listConn = QObject::connect(env.library.get(), &Library::sharedFilesUpdated, b->plugin.get(),
+                                        [p = b->plugin.get()](const QList<SharedFile> &l) { p->setSharedFiles(l); });
+            return true;
+        };
+        auto down = [&] {
+            env.engineDown(true);
+            QObject::disconnect(listConn);
+            b.reset();
+        };
+        struct Down { std::function<void()> f; ~Down() { f(); } } downAtEnd{[&] { if (b) down(); }};
+        QVERIFY(up());
+        Library *lib = env.library.get();
+        DownloadRequest r;
+        r.uri = torrentFile;
+        const QString id = env.engine->download(r);
+        QVERIFY(!id.isEmpty());
+        int tick = 0;
+        auto peerA = [&] { if (tick++ % 100 == 0 && b && b->be->torrents().contains(tid)) b->ctl->addPeer(tid, a.endpoint()); };
+        QVERIFY2(QTest::qWaitFor([&] { peerA(); return env.info(id).state == TransferState::Completed; }, 120000), qPrintable(env.info(id).statusText));
+        SharedFile sf;
+        QVERIFY(QTest::qWaitFor([&] {
+            return lib->sharedFileAt(path(0), &sf) && sf.hashed && lib->sharedFileAt(path(1), &sf) && sf.hashed && lib->sharedFileAt(path(2), &sf) && sf.hashed;
+        }, 60000));
+        shareNow(*b->plugin, lib->files());
+        QTest::qWait(3000);   // noted as shared
+        QVERIFY(!b->be->snapshot(tid).paused);
+        down();
+        a.be->removeTorrent(tid, false);   // nothing else serves it from now on
+        QVERIFY(QFile::remove(path(1)));   // while OctoMX is closed
+        if (otherUnshared)
+            lib->unshareFile(path(2));
+        env.library->stop(2000);
+        env.library.reset();
+        env.library = std::make_unique<Library>(&env.settings, env.db.get());
+        env.libraryStarted = false;
+        lib = env.library.get();
+        QVERIFY(up());
+        QVERIFY(QTest::qWaitFor([&] { return lib->scanComplete() && lib->sharedFileAt(path(0), nullptr); }, 60000));
+        shareNow(*b->plugin, lib->files());
+        if (otherUnshared) {
+            QVERIFY2(QTest::qWaitFor([&] { return b->be->snapshot(tid).paused && !b->be->snapshot(tid).unsharedFile.isEmpty(); }, 30000),
+                     qPrintable(env.info(id).statusText));
+            QTest::qWait(3000);
+            const TorrentSnapshot s0 = b->be->snapshot(tid);
+            qInfo("a remaining file unshared: paused %d unsharedFile '%s'; row: %s", int(s0.paused), qPrintable(QFileInfo(s0.unsharedFile).fileName()),
+                  qPrintable(env.info(id).statusText));
+            QCOMPARE(QFileInfo(s0.unsharedFile).fileName(), names.at(2));
+            QVERIFY(s0.paused);
+            QVERIFY2(!env.info(id).statusText.contains(QStringLiteral("seeding what it has")), qPrintable(env.info(id).statusText));
+            BtNode cnode(env.root + QStringLiteral("/nodeC"));
+            QVERIFY(cnode.start());
+            QCOMPARE(cnode.be->addTorrent(QString(), tor, env.root + QStringLiteral("/leech"), false, {}, &err), tid);
+            for (int i = 0; i < 16; ++i) {
+                if (i % 4 == 0) cnode.ctl->addPeer(tid, b->endpoint());
+                QTest::qWait(500);
+            }
+            QCOMPARE(cnode.be->snapshot(tid).totalDone, qint64(0));
+            QVERIFY(!QFileInfo::exists(path(1)));
+            return;
+        }
+        QVERIFY2(QTest::qWaitFor([&] { return env.info(id).statusText.contains(QStringLiteral("seeding what it has")); }, 30000),
+                 qPrintable(env.info(id).statusText + QStringLiteral(" / ") + b->be->snapshot(tid).notSeeding));
+        QTest::qWait(4000);
+        TorrentSnapshot sn = b->be->snapshot(tid);
+        qInfo("after the start: paused %d notSeeding '%s' filesMissing %d; row: %s", int(sn.paused), qPrintable(sn.notSeeding), int(sn.filesMissing),
+              qPrintable(env.info(id).statusText));
+        QVERIFY(!sn.paused);
+        QVERIFY(sn.notSeeding.isEmpty());
+        QVERIFY(sn.filesMissing);
+        QVERIFY2(env.info(id).statusText.contains(QStringLiteral("seeding what it has")), qPrintable(env.info(id).statusText));
+        {   // a third node that knows only B gets file 0 whole
+            BtNode cnode(env.root + QStringLiteral("/nodeC"));
+            QVERIFY(cnode.start());
+            QCOMPARE(cnode.be->addTorrent(QString(), tor, env.root + QStringLiteral("/leech"), false, {0}, &err), tid);
+            int k = 0;
+            QVERIFY2(QTest::qWaitFor([&] {
+                if (k++ % 100 == 0) cnode.ctl->addPeer(tid, b->endpoint());
+                return cnode.be->snapshot(tid).files.value(0).done == data.at(0).size();
+            }, 60000), qPrintable(QString::number(cnode.be->snapshot(tid).files.value(0).done)));
+        }
+        QVERIFY2(!QFileInfo::exists(path(1)), "the gone file was made again");
+        QCOMPARE(b->be->snapshot(tid).files.value(1).done < data.at(1).size(), true);
+        // a file the user unshares still stops it
+        lib->unshareFile(path(0));
+        QVERIFY2(QTest::qWaitFor([&] { return b->be->snapshot(tid).paused; }, 20000), qPrintable(env.info(id).statusText));
+        QTest::qWait(2000);
+        qInfo("unshared: notSeeding '%s' unsharedFile '%s'; row: %s", qPrintable(b->be->snapshot(tid).notSeeding),
+              qPrintable(QFileInfo(b->be->snapshot(tid).unsharedFile).fileName()), qPrintable(env.info(id).statusText));
+        QCOMPARE(QFileInfo(b->be->snapshot(tid).unsharedFile).fileName(), names.at(0));
+        QVERIFY2(!env.info(id).statusText.contains(QStringLiteral("seeding what it has")), qPrintable(env.info(id).statusText));
+        QCOMPARE(readFile(path(0)), data.at(0));
         QCOMPARE(readFile(path(2)), data.at(2));
     }
 };

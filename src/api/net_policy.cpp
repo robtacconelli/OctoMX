@@ -453,6 +453,99 @@ QString bindAddressFor(const Settings *s, bool *ok, QString *why, QString *logWh
     return h.toString();
 }
 
+QList<QHostAddress> announceAddresses(const QString &bound, const QList<QHostAddress> &all, bool withV6)
+{
+    QList<QHostAddress> out, loop;
+    const QHostAddress b(stripBrackets(bound.trimmed()));
+    if (!b.isNull() && b != QHostAddress::AnyIPv4 && b != QHostAddress::AnyIPv6 && b != QHostAddress::Any) {
+        out << b;
+        return out;
+    }
+    const bool v4only = b == QHostAddress::AnyIPv4;
+    for (const QHostAddress &a0 : all) {
+        QHostAddress a = a0;
+        a.setScopeId(QString());
+        if (a.isNull() || a.isLinkLocal()) continue;
+        const bool v6 = a.protocol() == QAbstractSocket::IPv6Protocol;
+        if (v6 && (v4only || !withV6)) continue;
+        if (a.isLoopback()) {
+            if (!loop.contains(a)) loop << a;
+        } else if (!out.contains(a)) {
+            out << a;
+        }
+    }
+    return out + loop;
+}
+
+bool localOnlyAddress(const QHostAddress &a0)
+{
+    QHostAddress a = a0;
+    a.setScopeId(QString());
+    bool mapped = false;
+    const quint32 m4 = a.toIPv4Address(&mapped);
+    if (mapped && a.protocol() == QAbstractSocket::IPv6Protocol) a = QHostAddress(m4);
+    if (a.isNull() || a.isLoopback() || a.isLinkLocal() || a.isUniqueLocalUnicast()) return true;
+    if (a.protocol() == QAbstractSocket::IPv4Protocol) {
+        const quint32 v = a.toIPv4Address();
+        return (v >> 24) == 10 || (v >> 20) == (172u << 4 | 1) || (v >> 16) == (192u << 8 | 168) || (v >> 22) == (100u << 2 | 1)
+            || v == 0;
+    }
+    return a.isEqual(QHostAddress::AnyIPv6);
+}
+
+bool virtualAdapter(const QString &name, const QString &humanName, bool virtualType)
+{
+    if (virtualType) return true;
+    static const char *const prefixes[] = {"docker", "veth", "virbr", "vmnet", "vboxnet", "br-", "lxcbr", "lxdbr", "podman",
+                                           "cni", "flannel", "vnet", "tun", "tap", "utun", "wg", "zt", "tailscale"};
+    const QString n = name.toLower();
+    for (const char *p : prefixes)
+        if (n.startsWith(QLatin1String(p))) return true;
+    static const char *const words[] = {"virtualbox", "vmware", "hyper-v", "vethernet", "wsl", "docker", "tap-windows",
+                                        "wireguard", "tailscale", "zerotier", "loopback"};
+    const QString h = humanName.toLower();
+    for (const char *w : words)
+        if (h.contains(QLatin1String(w))) return true;
+    return false;
+}
+
+QHostAddress endpointHost(const QString &endpoint)
+{
+    QString e = endpoint.trimmed();
+    if (e.startsWith(QLatin1Char('['))) {
+        const qsizetype end = e.indexOf(QLatin1Char(']'));
+        return end > 1 ? QHostAddress(e.mid(1, end - 1)) : QHostAddress();
+    }
+    if (e.count(QLatin1Char(':')) == 1) e = e.section(QLatin1Char(':'), 0, 0);
+    return QHostAddress(e);
+}
+
+QStringList addressesToTell(const QStringList &own, TellTo to, const QList<QHostAddress> &virtualHosts, bool loopbackMesh)
+{
+    QStringList out;
+    for (const QString &e : own) {
+        const QHostAddress h = endpointHost(e);
+        if (to == TellTo::I2pLink) {
+            if (h.isNull() && e.trimmed().toLower().endsWith(QLatin1String(".b32.i2p"))) out << e;
+            continue;
+        }
+        if (to == TellTo::Mesh && !h.isNull()) {
+            QHostAddress plain = h;
+            plain.setScopeId(QString());
+            if (localOnlyAddress(plain) && !(loopbackMesh && plain.isLoopback())) continue;
+            bool virt = false;
+            for (const QHostAddress &v : virtualHosts) {
+                QHostAddress pv = v;
+                pv.setScopeId(QString());
+                virt |= pv.isEqual(plain, QHostAddress::TolerantConversion);
+            }
+            if (virt) continue;
+        }
+        out << e;
+    }
+    return out;
+}
+
 bool proxyResolvesNames(const Settings *s)
 {
     const Policy p = fromSettings(s);
@@ -794,6 +887,12 @@ QNetworkReply *sendLink(QNetworkAccessManager *nam, QNetworkRequest req, const S
 bool redirectedHome(const QNetworkReply *reply)
 {
     return reply && reply->property(kRedirectedHome).toBool();
+}
+
+QByteArray replyBody(QNetworkReply *reply, qint64 max)
+{
+    if (!reply || !reply->isOpen()) return {};
+    return max < 0 ? reply->readAll() : reply->read(max);
 }
 
 QString redirectedHomeText()

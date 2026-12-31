@@ -6,6 +6,8 @@
 //   sigtermInModal SIGTERM while a dialog runs its own loop: the dialog is closed (rejected) at once and the quit
 //                  waits in the main loop; before, the whole quit ran inside the dialog's loop and the dialog's exec()
 //                  returned only after the core had shut down.
+//   both          [small-618] the core's quit on that disk takes seconds: its line names its stages and their ms
+//                  (the settings' syncs among them); the engine's, quick here, is written as before
 // Linux and macOS (SIGTERM).
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -60,6 +62,18 @@ private slots:
         QCOMPARE(m.captured(1), QStringLiteral("trayMenu"));
         QVERIFY2(m.captured(2).toInt() < 500, qPrintable(QStringLiteral("the menu stayed open %1 ms after the quit").arg(m.captured(2))));
         QVERIFY(text.contains(QLatin1String("core shut down")));
+        // [small-618] the long form of the core's line: every stage named, together the whole quit
+        const QRegularExpressionMatch q = QRegularExpression(QStringLiteral(
+            "core shut down in (\\d+) ms \\(memory record (\\d+), profile sweep (\\d+), streams (\\d+), engine (\\d+), router mappings (\\d+), "
+            "networks (\\d+), library (\\d+), bandwidth (\\d+), settings (\\d+), disk writer (\\d+), database (\\d+), running mark (\\d+)\\)\n")).match(text);
+        QVERIFY2(q.hasMatch(), qPrintable(text.right(3000)));
+        qint64 sum = 0;
+        for (int i = 2; i <= 13; ++i) sum += q.captured(i).toLongLong();
+        QCOMPARE(sum, q.captured(1).toLongLong());
+        QVERIFY2(q.captured(10).toLongLong() >= 1500, qPrintable(q.captured(0)));   // the settings: at least one sync of 1.5 s
+        // the engine (no download) was quick: its line as before
+        QVERIFY2(QRegularExpression(QStringLiteral("mx\\.engine: engine shut down in \\d+ ms: every download is saved\n")).match(text).hasMatch(),
+                 qPrintable(text.right(3000)));
     }
 
     void sigtermInModal()

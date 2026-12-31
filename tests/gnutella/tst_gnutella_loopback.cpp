@@ -236,6 +236,10 @@ void TstGnutellaLoopback::searchAndHit()
     QCOMPARE(s.user.address, QStringLiteral("127.0.0.1:%1").arg(m_b->plugin->listenPort()));
     QCOMPARE(s.extra.value(QStringLiteral("vendor")).toString(), QStringLiteral("OctoMX"));
     QVERIFY(s.extra.value(QStringLiteral("browse")).toBool());
+    // the source carries what its own hit said (SHA-1 and tiger tree root), for the core to count and check
+    const mx::FileHashes said = mx::FileHashes::fromVariant(s.extra.value(QStringLiteral("hashes")).toMap());
+    QCOMPARE(said.sha1, m_f1.hashes.sha1);
+    QCOMPARE(said.tth, m_f1.hashes.tth);
     QCOMPARE(s.freeSlots, 1);
     QVERIFY(s.uri.startsWith(QLatin1String("gnutella://127.0.0.1:")));
     QVERIFY(m_up->queriesRouted > routedBefore);

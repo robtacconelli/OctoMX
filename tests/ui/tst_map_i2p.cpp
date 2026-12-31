@@ -469,6 +469,29 @@ private slots:
         QString error;
         QVERIFY2(themes::Manager::instance()->choose(QStringLiteral("classic"), &error), qPrintable(error));
     }
+
+    // [kadfit-618] the low windows (maptest::lowWindowLies) at 100, 150 and 200 % (a new window for each scale: it is
+    // chosen at the start); the last test of the suite
+    void lowWindows_data()
+    {
+        QTest::addColumn<double>("scale");
+        for (const double f : {1.0, 1.5, 2.0}) QTest::addRow("%d %%", int(f * 100)) << f;
+    }
+    void lowWindows()
+    {
+        QFETCH(double, scale);
+        if (const QString why = maptest::scaleNotUsedHere(scale); !why.isEmpty()) QSKIP(qPrintable(why));
+        if (scale != 1.0) {                                             // (the suite runs at 100 % until here)
+            m_app.stop();
+            setUiScale(scale);
+            installClassicLook(qApp);
+            initTestCase();
+            if (QTest::currentTestFailed()) return;
+        }
+        tab()->showMap(testMap(), testHour());
+        const QString low = maptest::lowWindowLies(m_app.mw, tab());
+        QVERIFY2(low.isEmpty(), qPrintable(low));
+    }
 };
 
 int main(int argc, char **argv)

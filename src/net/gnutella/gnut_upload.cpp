@@ -42,6 +42,9 @@ UploadSession::UploadSession(ServeHost *host, QTcpSocket *sock, const QByteArray
     });
     m_reportTimer.setInterval(1000);
     connect(&m_reportTimer, &QTimer::timeout, this, [this] {
+        // [upspeed-618] the Speed column: all written to the connection less what waits in our socket and, as far as the
+        // system tells, in its queue; a meter of its own beside the rules' (checkStall())
+        if (m_sock) m_shown.sample(m_clock.elapsed(), m_written, unsent());
         report(true);
         checkStall();
     });
@@ -105,6 +108,7 @@ void UploadSession::writeMeta(const QByteArray &bytes)
     // [glue-3] response headers / small bodies (THEX, 503 queue answers) count as protocol traffic
     if (m_host->limiter()) m_host->limiter()->accountTraffic(mx::RateLimiter::Up, mx::Net::Gnutella, bytes.size(), 0);
     m_sock->write(bytes);
+    m_written += bytes.size();   // [stall-618] r2 m_taken
 }
 
 void UploadSession::onReadyRead()
@@ -343,6 +347,7 @@ void UploadSession::serveFile(const HeaderBlock &req, const mx::SharedFile &f, b
         m_info.peer.id = m_peer.toString();
         m_info.peer.address = m_peer.toString();
         m_info.peer.name = ipToString(m_peer.ip);
+        m_info.uploadUser = ipToString(m_peer.ip);   // [uprow-618] the next connection of this address goes on in its row
         mx::TransferSource ts;
         ts.net = mx::Net::Gnutella;
         ts.user = m_info.peer;
@@ -364,7 +369,7 @@ void UploadSession::serveFile(const HeaderBlock &req, const mx::SharedFile &f, b
         m_queued = r == 0;
         if (r == 1) {
             m_haveSlot = true;
-            m_slow.reset(m_sentTotal - unsent());   // [ed2kslots-617] r2
+            m_slow.reset(m_taken.taken(m_written, unsent()));   // [ed2kslots-617] r2; [stall-618] mx::TakenMeter
             m_noTakeMs = 0;   // [ed2kslots-617] r3
             m_noTakeLastMs = -1;
         } else {
@@ -428,6 +433,7 @@ void UploadSession::serveFile(const HeaderBlock &req, const mx::SharedFile &f, b
     m_info.state = mx::TransferState::Transferring;
     m_info.statusText = MX_TT("Uploading");
     if (!m_rateClock.isValid()) m_rateClock.start();
+    if (!m_reportTimer.isActive()) m_shown.reset();   // [upspeed-618] a new row (the next range of the same row goes on)
     m_reportTimer.start();
     report(true);
     pump();
@@ -452,6 +458,7 @@ void UploadSession::pump()
             return;
         }
         m_sock->write(data);
+        m_written += data.size();   // [stall-618] r2 m_taken
         if (m_host->limiter() && exempt) m_host->limiter()->accountExempt(mx::RateLimiter::Up, mx::Net::Gnutella, data.size(), data.size());
         else if (m_host->limiter()) m_host->limiter()->accountTraffic(mx::RateLimiter::Up, mx::Net::Gnutella, data.size(), data.size());
         m_offset += data.size();
@@ -488,7 +495,7 @@ void UploadSession::checkStall()
 {
     if (m_done || !m_haveSlot || !m_sock) return;
     const qint64 now = m_clock.elapsed(), left = unsent();
-    const qint64 taken = m_sentTotal - left;
+    const qint64 taken = m_taken.taken(m_written, left);   // [stall-618] mx::TakenMeter, of the connection (r2)
     // [ed2kslots-617] r3 the time without a byte taken (kNoTakeCloseMs), gaps of the clock left out
     if (taken != m_noTakeTaken) m_noTakeMs = 0;
     else if (m_noTakeLastMs >= 0 && !mx::sampleGap(m_noTakeLastMs, now)) m_noTakeMs += now - m_noTakeLastMs;
@@ -573,6 +580,7 @@ void UploadSession::report(bool force)
     // multi-source download asks range after range: tying it to "a request is running" showed 0 B/s
     // while 700 KB/s went out, under wine nearly always); it falls to 0 within a second of silence
     m_info.rateUpBps = m_rateBps;
+    m_info.shownUpBps = m_shown.rowBps();   // [upspeed-618]
     if (!m_info.sources.isEmpty()) {
         m_info.sources[0].bytes = m_sentTotal;
         m_info.sources[0].rateBps = m_info.rateUpBps;
@@ -588,6 +596,7 @@ void UploadSession::endUpload(mx::TransferState st, const mx::TypedText &text)
     m_info.state = st;
     m_info.statusText = text;
     m_info.rateUpBps = 0;
+    m_info.shownUpBps = 0;   // [upspeed-618]
     // [up-1] bytes really sent: what is still in the socket's buffer when the connection ends never left
     m_info.done = qMax<qint64>(0, m_sentTotal - (m_sock && m_sock->state() != QAbstractSocket::ConnectedState ? m_sock->bytesToWrite() : 0));
     if (!m_info.sources.isEmpty()) {

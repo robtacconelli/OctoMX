@@ -238,6 +238,7 @@ void Ed2kPlugin::setSharedFiles(const QList<mx::SharedFile> &files)
 {
     // [i2p-616] the core keeps one file per eD2k hash; the Connection Test counts shared files, as the local API does
     m_copies.clear();
+    m_copies.reserve(files.size());   // [i77c-618]
     for (const mx::SharedFile &f : files)
         if (f.hashes.ed2k.size() == 16 && f.size > 0) ++m_copies[f.hashes.ed2k];
     m_core->setSharedFiles(files);

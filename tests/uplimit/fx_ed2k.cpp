@@ -46,6 +46,9 @@ public:
     qint64 stopReadAfterMs = -1, readAgainAfterMs = -1, stopAskAfterMs = -1;
     qint64 fastAfterMs = -1;   // [ed2kslots-617] r2 slow, then from that many ms after its first data it reads all
     qint64 askEveryMs = -1;    // [ed2kslots-617] r2 one block at a time, asked that often
+    qint64 burstBytes = 0, burstEveryMs = -1, burstLeft = 0;   // [i69b-618] DownOpts::burstBytes
+    QTimer burstTick;
+    QElapsedTimer burstClock;
     DownOpts::Ask habit = DownOpts::Ask::EachBlock;   // [upwin-617]
     qint64 askBytes = 0;          // [rev-upwin]
     QByteArray lastAskPayload;    // [rev-upwin]
@@ -97,6 +100,8 @@ public:
         habit = o.ask;   // [upwin-617]
         askBytes = o.askBytes;   // [rev-upwin]
         askBlocks = o.askBlocks;   // [upwin-617] r2
+        burstBytes = o.burstBytes;   // [i69b-618]
+        burstEveryMs = o.burstEveryMs;
         if (o.reaskEveryMs > 0) {   // [rev-upwin]
             QObject::connect(&reaskTick, &QTimer::timeout, this, [this] {
                 if (accepted && !lastAskPayload.isEmpty()) send(e::PROT_EDONKEY, e::OP_REQUESTPARTS, lastAskPayload);
@@ -107,7 +112,7 @@ public:
             QObject::connect(&askTick, &QTimer::timeout, this, [this] { if (accepted) ask(); });
             askTick.start(250);
         }
-        const bool small = slowBps > 0 || stopReadAfterMs >= 0;   // [ed2kslots-617] what it does not read stays with the uploader
+        const bool small = slowBps > 0 || stopReadAfterMs >= 0 || burstEveryMs > 0;   // [ed2kslots-617] what it does not read stays with the uploader
         if (o.exempt && !sock.bind(exemptAddress(), 0)) return false;
         if (small) {
             sock.setReadBufferSize(4096);
@@ -137,6 +142,17 @@ public:
             slowTick.setTimerType(Qt::PreciseTimer);
             slowClock.start();
             slowTick.start(50);
+        }
+        if (burstEveryMs > 0) {   // [i69b-618] a burst: burstBytes may be read now, then nothing until the next
+            QObject::connect(&burstTick, &QTimer::timeout, this, [this] {
+                if (!burstClock.isValid() || burstClock.elapsed() >= burstEveryMs) {
+                    burstClock.start();
+                    burstLeft = burstBytes;
+                }
+                take();
+            });
+            burstTick.setTimerType(Qt::PreciseTimer);
+            burstTick.start(20);
         }
         sock.connectToHost(QHostAddress::LocalHost, port);
         if (!sock.waitForConnected(5000)) return false;
@@ -241,7 +257,15 @@ public:
     void take()
     {
         if (paused) return;   // [ed2kslots-617] the socket stays open, nothing is read
-        if (slowBps > 0) {
+        if (burstEveryMs > 0) {   // [i69b-618]
+            const qint64 n = qMin<qint64>(burstLeft, sock.bytesAvailable());
+            if (n > 0) {
+                const QByteArray chunk = sock.read(n);
+                m_buf += chunk;
+                m_wireRead += chunk.size();
+                burstLeft -= chunk.size();
+            }
+        } else if (slowBps > 0) {
             const qint64 n = qMin<qint64>(allowance, sock.bytesAvailable());
             if (n > 0) {
                 const QByteArray chunk = sock.read(n);
@@ -511,6 +535,12 @@ bool ed2kUploaderOpen(Side *side, Down *d)
     auto *s = dynamic_cast<Ed2kSide *>(side);
     e::PeerConnection *pc = s ? s->connectionOf(d) : nullptr;
     return pc && pc->isOpen();
+}
+
+// [mac-617] it asks for nothing more from now on (DownOpts::stopAskAfterMs, decided later)
+void ed2kStopAsking(Down *d)
+{
+    if (auto *x = dynamic_cast<SlotPeer *>(d)) x->stopAskAfterMs = 0;
 }
 
 bool ed2kConnected(Down *d)

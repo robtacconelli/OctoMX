@@ -65,7 +65,10 @@ cd src/boost-1.92.0 && ./bootstrap.sh --with-toolset=gcc && ./b2 --build-dir=bui
 ```
 
 **libtorrent-rasterbar** (first OctoMX's changes: `patch -d src/libtorrent-rasterbar-2.1.3 -p1 < <patch>` for each
-`../tools/patches/libtorrent-rasterbar-2.1.3-*.patch`, each says why; the scripts apply them once to the unpacked source)
+`../tools/patches/libtorrent-rasterbar-2.1.3-*.patch`, each says why; the scripts apply them once to the unpacked source,
+and unpack it again when a patch changed. Their level, `OCTOMX_LT_PATCH_LEVEL` in libtorrent/version.hpp (from the patch
+-i2p-acceptor), goes up with each new patch, and OctoMX builds only against its own level (src/net/bt/bt_worker.cpp):
+4 since 6.18, whose -trust-points keeps a peer's trust points in the range of their field)
 ```
 cmake -S src/libtorrent-rasterbar-2.1.3 -B build/<t>/libtorrent <common> [toolchain] -DCMAKE_CXX_STANDARD=17 \
   -DOPENSSL_ROOT_DIR=$P -DOPENSSL_USE_STATIC_LIBS=ON -DBoost_ROOT=$P \

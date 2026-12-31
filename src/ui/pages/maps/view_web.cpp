@@ -17,6 +17,7 @@
 #include "mx/maps/web_map.h"
 #include "mx/services.h"
 #include "mx/settings_keys.h"
+#include "mx/typed_text.h"
 #include "ui/kit/address_privacy.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/core_text.h"
@@ -107,6 +108,7 @@ private:
     struct SearchLayout {
         QList<const MapStep *> steps;    // those asked first, each group in the order of the list
         int shown = 0, pitch = 0, labelW = 0, left = 0, right = 0, bottom = 0;
+        bool axis = true, room = true;   // [kadfit-618] the time axis; a line of room at all
         qint64 started = 0, last = 0;
         double most = 0;
         double xOf(qint64 at) const { return left + qBound(0.0, double(at - started) / most, 1.0) * (right - left); }
@@ -118,6 +120,12 @@ private:
     void paintResults(QPainter &p, const QRect &r, QList<MapHit> &hits) const;
     void paintDay(QPainter &p, const QRect &r, QList<MapHit> &hits) const;
     void paintMore(QPainter &p, const QRect &where, int align, qint64 more) const;
+    // [kadfit-618] the rows of a list picture (the last search, the day) in a canvas `height` high
+    struct ListRows {
+        int shown = 0, pitch = 0, axisH = 0;
+        bool room = true;                // a line of room at all
+    };
+    static ListRows listRows(int all, int height, const QFontMetrics &fm, int most);
 
     QSet<QString> m_nodes;                              // the ids of the map's nodes (a step of a removed index has none)
     MapPane *m_searchPane = nullptr, *m_resultsPane = nullptr, *m_dayPane = nullptr;
@@ -151,7 +159,12 @@ QString WebView::stateText(const NetRow &r)
                              //: Networks page, the Web tab: a web search index that does not work. %1: why ("HTTP 403, refused by the site")
                              : tr("Fails: %1").arg(coreText(withoutOthersValues(why)));   // [6.17] a network error can name the host
     }
-    case Off: return tr("Switched off");
+    case Off:
+        // [localidx-618] review: an index of the user's own network that waits for the user's yes says why, with the words
+        // of its row (the plugin's texts)
+        if (r.hasServer && r.server.localAsk != LocalAsk::None)
+            return words::paren(tr("Switched off"), coreText(r.server.localAskRefused ? MX_TT("not allowed by you") : MX_TT("waits for your answer")));
+        return tr("Switched off");
     case NetworkOff: return tr("Not used");
     case NoAnswerYet: break;
     }
@@ -365,11 +378,12 @@ WebView::SearchLayout WebView::searchLayout(const MapRun &run, const QRect &r, c
     for (const bool asked : {true, false})
         for (const MapStep &s : run.steps)
             if ((webOf(s).state != St::NotAsked) == asked) g.steps << &s;
-    const int axisH = fm.height() + S(4);
-    const int room = qMax(1, (r.height() - axisH - S(4)) / fm.height());
-    g.shown = g.steps.size() <= room ? int(g.steps.size()) : qMax(1, room - 1);
-    const int lines = g.shown < g.steps.size() ? g.shown + 1 : g.shown;
-    g.pitch = qBound(fm.height(), (r.height() - axisH - S(4)) / lines, S(32));
+    const ListRows rows = listRows(int(g.steps.size()), r.height(), fm, S(32));
+    const int axisH = rows.axisH;
+    g.axis = axisH > 0;
+    g.room = rows.room;
+    g.shown = rows.shown;
+    g.pitch = rows.pitch;
     int wordsW = 0;
     for (int i = 0; i < g.shown; ++i) {
         g.labelW = qMax(g.labelW, fm.horizontalAdvance(nameOf(*g.steps.at(i))));
@@ -444,11 +458,34 @@ void WebView::paintSearch(QPainter &p, const QRect &r, QList<MapHit> &hits) cons
         return;
     const QFontMetrics fm(p.font());
     const SearchLayout g = searchLayout(*run, r, fm);
-    paintSearchAxis(p, r, g, fm);
+    if (!g.room) return;
+    if (g.axis) paintSearchAxis(p, r, g, fm);
     for (int i = 0; i < g.shown; ++i)
         paintStep(p, hits, QRect(r.left(), r.top() + S(3) + i * g.pitch, r.width(), g.pitch), g, *g.steps.at(i), fm);
     if (g.shown < g.steps.size())
         paintMore(p, QRect(r.left() + S(4), r.top() + S(3) + g.shown * g.pitch, r.width() - S(8), g.pitch), Qt::AlignLeft, g.steps.size() - g.shown);
+}
+
+// [maps-3] rows that do not fit leave a line of their own for "and 3 more", not the axis's words, and at least one row is
+// shown. [kadfit-618] Where that leaves the canvas (a low window) as the bars of the maps (mapdraw::bars): the rows before
+// the axis's words, as many as fit with the line of the others (none but that line, if need be); lower than a line
+// nothing. Where it fits nothing changes
+WebView::ListRows WebView::listRows(int all, int height, const QFontMetrics &fm, int most)
+{
+    ListRows l;
+    l.axisH = fm.height() + S(4);
+    const int room = qMax(1, (height - l.axisH - S(4)) / fm.height());
+    l.shown = all <= room ? all : qMax(1, room - 1);
+    int lines = l.shown < all ? l.shown + 1 : l.shown;
+    l.pitch = qBound(fm.height(), (height - l.axisH - S(4)) / lines, most);
+    if (S(3) + lines * l.pitch <= height) return l;
+    if ((height - l.axisH - S(4)) / fm.height() < qMin(all, 2)) l.axisH = 0;
+    const int fit = (height - l.axisH - S(4)) / fm.height();
+    l.room = fit > 0;
+    l.shown = all <= fit ? all : qMax(0, fit - 1);
+    lines = l.shown < all ? l.shown + 1 : l.shown;
+    l.pitch = qBound(fm.height(), (height - l.axisH - S(4)) / qMax(1, lines), most);
+    return l;
 }
 
 // a picture with too little room for every row
@@ -510,12 +547,10 @@ void WebView::paintDay(QPainter &p, const QRect &r, QList<MapHit> &hits) const
     if (nodes.isEmpty())
         return;
     const QFontMetrics fm(p.font());
-    const int axisH = fm.height() + S(4), all = int(nodes.size());
-    const int room = qMax(1, (r.height() - axisH - S(4)) / fm.height());
-    // [maps-3] as the last search: rows that do not fit leave a line of their own for "and 3 more", not the axis's words
-    const int shown = all <= room ? all : qMax(1, room - 1);
-    const int lines = shown < all ? shown + 1 : shown;
-    const int pitch = qBound(fm.height(), (r.height() - axisH - S(4)) / lines, S(27));
+    const int all = int(nodes.size());
+    const ListRows rows = listRows(all, r.height(), fm, S(27));   // as the last search
+    if (!rows.room) return;
+    const int axisH = rows.axisH, shown = rows.shown, pitch = rows.pitch;
     int labelW = 0;
     for (int i = 0; i < shown; ++i) labelW = qMax(labelW, fm.horizontalAdvance(ServerModel::nodeName(Net::Web, *nodes.at(i))));
     labelW = qMin(labelW, r.width() * 2 / 5);
@@ -550,9 +585,11 @@ void WebView::paintDay(QPainter &p, const QRect &r, QList<MapHit> &hits) const
     }
     const QRect under(left, r.bottom() - axisH + S(2), width, fm.height());
     p.setPen(color(colors::GraphText));
-    //: a chart of the last day: its left end
-    draw::text(&p, under, Qt::AlignLeft, tr("24 h ago"));
-    draw::text(&p, under, Qt::AlignRight, words::chartNow());
+    if (axisH > 0) {
+        //: a chart of the last day: its left end
+        draw::text(&p, under, Qt::AlignLeft, tr("24 h ago"));
+        draw::text(&p, under, Qt::AlignRight, words::chartNow());
+    }
     if (shown < all) paintMore(p, QRect(r.left() + S(4), r.top() + S(3) + shown * pitch, r.width() - S(8), pitch), Qt::AlignLeft, all - shown);
 }
 

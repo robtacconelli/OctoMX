@@ -135,14 +135,17 @@ private slots:
         QVERIFY(hadAtPause < 3 * 1024 * 1024);
         qInfo("first row of b1 ended: %s, %lld bytes", qPrintable(rowOf(b1).statusText), rowOf(b1).done);
 
-        // b1 goes on, now also for two.bin, which only A has (b2 may give it the rest of one.bin): a new running
-        // row (b1 dials A, or A dials b1, on a new link: libtorrent goes on counting from what it sent b1 before,
-        // and that is not this upload's)
+        // b1 goes on, now also for two.bin, which only A has (b2 may give it the rest of one.bin): a running row
+        // again (b1 dials A, or A dials b1, on a new link: libtorrent goes on counting from what it sent b1 before,
+        // and that is not this upload's). [uprow-618] One row per user and file: at the address its row had (A
+        // dialled it) the ended row goes on, with what it had and what comes now; from another port (b1 dialled A)
+        // it is another peer to the list, a new row with the new upload's bytes only
+        const qint64 firstHad = rowOf(b1).done;
         QSet<QString> before;
         for (const TransferInfo &t : tracker.uploads()) before.insert(t.id);
         auto newRow = [&] {
             for (const TransferInfo &t : tracker.uploads())
-                if (!before.contains(t.id) && t.state == TransferState::Transferring && t.rateUpBps > 0) return t;
+                if ((!before.contains(t.id) || t.id == firstId) && t.state == TransferState::Transferring && t.rateUpBps > 0) return t;
             return TransferInfo();
         };
         b1.be->setWantedFiles(id, {one, two});
@@ -164,10 +167,12 @@ private slots:
                                 .arg(a.snap(id).peers + a.snap(id).seeds)
                                 .arg(a.snap(id).statusText)));
         const TransferInfo again = newRow();
-        QVERIFY(again.id != firstId);
+        const bool sameRow = again.id == firstId;
+        const qint64 newBytes = again.done - (sameRow ? firstHad : 0);
         const qint64 sinceResume = b1.snap(id).totalDone - hadAtPause;   // read after: it only grows
-        QVERIFY2(again.done > 0 && again.done <= sinceResume + 512 * 1024,
-                 qPrintable(QStringLiteral("%1 bytes, b1 got %2 since; %3").arg(again.done).arg(sinceResume).arg(rowsText())));
+        QVERIFY2(newBytes > 0 && newBytes <= sinceResume + 512 * 1024,
+                 qPrintable(QStringLiteral("%1 bytes (%2 the row), b1 got %3 since; %4").arg(newBytes).arg(again.done).arg(sinceResume).arg(rowsText())));
+        qInfo("b1 goes on in %s", sameRow ? "its ended row" : "a new row (another port)");
         const int r = ups.rowOfId(again.id);
         QVERIFY(r >= 0);
         QCOMPARE(ups.data(ups.index(r, transfers::DFileUp), Qt::DisplayRole).toString(), fmt::rate(ups.transferAt(r).rateUpBps));

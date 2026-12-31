@@ -39,6 +39,18 @@ User toggles from the Networks page (`connectServer`/`disconnectServer`) are sto
 provider is disabled instead. `ServerEntry::isStatic` is set for exactly the providers it deletes, so the
 Networks page offers Remove only for them.
 
+[localidx-618] A provider of the user's files whose requests all go to this computer or its network
+(`ProviderDef::side` is Local; a definition that mixes the two sides is refused, 6.17) is not used until the
+user said yes to it once in the window (`needsLocalAnswer()`). Until then it is off whatever its toggle says,
+`connectServer` leaves it off, and its row carries `ServerEntry::localAsk` / `localAskKey`; the main window
+asks one question for all that wait (`src/ui/pages/networks/local_indexes.cpp`), Switch On asks for one that
+was refused. The answer is stored in `web/localIndexAnswers` (`{id: {"sha256": <fingerprint>, "allow": bool}}`,
+the fingerprint being SHA-256 of the merged definition object) and goes when the definition changes, is no
+local one any more, or is gone. Built-in providers as shipped are never asked about. The question names
+every place the definition makes OctoMX send requests to without a click (`localAskHost`: the host:port of
+`request.url` and of `details.url`, each once); its homepage, result links and trackers are only used when the
+user opens or downloads something.
+
 ### Which built-in providers are enabled by default (one place)
 
 The top-level `"defaults"` object of the built-in `providers/providers.json` is the only place that

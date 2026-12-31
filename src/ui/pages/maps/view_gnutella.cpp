@@ -617,7 +617,11 @@ void GnutellaView::paintTable(QPainter &p, const QRect &r, QList<MapHit> &hits) 
                             linkedCount == 0 ? tr("No ultrapeer is connected yet.")
                                              //: Gnutella: how many of the connected ultrapeers have the search table as it is now
                                              : tr("Ultrapeers that have it: %1 of %2").arg(fmt::number(current), fmt::number(linkedCount))};
-    const int textH = int(lines.size()) * fm.height() + S(4);
+    // [kadfit-618] in a canvas too low for both lines (a low window) the first one, or none: nothing above the canvas;
+    // the tip has them all. Where they fit nothing changes
+    int written = int(lines.size());
+    while (written > 0 && r.bottom() - (written * fm.height() + S(4)) + S(2) < r.top()) --written;
+    const int textH = written * fm.height() + S(4);
     const QRect grid = r.adjusted(S(5), S(5), -S(5), -textH - S(2));
     if (!cells.isEmpty() && grid.width() > 0 && grid.height() > 0) {
         int columns = 16;
@@ -645,7 +649,7 @@ void GnutellaView::paintTable(QPainter &p, const QRect &r, QList<MapHit> &hits) 
     }
     p.setPen(color(colors::GraphText));
     int y = r.bottom() - textH + S(2);
-    for (const QString &t : lines) {
+    for (const QString &t : lines.first(written)) {
         draw::text(&p, QRect(r.left() + S(5), y, r.width() - S(10), fm.height()), Qt::AlignLeft, fmt::elide(t, fm, r.width() - S(10)));
         y += fm.height();
     }

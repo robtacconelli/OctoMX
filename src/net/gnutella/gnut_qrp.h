@@ -18,6 +18,7 @@ quint32 qrpHash(const QString &s, int bits);
 // up to 2 trailing characters while at least 3 remain (our own choice; QRP leaves prefix
 // handling to the implementation).
 QStringList qrpWordsForName(const QString &fileName);
+QStringList qrpWordsForKeywords(const QStringList &keywords);   // [i77c-618] the same, from splitKeywords() of the name
 
 class QrpTable {
 public:
@@ -27,6 +28,7 @@ public:
     void clear();
     void addWord(const QString &w);
     void addFileName(const QString &name);
+    void addKeywords(const QStringList &keywords);   // [i77c-618] addFileName() from splitKeywords() of the name
     void addUrn(const QString &urn);              // "urn:sha1:XXXX"
     void setSlot(int i) { if (i >= 0 && i < m_slots && !m_present.testBit(i)) { m_present.setBit(i); ++m_filled; } }
     bool containsHash(quint32 h) const { return h < quint32(m_slots) && m_present.testBit(int(h)); }

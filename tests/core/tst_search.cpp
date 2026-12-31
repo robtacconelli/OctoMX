@@ -82,19 +82,25 @@ private slots:
         auto r1 = m.add(FakePlugin::makeHit(QStringLiteral("song.mp3"), 5 * MB, ed2k('a'), Net::ED2K, QStringLiteral("u1")));
         QVERIFY(r1.added);
         QCOMPARE(m.hits().at(0).key, QStringLiteral("ed2k:") + QString::fromLatin1(h('a', 16).toHex()));
-        // same ed2k from another user/network → merged, hashes combined
+        // same ed2k from another user/network → merged; what an OctoMX answer adds is its claim, not the row's
+        // identity (an answer could name the real hash beside hashes of its choosing)
         auto r2 = m.add(FakePlugin::makeHit(QStringLiteral("Song (better name).mp3"), 5 * MB, both, Net::Overlay, QStringLiteral("u2")));
         QVERIFY(!r2.added);
         QCOMPARE(r2.index, 0);
         QCOMPARE(m.size(), 1);
         QCOMPARE(m.hits().at(0).sources.size(), 2);
-        QCOMPARE(m.hits().at(0).hashes.sha1, both.sha1);
+        QVERIFY(m.hits().at(0).hashes.sha1.isEmpty());
+        QCOMPARE(FileHashes::fromVariant(m.hits().at(0).sources.at(1).extra.value(QStringLiteral("hashes")).toMap()).sha1, both.sha1);
         QCOMPARE(m.hits().at(0).fileName, QStringLiteral("Song (better name).mp3"));   // longest name wins
-        // now a sha1-only hit joins through the learned sha1
+        // a sha1-only hit joins by name and size only, as a copy to be confirmed
         auto r3 = m.add(FakePlugin::makeHit(QStringLiteral("song.mp3"), 5 * MB, sha1('s'), Net::Gnutella, QStringLiteral("u3")));
         QCOMPARE(r3.index, 0);
         QCOMPARE(m.hits().at(0).sources.size(), 3);
-        QVERIFY(!m.hits().at(0).sources.at(2).extra.value(QStringLiteral("candidate")).toBool());
+        QVERIFY(m.hits().at(0).sources.at(2).extra.value(QStringLiteral("candidate")).toBool());
+        // a result of another network that names both kinds makes them the row's (the OctoMX answer alone did not)
+        auto r4 = m.add(FakePlugin::makeHit(QStringLiteral("song.mp3"), 5 * MB, both, Net::Gnutella, QStringLiteral("u3")));   // u3 again
+        QCOMPARE(r4.index, 0);
+        QCOMPARE(m.hits().at(0).hashes.sha1, both.sha1);
         // the same source again only refreshes it
         SearchHit again = FakePlugin::makeHit(QStringLiteral("song.mp3"), 5 * MB, ed2k('a'), Net::ED2K, QStringLiteral("u1"));
         again.sources[0].freeSlots = 3;
@@ -183,6 +189,44 @@ private slots:
         QCOMPARE(m.hits().last().key, QStringLiteral("btih:%1:3").arg(QString::fromLatin1(h('b', 20).toHex())));
     }
 
+    // A row of OctoMX answers only: a click on it makes its identity what the download checks. That is the one kind
+    // its key is made of (eD2k, else SHA-1); the other kinds an answer names stay that user's word on its source (a
+    // wrong SHA-1 named beside the real eD2k hash would fail the genuine file)
+    void overlayOnlyRowKeepsItsKeyKind()
+    {
+        SearchMerger m;
+        FileHashes both = ed2k('e');
+        both.sha1 = h('w', 20);
+        both.md5 = h('m', 16);
+        auto r1 = m.add(FakePlugin::makeHit(QStringLiteral("Sample Show.mkv"), 7 * MB, both, Net::Overlay, QStringLiteral("u1")));
+        QVERIFY(r1.added);
+        QCOMPARE(m.hits().at(0).hashes.ed2k, both.ed2k);
+        QVERIFY(m.hits().at(0).hashes.sha1.isEmpty());
+        QVERIFY(m.hits().at(0).hashes.md5.isEmpty());
+        QCOMPARE(FileHashes::fromVariant(m.hits().at(0).sources.at(0).extra.value(QStringLiteral("hashes")).toMap()).sha1, both.sha1);
+        // a second answer: still the key's kind only, each source keeps what it said
+        FileHashes other = ed2k('e');
+        other.sha1 = h('x', 20);
+        auto r2 = m.add(FakePlugin::makeHit(QStringLiteral("Sample Show.mkv"), 7 * MB, other, Net::Overlay, QStringLiteral("u2")));
+        QCOMPARE(r2.index, 0);
+        QVERIFY(m.hits().at(0).hashes.sha1.isEmpty());
+        QCOMPARE(FileHashes::fromVariant(m.hits().at(0).sources.at(1).extra.value(QStringLiteral("hashes")).toMap()).sha1, other.sha1);
+        // the first user's answer again: its claim stays its own
+        m.add(FakePlugin::makeHit(QStringLiteral("Sample Show.mkv"), 7 * MB, both, Net::Overlay, QStringLiteral("u1")));
+        QCOMPARE(FileHashes::fromVariant(m.hits().at(0).sources.at(0).extra.value(QStringLiteral("hashes")).toMap()).sha1, both.sha1);
+        // a SHA-1-only answer: its row's identity is that SHA-1
+        auto r3 = m.add(FakePlugin::makeHit(QStringLiteral("Other Show.mkv"), 9 * MB, sha1('q'), Net::Overlay, QStringLiteral("u3")));
+        QVERIFY(r3.added);
+        QCOMPARE(m.hits().at(r3.index).hashes.sha1, h('q', 20));
+        // a result of another network brings its own kinds
+        FileHashes real = ed2k('e');
+        real.sha1 = h('w', 20);
+        auto r4 = m.add(FakePlugin::makeHit(QStringLiteral("Sample Show.mkv"), 7 * MB, real, Net::Gnutella, QStringLiteral("u4")));
+        QCOMPARE(r4.index, 0);
+        QCOMPARE(m.hits().at(0).hashes.sha1, real.sha1);
+        QVERIFY(m.hits().at(0).hashes.md5.isEmpty());
+    }
+
     void retroMergeOfLinkedRows()
     {
         SearchMerger m;
@@ -191,15 +235,20 @@ private slots:
         m.add(FakePlugin::makeHit(QStringLiteral("a-renamed.iso"), 700 * MB, sha1('s'), Net::Gnutella, QStringLiteral("u2")));
         QCOMPARE(m.size(), 3);
         const QString sha1Key = m.hits().at(2).key;
-        // a hit carrying both hashes proves rows 0 and 2 are one file
         FileHashes both = ed2k('e');
         both.sha1 = h('s', 20);
-        auto r = m.add(FakePlugin::makeHit(QStringLiteral("a.iso"), 700 * MB, both, Net::Overlay, QStringLiteral("u3")));
+        // an OctoMX answer that names both proves nothing: the answering user's word only
+        auto ro = m.add(FakePlugin::makeHit(QStringLiteral("a.iso"), 700 * MB, both, Net::Overlay, QStringLiteral("u4")));
+        QCOMPARE(ro.index, 0);
+        QVERIFY(ro.removedKeys.isEmpty());
+        QCOMPARE(m.size(), 3);
+        // a result carrying both hashes joins rows 0 and 2 as one file
+        auto r = m.add(FakePlugin::makeHit(QStringLiteral("a.iso"), 700 * MB, both, Net::Gnutella, QStringLiteral("u3")));
         QCOMPARE(r.index, 0);
         QCOMPARE(r.removedKeys, QStringList{sha1Key});
         QCOMPARE(m.size(), 2);
         const SearchHit &merged = m.hits().at(0);
-        QCOMPARE(merged.sources.size(), 3);
+        QCOMPARE(merged.sources.size(), 4);
         QCOMPARE(merged.hashes.sha1, h('s', 20));
         QCOMPARE(m.indexOfKey(sha1Key), -1);
         QCOMPARE(m.indexOfKey(m.hits().at(1).key), 1);   // indexes rebuilt after the removal
@@ -430,13 +479,14 @@ private slots:
         SimpleSettings settings;
         auto *ed = new FakePlugin(Net::ED2K, NetworkPlugin::CanSearch);
         auto *gn = new FakePlugin(Net::Gnutella, NetworkPlugin::CanSearch);
-        auto *ov = new FakePlugin(Net::Overlay, NetworkPlugin::CanSearch);
+        // a result that names both kinds (an OctoMX answer would not join the rows: its hashes are its word only)
+        auto *ov = new FakePlugin(Net::Kad, NetworkPlugin::CanSearch);
         ed->cannedHits << FakePlugin::makeHit(QStringLiteral("film.mkv"), 700 * MB, ed2k('e'), Net::ED2K, QStringLiteral("u1"));
         // [merge-1] a name the name rule does not match ("film (1).mkv" would now merge at once)
         gn->cannedHits << FakePlugin::makeHit(QStringLiteral("holiday clip.mkv"), 700 * MB, sha1('s'), Net::Gnutella, QStringLiteral("u2"));
         FileHashes both = ed2k('e');
         both.sha1 = h('s', 20);
-        ov->cannedHits << FakePlugin::makeHit(QStringLiteral("film.mkv"), 700 * MB, both, Net::Overlay, QStringLiteral("u3"));
+        ov->cannedHits << FakePlugin::makeHit(QStringLiteral("film.mkv"), 700 * MB, both, Net::Kad, QStringLiteral("u3"));
         gn->respondDelayMs = 50;
         ov->respondDelayMs = 150;
         NetworkManager net(&settings, {ed, gn, ov});

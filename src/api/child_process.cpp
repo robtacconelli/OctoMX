@@ -6,8 +6,23 @@
 #include <atomic>
 
 #ifdef Q_OS_UNIX
+#include <csignal>
 #include <sys/resource.h>
 #endif
+
+namespace mx {
+
+void ignoreBrokenPipe()
+{
+#ifdef Q_OS_UNIX
+    struct sigaction sa = {};
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPIPE, &sa, nullptr);
+#endif
+}
+
+} // namespace mx
 
 namespace mx::child {
 

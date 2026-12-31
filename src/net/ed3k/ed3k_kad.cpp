@@ -154,10 +154,11 @@ void RecordStore::count(const QByteArray &host, const QByteArray &site, int byte
     if (n <= 0) m_perHost.remove(host);
     int &m = m_perSite[site];
     m += d;
-    if (m <= 0) m_perSite.remove(site);
+    const bool siteGone = m <= 0;   // read before the remove: m names the removed entry after it
+    if (siteGone) m_perSite.remove(site);
     qint64 &b = m_siteBytes[site];
     b += qint64(d) * bytes;
-    if (m <= 0 || b <= 0) m_siteBytes.remove(site);
+    if (siteGone || b <= 0) m_siteBytes.remove(site);
     m_records += d;
     m_bytes += qint64(d) * bytes;
 }

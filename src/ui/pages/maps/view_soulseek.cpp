@@ -145,6 +145,7 @@ private:
         int pitch = 0, y0 = 0, x = 0, levelW = 0, serverX = 0, nameX = 0, nameW = 0;
         int unknownFrom = -1, unknownTo = -1;
         bool leftOut = false;
+        bool cut = false;                    // [kadfit-618] rows from the top left out (a low canvas): the first one says "..."
         QPointF srv;
         QPointF at(int i) const { return QPointF(x, y0 + i * pitch); }
         QPointF me() const { return at(int(rows.size()) - 1); }
@@ -181,7 +182,7 @@ private:
     TreeLayout treeLayout(const QRect &r, const TreeNodes &t, int wordsH) const;
     void drawTreeLines(QPainter &p, const TreeLayout &l, const TreeNodes &t, QList<MapHit> &hits) const;
     void drawTreeRows(QPainter &p, const QRect &r, const TreeLayout &l, const TreeNodes &t, QList<MapHit> &hits) const;
-    void drawServer(QPainter &p, const TreeLayout &l, const MapNode &server, QList<MapHit> &hits) const;
+    void drawServer(QPainter &p, const QRect &r, const TreeLayout &l, const MapNode &server, QList<MapHit> &hits) const;
 
     void drawSearches(QPainter &p, const QRect &r, QList<MapHit> &hits) const;
 
@@ -487,6 +488,7 @@ void SoulseekView::drawTree(QPainter &p, const QRect &r, QList<MapHit> &hits) co
     const QString words = treeWords(t);
     const QRect wordsArea = words.isEmpty() ? QRect() : fm.boundingRect(QRect(0, 0, r.width() - S(12), r.height()), Qt::TextWordWrap | Qt::AlignLeft, words);
     const TreeLayout l = treeLayout(r, t, words.isEmpty() ? 0 : wordsArea.height() + S(4));
+    if (l.rows.isEmpty()) return;            // [kadfit-618] lower than a line: no room for a picture
     if (!words.isEmpty()) {
         const QRect at(r.left() + S(6), l.area.bottom() + S(4), r.width() - S(12), wordsArea.height() + S(2));
         p.setPen(color(colors::GraphText));
@@ -495,7 +497,7 @@ void SoulseekView::drawTree(QPainter &p, const QRect &r, QList<MapHit> &hits) co
     }
     drawTreeLines(p, l, t, hits);
     drawTreeRows(p, r, l, t, hits);
-    if (t.server) drawServer(p, l, *t.server, hits);
+    if (t.server) drawServer(p, r, l, *t.server, hits);
 }
 
 SoulseekView::TreeNodes SoulseekView::treeNodes() const
@@ -548,8 +550,22 @@ SoulseekView::TreeLayout SoulseekView::treeLayout(const QRect &r, const TreeNode
         l.rows << TreeRow{l.level - 1, t.parent};
     }
     l.rows << TreeRow{l.level, nullptr};
-    l.pitch = qMin(S(30), l.area.height() / int(l.rows.size()));
-    l.y0 = l.area.top() + (l.area.height() - l.pitch * int(l.rows.size())) / 2 + l.pitch / 2;
+    const auto place = [&] {
+        l.pitch = qMin(S(30), l.area.height() / int(qMax<qsizetype>(1, l.rows.size())));
+        l.y0 = l.area.top() + (l.area.height() - l.pitch * int(l.rows.size())) / 2 + l.pitch / 2;
+    };
+    place();
+    // [kadfit-618] a canvas too low for the line of each row (a low window, 6.17 drew the upper ones outside): the rows
+    // from the top go, as in the Kad table, and the first one left says "..." instead of its level; lower than one line
+    // no row. Where the rows fit (also over each other) nothing changes
+    const auto spills = [&] {
+        return l.y0 - line / 2 < r.top() || l.y0 + (int(l.rows.size()) - 1) * l.pitch - line / 2 + line > r.bottom() + 1;
+    };
+    while (!l.rows.isEmpty() && spills()) {
+        l.rows.removeFirst();
+        l.cut = true;
+        place();
+    }
     l.levelW = t.parent ? fm.horizontalAdvance(levelWord(l.level)) + S(10) : 0;
     l.x = t.parent ? r.left() + S(4) + l.levelW + S(16) : r.left() + qMax(S(40), r.width() / 4);
     l.srv = QPointF(l.serverX, t.parent ? l.area.top() + l.area.height() * 2 / 5 : l.me().y());
@@ -563,7 +579,7 @@ void SoulseekView::drawTreeLines(QPainter &p, const TreeLayout &l, const TreeNod
 {
     if (t.server) {
         mapdraw::line(&p, hits, l.srv, l.me(), kLinked, Qt::SolidLine, 1.0, qMax(1, S(1)));
-        if (t.parent) mapdraw::line(&p, hits, l.srv, l.at(0), kNotLinked, Qt::DashLine);   // the server gives the searches to the top of each branch
+        if (t.parent && !l.cut) mapdraw::line(&p, hits, l.srv, l.at(0), kNotLinked, Qt::DashLine);   // the server gives the searches to the top of each branch
     }
     for (int i = 0; i + 1 < l.rows.size(); ++i) {
         if (i + 2 == l.rows.size()) mapdraw::line(&p, hits, l.at(i), l.at(i + 1), kLinked, Qt::SolidLine, 1.0, S(2));
@@ -589,9 +605,9 @@ void SoulseekView::drawTreeRows(QPainter &p, const QRect &r, const TreeLayout &l
     int unknownRow = -1, unknownRows = 0;
     for (int i = 0; i < l.rows.size(); ++i) {
         const TreeRow &w = l.rows.at(i);
-        if (t.parent && w.level >= 0) {
+        if (t.parent && (w.level >= 0 || (l.cut && i == 0))) {
             p.setPen(gray);
-            draw::text(&p, QRect(r.left() + S(4), int(l.at(i).y()) - line / 2, l.levelW, line), Qt::AlignLeft, levelWord(w.level));
+            draw::text(&p, QRect(r.left() + S(4), int(l.at(i).y()) - line / 2, l.levelW, line), Qt::AlignLeft, l.cut && i == 0 ? QStringLiteral("...") : levelWord(w.level));
         }
         if (i + 1 == l.rows.size()) {
             mapdraw::node(&p, hits, QString(), l.me(), big, kYou, [this, level = l.level, parent = t.parent != nullptr] { return youTip(level, parent); });
@@ -612,7 +628,7 @@ void SoulseekView::drawTreeRows(QPainter &p, const QRect &r, const TreeLayout &l
 }
 
 // the server, with its word under it
-void SoulseekView::drawServer(QPainter &p, const TreeLayout &l, const MapNode &server, QList<MapHit> &hits) const
+void SoulseekView::drawServer(QPainter &p, const QRect &r, const TreeLayout &l, const MapNode &server, QList<MapHit> &hits) const
 {
     const QFontMetrics fm(p.font());
     const QRectF a = mapdraw::node(&p, hits, server.id, l.srv, S(15), lookOf(Tree::Server), [this, server] {
@@ -626,7 +642,8 @@ void SoulseekView::drawServer(QPainter &p, const TreeLayout &l, const MapNode &s
     });
     p.setPen(color(colors::GraphText));
     const int w = fm.horizontalAdvance(serverWord()) + S(4);
-    draw::text(&p, QRect(l.serverX - w / 2, int(a.bottom()) + S(2), w, fm.height()), Qt::AlignHCenter, serverWord());
+    const QRect under(l.serverX - w / 2, int(a.bottom()) + S(2), w, fm.height());
+    if (under.bottom() <= r.bottom()) draw::text(&p, under, Qt::AlignHCenter, serverWord());   // [kadfit-618] inside, or not at all
 }
 
 // ------------------------------------------------------------------------------------- the searches of others

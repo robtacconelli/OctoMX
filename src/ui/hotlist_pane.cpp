@@ -193,7 +193,18 @@ void HotlistPane::showContextMenu(int row, const QPoint &globalPos)
     selmenu::oneRow(ren, n);
     menu->addSeparator();
     // [qa-1] Remove acts on every selected entry (one question with the number)
-    selmenu::targets(menu->addAction(tr("Remove"), this, [this, rows] { removeRows(rows); }), keys);
+    // the entries are named now and found again when picked: the list is filled again while the menu is open (a user
+    // going online or offline, a message from a new user), and a row number would then name another entry
+    QList<QPair<QString, int>> entries;
+    for (int r : std::as_const(rows))
+        entries.append({m_model->user(r).key(), int(m_model->kind(r))});
+    selmenu::targets(menu->addAction(tr("Remove"), this, [this, entries] {
+        QList<int> now;
+        for (int r = 0; r < m_model->rowCount(); ++r)
+            if (m_model->kind(r) != HotlistModel::SectionRow && entries.contains({m_model->user(r).key(), int(m_model->kind(r))}))
+                now << r;
+        removeRows(now);
+    }), keys);
     tips::explainMenu(menu);   // [ui-g] tool tips + status bar text of the entries
     menu->popup(globalPos);
 }

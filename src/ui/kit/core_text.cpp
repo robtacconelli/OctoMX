@@ -65,6 +65,7 @@ struct Tables {
     QList<Template> templates;                 // every template (typed texts)
     QList<Template> read;                      // the templates the reading of strings tries: not the typed-only ones
     QHash<QString, int> nounBySingular, nounByPlural;   // -> index in kCoreNouns
+    QHash<QString, int> countedByWords;        // the words after the count, for 1 and for more -> index in kCoreCounted
 };
 
 const Tables &tables()
@@ -118,6 +119,14 @@ const Tables &tables()
             out.nounBySingular.insert(QString::fromUtf8(kCoreNouns[i].singular), i);
             out.nounByPlural.insert(QString::fromUtf8(kCoreNouns[i].plural), i);
         }
+        // [uifix-618] "3 parts damaged, downloaded again on resume": a counted sentence that is its count and words of ours
+        // reads as a counted noun does (a download's stored status holds one)
+        for (int i = 0; i < int(std::size(kCoreCounted)); ++i)
+            for (const char *form : {kCoreCounted[i].key.numerus, kCoreCounted[i].one}) {
+                const QString f = QString::fromUtf8(form);
+                if (!*kCoreCounted[i].key.disambiguation && f.startsWith(QLatin1String("%n ")) && f.count(QLatin1Char('%')) == 1)
+                    out.countedByWords.insert(f.mid(3), i);
+            }
         return out;
     }();
     return t;
@@ -212,16 +221,18 @@ QString translateNoun(const QString &s)
     int i = t.nounByPlural.value(noun, -1);
     if (i < 0)
         i = t.nounBySingular.value(noun, -1);
-    if (i < 0)
+    const int c = i < 0 ? t.countedByWords.value(noun, -1) : -1;
+    if (i < 0 && c < 0)
         return QString();
+    const char *const numerus = i >= 0 ? kCoreNouns[i].numerus : kCoreCounted[c].key.numerus;
     // a count past int (a byte count, a total of a long session): the plural form of the largest int, the
     // digits as they were written
     bool ok = false;
     const int n = m.captured(1).toInt(&ok);
     if (ok)
-        return tx(kCtx, kCoreNouns[i].numerus, nullptr, n);
+        return tx(kCtx, numerus, nullptr, n);
     const QString big = QString::number(std::numeric_limits<int>::max());
-    return tx(kCtx, kCoreNouns[i].numerus, nullptr, std::numeric_limits<int>::max()).replace(big, m.captured(1));
+    return tx(kCtx, numerus, nullptr, std::numeric_limits<int>::max()).replace(big, m.captured(1));
 }
 
 // e: one of our texts as a whole (the exact table) or a counted noun, nothing else

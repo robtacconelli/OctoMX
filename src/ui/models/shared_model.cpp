@@ -5,6 +5,8 @@
 #include <QtCore/QSet>
 #include <QtCore/QTimer>
 #include <algorithm>
+#include <functional>
+#include <utility>
 
 #include "ui/kit/colors.h"
 #include "ui/kit/format.h"
@@ -66,6 +68,8 @@ QString SharedFilesModel::showId(Show s)
     switch (s) {
     case Show::Shared: return QStringLiteral("shared");
     case Show::Unshared: return QStringLiteral("unshared");
+    case Show::Hashed: return QStringLiteral("hashed");     // [hashview-618]
+    case Show::Waiting: return QStringLiteral("waiting");
     case Show::All: break;
     }
     return QStringLiteral("all");
@@ -75,34 +79,26 @@ SharedFilesModel::Show SharedFilesModel::showFromId(const QString &id)
 {
     if (id == QLatin1String("shared")) return Show::Shared;
     if (id == QLatin1String("unshared")) return Show::Unshared;
+    if (id == QLatin1String("hashed")) return Show::Hashed;     // [hashview-618]
+    if (id == QLatin1String("waiting")) return Show::Waiting;
     return Show::All;
 }
 
-void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<SharedFile> &files,
-                                  const QList<UnsharedPath> &unshared, Show show)
+namespace {
+// [unshared-617] shared again and not listed yet: a shared file waiting for its hashes (a folder: its row, its files
+// come with the library's scan); the rest are greyed rows
+void mergeUnshared(QList<SharedFile> &files, const QList<UnsharedPath> &unshared, QList<UnsharedPath> &grey, QStringList &againFolders)
 {
-    beginResetModel();
-    m_files = files;
-    m_grey.clear();
-    m_show = show;
-    m_folders.clear();
-    m_rowOfDir.clear();
-    m_fileOfPath.clear();
-    m_roots.clear();
-    m_total = 0;
-    m_hashed = 0;
-
-    // [unshared-617] shared again and not listed yet: a shared file waiting for its hashes (a folder: its row, its files
-    // come with the library's scan); the rest are greyed rows
+    if (unshared.isEmpty())
+        return;
     QSet<QString> listed;
-    listed.reserve(m_files.size());
-    for (const SharedFile &f : std::as_const(m_files))
+    listed.reserve(files.size());
+    for (const SharedFile &f : std::as_const(files))
         listed.insert(f.path);
-    QStringList againFolders;
     for (const UnsharedPath &u : unshared) {
         if (!u.again) {
             if (!listed.contains(u.path))
-                m_grey << u;
+                grey << u;
             continue;
         }
         if (u.folder) {
@@ -115,10 +111,85 @@ void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<
             f.mtime = u.mtime;
             f.type = mediaTypeForFileName(f.name);
             f.hashed = false;
-            m_files << f;
+            files << f;
             listed.insert(u.path);
         }
     }
+}
+
+bool folderLess(const QString &a, const QString &b)
+{
+    const int c = a.compare(b, Qt::CaseInsensitive);
+    return c != 0 ? c < 0 : a < b;
+}
+
+bool sameUnshared(const UnsharedPath &a, const UnsharedPath &b)
+{
+    return a.path == b.path && a.folder == b.folder && a.size == b.size && a.mtime == b.mtime && a.again == b.again;
+}
+
+// [hashview-618] the library's lists share their texts with the ones before (copies of its records): the same text is
+// told at once, without reading its characters (50,000 files: a few ms each time)
+bool sameText(const QString &a, const QString &b)
+{
+    return (a.size() == b.size() && a.constData() == b.constData()) || a == b;
+}
+
+// [hashview-618] what a row shows of a file (its other fields only reach the menu, read when it opens)
+bool sameRow(const SharedFile &a, const SharedFile &b)
+{
+    return a.hashed == b.hashed && a.size == b.size && a.bitrateKbps == b.bitrateKbps && a.durationSec == b.durationSec
+        && a.sampleRateHz == b.sampleRateHz;
+}
+} // namespace
+
+bool SharedFilesModel::listed(const SharedFile &f) const
+{
+    switch (m_show) {
+    case Show::All:
+    case Show::Shared: return true;
+    case Show::Unshared: return false;
+    case Show::Hashed: return f.hashed;
+    case Show::Waiting: return !f.hashed;
+    }
+    return true;
+}
+
+bool SharedFilesModel::kidLess(int a, int b) const
+{
+    auto nameOf = [this](int kid) -> QString {
+        if (kid >= 0)
+            return m_files.at(kid).name;
+        return QDir::fromNativeSeparators(m_grey.at(-1 - kid).path).section(QLatin1Char('/'), -1);
+    };
+    const int c = nameOf(a).compare(nameOf(b), Qt::CaseInsensitive);
+    return c != 0 ? c < 0 : a < b;
+}
+
+void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<SharedFile> &files,
+                                  const QList<UnsharedPath> &unshared, Show show)
+{
+    beginResetModel();
+    m_files = files;
+    m_grey.clear();
+    m_show = show;
+    m_folders.clear();
+    m_rowOfDir.clear();
+    m_rowOfId.clear();
+    m_fileOfPath.clear();
+    m_allOfDir.clear();
+    m_roots.clear();
+    m_offlineRoots.clear();
+    m_total = 0;
+    m_hashed = 0;
+    m_inRoots.clear();
+    for (const SharedFolder &r : roots)
+        m_inRoots << qMakePair(r.path, r.offline);
+    m_inUnshared = unshared;
+
+    QStringList againFolders;
+    m_libFiles = int(m_files.size());
+    mergeUnshared(m_files, unshared, m_grey, againFolders);
 
     QHash<QString, int> tmp;
     auto folderFor = [&](const QString &key) -> Folder & {
@@ -132,8 +203,10 @@ void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<
         m_folders.append(f);
         return m_folders.last();
     };
-    const bool showShared = show != Show::Unshared, showGrey = show != Show::Shared;
-    if (showShared) {
+    // [hashview-618] Hashed / Waiting: a folder row only where such a file is (the shared roots too)
+    const bool byHash = show == Show::Hashed || show == Show::Waiting;
+    const bool showShared = show != Show::Unshared, showGrey = show == Show::All || show == Show::Unshared;
+    if (showShared && !byHash) {
         for (const SharedFolder &r : roots) {
             const QString k = dirKey(r.path);
             m_roots << k;
@@ -143,8 +216,11 @@ void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<
         for (const QString &k : std::as_const(againFolders))
             folderFor(k);
     } else {
-        for (const SharedFolder &r : roots)
+        for (const SharedFolder &r : roots) {
             m_roots << dirKey(r.path);
+            if (r.offline)
+                m_offlineRoots.insert(m_roots.constLast());
+        }
     }
     // the counts are of every shared file, whatever is shown
     for (int i = 0; i < m_files.size(); ++i) {
@@ -154,11 +230,26 @@ void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<
             ++m_hashed;
         if (!showShared)
             continue;
-        Folder &fo = folderFor(parentKey(f.path));
+        m_fileOfPath.insert(f.path, i);
+        const QString dir = parentKey(f.path);
+        if (byHash) {
+            m_allOfDir[dir] << i;
+            if (!listed(f))
+                continue;
+            folderFor(dir).kids << i;
+            continue;
+        }
+        Folder &fo = folderFor(dir);
         fo.files << i;
         fo.kids << i;
         fo.bytes += f.size;
-        m_fileOfPath.insert(f.path, i);
+    }
+    if (byHash) {   // a folder row's counts (its tool tip) are of all its shared files
+        for (Folder &fo : m_folders) {
+            fo.files = m_allOfDir.value(fo.key);
+            for (int i : std::as_const(fo.files))
+                fo.bytes += m_files.at(i).size;
+        }
     }
     if (showGrey) {
         for (int g = 0; g < m_grey.size(); ++g) {
@@ -186,27 +277,21 @@ void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<
     for (Folder &fo : m_folders) {   // a folder that has shared files is a shared folder row (not greyed)
         if (!fo.files.isEmpty() || fo.root)
             fo.grey = -1;
-        if (!showShared)
+        if (!showShared || byHash)
             fo.root = m_roots.contains(fo.key);
+        if (byHash)
+            fo.offline = m_offlineRoots.contains(fo.key);
     }
     // folders sorted by path (case-insensitive), files by name inside each folder
-    std::sort(m_folders.begin(), m_folders.end(), [](const Folder &a, const Folder &b) {
-        const int c = a.key.compare(b.key, Qt::CaseInsensitive);
-        return c != 0 ? c < 0 : a.key < b.key;
-    });
-    auto nameOf = [this](int kid) -> QString {
-        if (kid >= 0)
-            return m_files.at(kid).name;
-        return QDir::fromNativeSeparators(m_grey.at(-1 - kid).path).section(QLatin1Char('/'), -1);
-    };
-    for (Folder &fo : m_folders) {
-        std::sort(fo.kids.begin(), fo.kids.end(), [&nameOf](int a, int b) {
-            const int c = nameOf(a).compare(nameOf(b), Qt::CaseInsensitive);
-            return c != 0 ? c < 0 : a < b;
-        });
-    }
-    for (int i = 0; i < m_folders.size(); ++i)
+    std::sort(m_folders.begin(), m_folders.end(), [](const Folder &a, const Folder &b) { return folderLess(a.key, b.key); });
+    for (Folder &fo : m_folders)
+        std::sort(fo.kids.begin(), fo.kids.end(), [this](int a, int b) { return kidLess(a, b); });
+    m_rowOfId.reserve(m_folders.size());
+    for (int i = 0; i < m_folders.size(); ++i) {
+        m_folders[i].id = i;
+        m_rowOfId << i;
         m_rowOfDir.insert(m_folders.at(i).key, i);
+    }
     // [pubview] answers of files that are gone are dropped; a fetch for sorting starts again on the new list
     for (auto it = m_pubFiles.begin(); it != m_pubFiles.end();)
         it = m_fileOfPath.value(it.key(), -1) >= 0 ? std::next(it) : m_pubFiles.erase(it);
@@ -214,7 +299,219 @@ void SharedFilesModel::setContent(const QList<SharedFolder> &roots, const QList<
         it = m_rowOfDir.contains(it.key()) ? std::next(it) : m_pubFolders.erase(it);
     if (m_sortNext >= 0)
         m_sortNext = 0;
+    m_hashingFile = findHashing();
     endResetModel();
+}
+
+// ------------------------------------------------------------------------------------ [hashview-618] in place
+
+bool SharedFilesModel::updateFiles(const QList<SharedFolder> &roots, const QList<SharedFile> &files,
+                                   const QList<UnsharedPath> &unshared, Show show, int *changedFiles)
+{
+    if (changedFiles)
+        *changedFiles = 0;
+    if (show != m_show || roots.size() != m_inRoots.size() || unshared.size() != m_inUnshared.size())
+        return false;
+    for (int i = 0; i < roots.size(); ++i)
+        if (roots.at(i).path != m_inRoots.at(i).first || roots.at(i).offline != m_inRoots.at(i).second)
+            return false;
+    for (int i = 0; i < unshared.size(); ++i)
+        if (!sameUnshared(unshared.at(i), m_inUnshared.at(i)))
+            return false;
+    // the same files: the files shared again and not listed yet (the same greyed list) are the same as before, after them
+    if (files.size() != m_libFiles)
+        return false;
+    QList<SharedFile> next = files;   // (shared with the library's copy: never written)
+    if (m_files.size() > m_libFiles)
+        next.append(m_files.mid(m_libFiles));
+    QList<int> changed;
+    for (int i = 0; i < next.size(); ++i) {
+        const SharedFile &a = m_files.at(i), &b = next.at(i);
+        if (!sameText(a.path, b.path) || !sameText(a.name, b.name))
+            return false;   // another file, or renamed: its place in the order changes
+        if (!sameRow(a, b))
+            changed << i;
+    }
+    if (changedFiles)
+        *changedFiles = int(changed.size());
+    // from here on the records are the new ones (the fields no row shows too: hashes, uploads, requests)
+    const QList<SharedFile> old = std::exchange(m_files, std::move(next));
+    if (changed.isEmpty())
+        return true;
+    m_total = 0;
+    m_hashed = 0;
+    for (const SharedFile &f : std::as_const(m_files)) {
+        m_total += f.size;
+        if (f.hashed)
+            ++m_hashed;
+    }
+    // what moves, per folder: a view lays out all its rows again after each removal or insertion it is told of, so the
+    // rows that go or come next to each other are told of at once (the library reads a folder's files one after another)
+    QHash<int, QList<int>> gone;          // folder row -> the places of its rows that go
+    QHash<QString, QList<int>> come;      // folder key -> the files that come
+    QList<int> redraw;
+    for (int i : std::as_const(changed)) {
+        const SharedFile &o = old.at(i), &f = m_files.at(i);
+        m_pubFiles.remove(f.path);   // its networks' answers asked again (hashed: no longer waiting)
+        const QString dir = parentKey(f.path);
+        const int r = m_rowOfDir.value(dir, -1);
+        if (r >= 0 && m_folders.at(r).files.contains(i))   // (a folder row's tool tip)
+            m_folders[r].bytes += f.size - o.size;
+        if (m_show == Show::Unshared)
+            continue;   // no shared file is a row
+        const bool was = listed(o), now = listed(f);
+        if (was && !now) {
+            if (const int pos = r < 0 ? -1 : int(m_folders.at(r).kids.indexOf(i)); pos >= 0)
+                gone[r] << pos;
+        } else if (!was && now) {
+            come[dir] << i;
+        } else if (now) {
+            redraw << i;
+        }
+    }
+    const bool byHash = m_show == Show::Hashed || m_show == Show::Waiting;
+    QList<int> rows = gone.keys();
+    std::sort(rows.begin(), rows.end(), std::greater<int>());   // from the bottom: the rows above keep their places
+    for (int r : std::as_const(rows)) {
+        QList<int> pos = gone.value(r);
+        std::sort(pos.begin(), pos.end());
+        Folder &fo = m_folders[r];
+        if (byHash && pos.size() == fo.kids.size() && fo.grey < 0 && !come.contains(fo.key)) {
+            // its last such files: the folder's row goes with them
+            const QString key = fo.key;
+            beginRemoveRows(QModelIndex(), r, r);
+            m_rowOfId[fo.id] = -1;
+            m_rowOfDir.remove(key);
+            m_pubFolders.remove(key);
+            m_folders.removeAt(r);
+            renumberFrom(r);
+            endRemoveRows();
+            continue;
+        }
+        for (int k = int(pos.size()) - 1; k >= 0;) {   // runs of neighbours, from the last
+            const int last = pos.at(k);
+            int first = last;
+            while (k > 0 && pos.at(k - 1) == first - 1)
+                first = pos.at(--k);
+            --k;
+            beginRemoveRows(index(r, 0), first, last);
+            fo.kids.erase(fo.kids.begin() + first, fo.kids.begin() + last + 1);
+            endRemoveRows();
+        }
+    }
+    QStringList dirs = come.keys();
+    std::sort(dirs.begin(), dirs.end(), folderLess);
+    auto less = [this](int a, int b) { return kidLess(a, b); };
+    for (const QString &dir : std::as_const(dirs)) {
+        QList<int> add = come.value(dir);
+        std::sort(add.begin(), add.end(), less);
+        const int r = m_rowOfDir.value(dir, -1);
+        if (r < 0) {   // its folder's first such files: the folder's row comes with them (only under Hashed / Waiting)
+            Folder fo;
+            fo.id = int(m_rowOfId.size());
+            fo.key = dir;
+            fo.display = displayDir(dir);
+            fo.root = m_roots.contains(dir);
+            fo.offline = m_offlineRoots.contains(dir);
+            fo.files = m_allOfDir.value(dir);
+            for (int i : std::as_const(fo.files))
+                fo.bytes += m_files.at(i).size;
+            fo.kids = add;
+            const int at = int(std::lower_bound(m_folders.begin(), m_folders.end(), dir,
+                                                [](const Folder &x, const QString &k) { return folderLess(x.key, k); }) - m_folders.begin());
+            beginInsertRows(QModelIndex(), at, at);
+            m_folders.insert(at, fo);
+            m_rowOfId << at;
+            renumberFrom(at);
+            endInsertRows();
+            continue;
+        }
+        Folder &fo = m_folders[r];
+        const bool wasEmpty = fo.kids.isEmpty();
+        int from = 0;
+        for (int a = 0; a < add.size();) {   // runs that go between the same two rows
+            const int pos = int(std::lower_bound(fo.kids.begin() + from, fo.kids.end(), add.at(a), less) - fo.kids.begin());
+            int b = a + 1;
+            while (b < add.size() && (pos >= fo.kids.size() || kidLess(add.at(b), fo.kids.at(pos))))
+                ++b;
+            beginInsertRows(index(r, 0), pos, pos + (b - a) - 1);
+            for (int k = a; k < b; ++k)
+                fo.kids.insert(pos + (k - a), add.at(k));
+            endInsertRows();
+            from = pos + (b - a);
+            a = b;
+        }
+        if (wasEmpty)
+            emit dataChanged(index(r, 0), index(r, ColumnCount - 1));   // (its expander)
+    }
+    for (int i : std::as_const(redraw))
+        fileChanged(i);
+    if (m_hashingFile < 0 && !m_hashingName.isEmpty())
+        setHashingNow(m_hashingName);   // (a name that more than one file waited under may be one file's now)
+    return true;
+}
+
+void SharedFilesModel::renumberFrom(int row)
+{
+    for (int r = row; r < m_folders.size(); ++r) {
+        m_rowOfId[m_folders.at(r).id] = r;
+        m_rowOfDir.insert(m_folders.at(r).key, r);
+    }
+}
+
+void SharedFilesModel::fileChanged(int fi)
+{
+    const QModelIndex i = fileIndex(m_files.at(fi).path);
+    if (!i.isValid())
+        return;
+    emit dataChanged(i, i.siblingAtColumn(ColumnCount - 1));
+    const QModelIndex folder = i.parent();
+    emit dataChanged(folder, folder);   // (its tool tip: the size)
+}
+
+int SharedFilesModel::findHashing() const
+{
+    if (m_hashingName.isEmpty())
+        return -1;
+    if (const int fi = m_fileOfPath.value(m_hashingName, -1); fi >= 0)   // a path, spelled as the list spells it
+        return fi < m_files.size() && !m_files.at(fi).hashed ? fi : -1;
+    if (m_hashingName.contains(QLatin1Char('/')))
+        return -1;   // a path the list does not have
+    const QString name = m_hashingName.normalized(QString::NormalizationForm_C);   // (the list's names are NFC)
+    int found = -1;
+    for (int i = 0; i < m_files.size(); ++i) {
+        const SharedFile &f = m_files.at(i);
+        if (f.hashed || f.name != name)
+            continue;
+        if (found >= 0)
+            return -1;   // two files waiting under that name: which one is read is not known
+        found = i;
+    }
+    return found;
+}
+
+void SharedFilesModel::setHashingNow(const QString &file)
+{
+    const int was = m_hashingFile;
+    m_hashingName = file;
+    m_hashingFile = findHashing();
+    if (was == m_hashingFile)
+        return;
+    for (int fi : {was, m_hashingFile}) {
+        if (fi < 0 || fi >= m_files.size())
+            continue;
+        const QModelIndex i = fileIndex(m_files.at(fi).path);
+        if (i.isValid())
+            emit dataChanged(i.siblingAtColumn(Published), i.siblingAtColumn(Published));
+    }
+}
+
+bool SharedFilesModel::isHashingNow(const QModelIndex &i) const
+{
+    if (!i.isValid() || i.internalId() == 0 || m_hashingFile < 0)
+        return false;
+    const int kid = folderOf(i).kids.value(i.row(), -1);
+    return kid == m_hashingFile && !m_files.at(kid).hashed;
 }
 
 QModelIndex SharedFilesModel::index(int row, int column, const QModelIndex &parent) const
@@ -223,18 +520,19 @@ QModelIndex SharedFilesModel::index(int row, int column, const QModelIndex &pare
         return {};
     if (!parent.isValid())
         return row < m_folders.size() ? createIndex(row, column, quintptr(0)) : QModelIndex();
-    if (parent.internalId() != 0 || parent.row() >= m_folders.size())
+    if (parent.internalId() != 0 || parent.row() < 0 || parent.row() >= m_folders.size())
         return {};
     if (row >= m_folders.at(parent.row()).kids.size())
         return {};
-    return createIndex(row, column, quintptr(parent.row() + 1));
+    return createIndex(row, column, quintptr(m_folders.at(parent.row()).id + 1));   // [hashview-618] by its id
 }
 
 QModelIndex SharedFilesModel::parent(const QModelIndex &child) const
 {
     if (!child.isValid() || child.internalId() == 0)
         return {};
-    return createIndex(int(child.internalId() - 1), 0, quintptr(0));
+    const int r = m_rowOfId.value(int(child.internalId() - 1), -1);   // [hashview-618] -1: its folder row went
+    return r < 0 ? QModelIndex() : createIndex(r, 0, quintptr(0));
 }
 
 int SharedFilesModel::rowCount(const QModelIndex &parent) const
@@ -291,10 +589,20 @@ QVariant SharedFilesModel::data(const QModelIndex &idx, int role) const
     if (col == Published) {   // [pubview]
         if (idx.internalId() == 0)
             return publishData(m_folders.at(idx.row()).key, true, role);
-        const Folder &fo = m_folders.at(int(idx.internalId() - 1));
-        const SharedFile &f = m_files.at(fo.kids.at(idx.row()));
+        const Folder &fo = folderOf(idx);
+        const int kid = fo.kids.at(idx.row());
+        const SharedFile &f = m_files.at(kid);
         if (role == Qt::ForegroundRole)
             return f.hashed ? color(keys::colors::ListText) : color(ckeys::ListInactive);
+        // [hashview-618] the file being read now: "Hashing" where the grey names of the networks it waits for are
+        if (kid == m_hashingFile && !f.hashed && (role == Qt::DisplayRole || role == SegmentsRole)) {
+            const QString t = QObject::tr("Hashing");   // (the text of Settings > Hashing, translated)
+            if (role == Qt::DisplayRole)
+                return t;
+            QList<Segment> segs;
+            segs << Segment{t, color(ckeys::ListInactive), QString()};
+            return makeSegments(segs);
+        }
         return publishData(f.path, false, role);
     }
     if (idx.internalId() == 0) {
@@ -335,7 +643,7 @@ QVariant SharedFilesModel::data(const QModelIndex &idx, int role) const
         }
         return {};
     }
-    const Folder &fo = m_folders.at(int(idx.internalId() - 1));
+    const Folder &fo = folderOf(idx);
     const SharedFile &f = m_files.at(fo.kids.at(idx.row()));
     switch (role) {
     case Qt::DisplayRole:
@@ -384,7 +692,7 @@ QString SharedFilesModel::folderKey(const QModelIndex &i) const
         return {};
     if (i.internalId() == 0)
         return m_folders.at(i.row()).key;
-    return m_folders.at(int(i.internalId() - 1)).key;
+    return folderOf(i).key;
 }
 
 bool SharedFilesModel::isSharedRoot(const QModelIndex &i) const
@@ -396,7 +704,7 @@ const SharedFile *SharedFilesModel::fileAt(const QModelIndex &i) const
 {
     if (!i.isValid() || i.internalId() == 0)
         return nullptr;
-    const Folder &fo = m_folders.at(int(i.internalId() - 1));
+    const Folder &fo = folderOf(i);
     const int kid = fo.kids.at(i.row());
     return kid >= 0 ? &m_files.at(kid) : nullptr;   // [unshared-617] a greyed row has no shared file
 }
@@ -409,7 +717,7 @@ const UnsharedPath *SharedFilesModel::greyAt(const QModelIndex &i) const
         const int g = m_folders.at(i.row()).grey;
         return g >= 0 ? &m_grey.at(g) : nullptr;
     }
-    const int kid = m_folders.at(int(i.internalId() - 1)).kids.at(i.row());
+    const int kid = folderOf(i).kids.at(i.row());
     return kid < 0 ? &m_grey.at(-1 - kid) : nullptr;
 }
 

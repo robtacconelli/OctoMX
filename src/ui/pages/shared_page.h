@@ -13,12 +13,18 @@
 // A selection of both kinds: Un-share acts on its shared rows, Share Again on its greyed ones. The context menu's Show
 // sub menu (on rows and on the empty area) shows all rows (the default), only the shared ones or only the greyed ones,
 // kept in ui/sharedShow; the status bar says it when not all are shown, its count is of the shared files only.
+//
+// [hashview-618] Show, after a line: only the hashed files, only the files waiting to be hashed (the one being read now
+// says "Hashing" in its Published cell). The list follows the hashing in place: the reload timer gives the library's
+// lists to SharedFilesModel::updateFiles(), rows move in or out one by one, the selection, the expanded folders and
+// the row at the top of the view stay; anything else than new records of the same files rebuilds as before.
 #pragma once
 
 #include <QtCore/QSet>
 
 #include <functional>
 
+#include "mx/types.h"
 #include "ui/pages/page.h"
 
 class QMenu;
@@ -62,6 +68,16 @@ public:
     // tests: replaces the message box of a refused or failed delete
     static std::function<void(const QString &title, const QString &text)> s_messageHook;
     static std::function<bool(BundleFilesDialog *)> s_filesHook;   // [after-files] tests: answer the window (false = Cancel)
+    // [hashview-618] tests: the lists in place of the library's (a library of 50,000 files without a disk)
+    struct Content {
+        QList<mx::SharedFolder> roots;
+        QList<mx::SharedFile> files;
+        QList<mx::UnsharedPath> unshared;
+    };
+    static std::function<Content()> s_contentHook;
+    void refresh();                     // [hashview-618] the reload timer: in place when it can be, else reload()
+    qint64 lastRefreshMs() const { return m_lastRefreshMs; }   // tests: how long the last refresh() or reload() took
+    bool lastRefreshInPlace() const { return m_lastInPlace; }
 
     // [del-611] the shared files the list shows in this folder and below it (a Delete Folder takes only these); [unshared-617]
     // round 2: first: the first one only (a folder row that shows none has no Delete)
@@ -84,6 +100,8 @@ private:
     void addShowMenu(QMenu *menu);      // [unshared-617]
     void applyShow();                   // [unshared-617] ui/sharedShow changed
     void otherTorrentFiles(const mx::TorrentOrigin &o);
+    void rebuild(const Content &c);     // [hashview-618] reload() with these lists
+    Content content() const;
     void scheduleReload();
     void reloadSoon();                  // [hash-1] after something the user did
     void updatePause();
@@ -100,6 +118,8 @@ private:
     QTimer *m_publishTimer;             // [pubview] draws the Published column again
     int m_show = 0;                     // [unshared-617] SharedFilesModel::Show
     bool m_hashing = false;
+    qint64 m_lastRefreshMs = 0;         // [hashview-618]
+    bool m_lastInPlace = false;
     bool m_stale = false;               // the list changed while the page was not visible
     QString m_scan;                     // "Hashing 12 of 340: foo.mp3"
 };

@@ -244,6 +244,8 @@ public:
     DownloadCtx *ensureDownload(const QString &id, const mx::FileHashes &h, qint64 size, const QString &name);
     DownloadCtx *download(const QString &id);
     QList<DownloadCtx *> downloadsByHash(const QByteArray &ed2k);
+    // the ids, for a loop that emits: the slots may add or remove downloads, which moves every DownloadCtx in m_downloads
+    QStringList downloadIdsByHash(const QByteArray &ed2k);
     void findSources(const QString &id, const mx::FileHashes &h, qint64 size, const QString &name);
     void stopFindSources(const QString &id);
     void learnHashset(const QByteArray &fileHash, const QList<QByteArray> &parts);
@@ -346,6 +348,7 @@ private:
     QHash<QByteArray, qint64> m_sxFileLog;   // [share-ed2k] round 2 file -> when a client was last asked for its sources
     QHash<QString, DownloadCtx> m_downloads;
     QHash<QByteArray, mx::SharedFile> m_shared;
+    QList<mx::SharedFile> m_sharedList;   // [i77c-618] the list it was built from
     QList<QByteArray> m_servedPartialKeys;   // [share-ed2k] 1a what the server manager was given last
     UploadTrace m_trace;                     // [share-ed2k] 4
     struct PartCache { qint64 atMs = -1; QList<bool> parts; };

@@ -319,6 +319,9 @@ inline constexpr K MaxResults{"web/maxResults"};
 inline constexpr K LocalIndex{"web/localIndex"};
 inline constexpr K UserAgent{"web/userAgent"};             // empty = built-in desktop browser UA
 inline constexpr K ProviderEnabled{"web/providerEnabled"}; // Map provider id → bool
+// [localidx-618] Map provider id → {"sha256": the definition it was asked about, "allow": the answer}: the user's answer to
+// the question about an index that sends its requests only to this computer or its network (web_plugin.cpp)
+inline constexpr K LocalIndexAnswers{"web/localIndexAnswers"};
 inline constexpr K AdultKeywords{"web/adultKeywords"};     // empty = built-in list
 inline constexpr K TimeoutSec{"web/timeoutSec"};
 inline constexpr K ProbeOnStart{"web/probeOnStart"};       // check the web indexes at start
@@ -621,7 +624,7 @@ inline constexpr K ChatOpenRooms{"ui/chatOpenRooms"};      // StringList: rooms 
 inline constexpr K ChatHoldOpenAfterPart{"ui/chatHoldOpenAfterPart"};
 inline constexpr K ChatWarningDisabled{"ui/chatWarningDisabled"};
 inline constexpr K LastShareDir{"ui/lastShareDir"};
-inline constexpr K SharedShow{"ui/sharedShow"};          // [unshared-617] Shared Files > Show: all | shared | unshared
+inline constexpr K SharedShow{"ui/sharedShow"};          // [unshared-617] Shared Files > Show: all | shared | unshared | hashed | waiting [hashview-618]
 // [ui-e] interface size and modern conveniences
 inline constexpr K Scale{"ui/scale"};                      // Enum: auto | 100 | 125 | 150 | 175 | 200 | 250 | 300
 inline constexpr K SmoothFonts{"ui/smoothFonts"};          // Enum: auto (on above 100 %) | on | off

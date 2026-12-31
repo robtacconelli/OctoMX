@@ -10,6 +10,7 @@
 #include "ed2k_util.h"
 
 #include "mx/types.h"
+#include "mx/shown_rate.h"
 #include "mx/upload_stall.h"
 
 #include <QtCore/QElapsedTimer>
@@ -119,7 +120,8 @@ private:
         qint64 requestTaken = 0;      // [upwin-617] r2 its connection's bytesTaken() at the last request that counted (onRequestParts)
         QString uploadId;
         qint64 rateWindowBytes = 0;
-        int rateBps = 0;
+        int rateBps = 0;              // payload handed to its connection in the last second (rateUpBps: the totals)
+        mx::ShownRate shown;          // [upspeed-618] what it took, over about 5 s: the Speed column (shownUpBps)
         bool compress = false;
         bool i64 = false;
         int counter = 0;
@@ -134,6 +136,10 @@ private:
         qint64 readMs = 0, readSinceMs = 0, logReadMs = 0;   // [limit-616] r2 time with a read of ours on its way
         int requests = 0, logRequests = 0;                  // [limit-616] r2 block requests received
         qint64 logTaken = 0;                // [ed2kslots-617] its connection's bytesTaken() at the last log line
+        // [up0-618] what the system told of its connection's link at the last log line (mx::LinkFigures), and which
+        // connection that was (the counts are per connection)
+        mx::LinkFigures logLink;
+        quintptr logLinkConn = 0;
         qint64 shareSum = 0;                // [ed2kslots-617] its part of the limit, summed once a second since then
         int shareSamples = 0;
         // [ed2kslots-617] whether it takes the data waiting for it (stalled()): since when it took under mx::kStallBytes,
@@ -188,6 +194,9 @@ private:
     int startableWaiting(int *fresh = nullptr) const;
     bool mayStart(const Client &c, qint64 now) const;   // [ed2kslots-617] r2 off its holds (process() and the counts)
     void startSession(Client &c);
+    // [stall-618] the stall rule's and the slow rule's windows start again from what the client's connection (c.pc) took
+    // (at its slot, and when it moves to a new connection: the figures are a connection's)
+    void restartWatches(Client &c);
     bool slowRelease(Client &c, qint64 now);   // [ed2kslots-617] r2 the slow rule of mx/upload_stall.h
     void giveBack(Client &c, qint64 now, const QString &why, const std::function<void()> &logLine);   // [ed2kslots-617] r2
     void countSentOn(Client &c);   // [up-1] the session's byte counter follows its connection

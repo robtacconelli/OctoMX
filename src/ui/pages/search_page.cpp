@@ -1210,10 +1210,12 @@ std::function<int(const QString &, const QString &)> SearchTab::s_askHook;
 
 void SearchTab::downloadIndex(const QModelIndex &viewIndex)
 {
-    const QModelIndex src = m_list->mapToSource(viewIndex);
-    if (!src.isValid())
+    const QModelIndex at = m_list->mapToSource(viewIndex);
+    if (!at.isValid())
         return;
-    const SearchHit h = m_model->hitFor(src.sibling(src.row(), 0));
+    // persistent: the questions below run a nested event loop, in which results that came meanwhile remove rows
+    const QPersistentModelIndex src(at);
+    const SearchHit h = m_model->hitFor(at.sibling(at.row(), 0));
     if (h.sources.isEmpty() && h.hashes.isEmpty()) {
         m_main->reportDownloadProblem(h.fileName, tr("This result has no source or link to download from."));
         return;
@@ -1249,7 +1251,7 @@ void SearchTab::downloadIndex(const QModelIndex &viewIndex)
         // [ask-612] a file that is here already (the library, a finished download): asked first; the start itself runs
         // as a start of the window (a new torrent that meets files in its folder waits for the user)
         TransferService *ts = m_core->transfers();
-        const QPersistentModelIndex row(src);
+        const QPersistentModelIndex row = src;
         QPointer<SearchTab> self(this);
         const QString dir = m_saveDir;
         const auto run = [ts, h, dir, self, row](bool again) {
@@ -1288,7 +1290,10 @@ void SearchTab::startWholeBundle(const QString &why)
 void SearchTab::markDownloading(const QModelIndex &src)
 {
     // the row now matches a running download
-    SearchHit marked = m_model->hitAt(src.parent().isValid() ? src.parent().row() : src.row());
+    const int r = src.parent().isValid() ? src.parent().row() : src.row();
+    if (!src.isValid() || r < 0 || r >= m_model->hitCount())
+        return;
+    SearchHit marked = m_model->hitAt(r);
     marked.currentlyDownloading = true;
     m_model->applyHits({marked});
 }
@@ -1335,6 +1340,7 @@ void SearchTab::manuallyResumeSelected()
     if (rows.isEmpty())
         return;
     const QModelIndex src = m_list->mapToSource(rows.first());
+    const QPersistentModelIndex srcRow(src);   // the questions below run a nested event loop that can remove rows
     const SearchHit h = m_model->hitFor(src);
     if (h.sources.isEmpty() || !confirmDownload(h))
         return;
@@ -1344,7 +1350,7 @@ void SearchTab::manuallyResumeSelected()
     const QString file = dlg.chosenFile();
     if (file.isEmpty()) {
         // "Save to a new file", [ui-l] in the folder chosen beside it
-        const QPersistentModelIndex row(src);
+        const QPersistentModelIndex row = srcRow;
         const QString folder = dlg.folderBox()->folder();
         savefolder::startChecked(this, m_core->settings(), folder, h.size, [=] {
             withFolder(folder, [&] {

@@ -8,7 +8,13 @@
 //   errorFromBefore  the row fetched a; its part file keeps piece 3's slot only in part (the slot ends 48 KiB short,
 //                    no resume data, as after a stop in the middle of that piece). The engine with the repair off
 //                    (MX_TEST_PART_PAD=off: as 6.11 did) ticks b: the error comes. Then the program starts again with
-//                    the repair: b is downloaded whole, a is unchanged, the row is not in an error
+//                    the repair: b is downloaded whole, a is unchanged, the row is not in an error.
+//                    [btaway-618] round 8: "6.11": libtorrent made b.bin at the error and wrote nothing into it, and
+//                    6.11 noted nothing about it: it holds zeros, is no proof of being the torrent's, keeps its name and
+//                    is not touched; the torrent's b is downloaded whole as "b (2).bin" and the row lists it under that
+//                    name. "now": the error of this version (the repair's tries run out: MX_TEST_PART_PAD=still): the
+//                    worker notes b.bin as libtorrent's at the error (Worker::noteExportOrigin): b is downloaded into
+//                    b.bin, no second name
 #include <QtTest/QTest>
 
 #include <QtCore/QCryptographicHash>
@@ -84,12 +90,21 @@ class TstEnginePartfile : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase() { mx::registerMetaTypes(); }
+    void errorFromBefore_data();
     void errorFromBefore();
 };
 
+void TstEnginePartfile::errorFromBefore_data()
+{
+    QTest::addColumn<bool>("old");
+    QTest::newRow("6.11") << true;
+    QTest::newRow("now") << false;
+}
+
 void TstEnginePartfile::errorFromBefore()
 {
-    Env env(QStringLiteral("partfile_before"));
+    QFETCH(bool, old);
+    Env env(old ? QStringLiteral("partfile_before") : QStringLiteral("partfile_now"));
     struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
     QList<QByteArray> data;
     for (int i = 0; i < kNames.size(); ++i) {
@@ -137,8 +152,9 @@ void TstEnginePartfile::errorFromBefore()
         QVERIFY(f.resize(header + qint64(slot) * kPiece + 16384));
     }
     QVERIFY(QFile::remove(bProfile + QStringLiteral("/bt/torrents/") + tid + QStringLiteral(".fastresume")));
-    // 3. as 6.11: the row's b ticked, the error comes and stays in libtorrent's resume data
-    qputenv("MX_TEST_PART_PAD", "off");
+    // 3. as 6.11: the row's b ticked, the error comes and stays in libtorrent's resume data ("now": the repair's tries
+    // run out, the error stays the same way)
+    qputenv("MX_TEST_PART_PAD", old ? "off" : "still");
     b = std::make_unique<BtNode>(bProfile);
     QVERIFY(b->start());
     QVERIFY(waitFor(QStringLiteral("torrent restored"), [&] { return b->be->torrents().contains(tid) && b->be->snapshot(tid).hasMetadata; }, 30000));
@@ -151,7 +167,7 @@ void TstEnginePartfile::errorFromBefore()
     env.engineUp(b->be, b->plugin.get());
     QVERIFY(waitFor(QStringLiteral("row up"), [&] { return !env.engine->transfer(row).id.isEmpty(); }, 30000));
     env.engine->setWantedFiles(row, {0, 1});
-    QVERIFY(waitFor(QStringLiteral("the error of 6.11"), [&] { return b->be->snapshot(tid).state == TransferState::Error; }, 30000));
+    QVERIFY(waitFor(QStringLiteral("the error of 6.11"), [&] { return b->be->snapshot(tid).state == TransferState::Error; }, 60000));
     QTest::qWait(3000);
     QCOMPARE(b->be->snapshot(tid).state, TransferState::Error);   // it stays (the snapshot shows the wish, not libtorrent's)
     env.engineDown(true);
@@ -174,11 +190,22 @@ void TstEnginePartfile::errorFromBefore()
                                    .arg(int(env.engine->transfer(row).state))
                                    .arg(QString(env.engine->transfer(row).statusText))));
     QVERIFY(waitFor(QStringLiteral("row done"), [&] { return env.engine->transfer(row).state == TransferState::Completed; }, 60000));
-    for (int i : {0, 1}) {
-        const QString p = findUnder(env.root + QStringLiteral("/incoming"), kNames.at(i));
-        QVERIFY2(!p.isEmpty(), qPrintable(kNames.at(i)));
-        QCOMPARE(readFile(p), data.at(i));
+    const QString a0 = findUnder(env.root + QStringLiteral("/incoming"), kNames.at(0));
+    QVERIFY(!a0.isEmpty());
+    QCOMPARE(readFile(a0), data.at(0));
+    const QString dir = QFileInfo(a0).absolutePath();
+    const QString bName = old ? QStringLiteral("b (2).bin") : kNames.at(1);
+    QCOMPARE(readFile(dir + QLatin1Char('/') + bName), data.at(1));   // where the user finds the good b
+    if (old) {   // libtorrent's leftover of 6.11's error: its name kept, not touched (zeros)
+        const QByteArray left = readFile(dir + QLatin1Char('/') + kNames.at(1));
+        QVERIFY(left.count('\0') == left.size());
+    } else {
+        QVERIFY(!QFileInfo::exists(dir + QStringLiteral("/b (2).bin")));
     }
+    bool listed = false;   // the row lists the file under the name it has on the disk
+    for (const BundleFile &f : env.engine->transfer(row).files)
+        listed = listed || (f.index == 1 && f.path.endsWith(bName));
+    QVERIFY2(listed, qPrintable(bName));
     QVERIFY(findUnder(env.root + QStringLiteral("/incoming"), kNames.at(2)).isEmpty());
     QCOMPARE(b->be->snapshot(tid).files.value(2).priority, 0);
     env.engineDown(true);

@@ -208,10 +208,10 @@ class TstMapEd2k : public QObject {
         return n;
     }
 
-private slots:
-    void initTestCase()
+    void open()
     {
         m_app.start(m_dir.path());
+        m_app.mw->resize(SS(800, 600));                                 // (above 100 % the window opens within the screen)
         m_app.mw->showPage(QStringLiteral("networks"));
         QVERIFY(page()->selectSubTab(QStringLiteral("ed2k")));
         m_tab = page()->tab(Net::ED2K);
@@ -222,6 +222,9 @@ private slots:
         QVERIFY(m_servers && m_files && m_found);
         QTRY_VERIFY(m_servers->width() > S(200) && m_found->height() > S(60));
     }
+
+private slots:
+    void initTestCase() { open(); }
     void init() { show(typical()); }
 
     void everyServerIsInThePicture()
@@ -755,6 +758,29 @@ private slots:
         for (const MapHit &h : nodes) QVERIFY(maptest::inside(all, h) && h.tip.isEmpty());
         qInfo("2000 servers drawn in %lld ms", ms);
         QVERIFY2(ms < 5000, qPrintable(QString::number(ms)));
+    }
+
+    // [kadfit-618] the low windows (maptest::lowWindowLies) at 100, 150 and 200 % (a new window for each scale: it is
+    // chosen at the start); the last test of the suite
+    void lowWindows_data()
+    {
+        QTest::addColumn<double>("scale");
+        for (const double f : {1.0, 1.5, 2.0}) QTest::addRow("%d %%", int(f * 100)) << f;
+    }
+    void lowWindows()
+    {
+        QFETCH(double, scale);
+        if (const QString why = maptest::scaleNotUsedHere(scale); !why.isEmpty()) QSKIP(qPrintable(why));
+        if (scale != 1.0) {                                             // (the suite runs at 100 % until here)
+            m_app.stop();
+            setUiScale(scale);
+            installClassicLook(qApp);
+            open();
+            if (QTest::currentTestFailed()) return;
+        }
+        show(typical());
+        const QString low = maptest::lowWindowLies(m_app.mw, m_tab);
+        QVERIFY2(low.isEmpty(), qPrintable(low));
     }
 
     void cleanupTestCase() { m_app.stop(); }

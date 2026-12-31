@@ -13,7 +13,9 @@
 #include "test_support.h"
 
 #include "core/rate_limiter.h"
+#include "core/upload_tracker.h"   // [uprow-618]
 #include "../slots_timeline.h"   // [rev-slots-615]
+#include "../shown_rate_rows.h"  // [upspeed-618]
 
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QEventLoop>
@@ -245,6 +247,7 @@ public:
     }
     QHostAddress from;       // [rev-slots-615] the local address to connect from (none: any)
     qint64 slowBps = 0;      // [rev-slots-615] reads at most this much a second (0: at once)
+    bool systemWindow = false;   // [review upspeed] keep the system's own receive buffer (a real downloader's)
     qint64 allowance = 0;
     QTimer slowTick;
     void send(quint8 proto, quint8 opcode, const QByteArray &payload)
@@ -264,7 +267,7 @@ public:
         sock.connectToHost(QHostAddress::LocalHost, port);
         if (!sock.waitForConnected(5000)) return false;
         if (slowBps > 0) {   // [rev-slots-615] a small receive window, so the sender feels the slow reading soon
-            sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
+            if (!systemWindow) sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
             slowTick.start(50);
         }
         Writer w;
@@ -435,6 +438,10 @@ private slots:
     void revExemptBeside();
     void revLimitChanges();
     void revStopStart();
+    void speedColumnShowsWhatWasTaken_data();   // [upspeed-618]
+    void speedColumnShowsWhatWasTaken();
+    void speedColumnAtAStop();   // [upspeed-618] r3
+    void oneRowPerUserOverItsSessions();   // [uprow-618]
 };
 
 void TstEd2kGlue3::queueControlAndAccounting()
@@ -515,6 +522,93 @@ void TstEd2kGlue3::queueControlAndAccounting()
     QVERIFY(wireDown > payDown);
     qInfo() << "a sent payload" << payUp << "wire" << wireUp << "; b1+b2 got payload" << payDown << "wire" << wireDown;
     for (auto &d : dls) { d.rs->close(); delete d.rs; delete d.dl; }
+}
+
+// [uprow-618] One row per user and file. One slot, two clients that fetch the same file of two parts and a bit: a
+// session ends at its limit (about one part) while the other client waits, so each client is served in several
+// sessions, each under an id of its own. Through the core's UploadTracker, as the uploads list gets them: one row per
+// client (it came once and never left), its Size the sum of its sessions, "Queued" with what it had while it waits for
+// its next turn, and the totals are those of the sessions (nothing twice, nothing lost).
+void TstEd2kGlue3::oneRowPerUserOverItsSessions()
+{
+    Node a(1), b1, b2;
+    a.limiter.setLimits(0, 4 * 1024 * 1024);   // so that the sessions overlap
+    a.limiter.setLimitLan(true);
+    const QString src = makeFile(a.dir.path(), 2 * PARTSIZE + 777);
+    const mx::SharedFile sf = a.lib.addFile(src);
+    a.plugin->setSharedFiles(a.lib.sharedFiles());
+    mx::UploadTracker tr(nullptr);
+    tr.attach(a.plugin);
+    QHash<QString, QStringList> rowIds;     // client -> the ids of the rows it was given
+    QHash<QString, qint64> queuedWith;      // client -> the most its row showed while it waited
+    int removed = 0;
+    connect(&tr, &mx::UploadTracker::uploadAdded, this, [&](const mx::TransferInfo &t) { rowIds[t.peer.id] << t.id; });
+    connect(&tr, &mx::UploadTracker::uploadRemoved, this, [&] { ++removed; });
+    connect(&tr, &mx::UploadTracker::uploadChanged, this, [&](const mx::TransferInfo &t) {
+        if (t.state == mx::TransferState::Queued) queuedWith[t.peer.id] = qMax(queuedWith.value(t.peer.id), t.done);
+    });
+    struct Dl { Node *n; mx::RangeSource *rs; mxtest::SimpleDownloader *dl; };
+    QList<Dl> dls;
+    for (Node *n : {&b1, &b2}) {
+        mx::SearchSource ss;
+        ss.net = mx::Net::ED2K;
+        ss.uri = a.uri();
+        mx::RangeSource *rs = n->plugin->openSource(QStringLiteral("q"), sf.hashes, sf.size, ss);
+        QVERIFY(rs);
+        auto *dl = new mxtest::SimpleDownloader(n->dir.path() + QStringLiteral("/out.bin"), sf.size, sf.hashes.ed2k, this);
+        connect(n->plugin, &mx::NetworkPlugin::hashSetLearned, dl, [dl](const QString &, const QString &, qint64, const QList<QByteArray> &h) { dl->setPartHashes(h); });
+        dls.append({n, rs, dl});
+    }
+    dls[0].dl->addSource(dls[0].rs);
+    QTRY_VERIFY_WITH_TIMEOUT(a.rowOf(b1.userHash()).state == mx::TransferState::Transferring, 20000);
+    dls[1].dl->addSource(dls[1].rs);
+    QTRY_VERIFY_WITH_TIMEOUT(dls[0].dl->done() && dls[1].dl->done(), 180000);
+    // the network stops: every upload ends (a client that stays connected keeps its slot for 45 s, then a place in
+    // the queue)
+    a.plugin->stop();
+    QTRY_COMPARE_WITH_TIMEOUT(tr.activeCount(), 0, 30000);
+    for (auto &d : dls) { d.rs->close(); delete d.rs; delete d.dl; }
+
+    // what the network did: per client, the sessions that sent data (each under its own id) and their bytes
+    QHash<QString, int> sessions;
+    QHash<QString, qint64> sent;
+    for (auto it = a.rows.cbegin(); it != a.rows.cend(); ++it) {
+        if (!a.finished.contains(it.key()) || it->done <= 0) continue;
+        ++sessions[it->peer.id];
+        sent[it->peer.id] += it->done;
+    }
+    const QString users[] = {b1.userHash(), b2.userHash()};
+    auto rowsText = [&] {
+        QStringList v;
+        for (const mx::TransferInfo &t : tr.uploads()) v << QStringLiteral("%1 %2 %3 %4").arg(t.id, t.peer.id.left(6), t.statusText).arg(t.done);
+        return v.join(QStringLiteral(" | "));
+    };
+    for (const QString &u : users)
+        QVERIFY2(sessions.value(u) >= 2, qPrintable(QStringLiteral("a client was served in one session: %1").arg(sessions.value(u))));
+    // what the list shows: a row per client
+    QVERIFY2(tr.uploads().size() == 2, qPrintable(rowsText()));
+    QCOMPARE(removed, 0);
+    qint64 shown = 0;
+    for (const QString &u : users) {
+        QVERIFY2(rowIds.value(u).size() == 1, qPrintable(rowIds.value(u).join(QLatin1Char(' '))));
+        mx::TransferInfo row;
+        QVERIFY2(tr.upload(rowIds.value(u).first(), &row), qPrintable(rowsText()));
+        QCOMPARE(row.peer.id, u);
+        QCOMPARE(row.name, sf.name);
+        QVERIFY2(row.done == sent.value(u), qPrintable(QStringLiteral("row %1, sessions %2; %3").arg(row.done).arg(sent.value(u)).arg(rowsText())));
+        QVERIFY2(row.done >= sf.size, qPrintable(rowsText()));   // it has the whole file from us
+        QCOMPARE(row.state, mx::TransferState::Completed);
+        QCOMPARE(row.statusText, QStringLiteral("Finished"));   // no single session sent the file: not "Complete"
+        QCOMPARE(row.rateUpBps, 0);
+        // while it waited for its next turn the row said so, with what it had
+        QVERIFY2(queuedWith.value(u) > 0, qPrintable(u));
+        shown += row.done;
+        qInfo("client %s: %d sessions, %lld bytes in one row", qPrintable(u.left(6)), sessions.value(u), row.done);
+    }
+    // the totals are the sessions': the bytes once, an upload per session
+    const mx::UploadTracker::NetUploads t = tr.uploadTotals().value(mx::Net::ED2K);
+    QCOMPARE(t.bytes, shown);
+    QCOMPARE(t.sessions, qint64(sessions.value(users[0]) + sessions.value(users[1])));
 }
 
 // [bw-1] an eD2k transfer over loopback with the core's shared limiters on both ends: the uploader's
@@ -979,6 +1073,90 @@ void TstEd2kGlue3::revStopStart()
     const slotsrev::Summary s = slotsrev::print(QStringLiteral("ed2k after off/on, 3 at 64 KB/s"), r.tl, 64 * 1024.0);
     QVERIFY2(s.worstGapMs < 2000, "an upload went without a byte for 2 s or more");
     QVERIFY2(s.total > 0.5 * 64, "nearly nothing after off/on");
+}
+
+// [upspeed-618] issue 69: one client at a fixed rate from its slot on (shownrows::steady): after its first 10 s every
+// second's figure within 25 % of what it read, before (handed in the last second) printed beside; then it stops reading
+// and the column says 0 while the slot is still its own (the stall rule waits 60 s). With the system's own receive buffer
+// (a real downloader's: it takes in steps, 180 KiB blocks asked for and taken at once) and with a 16 KiB one (the
+// uploader's batches). r2: the review's rows (revSpeedSystemWindow: 0 for 9 s, 132, 0 for 7 s, 26, 22, 26 at 16 KiB/s with
+// the system's window under the 5 s window) are rows of this one. By default the first; the others with MX_REV_LIMIT
+void TstEd2kGlue3::speedColumnShowsWhatWasTaken_data()
+{
+    QTest::addColumn<qint64>("rate");
+    QTest::addColumn<bool>("systemWindow");
+    QTest::addColumn<bool>("always");
+    QTest::newRow("16 KiB/s, the system's window") << qint64(16 * 1024) << true << true;
+    QTest::newRow("64 KiB/s, the system's window") << qint64(64 * 1024) << true << false;
+    QTest::newRow("16 KiB/s, a 16 KiB window") << qint64(16 * 1024) << false << false;
+    QTest::newRow("64 KiB/s, a 16 KiB window") << qint64(64 * 1024) << false << false;
+}
+
+void TstEd2kGlue3::speedColumnShowsWhatWasTaken()
+{
+    QFETCH(qint64, rate);
+    QFETCH(bool, systemWindow);
+    QFETCH(bool, always);
+    if (!always && !shownrows::longRows()) QSKIP("MX_REV_LIMIT");
+    Node a(1);
+    const mx::SharedFile sf = a.lib.addFile(makeFile(a.dir.path(), PARTSIZE + 4321));
+    a.plugin->setSharedFiles(a.lib.sharedFiles());
+    SlotPeer p('S', sf.hashes.ed2k, sf.size, 0);
+    p.slowBps = rate;
+    p.systemWindow = systemWindow;
+    QVERIFY(p.open(a.plugin->core()->tcpPort()));
+    const QString who = QString::fromLatin1(p.userHash.toHex());
+    QTRY_VERIFY_WITH_TIMEOUT(a.rowOf(who).state == mx::TransferState::Transferring, 10000);
+    const shownrows::Steady r = shownrows::steady(QStringLiteral("eD2k, ") + QString::fromLatin1(QTest::currentDataTag()), rate, 26,
+                                                  [&] { return a.rowOf(who); }, [&] { return p.got; }, [&] { p.slowTick.stop(); });
+    QCOMPARE(a.rowOf(who).state, mx::TransferState::Transferring);
+    if (!r.skip.isEmpty()) QSKIP(qPrintable(r.skip));
+    QVERIFY2(r.fail.isEmpty(), qPrintable(r.fail));
+}
+
+// [upspeed-618] r3 a downloader that stops reading at all (its 16 KiB window closes) and still asks for the file's name
+// once a second: our answers go out on the same connection behind the data. The column falls to 0 and stays there while
+// the upload keeps its slot (the stall rule gives a slot back only to a client that waits for one: none here, so it
+// keeps it for the 30 s watched)
+void TstEd2kGlue3::speedColumnAtAStop()
+{
+    Node a(1);
+    const mx::SharedFile sf = a.lib.addFile(makeFile(a.dir.path(), PARTSIZE + 4321));
+    a.plugin->setSharedFiles(a.lib.sharedFiles());
+    SlotPeer p('Z', sf.hashes.ed2k, sf.size, 0);
+    p.slowBps = 16 * 1024;
+    QVERIFY(p.open(a.plugin->core()->tcpPort()));
+    const QString who = QString::fromLatin1(p.userHash.toHex());
+    QTRY_VERIFY_WITH_TIMEOUT(a.rowOf(who).state == mx::TransferState::Transferring, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(a.rowOf(who).shownUpBps > 0, 30000);
+    p.slowTick.stop();
+    QTimer asks;
+    QObject::connect(&asks, &QTimer::timeout, &p, [&p] {
+        Writer w;
+        w.hash16(p.fileHash);
+        p.send(PROT_EDONKEY, OP_REQUESTFILENAME, w.data());
+    });
+    asks.start(1000);
+    QElapsedTimer stopped;
+    stopped.start();
+    QList<qint64> seen;
+    qint64 zeroAt = -1, lastNonZeroAt = -1, slotEnd = -1;
+    while (stopped.elapsed() < 30000) {
+        shownrows::spin(1000);
+        const mx::TransferInfo t = a.rowOf(who);
+        if (t.state != mx::TransferState::Transferring) {
+            slotEnd = stopped.elapsed();
+            break;
+        }
+        seen << t.shownUpBps;
+        if (t.shownUpBps == 0 && zeroAt < 0) zeroAt = stopped.elapsed();
+        if (t.shownUpBps != 0) lastNonZeroAt = stopped.elapsed();
+    }
+    qInfo("eD2k, a stop with requests behind it: KiB/s each second %s; 0 after %lld ms, last above 0 after %lld ms, "
+          "the slot ended after %lld ms",
+          qPrintable(shownrows::kib(seen)), zeroAt, lastNonZeroAt, slotEnd);
+    QVERIFY2(zeroAt >= 0 && zeroAt <= 40000, "the column did not reach 0 within 40 s");
+    QVERIFY2(lastNonZeroAt < zeroAt, "the column rose again after it said 0");
 }
 
 QTEST_MAIN(TstEd2kGlue3)

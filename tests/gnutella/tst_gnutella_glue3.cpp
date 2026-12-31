@@ -7,8 +7,10 @@
 #include "test_support.h"
 
 #include "core/rate_limiter.h"
+#include "core/upload_tracker.h"   // [uprow-618]
 #include "mxhash/encoding.h"
 #include "../slots_timeline.h"   // [rev-slots-615]
+#include "../shown_rate_rows.h"  // [upspeed-618]
 
 #include <QtCore/QTemporaryDir>
 #include <QtCore/QTimer>
@@ -98,6 +100,9 @@ private slots:
     void revExemptBeside();
     void revLimitChanges();
     void revStopStart();
+    void speedColumnShowsWhatWasTaken_data();   // [upspeed-618]
+    void speedColumnShowsWhatWasTaken();
+    void connectionsOfOneAddressAreOneRow();   // [uprow-618]
 };
 
 void TstGnutellaGlue3::queueControlAndAccounting()
@@ -201,6 +206,84 @@ void TstGnutellaGlue3::queueControlAndAccounting()
     QCOMPARE(limiter.payloadTotal(mx::RateLimiter::Down, mx::Net::Gnutella), qint64(0));
     qInfo() << "gnutella upload payload" << payUp << "wire" << wireUp << "requests in"
             << limiter.total(mx::RateLimiter::Down, mx::Net::Gnutella);
+    plugin->stop();
+    delete plugin;
+}
+
+// [uprow-618] One row per user and file. A downloader that fetches a file range after range on a new connection each
+// time is a new upload to the plugin every time, and its peer id (address and port of the connection) is new as well:
+// the plugin names the address for the core (TransferInfo::uploadUser), and through the core's UploadTracker the
+// connections are one row whose Size is their sum. Another file from the same address is another row. No row carries
+// the field on.
+void TstGnutellaGlue3::connectionsOfOneAddressAreOneRow()
+{
+    QTemporaryDir dir(QDir::currentPath() + QStringLiteral("/gnut-uprow-XXXXXX"));
+    QVERIFY(dir.isValid());
+    MemSettings settings;
+    FileLibrary lib;
+    mx::CoreRateLimiter limiter(nullptr);
+    settings.setValue(QStringLiteral("gnutella/enabled"), true);
+    settings.setValue(QStringLiteral("gnutella/port"), 0);
+    settings.setValue(QStringLiteral("gnutella/bootstrapHosts"), QStringList{QStringLiteral("127.0.0.1:1")});
+    settings.setValue(QStringLiteral("gnutella/autoBootstrap"), false);
+    settings.setValue(QStringLiteral("gnutella/uploadSlots"), 2);
+    settings.setValue(QStringLiteral("connection/firewalled"), QStringLiteral("open"));
+    const QByteArray d1 = makeTestData(400000, 31), d2 = makeTestData(300000, 32);
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("share/Sample Show 1.bin")), d1));
+    QVERIFY(writeFile(dir.filePath(QStringLiteral("share/Sample Show 2.bin")), d2));
+    const mx::SharedFile f1 = lib.addFile(dir.filePath(QStringLiteral("share/Sample Show 1.bin")));
+    const mx::SharedFile f2 = lib.addFile(dir.filePath(QStringLiteral("share/Sample Show 2.bin")));
+    auto *plugin = new GnutellaPlugin;
+    QHash<QString, mx::TransferInfo> said;   // the plugin's own uploads, by its ids
+    QStringList finished;
+    connect(plugin, &mx::NetworkPlugin::uploadChanged, this, [&](const mx::TransferInfo &t) { said.insert(t.id, t); });
+    connect(plugin, &mx::NetworkPlugin::uploadFinished, this, [&](const QString &id) { finished << id; });
+    mx::UploadTracker tr(nullptr);
+    tr.attach(plugin);
+    int added = 0, removed = 0;
+    connect(&tr, &mx::UploadTracker::uploadAdded, this, [&] { ++added; });
+    connect(&tr, &mx::UploadTracker::uploadRemoved, this, [&] { ++removed; });
+    plugin->init(makeContext(&settings, &lib, &limiter, dir.filePath(QStringLiteral("profile"))));
+    plugin->start();
+    plugin->setSharedFiles({f1, f2});
+    QTRY_VERIFY_WITH_TIMEOUT(plugin->listenPort() != 0, 5000);
+    const quint16 port = plugin->listenPort();
+    auto fetch = [&](const mx::SharedFile &f, qint64 from, qint64 to) {
+        const int before = int(finished.size());
+        Client c;
+        if (!c.open(port)) return false;
+        const QByteArray head = c.get(f.hashes.sha1, from, to);
+        if (!head.startsWith("HTTP/1.1 206")) return false;
+        c.s.disconnectFromHost();
+        return QTest::qWaitFor([&] { return finished.size() > before; }, 10000);
+    };
+    QVERIFY(fetch(f1, 0, 99999));
+    QCOMPARE(tr.uploads().size(), 1);
+    const QString row = tr.uploads().first().id;
+    QCOMPARE(tr.uploads().first().done, qint64(100000));
+    QVERIFY(fetch(f1, 100000, 249999));
+    QVERIFY(fetch(f2, 0, 49999));
+    QVERIFY(fetch(f1, 250000, 399999));
+    // the plugin: four uploads, the three of the first file each from another port, the address named for the core
+    QCOMPARE(finished.size(), 4);
+    QSet<QString> peers;
+    for (const mx::TransferInfo &t : std::as_const(said)) {
+        QCOMPARE(t.uploadUser, QStringLiteral("127.0.0.1"));
+        if (t.name == f1.name) peers.insert(t.peer.id);
+    }
+    QCOMPARE(peers.size(), 3);
+    // the list: a row per file, the first file's with the sum of its three connections
+    QCOMPARE(tr.uploads().size(), 2);
+    QCOMPARE(added, 2);
+    QCOMPARE(removed, 0);
+    for (const mx::TransferInfo &t : tr.uploads()) {
+        QVERIFY(t.uploadUser.isEmpty());
+        QCOMPARE(t.id == row, t.name == f1.name);
+        QCOMPARE(t.done, t.name == f1.name ? qint64(400000) : qint64(50000));
+        QCOMPARE(t.state, mx::TransferState::Completed);
+    }
+    QCOMPARE(tr.uploadTotals().value(mx::Net::Gnutella).bytes, qint64(450000));
+    QCOMPARE(tr.uploadTotals().value(mx::Net::Gnutella).sessions, qint64(4));
     plugin->stop();
     delete plugin;
 }
@@ -508,6 +591,7 @@ struct GReader : public QObject {
     QByteArray sha1, head;
     qint64 size = 0, pos = 0, bodyLeft = 0, got = 0, slowBps = 0, allowance = 0;
     bool inHead = false;
+    bool systemWindow = false;   // [upspeed-618] r2 keep the system's own receive buffer (a real downloader's)
     QHostAddress from;
     QTimer slowTick;
     GReader(const QByteArray &s, qint64 sz, qint64 start) : sha1(s), size(sz), pos(start)
@@ -521,7 +605,10 @@ struct GReader : public QObject {
         if (slowBps > 0) sock.setReadBufferSize(4096);
         sock.connectToHost(QHostAddress::LocalHost, port);
         if (!sock.waitForConnected(5000)) return false;
-        if (slowBps > 0) { sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384); slowTick.start(50); }
+        if (slowBps > 0) {
+            if (!systemWindow) sock.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
+            slowTick.start(50);
+        }
         ask();
         return true;
     }
@@ -592,10 +679,11 @@ struct GNode {
         for (auto &r : readers) r->sock.abort();
         if (plugin) { plugin->stop(); delete plugin; }
     }
-    bool add(qint64 slowBps = 0, const QHostAddress &from = QHostAddress())
+    bool add(qint64 slowBps = 0, const QHostAddress &from = QHostAddress(), bool systemWindow = false)
     {
         readers.push_back(std::make_unique<GReader>(f.hashes.sha1, f.size, qint64(readers.size()) * 1300 * 1024 % f.size));
         readers.back()->slowBps = slowBps;
+        readers.back()->systemWindow = systemWindow;
         readers.back()->from = from;
         return readers.back()->open(plugin->listenPort());
     }
@@ -738,6 +826,41 @@ void TstGnutellaGlue3::revStopStart()
     const slotsrev::Summary s = slotsrev::print(QStringLiteral("gnutella after off/on, 3 at 64 KB/s"), g.tl, 64 * 1024.0);
     QVERIFY2(s.worstGapMs < 2000, "an upload went without a byte for 2 s or more");
     QVERIFY2(s.total > 0.5 * 64, "nearly nothing after off/on");
+}
+
+// [upspeed-618] issue 69: one downloader at a fixed rate on one keep-alive connection, ranges of 4 MiB (file bytes
+// written in batches of 64 KiB): after its first 10 s every second's figure within 25 % of what it read, the figure
+// before printed beside; then it stops reading and the column says 0 while it keeps its slot. With the system's own
+// receive buffer (r2: a real downloader's, it takes in steps) and with a 16 KiB one. By default the first; the others with
+// MX_REV_LIMIT
+void TstGnutellaGlue3::speedColumnShowsWhatWasTaken_data()
+{
+    QTest::addColumn<qint64>("rate");
+    QTest::addColumn<bool>("systemWindow");
+    QTest::addColumn<bool>("always");
+    QTest::newRow("16 KiB/s, the system's window") << qint64(16 * 1024) << true << true;
+    QTest::newRow("64 KiB/s, the system's window") << qint64(64 * 1024) << true << false;
+    QTest::newRow("64 KiB/s, a 16 KiB window") << qint64(64 * 1024) << false << false;
+}
+
+void TstGnutellaGlue3::speedColumnShowsWhatWasTaken()
+{
+    QFETCH(qint64, rate);
+    QFETCH(bool, systemWindow);
+    QFETCH(bool, always);
+    if (!always && !shownrows::longRows()) QSKIP("MX_REV_LIMIT");
+    mx::TransferInfo row;   // (before the node: it reports while it stops)
+    GNode g;
+    QVERIFY(g.up(1, 16LL * 1024 * 1024));
+    connect(g.plugin, &mx::NetworkPlugin::uploadChanged, this, [&row](const mx::TransferInfo &t) { row = t; });
+    QVERIFY(g.add(rate, QHostAddress(), systemWindow));
+    GReader &r0 = *g.readers.front();
+    QTRY_VERIFY_WITH_TIMEOUT(row.state == mx::TransferState::Transferring, 10000);
+    const shownrows::Steady r = shownrows::steady(QStringLiteral("Gnutella, ") + QString::fromLatin1(QTest::currentDataTag()), rate, 26,
+                                                  [&] { return row; }, [&] { return r0.got; }, [&] { r0.slowTick.stop(); });
+    QCOMPARE(row.state, mx::TransferState::Transferring);
+    if (!r.skip.isEmpty()) QSKIP(qPrintable(r.skip));
+    QVERIFY2(r.fail.isEmpty(), qPrintable(r.fail));
 }
 
 QTEST_MAIN(TstGnutellaGlue3)

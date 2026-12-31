@@ -602,12 +602,16 @@ void RatsSearchPlugin::onHit(const QString &peerId, bool filesHit, const QJsonOb
     }
 
     // remember who has it (for requestTorrentFiles)
-    QStringList &hp = m_hashPeers[btih];
-    if (hp.isEmpty()) {
-        m_hashOrder << btih;
-        if (m_hashOrder.size() > kMaxHashPeers) m_hashPeers.remove(m_hashOrder.takeFirst());
+    {
+        QStringList &hp = m_hashPeers[btih];
+        const bool fresh = hp.isEmpty();
+        if (!hp.contains(peerId) && hp.size() < 8) hp << peerId;
+        // the oldest goes after hp's last use: a remove can move other entries of the table, hp's among them
+        if (fresh) {
+            m_hashOrder << btih;
+            if (m_hashOrder.size() > kMaxHashPeers) m_hashPeers.remove(m_hashOrder.takeFirst());
+        }
     }
-    if (!hp.contains(peerId) && hp.size() < 8) hp << peerId;
 
     const bool safe = safeSearch();
     if (safe && (ct == QLatin1String("bad") || cat == QLatin1String("xxx") || looksAdult(name))) return;

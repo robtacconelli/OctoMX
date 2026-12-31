@@ -129,6 +129,9 @@ private:
     struct Layout {
         QPointF mid;
         double lineX = 0, lineY = 0, edgeX = 0, edgeY = 0;
+        QRectF area;                     // [kadfit-618] the canvas: a dot that would leave it stays at its edge
+        qint64 most = 1;                 // the most files of a user: the size of a dot
+        double size(const MapNode &n) const { return mapdraw::sizeOf(octOf(n).files, most, S(6), S(16)); }
         QPointF spot(const MapNode &n) const;   // where a user's dot goes
     };
     struct Name {
@@ -389,7 +392,12 @@ QPointF OctomxView::Layout::spot(const MapNode &n) const
     const double from = isLink(n) ? 0.45 : 1.14, to = 0.9;
     const double x0 = lineX * from, y0 = lineY * from;
     const double x1 = isLink(n) ? lineX * to : qMax(x0, edgeX), y1 = isLink(n) ? lineY * to : qMax(y0, edgeY);
-    return mid + QPointF(std::cos(a) * (x0 + (x1 - x0) * t), std::sin(a) * (y0 + (y1 - y0) * t));
+    const QPointF at = mid + QPointF(std::cos(a) * (x0 + (x1 - x0) * t), std::sin(a) * (y0 + (y1 - y0) * t));
+    // [kadfit-618] a low canvas (a low window) has less room up and down than the line and the rings need: a dot that would
+    // leave it stays at its edge (6.17 drew it half outside). A dot inside does not move
+    const double half = size(n) / 2 + 0.01;              // (and a hair: the edge of a dot stays inside after rounding)
+    const QRectF room = area.adjusted(half, half, -half, -half);
+    return {qBound(room.left(), at.x(), qMax(room.left(), room.right())), qBound(room.top(), at.y(), qMax(room.top(), room.bottom()))};
 }
 
 void OctomxView::paintUsers(QPainter &p, const QRect &r, QList<MapHit> &hits) const
@@ -400,6 +408,7 @@ void OctomxView::paintUsers(QPainter &p, const QRect &r, QList<MapHit> &hits) co
     g.lineY = r.height() * kLineDown;
     g.edgeX = r.width() / 2.0 - S(12);
     g.edgeY = r.height() / 2.0 - S(12);
+    g.area = QRectF(r);
 
     QList<const MapNode *> links, known;
     qint64 most = 1;
@@ -408,6 +417,7 @@ void OctomxView::paintUsers(QPainter &p, const QRect &r, QList<MapHit> &hits) co
         (isLink(n) ? links : known) << &n;
         most = qMax(most, octOf(n).files);
     }
+    g.most = most;
     mapdraw::Labels labels(&p, r);
     paintWords(p, r, g, int(links.size()), int(known.size()), labels);   // the words of the picture first: no name covers them
     paintLines(p, hits, g, links);
@@ -423,7 +433,7 @@ void OctomxView::paintUsers(QPainter &p, const QRect &r, QList<MapHit> &hits) co
             const Look look = lookOf(*n);
             const MapNode node = *n;
             const qint64 files = octOf(*n).files;
-            const QRectF d = mapdraw::node(&p, hits, n->id, g.spot(*n), mapdraw::sizeOf(files, most, S(6), S(16)), look, [this, node] { return tipOf(node); });
+            const QRectF d = mapdraw::node(&p, hits, n->id, g.spot(*n), g.size(*n), look, [this, node] { return tipOf(node); });
             labels.block(d);
             if (isHot(*n) || isLink(*n) || nameOthers)
                 names << Name{d, ServerModel::nodeName(Net::Overlay, *n), isHot(*n) ? look.color() : isLink(*n) ? color(colors::GraphText) : color(colors::MapIdle), isHot(*n) ? 0 : isLink(*n) ? 1 : 2, files};

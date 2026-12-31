@@ -66,6 +66,7 @@ public:
     bool lastStopWasUnclean() const override;
     bool lastStopLostNothing() const override;   // [ui-k]
     QString lastStopRecord() const override { return m_lastRecord; }   // [iss-11]
+    QString startAudit() const override;   // [ghost-618]
     void sessionOver() override;
     void setWritesWaitWhile(std::function<bool()> busy) override;   // [freeze-611]
     StreamApiState streamApiState() const override;   // [str-1]

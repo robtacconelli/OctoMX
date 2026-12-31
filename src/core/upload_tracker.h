@@ -9,6 +9,16 @@
 // settings live, also for the rows that ended before the change.
 // [up-1] Their text is "Complete" only when the whole file was sent; any other normal end reads
 // "Finished" or the plugin's own last word ("Cancelled by remote ...", "Stopped by the other side: ...").
+// [uprow-618] One row per user and file: a network ends an upload and starts the next one of the same user on the
+// same file under a new id (eD2k: a session is about one part, then the client waits for its next turn; BitTorrent: a
+// peer's row ends when it is idle; Gnutella: a new connection). Such a new upload takes over the ENDED row of the same
+// network, user and file: the row keeps its id and its place, its Size counts every session, its start is the first
+// one's, and its status is what the plugin says of the session it shows now (while none runs: how the last one ended).
+// Only an ended row is taken over (two uploads at the same time keep a row each), a row the user or the clock removed
+// is gone (the next upload starts a new row at zero), and the totals live as long as the row. The log line, the
+// statistics and the per-file counts stay per session, and so does "Complete" (one session sent the whole file).
+// Same user: TransferInfo::uploadUser, else peer.id (neither: never taken over); same file: the same size and a common
+// hash (no hash on both sides: the same path).
 #pragma once
 
 #include <QtCore/QElapsedTimer>
@@ -75,12 +85,22 @@ signals:
 
 private:
     struct Item {
-        TransferInfo info;
+        TransferInfo info;    // [uprow-618] as shown: done = the ended sessions' bytes and the session's
         QPointer<NetworkPlugin> plugin;
-        QString pluginId;
+        QString pluginId;     // [uprow-618] of the session the row shows (its last one once ended)
         bool finished = false;
         bool dirty = false;
         qint64 endedMs = 0;   // m_clock when it ended
+        // [uprow-618]
+        QString session;      // makeId() of that session
+        QStringList sessions; // of every session the row had (their late reports are not new uploads)
+        QString user;         // userKey(); empty: never taken over
+        qint64 base = 0;      // bytes of its ended sessions
+        qint64 sent = 0;      // bytes of the session it shows, as the plugin counts them
+        QDateTime began;      // that session's start (the log line's time)
+        bool taken = false;   // an ended row was taken over by the session it shows: `before` is how it had ended
+        TransferInfo before;
+        qint64 beforeEndedMs = 0;
     };
     void onChanged(NetworkPlugin *p, const TransferInfo &t);
     void onFinished(NetworkPlugin *p, const QString &pluginId);
@@ -90,6 +110,12 @@ private:
     void scheduleClear();
     void clearDue();
     static QString makeId(NetworkPlugin *p, const QString &pluginId);
+    // [uprow-618]
+    static QString userKey(NetworkPlugin *p, const TransferInfo &t);
+    static bool sameFile(const TransferInfo &a, const TransferInfo &b);
+    Item *endedRowFor(const QString &user, const TransferInfo &t);
+    void show(Item &item, TransferInfo info);      // a report of its session, as the row shows it
+    void backToItsEnd(Item &item);                 // a session that sent nothing leaves the row as it had ended
 
     Settings *m_settings;
     Library *m_library = nullptr;
@@ -97,6 +123,8 @@ private:
     QMap<Net, NetUploads> m_perNet;               // [iss-47]
     QHash<QString, Item> m_items;
     QStringList m_order;
+    QHash<QString, QString> m_rowOf;         // [uprow-618] a session (makeId) -> the id of its row
+    QMultiHash<QString, QString> m_byUser;   // [uprow-618] userKey -> the ids of that user's rows
     QHash<QString, qint64> m_counted;   // [ui-l] bytes already said in bytesSent, per upload the plugin has not ended
     QTimer m_flush;
     QTimer m_clear;          // [ui-k] the next ended row to leave the list

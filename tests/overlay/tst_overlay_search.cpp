@@ -93,13 +93,20 @@ private slots:
         QCOMPARE(around->hashes.md5, src.hashes.md5);
         QCOMPARE(around->hashes.ed2k, src.hashes.ed2k);
         QCOMPARE(around->hashes.tth, src.hashes.tth);
-        QCOMPARE(around->hashes.btih, src.hashes.btih);
+        // a torrent inside the answer's hashes is the answerer's word: a BitTorrent source with "hint", not the file's
+        // identity (it made the download run as that torrent, judged by its pieces only)
+        QVERIFY(around->hashes.btih.isEmpty());
         QCOMPARE(around->bitrateKbps, 320);
         QCOMPARE(around->durationSec, 245);
         QCOMPARE(around->sampleRateHz, 44100);
         QCOMPARE(around->type, mx::MediaType::Audio);
         QCOMPARE(around->path, QStringLiteral("\\Stuff\\Moss Lantern - Around the Pond.mp3"));
-        QCOMPARE(around->sources.size(), 1);
+        QCOMPARE(around->sources.size(), src.hashes.btih.isEmpty() ? 1 : 2);
+        if (!src.hashes.btih.isEmpty()) {
+            QCOMPARE(around->sources.at(1).net, mx::Net::BitTorrent);
+            QVERIFY(around->sources.at(1).extra.value(QStringLiteral("hint")).toBool());
+            QVERIFY(around->sources.at(1).uri.contains(QString::fromLatin1(src.hashes.btih.toHex()), Qt::CaseInsensitive));
+        }
         const mx::SearchSource &s = around->sources.first();
         QCOMPARE(s.net, mx::Net::Overlay);
         QCOMPARE(s.user.id, B->me().id);
@@ -506,6 +513,49 @@ private slots:
         QCOMPARE(hl.count(), 1);
         QCOMPARE(hl.first().at(1).value<mx::FileHashes>().btih, QByteArray(20, 'G'));
         evil.node.stop();
+    }
+
+    // A link another user published is a hint for this node's own downloads, never answered to others as its own: every
+    // node cached any link anyone published and handed it on to every asker as if it had proved it (a torrent named for
+    // a file's real hash by one user reached everybody as the word of many)
+    void heardLinkNotAnsweredAsOurs()
+    {
+        Instance P(QStringLiteral("Pat")), Q(QStringLiteral("Quinn")), R(QStringLiteral("Robin"));
+        for (Instance *i : {&P, &Q, &R})
+            i->plugin->setTestOptions(opts());
+        auto linkOf = [](char c) {
+            mx::FileHashes h;
+            h.btih = QByteArray(20, c);
+            h.btFileIndex = -1;
+            h.sha1 = QByteArray(20, char(c + 1));
+            return h;
+        };
+        const mx::FileHashes heard = linkOf('p'), own = linkOf('q');
+        auto asked = [](Instance &who, const mx::FileHashes &all, qint64 size, int ms) {
+            mx::FileHashes known;
+            known.sha1 = all.sha1;
+            QSignalSpy hl(who.plugin, &mx::NetworkPlugin::hashLinksFound);
+            who.plugin->lookupHashLinks(known, size);
+            return waitFor([&] {
+                for (const QList<QVariant> &a : hl)
+                    if (a.at(0).value<mx::FileHashes>().sha1 == known.sha1 && a.at(1).value<mx::FileHashes>().btih == all.btih) return true;
+                return false;
+            }, ms);
+        };
+        P.start();
+        Q.start();
+        R.start();   // linked only after P has gone: it cannot hear P's link itself
+        QVERIFY(link(P, Q));
+        QTest::qWait(2500);   // users met: links are sent at once
+        P.plugin->publishHashLinks(heard, 700021, QStringLiteral("Sample Show 21.mkv"));
+        Q.plugin->publishHashLinks(own, 700022, QStringLiteral("Sample Show 22.mkv"));
+        QVERIFY2(asked(Q, heard, 700021, 5000), "the link heard from another user is not a hint for this node's own lookup");
+        P.plugin->stop();
+        QVERIFY(waitFor([&] { return Q.plugin->connectedUsers() == 0; }, 8000));
+        QVERIFY(link(Q, R));
+        QTest::qWait(1500);
+        QVERIFY2(asked(R, own, 700022, 5000), "a link the node published itself is not answered");
+        QVERIFY2(!asked(R, heard, 700021, 4000), "a link the node only heard from another user was answered as its own");
     }
 
     void cleanupTestCase()

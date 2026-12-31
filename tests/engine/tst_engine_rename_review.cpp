@@ -759,7 +759,7 @@ void TstEngineRenameReview::keepNameAfterPromotion()
     BtNode b(env.root + QStringLiteral("/nodeB"));
     QVERIFY(b.start());
     auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
-    auto *links = env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
+    env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
     SourceConfig c;
     c.data = data;
     c.bytesPerSec = 3 << 20;
@@ -776,9 +776,7 @@ void TstEngineRenameReview::keepNameAfterPromotion()
     const QString id = env.engine->download(r);
     QVERIFY(QTest::qWaitFor([&] { return env.info(id).done >= P; }, 30000));
     QVERIFY2(env.engine->renameDownload(id, QStringLiteral("Lecture Notes (week 3).mkv"), QString(), &err), qPrintable(err));
-    FileHashes all = r.hashes;
-    all.btih = QByteArray::fromHex(tid.toLatin1());
-    links->emitHashLinks(r.hashes, all, data.size());
+    libraryNamesTorrent(env, id, tid);   // a link of this program's library names the torrent (another party's: a hint)
     QVERIFY(QTest::qWaitFor([&] { return b.be->torrents().contains(tid); }, 10000));
     b.ctl->addPeer(tid, a.endpoint());
     // promoted; the kept name waits for its next try (3 s)

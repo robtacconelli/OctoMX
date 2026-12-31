@@ -7,3 +7,4 @@ ed2k_netguard	Linux only (not built on macOS): the network guard is put into con
 ui_langfit_de_100_macrows	for Linux only: it makes the check box rows of Linux as tall as those of macOS (2 px more); on the Mac they are already, and ui_langfit_de_100 checks them there
 ui_langfit_en_100_maccombos	for Linux only: it makes the combo box text fields of Linux as narrow as those of macOS (7 px less); on the Mac they are already, and ui_langfit_en_100 checks them there
 overlay_tst_rats_node_every_interface	Linux only (not built on macOS): two rows about a node on every interface, run where the loopback is the only network (unshare -rn); elsewhere MX_LOOPBACK_ONLY=1 keeps every test node to the loopback
+bt_library_cache	Linux only (not built on macOS): mincore() tells which pages of a file are in the disk cache; it writes a gigabyte and runs only with MX_REV_LIMIT=1

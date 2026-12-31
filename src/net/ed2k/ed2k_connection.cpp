@@ -138,6 +138,7 @@ void Ed2kConnection::flushCryptOutput()
     if (m_crypt.hasOutput()) {
         const QByteArray o = m_crypt.takeOutput();
         m_bytesOut += o.size();
+        noteControl(o.size());
         m_sock->write(o);
     }
     meterOut(0);
@@ -168,11 +169,16 @@ void Ed2kConnection::writeWire(const QByteArray &plain, qint64 payloadBytes)
     const QByteArray w = m_crypt.send(plain);
     if (m_sock->state() == QAbstractSocket::ConnectedState) {
         flushCryptOutput();
-        if (!w.isEmpty()) { m_bytesOut += w.size(); m_sock->write(w); }
+        if (!w.isEmpty()) {
+            m_bytesOut += w.size();
+            if (payloadBytes <= 0) noteControl(w.size());
+            m_sock->write(w);
+        }
     } else if (!w.isEmpty()) {
         // not connected yet and not obfuscating: hold in crypt-less pending by writing later
         // (QTcpSocket buffers writes issued while connecting)
         m_bytesOut += w.size();
+        if (payloadBytes <= 0) noteControl(w.size());
         m_sock->write(w);
     }
     meterOut(payloadBytes);
@@ -233,13 +239,43 @@ qint64 Ed2kConnection::unsentKnown() const
     return socketBacklog() + mx::systemUnsent(m_sock);
 }
 
+void Ed2kConnection::noteControl(qint64 bytes)
+{
+    if (bytes <= 0) return;
+    m_controlOut += bytes;
+    if (!m_controlRuns.isEmpty() && m_controlRuns.last().end == m_bytesOut - bytes) {   // right after the one before
+        m_controlRuns.last().end = m_bytesOut;
+        m_controlRuns.last().bytes += bytes;
+        return;
+    }
+    // a peer that takes nothing while we send it requests: the two oldest become one (its bytes counted as further on
+    // than they are, by what came between them), the list stays small
+    if (m_controlRuns.size() >= 256) {
+        m_controlRuns[1].bytes += m_controlRuns.at(0).bytes;
+        m_controlRuns.removeFirst();
+    }
+    m_controlRuns.append({m_bytesOut, bytes});
+}
+
+qint64 Ed2kConnection::dataUnsentKnown() const
+{
+    const qint64 unsent = unsentKnown();
+    const qint64 taken = m_bytesOut - unsent;   // where on the wire the peer has taken to
+    while (!m_controlRuns.isEmpty() && m_controlRuns.constFirst().end <= taken) m_controlRuns.removeFirst();
+    qint64 control = 0;   // of the other packets, what is still in front of the peer
+    for (const ControlRun &r : std::as_const(m_controlRuns)) control += qMin(r.bytes, r.end - taken);
+    return qMax<qint64>(0, unsent - control);
+}
+
 qint64 Ed2kConnection::bytesTaken() const
 {
     // [upwin-617] as far as the system tells (unsentKnown()): where it tells nothing, what a peer owes a request for
     // waits for it (unsentBytes(): the stall rule's data that waits) and still counts as taken, so that the measure
     // never goes back. Taken back at each request, it started the slow rule's window again every time: a peer slower
-    // than its part that asked more often than the window was never judged
-    return m_bytesOut - unsentKnown();
+    // than its part that asked more often than the window was never judged. [stall-618] The highest figure so far
+    // (mx::TakenMeter): on Windows the system tells only what is in flight, and written less that goes back by up to a
+    // window every round trip
+    return m_taken.taken(m_bytesOut, unsentKnown());
 }
 
 qint64 Ed2kConnection::unsentBytes() const
@@ -305,6 +341,11 @@ void Ed2kConnection::pump()
     // stayed at 1 to 2 MiB/s, also after the limit was gone. A peer that stops reading has at most the blocks it asked
     // for outstanding (eMule: 3 of 180 KiB), and a system does not grow the buffer before a peer at zero window
     const qint64 cap = limit > 0 ? qBound<qint64>(kLimitedBacklog, flowShare() / 4, kMaxSocketBacklog) : kMaxSocketBacklog;
+    // [i69b-618] held back by the limit while more than the client takes at once still waits for it (Qt's buffer, the
+    // system's queue): it waits for its client, not for the limit. A client that takes 15 to 50 KiB/s has its socket
+    // refilled in batches, and the limit's refusals of each batch were booked as waits for the limit (31 to 67 % in
+    // the upload lines of a loopback replay of issue 69 on 6.17, where its client read all the while)
+    const auto heldWait = [this] { return unsentBytes() > inFlightAllowance() ? UpWait::Socket : UpWait::Limit; };
     while (!m_dataQ.isEmpty()) {
         if (m_sock->bytesToWrite() >= cap) {
             m_socketFull = true;
@@ -314,11 +355,11 @@ void Ed2kConnection::pump()
         if (m_limiter && m_upCredit < need && !exemptPeer()) {
             // [slots-615] while the limit holds the data back only the pacer's retry asks again: a write done, a packet
             // read or more data queued asked at once, in the same order every time, before the others' retries
-            if (m_upHeld) { upWait(UpWait::Limit); break; }
+            if (m_upHeld) { upWait(heldWait()); break; }
             // [limit-616] per upload: the limit is shared among the uploads, not the networks
             m_upCredit += m_limiter->acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, this, need - m_upCredit);
             if (m_upCredit < need) {
-                upWait(UpWait::Limit);
+                upWait(heldWait());
                 if (m_pacer) {   // [slots-615] the plugin's one retry, in turns with the other held connections
                     m_upHeld = true;
                     m_pacer->hold(this);

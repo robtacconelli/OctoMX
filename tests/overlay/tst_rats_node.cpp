@@ -17,6 +17,7 @@
 #include <librats/node/node.h>
 #include <librats/node/node_context.h>
 #include <librats/subsystems/pubsub.h>
+#include <librats/util/network_utils.h>
 #pragma pop_macro("signals")
 #pragma pop_macro("slots")
 #pragma pop_macro("emit")
@@ -366,6 +367,57 @@ private slots:
         n.stop();
         QVERIFY(n.waitStopped(3000));
 #endif
+    }
+
+    // [addr-618] an IPv4 address mapped into IPv6 is judged as that IPv4 address by the check peer exchange uses on both
+    // sides (what it tells, what it dials): a peer cannot slip a LAN or loopback address through as ::ffff:a.b.c.d
+    void mappedLocalAddressesAreNotPublic()
+    {
+        using librats::network_utils::is_public_ip;
+        for (const char *a : {"::ffff:10.0.0.1", "::ffff:192.168.1.20", "::ffff:127.0.0.1", "::ffff:172.16.5.5",
+                              "::ffff:169.254.1.1", "::ffff:100.64.0.1", "::ffff:0.0.0.0", "10.0.0.1", "127.0.0.1"})
+            QVERIFY2(!is_public_ip(std::string(a)), a);
+        for (const char *a : {"::ffff:192.0.2.1", "::ffff:198.51.100.7", "192.0.2.1", "2001:db8::1"})
+            QVERIFY2(is_public_ip(std::string(a)), a);
+    }
+    // [addr-618] peer exchange tells a peer only internet addresses of the node's other peers: a node whose peers are on
+    // its LAN (here: the loopback) does not hand their addresses to a newcomer, who then dials none of them (LAN discovery
+    // stays with mDNS). Nor does a node dial such an address that a peer which hands them on still names
+    // (librats-patches/pex-dials-public-only.patch). The last row is librats' default, which hands them on and dials them
+    void peerExchangeTellsNoLocalAddress_data()
+    {
+        QTest::addColumn<bool>("tellerPublicOnly");
+        QTest::addColumn<bool>("dialerPublicOnly");
+        QTest::newRow("as the program runs it") << true << true;
+        QTest::newRow("a peer that names local addresses") << false << true;
+        QTest::newRow("librats' default") << false << false;
+    }
+    void peerExchangeTellsNoLocalAddress()
+    {
+        QFETCH(bool, tellerPublicOnly);
+        QFETCH(bool, dialerPublicOnly);
+        RatsNode a, b, c;   // b tells; a and c are told of each other
+        auto cfg = [&](const QString &tag, bool publicOnly) {
+            RatsNodeConfig x = localCfg(freshDir(tag));
+            x.bindAddress = QStringLiteral("127.0.0.1");
+            x.reconnect = false;
+            x.pex = true;
+            x.pexPublicOnly = publicOnly;
+            return x;
+        };
+        QVERIFY(a.start(cfg(QStringLiteral("pex-a"), dialerPublicOnly)));
+        QVERIFY(b.start(cfg(QStringLiteral("pex-b"), tellerPublicOnly)));
+        QVERIFY(c.start(cfg(QStringLiteral("pex-c"), dialerPublicOnly)));
+        b.connectTo(QStringLiteral("127.0.0.1"), a.listenPort());
+        QVERIFY(waitFor([&] { return a.peerCount() == 1 && b.peerCount() == 1; }, 10000));
+        c.connectTo(QStringLiteral("127.0.0.1"), b.listenPort());   // c asks b for peers on connect; b introduces c to a
+        QVERIFY(waitFor([&] { return c.peerCount() >= 1; }, 10000));
+        const bool dialled = waitFor([&] { return c.peerCount() >= 2 || a.peerCount() >= 2; }, 6000);
+        qInfo("teller public only %d, dialers %d: the newcomer has %d peers, the first node %d", int(tellerPublicOnly),
+              int(dialerPublicOnly), c.peerCount(), a.peerCount());
+        QCOMPARE(dialled, !dialerPublicOnly);
+        for (RatsNode *n : {&a, &b, &c}) n->stop();
+        for (RatsNode *n : {&a, &b, &c}) QVERIFY(n->waitStopped(3000));
     }
 
     // [ipv6-off] a node bound to an address of one family dials no address of the other one, whoever names it: here its

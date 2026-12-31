@@ -103,9 +103,8 @@ bool OverlayPlugin::sendPrivateMessageWithId(const UserRef &to, const QString &t
         if (!m_running) { error(MX_TR("You are not connected to the OctoMX network.")); return false; }
         if (!u || u->nodeId.isEmpty()) { error(MX_TR("%1 is not online.").arg(outsideText(to.name.isEmpty() ? uid.left(8) : to.name))); return false; }
     }
-    auto it = m_outPms.insert(id, p);
-    pmStatus(*it, PmDelivery::Sending);
-    pmTry(*it);
+    pmStatus(*m_outPms.insert(id, p), PmDelivery::Sending);
+    if (auto it = m_outPms.find(id); it != m_outPms.end()) pmTry(*it);   // found again: pmStatus's slots may send messages too
     return true;
 }
 
@@ -163,8 +162,9 @@ void OverlayPlugin::pmTry(OutPm &p)
         sendRaw(u->nodeId, p.msg);
         qCDebug(lcOverlay) << "pm" << p.id.left(8) << "to" << userText(u->name) << "sent direct";
         if (!acks) {   // an older node: no receipt will come
+            const QString id = p.id;   // p is not used after the signal: its slots may send messages (m_outPms moves)
             pmStatus(p, PmDelivery::Sent);
-            m_outPms.remove(p.id);
+            m_outPms.remove(id);
             return;
         }
         p.stage = OutPm::WaitDirectAck;
@@ -182,8 +182,9 @@ void OverlayPlugin::pmTry(OutPm &p)
         return notDelivered(MX_TR("%1 cannot be reached now").arg(outsideText(name)));
     }
     if (!acks) {
+        const QString id = p.id;   // as above
         pmStatus(p, PmDelivery::Sent);
-        m_outPms.remove(p.id);
+        m_outPms.remove(id);
         return;
     }
     p.stage = OutPm::WaitRelayAck;
@@ -194,11 +195,14 @@ void OverlayPlugin::pmTick()
 {
     const qint64 now = nowMs();
     QStringList drop;
-    for (auto it = m_outPms.begin(); it != m_outPms.end(); ++it) {
+    // over the ids, each message found again: pmStatus's slots may send a message (m_outPms grows and moves)
+    for (const QString &pid : m_outPms.keys()) {
+        const auto it = m_outPms.find(pid);
+        if (it == m_outPms.end()) continue;
         OutPm &p = it.value();
         if (now - p.createdMs > m_t.pmGiveUpMs) {
             pmStatus(p, PmDelivery::NotDelivered, MX_TR("gave up after %1").arg(countNoun(qint64(m_t.pmGiveUpMs / 60000), MX_TR("minute"))));
-            drop << it.key();
+            drop << pid;
             continue;
         }
         if (p.stage == OutPm::WaitDirectAck && now > p.deadlineMs) {
@@ -254,7 +258,7 @@ void OverlayPlugin::onPmAck(const QString &fromUser, const QString &id)
     const bool wasReported = it->reported;
     qCDebug(lcOverlay) << "pm" << id.left(8) << "delivered" << (wasReported ? "(after a retry)" : "");
     pmStatus(*it, PmDelivery::Delivered, wasReported ? MX_TR("delivered now") : QString());
-    m_outPms.erase(it);
+    m_outPms.remove(id);   // by id: the signal's slots may send messages, which moves what `it` pointed at
 }
 
 void OverlayPlugin::onPmRefused(const QString &fromUser, const QString &id, const QString &reason)
@@ -264,7 +268,7 @@ void OverlayPlugin::onPmRefused(const QString &fromUser, const QString &id, cons
     auto it = m_outPms.find(id);
     if (it != m_outPms.end() && it->uid == fromUser) {
         pmStatus(*it, PmDelivery::Refused, text);
-        m_outPms.erase(it);
+        m_outPms.remove(id);   // by id, as in onPmAck
         return;
     }
     if (isHex(id) && !m_seen.insert(QStringLiteral("pmerr:") + id)) return;   // relayed + direct copy

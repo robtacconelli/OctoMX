@@ -78,6 +78,9 @@ bool inSlices(QSqlDatabase &db, const QString &sql, int count, const std::functi
     // this connection writes most of the frames of the log while it runs: it checkpoints them itself, early, so that a
     // commit of the main thread is not the one that passes SQLite's 1000 frames and copies them to the file
     if (count > 0) QSqlQuery(db).exec(QStringLiteral("PRAGMA wal_autocheckpoint=200"));
+    // [dblock-618] its write lock at the normal disk priority (the sweep's thread is at the idle one): a commit may sync
+    // the log while it holds it, and the window's writers wait for that
+    const background::NormalIo io;
     int i = 0;
     while (i < count) {
         if (stop && stop->load()) return false;

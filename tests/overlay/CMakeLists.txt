@@ -33,6 +33,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                          ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MX_LOOPBACK_ONLY=0")
 endif()
 mx_overlay_test(tst_overlay_chat)
+mx_overlay_test(tst_overlay_roomfiles)   # [chatfiles-618] the Files figure of a room member: told again, shown again
+if(TARGET mxcore)
+    target_link_libraries(tst_overlay_roomfiles PRIVATE mxcore)   # [rev-chatfiles] a real Library behind the view
+endif()
 mx_overlay_test(tst_overlay_users)
 mx_overlay_test(tst_overlay_search)
 mx_overlay_test(tst_overlay_transfer)

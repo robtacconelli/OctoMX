@@ -18,6 +18,8 @@
 #include <memory>
 #include <vector>
 
+#include "../shown_rate_rows.h"   // [upspeed-618]
+
 #ifdef MX_SLOTS_CORE_LIMITER
 #include "core/rate_limiter.h"
 #include "../slots_timeline.h"   // [rev-slots-615]
@@ -79,6 +81,7 @@ struct Taker {
     QElapsedTimer firstRequest;
     bool ok = false;
     qint64 slowBps = 0, allowance = 0;   // [rev-slots-615] reads at most slowBps a second (0: at once)
+    bool systemWindow = false;           // [upspeed-618] r2 keep the system's own receive buffer (a real downloader's)
     QTimer slowTick;
 
     Taker(const QString &who, FakeServer &srv, quint16 uploaderPort, Mode m) : mode(m), name(who)
@@ -155,7 +158,7 @@ struct Taker {
             if (mode == NoRead) { s->setReadBufferSize(16 * 1024); return; }
             if (slowBps > 0) {   // [rev-slots-615]
                 s->setReadBufferSize(4096);
-                s->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
+                if (!systemWindow) s->setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 16384);
                 QObject::connect(&slowTick, &QTimer::timeout, s, [this, s] {
                     allowance = qMin(allowance + slowBps / 20, slowBps / 10);
                     incoming(s);
@@ -419,6 +422,50 @@ private slots:
             eve.f->disconnectFromHost();
             QTRY_COMPARE_WITH_TIMEOUT(rows.value(QStringLiteral("eve")).state, mx::TransferState::Completed, 5000);
         }
+    }
+
+    // [upspeed-618] issue 69: one downloader at a fixed rate, no limit; the upload writes 64 KiB at a time whenever its
+    // socket's buffer has room. After its first 10 s every second's figure within 25 % of what it read, the figure before
+    // (handed since the last tick) printed beside; then it stops reading and the column says 0 while it keeps its slot.
+    // With the system's own receive buffer (r2: a real downloader's, it takes in steps) and with a 16 KiB one. By default
+    // the first; the others with MX_REV_LIMIT
+    void speedColumnShowsWhatWasTaken_data()
+    {
+        QTest::addColumn<qint64>("rate");
+        QTest::addColumn<bool>("systemWindow");
+        QTest::addColumn<bool>("always");
+        QTest::newRow("16 KiB/s, the system's window") << qint64(16 * 1024) << true << true;
+        QTest::newRow("64 KiB/s, the system's window") << qint64(64 * 1024) << true << false;
+        QTest::newRow("64 KiB/s, a 16 KiB window") << qint64(64 * 1024) << false << false;
+    }
+    void speedColumnShowsWhatWasTaken()
+    {
+        QFETCH(qint64, rate);
+        QFETCH(bool, systemWindow);
+        QFETCH(bool, always);
+        if (!always && !shownrows::longRows()) QSKIP("MX_REV_LIMIT");
+        mx::TransferInfo row;   // (before the plugin: it reports while it ends)
+        FakeServer srv;
+        QVERIFY(srv.start());
+        Node b(QStringLiteral("bob"), srv);
+        b.settings.setValue(k::transfers::MaxUploads, 1);
+        QVERIFY(!b.addFile(QStringLiteral("Films/") + kName, gnuttest::makeTestData(8 * 1024 * 1024, 12)).isEmpty());
+        b.share();
+        QVERIFY(b.up());
+        connect(&b.plugin, &mx::NetworkPlugin::uploadChanged, this, [&](const mx::TransferInfo &t) {
+            if (t.peer.id == QLatin1String("eve")) row = t;
+        });
+        Taker eve(QStringLiteral("eve"), srv, b.plugin.port(), Taker::Normal);
+        QVERIFY(eve.ok);
+        eve.slowBps = rate;
+        eve.systemWindow = systemWindow;
+        eve.queue(QStringLiteral("OctoMX\\Films\\") + kName);
+        QVERIFY(QTest::qWaitFor([&] { return row.state == mx::TransferState::Transferring; }, 15000));
+        const shownrows::Steady r = shownrows::steady(QStringLiteral("Soulseek, ") + QString::fromLatin1(QTest::currentDataTag()), rate, 26,
+                                                      [&] { return row; }, [&] { return eve.got; }, [&] { eve.slowTick.stop(); });
+        QCOMPARE(row.state, mx::TransferState::Transferring);
+        if (!r.skip.isEmpty()) QSKIP(qPrintable(r.skip));
+        QVERIFY2(r.fail.isEmpty(), qPrintable(r.fail));
     }
 
     // item 4: what is counted about a file and the share counts, and what the log says (no names, no users)

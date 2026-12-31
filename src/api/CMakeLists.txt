@@ -54,11 +54,17 @@ add_library(mxapi STATIC
     # [crash-1] the crash file, the problem report the user sees and sends himself
     mx/crash_handler.h
     crash_handler.cpp
+    # [i77] the window's thread that stops turning: what every thread does then, in the log
+    mx/stall_watch.h
+    stall_watch.cpp
     # [iss-11] programs OctoMX starts get the open-file limit it was started with
     mx/child_process.h
     child_process.cpp
     mx/problem_report.h
     problem_report.cpp
+    # [ghost-618] issue 73: no file data without a row in Transfers: what the doors block, said and counted
+    mx/data_guard.h
+    data_guard.cpp
     log_words.h
     # [iss-10] user text in log lines, marked for the problem report
     mx/log_text.h
@@ -86,6 +92,8 @@ add_library(mxapi STATIC
     upload_slots.cpp
     mx/upload_stall.h
     upload_stall.cpp
+    mx/shown_rate.h   # [upspeed-618] an upload's Speed column: what the downloader took, over about 5 s
+    shown_rate.cpp
     # [hash-1] background work that is not felt: thread priority, a reader that spares the disk cache, and
     # the gate (pause, speed limit, giving way) of everything that reads the shared files
     mx/background.h
@@ -96,6 +104,9 @@ add_library(mxapi STATIC
     mx/disk_load.h
     disk_load.cpp
     disk_system.cpp
+    # [pub-618] the system's pressure figures (memory, disks), one reader for all
+    mx/pressure.h
+    pressure.cpp
     # [trk-1] the trackers of a torrent as the user edits them
     mx/trackers.h
     trackers.cpp
@@ -141,6 +152,7 @@ if(APPLE)
 endif()
 if(WIN32)
     target_link_libraries(mxapi PRIVATE ws2_32 crypt32 bcrypt advapi32 user32)   # static libcrypto needs them
+    target_link_libraries(mxapi PRIVATE psapi)   # [i77-618] the stall watch's list of modules (EnumProcessModules)
     # [hash-612] the disks' performance counters: pdh.dll, loaded at first use ([hash-613] not linked, so that it is
     # no import of the program: a start never loads it)
 endif()
@@ -154,6 +166,8 @@ if(MX_TEST_HOOKS)
     target_compile_definitions(mxapi PUBLIC MX_FILE_IDENTITY_TEST_HOOKS=1)   # [frag-611] mx::setTestNoBirthTimes
     target_compile_definitions(mxapi PUBLIC MX_DISK_TEST_HOOKS=1)   # [hash-613] mx::DiskSystem::realForTest
     target_compile_definitions(mxapi PUBLIC MX_HOST_CLASS_TEST_HOOKS=1)   # [maps-618] mx::netpolicy::setOutsideForTest
+    target_compile_definitions(mxapi PUBLIC MX_UNSENT_TEST_HOOKS=1)   # [stall-618] mx::setSystemUnsentModelForTests
+    target_compile_definitions(mxapi PUBLIC MX_DURABLE_TEST_HOOKS=1)   # [i77b-618] mx::durable::setTestSlowSyncMs
 endif()
 
 # [maps-2] The parts of a map are told apart by the address of a static in a header (mx/map_detail.h, keyOf), one per

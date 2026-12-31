@@ -18,6 +18,11 @@ add_library(mxui STATIC ${MXUI_SOURCES})
 # Includes are written as "ui/kit/xxx.h", "ui/pages/xxx.h" ...
 target_include_directories(mxui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(mxui PUBLIC mxapi Qt6::Core Qt6::Gui Qt6::Widgets)
+# [xmas-618] the program icon's day from the environment (MX_LOGO_DATE): for the picture script and
+# tst_logo, only in a build with test hooks (never in a release build)
+if(MX_TEST_HOOKS)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/kit/icons.cpp PROPERTIES COMPILE_DEFINITIONS MX_LOGO_TEST_HOOKS)
+endif()
 # [ui-h] alert sounds (kit/sound.cpp): PlaySound
 if(WIN32)
     target_link_libraries(mxui PUBLIC winmm shlwapi ole32)   # [ui-h] + AssocQueryString (File Launching verbs); [iss-7] ole32: QueryCurrentDefault

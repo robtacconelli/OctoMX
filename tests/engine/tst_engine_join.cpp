@@ -58,7 +58,106 @@ private slots:
     void onlyCandidateIsAnotherFile();
     void restartTriesAgain();
     void deadIdentityTorrentGivesWayQuickly();
+    void heldTorrentStopsTheOthers();   // [btaway-618]
+    void heldFinishedTorrentSeedsWhenBack();   // [btaway-618] review
+    void heldTorrentRemovedThenResumed();      // [btaway-618] round 3
 };
+
+// [btaway-618] round 3 (review): the torrent of a download that waits for its folder leaves the backend (removed behind its
+// back: "Torrent removed"); Resume adds it again and it runs: the wait went with the torrent's store, it does not hold the
+// row for good
+void TstEngineJoin::heldTorrentRemovedThenResumed()
+{
+    FakeTorrentBackend be;
+    Env env(QStringLiteral("j-held-removed"));
+    const QByteArray data = randomBytes(2 * 1000 * 1000, 620);
+    const QString tid = be.makeTorrent(QStringLiteral("Sample Show S01E12.mp4"), {{QStringLiteral("Sample Show S01E12.mp4"), data}}, 128 * 1024);
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:%1&dn=Sample.mp4").arg(tid));
+    QVERIFY(!id.isEmpty());
+    QTRY_COMPARE_WITH_TIMEOUT(str(env.engine->debugInfo(id), "torrentId"), tid, 20000);
+    be.active[tid].folderWaiting = env.root + QStringLiteral("/drive/Downloads");
+    emit be.events->torrentChanged(tid);
+    QTRY_VERIFY2_WITH_TIMEOUT(QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")), qPrintable(dump(env.info(id))), 5000);
+    be.removeTorrent(tid, false);
+    QTRY_VERIFY2_WITH_TIMEOUT(QString(env.info(id).statusText).contains(QStringLiteral("Torrent removed")), qPrintable(dump(env.info(id))), 5000);
+    env.engine->resume(id);
+    QTRY_VERIFY2_WITH_TIMEOUT(be.active.contains(tid), qPrintable(dump(env.info(id))), 10000);
+    be.known[tid].peers = be.active[tid].peers = 2;
+    be.active[tid].peerPiecesPerTick = 4;
+    QVERIFY2(env.waitDone(id, 60000), qPrintable(dump(env.info(id))));
+    QVERIFY(!QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")));
+}
+
+// [btaway-618] review: a finished download whose torrent seeds is held at a start (its drive not mounted); when the folder
+// is back its torrent is in the run state it had (seeding), not paused by the row (a finished row never "runs")
+void TstEngineJoin::heldFinishedTorrentSeedsWhenBack()
+{
+    FakeTorrentBackend be;
+    Env env(QStringLiteral("j-held-seed"));
+    const QByteArray data = randomBytes(2 * 1000 * 1000, 619);
+    const QString tid = be.makeTorrent(QStringLiteral("Sample Show S01E11.mp4"), {{QStringLiteral("Sample Show S01E11.mp4"), data}}, 128 * 1024);
+    env.engineUp(&be);
+    const QString id = env.engine->downloadUri(QStringLiteral("magnet:?xt=urn:btih:%1&dn=Sample.mp4").arg(tid));
+    QVERIFY(!id.isEmpty());
+    QTRY_COMPARE_WITH_TIMEOUT(str(env.engine->debugInfo(id), "torrentId"), tid, 20000);
+    be.known[tid].peers = be.active[tid].peers = 2;
+    be.active[tid].peerPiecesPerTick = 4;
+    QVERIFY2(env.waitDone(id, 60000), qPrintable(dump(env.info(id))));
+    QTest::qWait(1500);
+    const bool seedingPaused = be.active.value(tid).paused;
+    qInfo("finished: its torrent paused %d", int(seedingPaused));
+    be.active[tid].folderWaiting = env.root + QStringLiteral("/drive/Downloads");
+    emit be.events->torrentChanged(tid);
+    QTest::qWait(1500);
+    be.active[tid].folderWaiting.clear();
+    emit be.events->torrentChanged(tid);
+    QTest::qWait(3000);
+    qInfo("back: its torrent paused %d; %s", int(be.active.value(tid).paused), qPrintable(dump(env.info(id))));
+    // review finding (fixed in round 3): Download::folderWaitChanged(true) paused the torrent of a finished row
+    QCOMPARE(be.active.value(tid).paused, seedingPaused);
+}
+
+// [btaway-618] a download from BitTorrent and eD2k whose torrent the backend holds for its folder (a drive not mounted):
+// the whole download waits (no place in the queue): eD2k asks for nothing meanwhile; the folder back, both go on
+void TstEngineJoin::heldTorrentStopsTheOthers()
+{
+    FakeTorrentBackend be;
+    Env env(QStringLiteral("j-held"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges);
+    const QByteArray data = randomBytes(4 * 1000 * 1000, 618);
+    const QString tid = be.makeTorrent(QStringLiteral("Sample Show S01E08.mp4"), {{QStringLiteral("Sample Show S01E08.mp4"), data}}, 128 * 1024);
+    SourceConfig c;
+    c.data = data;
+    c.bytesPerSec = 200 * 1024;
+    const SearchSource s = ed->addSource(QStringLiteral("ed2k-peer://6.3.0.8:4662"), c, QStringLiteral("edpeer"));
+    env.engineUp(&be);
+    DownloadRequest r;
+    r.name = QStringLiteral("Sample Show S01E08.mp4");
+    r.size = data.size();
+    r.hashes = FileHashes();   // no file hash (a name and a size only, as a Soulseek row): a torrent only another party named runs only for such a download
+    r.sources = {s, btCandidate(tid, QStringLiteral("Sample Show S01E08.mp4"), 5, 5)};
+    const QString id = env.engine->download(r);
+    QTRY_COMPARE_WITH_TIMEOUT(str(env.engine->debugInfo(id), "torrentId"), tid, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!ed->stats.isEmpty() && !ed->stats.last()->requests.isEmpty(), 10000);
+    be.active[tid].folderWaiting = env.root + QStringLiteral("/drive/Downloads");
+    emit be.events->torrentChanged(tid);
+    QTRY_VERIFY2_WITH_TIMEOUT(QString(env.info(id).statusText).contains(QStringLiteral("Waiting for its folder")), qPrintable(dump(env.info(id))), 5000);
+    QTest::qWait(1500);   // a request on its way is answered
+    const auto asked = [&] { int n = 0; for (const auto &st : ed->stats) n += int(st->requests.size()); return n; };
+    const int before = asked();
+    QTest::qWait(3000);
+    qInfo("held: %d eD2k requests, %d after 3 s; %s", before, asked(), qPrintable(dump(env.info(id))));
+    QCOMPARE(asked(), before);
+    QVERIFY2(be.active.value(tid).paused, "its torrent runs while it waits");
+    be.active[tid].folderWaiting.clear();
+    be.known[tid].peers = be.active[tid].peers = 2;
+    be.active[tid].peerPiecesPerTick = 1;
+    emit be.events->torrentChanged(tid);
+    QVERIFY2(env.waitDone(id, 60000), qPrintable(dump(env.info(id))));
+    QVERIFY2(asked() > before, "eD2k did not go on");
+    QCOMPARE(readFile(env.info(id).savePath), data);
+}
 
 // The live case of 23 Nov: the row's own identity is the dead single-file torrent (row key btih), the
 // eD2k copy and the folder torrent are candidates of it. With a better torrent known, the dead one
@@ -130,7 +229,7 @@ void TstEngineJoin::largerSwarmFirst()
     DownloadRequest r;
     r.name = QStringLiteral("swarm.mp4");
     r.size = data.size();
-    r.hashes = hashesOf(data, 2);
+    r.hashes = FileHashes();   // no file hash (a name and a size only, as a Soulseek row): a torrent only another party named runs only for such a download
     r.sources = {s, btCandidate(dead, QStringLiteral("swarm.mp4"), 0, 0), btCandidate(good, QStringLiteral("swarm.mp4"), 418, 97, QStringLiteral("Folder"))};
     const QString id = env.engine->download(r);
     QTRY_VERIFY2_WITH_TIMEOUT(str(env.engine->debugInfo(id), "promoteTorrent") == good, qPrintable(dump(env.info(id))), 5000);
@@ -168,7 +267,7 @@ void TstEngineJoin::neverGivesFileListNextCandidate()
     DownloadRequest r;
     r.name = QStringLiteral("never.mp4");
     r.size = data.size();
-    r.hashes = hashesOf(data, 2);
+    r.hashes = FileHashes();   // no file hash (a name and a size only, as a Soulseek row): a torrent only another party named runs only for such a download
     r.sources = {s, btCandidate(dead, QStringLiteral("never.mp4"), 50, 10), btCandidate(good, QStringLiteral("never.mp4"), -1, -1)};
     const QString id = env.engine->download(r);
     QTRY_VERIFY2_WITH_TIMEOUT(str(env.engine->debugInfo(id), "promoteTorrent") == dead, qPrintable(dump(env.info(id))), 5000);
@@ -204,7 +303,7 @@ void TstEngineJoin::metadataLateSingleCandidate()
     DownloadRequest r;
     r.name = QStringLiteral("late.mp4");
     r.size = data.size();
-    r.hashes = hashesOf(data, 2);
+    r.hashes = FileHashes();   // no file hash (a name and a size only, as a Soulseek row): a torrent only another party named runs only for such a download
     r.sources = {s, btCandidate(tid, QStringLiteral("late.mp4"), 5, 5)};
     const QString id = env.engine->download(r);
     QTRY_VERIFY2_WITH_TIMEOUT(str(env.engine->debugInfo(id), "promoteTorrent") == tid, qPrintable(dump(env.info(id))), 5000);
@@ -242,7 +341,7 @@ void TstEngineJoin::onlyCandidateIsAnotherFile()
     DownloadRequest r;
     r.name = QStringLiteral("wrong.mp4");
     r.size = data.size();
-    r.hashes = hashesOf(data, 2);
+    r.hashes = FileHashes();   // no file hash (a name and a size only, as a Soulseek row): a torrent only another party named runs only for such a download
     r.sources = {s, btCandidate(tid, QStringLiteral("wrong.mp4"), 3, 3)};
     const QString id = env.engine->download(r);
     QTRY_VERIFY2_WITH_TIMEOUT(dump(env.info(id)).contains(QLatin1String("different file: dropped")), qPrintable(dump(env.info(id))), 15000);
@@ -271,7 +370,7 @@ void TstEngineJoin::restartTriesAgain()
     DownloadRequest r;
     r.name = QStringLiteral("again.mp4");
     r.size = data.size();
-    r.hashes = hashesOf(data, 2);
+    r.hashes = FileHashes();   // no file hash (a name and a size only, as a Soulseek row): a torrent only another party named runs only for such a download
     r.sources = {s, btCandidate(tid, QStringLiteral("again.mp4"), 4, 4)};
     const QString id = env.engine->download(r);
     QTRY_VERIFY2_WITH_TIMEOUT(str(env.engine->debugInfo(id), "promoteTorrent") == tid, qPrintable(dump(env.info(id))), 5000);

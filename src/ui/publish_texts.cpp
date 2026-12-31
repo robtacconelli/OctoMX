@@ -373,8 +373,8 @@ QString PublishTexts::detail(const PublishInfo &i, bool withSince)
             //: Published tool tip, OctoMX network: it answers searches from at most %n files
             s = tr("not offered: beyond the %n file(s) the OctoMX network answers from", nullptr, i.args.value(0).toInt());
             break;
-        //: Published tool tip, ed3k: the file is read once more for its BLAKE3 tree before it is published
-        case PublishReason::Ed3kTreeNotDone: s = tr("waiting for its BLAKE3 tree to be read"); break;
+        //: Published tool tip, ed3k: the file was hashed by an earlier version and still has to be read once for ed3k before it is published there
+        case PublishReason::Ed3kTreeNotDone: s = tr("waiting to be read for ed3k"); break;
         //: Published tool tip, ed3k: the node is not reachable from outside: others find the file by its name only
         case PublishReason::Ed3kNotReachable: s = tr("listed by name only: your node is not reachable"); break;
         //: Published tool tip, ed3k: after a start the first stores are spread over 4 hours

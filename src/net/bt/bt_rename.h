@@ -32,6 +32,10 @@ struct Record;
 QString filePathOf(const lt::file_storage &fs, const QMap<int, QString> &names, int i);
 // ... and on the disk below `save`
 std::string diskPath(const lt::file_storage &fs, const QMap<int, QString> &names, lt::file_index_t i, const std::string &save);
+// [btaway-618] the names in folder `dir` (absolute, '/' separators) that the torrent's other files (all but `except`)
+// have there, or that a folder of their path has: taken for mx::names::freeName although they may not be on the disk
+// yet (a free name must never be the name of another file of the same torrent)
+QStringList otherNamesIn(const lt::file_storage &fs, const QMap<int, QString> &names, int except, const QString &dir, const std::string &save);
 // The name shown for the torrent: the top folder of a torrent of several files, the file of a torrent of one
 QString shownName(const lt::file_storage &fs, const QMap<int, QString> &names);
 // A snapshot of a renamed torrent: name = shownName(), origName = its own name, each renamed file's path where it is

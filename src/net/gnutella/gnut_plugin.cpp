@@ -241,7 +241,8 @@ void GnutellaPlugin::stop()
     for (const QueueEntry &e : std::as_const(m_uploadQueue))   // [glue-3] drop the Queued rows
         if (!e.uploadId.isEmpty() && !(e.session && e.session->uploadId() == e.uploadId)) reportUploadFinished(e.uploadId);
     m_uploadQueue.clear();
-    for (auto &b : m_browses) if (b) b->abort();
+    const auto browses = m_browses;   // a copy: an aborted browse takes itself out of m_browses at once
+    for (const auto &b : browses) if (b) b->abort();
     dropPushDials();   // [share-gnut]
     if (m_server) { m_server->close(); m_server->deleteLater(); m_server = nullptr; }
     if (m_udp) { m_udp->close(); m_udp->deleteLater(); m_udp = nullptr; }
@@ -492,7 +493,9 @@ void GnutellaPlugin::addServer(const QString &address, const QString &name)
 
 void GnutellaPlugin::removeServer(const QString &id)
 {
-    for (UltrapeerConnection *c : m_conns)
+    // over a copy: close() takes the link out of m_conns at once (onConnectionClosed)
+    const QList<UltrapeerConnection *> conns = m_conns;
+    for (UltrapeerConnection *c : conns)
         if (c->id() == id) c->close(QStringLiteral("removed by user"), 200);
     m_hosts.remove(id);
     m_hosts.save();
@@ -510,7 +513,8 @@ void GnutellaPlugin::connectServer(const QString &id)
 
 void GnutellaPlugin::disconnectServer(const QString &id)
 {
-    for (UltrapeerConnection *c : m_conns)
+    const QList<UltrapeerConnection *> conns = m_conns;   // close() takes the link out of m_conns at once
+    for (UltrapeerConnection *c : conns)
         if (c->id() == id) {
             m_manualConnect.remove(c->address().key());
             m_hosts.markFailure(c->address(), 600);   // do not reconnect right away

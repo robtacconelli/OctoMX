@@ -10,6 +10,9 @@
 #include <QtCore/QDirIterator>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QJsonDocument>
+#include <QtCore/QLoggingCategory>   // [i77c-618]
+#include <QtCore/QScopeGuard>
+#include <QtCore/QThread>   // [i77c-review]
 #include <QtCore/QVariantMap>
 #include <QtTest/QSignalSpy>
 #include <QtTest/QTest>
@@ -22,6 +25,7 @@
 #endif
 
 #include "core/engine/disposer.h"
+#include "core/engine/download.h"   // [i77-review-r3] partPath()
 #include "core/engine/withheld_samples.h"
 #include "engine_env.h"
 #include "mx/file_fate.h"
@@ -31,6 +35,47 @@
 
 using namespace mx;
 using namespace mx::etest;
+
+// [i77-review-r3] the syncs of the program made slow while g_slowSyncMs > 0 (QSaveFile's commit, the durable writes): a
+// disk under write load; the C library's calls taken on Linux (as tst_engine_delete does)
+#if defined(Q_OS_LINUX)
+#include <dlfcn.h>
+#include <unistd.h>
+#include <atomic>
+namespace {
+std::atomic<int> g_slowSyncMs{0};
+std::atomic<bool> g_slowOffMainOnly{false};   // [i77c-review] the window's thread's own syncs at their speed
+void slowSync()
+{
+    if (g_slowOffMainOnly.load()) {
+        const QCoreApplication *app = QCoreApplication::instance();
+        if (app && QThread::currentThread() == app->thread()) return;
+    }
+    if (const int ms = g_slowSyncMs.load(); ms > 0) usleep(useconds_t(ms) * 1000);
+}
+// [i77c-618] round 4: no row of this suite cuts the power (tst_engine_crash and tst_engine_safe do), so a sync proves
+// nothing here; it only costs what the disk takes for it, and each delete now waits for the list writes before it (2 to
+// 3 synced writes before its outcome, seconds on a busy disk). The syncs are skipped, save in the rows that make them slow
+bool realSync()
+{
+    return g_slowSyncMs.load() > 0;
+}
+} // namespace
+extern "C" {
+int fsync(int fd)
+{
+    static const auto fn = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "fsync"));
+    slowSync();
+    return realSync() ? fn(fd) : 0;
+}
+int fdatasync(int fd)
+{
+    static const auto fn = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "fdatasync"));
+    slowSync();
+    return realSync() ? fn(fd) : 0;
+}
+}
+#endif
 
 namespace {
 constexpr qint64 P = hash::Ed2kHasher::PartSize;
@@ -100,9 +145,7 @@ QString promoted(Env &env, TestPlugin *ed, const QString &name, const QByteArray
     if (!QTest::qWaitFor([&] { return env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 600 * 1024; }, 20000))
         return {};
     if (store() != QLatin1String("part")) return {};
-    FileHashes more;
-    more.btih = QByteArray::fromHex(tid.toLatin1());
-    ed->emitHashes(id, more);   // e.g. learned through a hash link
+    libraryNamesTorrent(env, id, tid);   // a link of this program's library names it
     if (!QTest::qWaitFor([&] { return store() == QLatin1String("torrent"); }, 20000)) return {};
     return id;
 }
@@ -113,11 +156,14 @@ class TstEngineRemove : public QObject {
 private slots:
     void initTestCase();
     void partKeepThenDownloadAgain();
+    void keptSurvivesAKillWhileADeleteRuns();   // [i77-review-r3]
+    void closeNowWhileAListIsWritten();   // [i77c-review]
     void partKeepResumeFromItsFile();
     void partDeleteGoesForGood();
     void finishedKeepAndDeleteNothingElse();
     void finishedChangedOrAdoptedIsKept();
     void torrentKeepThenDownloadAgain();
+    void alreadyInLibraryAtStart();
     void rowOfATorrentTheBackendLacksTellsItsRows();     // [readd-617] r6 (review G2)
     void namesUntoldConfirmedOnlyOnceTheRowHasThem();    // [readd-617] r6 (review G3)
     void torrentDeleteFileAndPartsFile();
@@ -138,6 +184,7 @@ private slots:
     // [own-612] a download that became a torrent half-way (promotion) knows the file it made
     void promotedDeleteWhileRunning();
     void promotedRestartedThenDelete();
+    void promotedRowRestartDownloadStartsClean();
     void promotedNeighbourStays();
     void promotedFinishedDelete();
     void promotionRefusedByUserFile();
@@ -159,6 +206,9 @@ private slots:
     void journalVersion();
     void zerosLookEndsWithQuit();
     void zerosDeleteTakenUpAfterQuit();
+    void deletesListWrittenOnlyWhenChanged();
+    void deletesListEditedInPlaceWrittenAgain();
+    void manyRemovalsAtOnce();   // [i77c-618] round 4 (L5)
 };
 
 void TstEngineRemove::initTestCase()
@@ -197,7 +247,9 @@ void TstEngineRemove::partKeepThenDownloadAgain()
     QCOMPARE(removed.count(), 1);
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY(QFileInfo::exists(part));
-    QVERIFY(QFileInfo::exists(env.root + QStringLiteral("/kept-downloads.json")));
+    // [i77-618] written on the list writer's thread (not on the window's): a moment later (the row leaves the view at once;
+    // [i77c-618] it leaves the database when this is written)
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(env.root + QStringLiteral("/kept-downloads.json")), 5000);
     QCOMPARE(env.engine->keptDownloads().size(), 1);
     const qint64 kept = env.engine->keptDownloads().first().done;
     QVERIFY(kept >= P);
@@ -239,7 +291,117 @@ void TstEngineRemove::partKeepThenDownloadAgain()
         for (const auto &r : ed->stats[i]->requests)
             QVERIFY2(r.first >= kept / P * P, "data that was kept was fetched again");
     QCOMPARE(deleted.count(), 0);
-    QVERIFY(!QFileInfo::exists(env.root + QStringLiteral("/kept-downloads.json")));
+    QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(env.root + QStringLiteral("/kept-downloads.json")), 5000);   // [i77-618]
+}
+
+// [i77-review-r3] Remove with "keep" right after a Remove with "delete", on a disk whose syncs take long: the row of the
+// kept download is gone from the database at once; its entry in kept-downloads.json must be on the disk by then (6.17
+// wrote it on the window's thread before the row went). A kill a moment later (a crash, a power cut) must not lose it
+// [i77c-review] "Close now" while the list writer is in a write of the kept list on a disk whose every sync takes 4 s
+// (the window's thread's own syncs are fast here): the close ends within the hurry of "Close now", it does not wait for
+// that write (it held ListWrites::lock for its whole sync and the last writes at the end took the same lock: 3.9 s).
+// [i77c-618] round 4: the sync runs outside the lock; the list writer writes the newest save after it, on its own
+void TstEngineRemove::closeNowWhileAListIsWritten()
+{
+#if !defined(Q_OS_LINUX)
+    QSKIP("the C library's calls are taken on Linux");
+#else
+    if (qgetenv("MX_TEST_CLOSENOW") != "1") QSKIP("alone: ctest engine_engine_remove_closenow (the whole row set is long already)");
+    Env env(QStringLiteral("rm-closenow-lists"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray db = randomBytes(3 * P + 12, 95);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(db));
+    SourceConfig cb;
+    cb.data = db;
+    cb.bytesPerSec = 4 << 20;
+    const SearchSource sb = ed->addSource(QStringLiteral("ed2k://close-b"), cb, QStringLiteral("6.6.6.10:4662"));
+    env.engineUp();
+    const QString b = env.engine->download(req(QStringLiteral("b.bin"), db, hashesOf(db, 2), {sb}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(b).done >= P; }, 30000));
+    env.engine->pause(b);
+    QTest::qWait(2500);
+    g_slowOffMainOnly = true;
+    g_slowSyncMs = 4000;
+    auto fast = qScopeGuard([] {
+        g_slowSyncMs = 0;
+        g_slowOffMainOnly = false;
+    });
+    env.engine->removeDownload(b, FileRemoval::Keep);
+    QTest::qWait(300);   // the list writer is in the kept list's sync now
+    QElapsedTimer t;
+    t.start();
+    env.engine->closeNow();
+    env.engine->shutdown();
+    const qint64 closeMs = t.elapsed();
+    g_slowSyncMs = 0;
+    env.engineDown(false);
+    const qint64 allMs = t.elapsed();
+    qInfo("Close now while a list write syncs (4 s per sync, off the window's thread): shutdown() %lld ms, with the engine's end %lld ms",
+          closeMs, allMs);
+    QVERIFY2(closeMs < 2000, qPrintable(QStringLiteral("the close waited %1 ms").arg(closeMs)));
+#endif
+}
+
+void TstEngineRemove::keptSurvivesAKillWhileADeleteRuns()
+{
+#if !defined(Q_OS_LINUX)
+    QSKIP("the C library's calls are taken on Linux");
+#else
+    // [i77c-618] round 4: run alone by ctest engine_engine_remove_keptkill (it names this row); in the whole set it was the
+    // same 18 s of slow syncs a second time
+    if (!QCoreApplication::arguments().contains(QStringLiteral("keptSurvivesAKillWhileADeleteRuns")))
+        QSKIP("alone: ctest engine_engine_remove_keptkill");
+    Env env(QStringLiteral("rm-keep-kill"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray da = randomBytes(3 * P + 11, 91), db = randomBytes(3 * P + 12, 92), dc = randomBytes(3 * P + 13, 93);
+    ed->hashSetOnFind << qMakePair(P, ed2kParts(da)) << qMakePair(P, ed2kParts(db)) << qMakePair(P, ed2kParts(dc));
+    SourceConfig ca, cb, cc;
+    ca.data = da;
+    cb.data = db;
+    cc.data = dc;
+    ca.bytesPerSec = cb.bytesPerSec = cc.bytesPerSec = 4 << 20;
+    const SearchSource sa = ed->addSource(QStringLiteral("ed2k://kill-a"), ca, QStringLiteral("6.6.6.7:4662"));
+    const SearchSource sb = ed->addSource(QStringLiteral("ed2k://kill-b"), cb, QStringLiteral("6.6.6.8:4662"));
+    const SearchSource sc = ed->addSource(QStringLiteral("ed2k://kill-c"), cc, QStringLiteral("6.6.6.9:4662"));
+    env.engineUp();
+    const QString a = env.engine->download(req(QStringLiteral("a.bin"), da, hashesOf(da, 2), {sa}));
+    const QString b = env.engine->download(req(QStringLiteral("b.bin"), db, hashesOf(db, 2), {sb}));
+    const QString c = env.engine->download(req(QStringLiteral("c.bin"), dc, hashesOf(dc, 2), {sc}));
+    QVERIFY(QTest::qWaitFor([&] { return env.info(a).done >= P && env.info(b).done >= P && env.info(c).done >= P; }, 30000));
+    env.engine->pause(a);
+    env.engine->pause(b);
+    env.engine->pause(c);
+    const QString cPart = env.engine->downloadObject(c)->partPath();
+    QTest::qWait(2500);   // their part files synced (nothing left for the removal's own sync)
+    const QString kj = env.root + QStringLiteral("/kept-downloads.json");
+    QVERIFY(!QFileInfo::exists(kj));
+    g_slowSyncMs = 5000;
+    auto fast = qScopeGuard([] { g_slowSyncMs = 0; });
+    env.engine->removeDownload(a, FileRemoval::Delete);   // the disposer writes pending-deletes.json: 5 s
+    QElapsedTimer t;
+    t.start();
+    env.engine->removeDownload(b, FileRemoval::Keep);
+    QCOMPARE(env.engine->keptDownloads().size(), 1);
+    env.engine->removeDownload(c, FileRemoval::Delete);   // its write of pending-deletes.json waits behind a's delete
+    qInfo("the keep took %lld ms on the window's thread; kept-downloads.json there right after it: %d", t.elapsed(), int(QFileInfo::exists(kj)));
+    QTest::qWait(300);
+    env.engineDown(false);   // killed: what is on the disk survives
+    g_slowSyncMs = 0;
+    env.engineUp();
+    bool inList = false;
+    for (const TransferInfo &i : env.engine->downloads()) inList = inList || i.id == b;
+    qInfo("after the kill: in the list %d, kept %lld, kept-downloads.json %d", int(inList), qint64(env.engine->keptDownloads().size()),
+          int(QFileInfo::exists(kj)));
+    QVERIFY2(inList || env.engine->keptDownloads().size() == 1, "the kept download is lost: neither in the list nor kept");
+    // the delete asked after it: its part file goes, or it is written down for the next start, or the row is back
+    QTest::qWait(3000);
+    bool cInList = false;
+    for (const TransferInfo &i : env.engine->downloads()) cInList = cInList || i.id == c;
+    const QByteArray pending = readFile(env.root + QStringLiteral("/pending-deletes.json"));
+    qInfo("after the kill: c in the list %d, its part file there %d, pending-deletes.json names it %d", int(cInList),
+          int(QFileInfo::exists(cPart)), int(pending.contains(c.toUtf8())));
+    QVERIFY2(cInList || !QFileInfo::exists(cPart) || pending.contains(c.toUtf8()), "the deleted download's part file is left, known to nobody");
+#endif
 }
 
 void TstEngineRemove::partKeepResumeFromItsFile()
@@ -408,6 +570,44 @@ void TstEngineRemove::finishedChangedOrAdoptedIsKept()
     env.engine->removeDownload(row, FileRemoval::Delete);
     QTest::qWait(400);
     QCOMPARE(readFile(shared + QStringLiteral("/mine.bin")), mine);
+}
+
+// [libfix-618] a download added in the first seconds of a start (a link that started OctoMX), before the library has
+// taken in its hash cache (issue 77: read on the scan's thread): "already in your library" as in 6.17, not downloaded
+// again. A stored file that changed since it was read (its time) is not taken
+void TstEngineRemove::alreadyInLibraryAtStart()
+{
+    Env env(QStringLiteral("rm-lib-start"), true);
+    env.engineUp();
+    const QString shared = env.root + QStringLiteral("/shared");
+    const QByteArray mine = randomBytes(300000, 93), other = randomBytes(200000, 94);
+    writeFile(shared + QStringLiteral("/mine.bin"), mine);
+    writeFile(shared + QStringLiteral("/other.bin"), other);
+    env.library->addFolder(shared, true);
+    QVERIFY(QTest::qWaitFor([&] {
+        int n = 0;
+        for (const SharedFile &f : env.library->files()) n += f.hashed ? 1 : 0;
+        return n == 2;
+    }, 20000));
+    env.engineDown(true);
+    env.library->stop();
+    env.db->flush();
+    env.library = std::make_unique<Library>(&env.settings, env.db.get());
+    env.libraryStarted = false;
+    env.library->holdCacheForTest(true);
+    {   // other.bin changed since it was read: the stored hashes are not of it any more
+        QFile f(shared + QStringLiteral("/other.bin"));
+        QVERIFY(f.open(QIODevice::ReadWrite) && f.setFileTime(QDateTime::currentDateTime().addSecs(-7200), QFileDevice::FileModificationTime));
+    }
+    env.engineUp();
+    QVERIFY(!env.library->cacheLoaded());
+    const QString row = env.engine->download(req(QStringLiteral("mine.bin"), mine, hashesOf(mine, 2), {}));
+    QCOMPARE(env.info(row).state, TransferState::Completed);
+    QVERIFY(env.engine->diskInfo(row).keptWhy.contains(QStringLiteral("library")));
+    const QString again = env.engine->download(req(QStringLiteral("other.bin"), other, hashesOf(other, 2), {}));
+    QVERIFY(env.info(again).state != TransferState::Completed);
+    env.library->holdCacheForTest(false);
+    QTRY_VERIFY(env.library->cacheLoaded());
 }
 
 void TstEngineRemove::torrentKeepThenDownloadAgain()
@@ -1360,8 +1560,39 @@ void TstEngineRemove::promotedRestartedThenDelete()
     QCOMPARE(listing(in), QStringList());
 }
 
-// [own-612] a file of the user's beside the promoted one in the torrent's folder (it shares a piece with it): there
-// before, it stays byte for byte with the folder; the download's own file goes
+// Restart Download of a row that became a torrent by promotion (the torrent named by a link of this program's library, not
+// in the user's request): the new record carries the user's own kinds only (no info-hash) and its saved state says the
+// store was a torrent. It starts clean as a part file of the user's eD2k hash (the torrent's files gone with the old
+// row), takes the torrent again from the link, and completes with the right bytes: no error, no torrent without a hash
+void TstEngineRemove::promotedRowRestartDownloadStartsClean()
+{
+    Env env(QStringLiteral("rm-promo-restartdl"));
+    FakeTorrentBackend be;
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(5 * 1000 * 1000, 131);
+    const QString name = QStringLiteral("Sample Show 03.mkv");
+    const QString tid = be.makeTorrent(name, {{name, data}}, 128 * 1024);
+    be.known[tid].peers = 1;
+    env.engineUp(&be);
+    const QString id = promoted(env, ed, name, data, tid, 300 * 1024);
+    QVERIFY(!id.isEmpty());
+    QVERIFY(env.engine->canRestartDownload(id));
+    QVERIFY(env.engine->restartDownload(id));
+    // the new record: the user's own eD2k hash, no info-hash (the torrent was no kind of the request)
+    QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString() != QLatin1String("none"), 10000);
+    const QString storeAfter = env.engine->debugInfo(id).value(QStringLiteral("store")).toString();
+    qInfo("after Restart Download: store %s, btih %s, state %d (%s)", qPrintable(storeAfter), env.info(id).hashes.btih.toHex().constData(),
+          int(env.info(id).state), qPrintable(env.info(id).statusText));
+    QVERIFY2(env.info(id).state != TransferState::Error, qPrintable(env.info(id).statusText));
+    QVERIFY2(env.waitDone(id, 90000), qPrintable(env.info(id).statusText));
+    QCOMPARE(readFile(env.info(id).savePath), data);
+    QCOMPARE(env.info(id).hashes.ed2k, hashesOf(data, 2).ed2k);
+}
+
+// [own-612] a file of the user's beside the file of the download in the torrent's folder (it shares a piece with it),
+// there before. [btaway-618] round 3: the download is not promoted to that torrent (libtorrent would write that piece's
+// part into the user's file); it goes on from eD2k and completes; the user's file stays byte for byte, and a delete takes
+// the download's own file only
 void TstEngineRemove::promotedNeighbourStays()
 {
     Env env(QStringLiteral("rm-promo-neighbour"));
@@ -1376,21 +1607,16 @@ void TstEngineRemove::promotedNeighbourStays()
     const QString mine = in + QStringLiteral("/Sample Show/Sample Show 04.mkv");
     const QByteArray users = QByteArray("the user's own recording, not the torrent's ") + randomBytes(5000, 124);
     writeFile(mine, users);
-    const QString id = promoted(env, ed, QStringLiteral("Sample Show 03.mkv"), a, tid, 300 * 1024);
+    QVERIFY(promoted(env, ed, QStringLiteral("Sample Show 03.mkv"), a, tid, 300 * 1024).isEmpty());   // not promoted
+    QString id;
+    for (const TransferInfo &t : env.engine->downloads())
+        if (t.name == QLatin1String("Sample Show 03.mkv")) id = t.id;
     QVERIFY(!id.isEmpty());
-    const QString file = in + QStringLiteral("/Sample Show/Sample Show 03.mkv");
-    QVERIFY(QFileInfo::exists(file));
-    DownloadDiskInfo di = env.engine->diskInfo(id);
-    QVERIFY2(di.paths == QStringList{file}, qPrintable(di.paths.join(QLatin1Char('|')) + QStringLiteral(" kept: ") + di.kept.join(QLatin1Char('|'))));
-    QCOMPARE(di.kept, QStringList{mine});
-    QVERIFY2(di.keptWhy.contains(QStringLiteral("before this download")), qPrintable(di.keptWhy));
-    // the same after a restart
-    env.engineDown(true);
-    env.engineUp(&be);
-    QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("torrent"), 10000);
-    di = env.engine->diskInfo(id);
-    QVERIFY2(di.paths == QStringList{file}, qPrintable(di.paths.join(QLatin1Char('|')) + QStringLiteral(" kept: ") + di.kept.join(QLatin1Char('|'))));
-    QCOMPARE(di.kept, QStringList{mine});
+    QVERIFY2(env.waitDone(id, 60000), qPrintable(env.info(id).statusText));
+    QCOMPARE(env.engine->debugInfo(id).value(QStringLiteral("store")).toString() == QLatin1String("torrent"), false);
+    const QString file = env.info(id).savePath;
+    QCOMPARE(readFile(file), a);
+    QCOMPARE(readFile(mine), users);
     QSignalSpy deleted(env.engine.get(), &TransferService::downloadFilesDeleted);
     env.engine->removeDownload(id, FileRemoval::Delete);
     QTRY_COMPARE_WITH_TIMEOUT(deleted.count(), 1, 15000);
@@ -1464,9 +1690,7 @@ void TstEngineRemove::promotionRefusedByUserFile()
         QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 600 * 1024, 20000);
         const QString part = env.engine->incompleteDir() + QLatin1Char('/') + id + QStringLiteral(".part");
         if (partGone) QVERIFY(QFile::remove(part));   // the part file vanished (its data is still open)
-        FileHashes more;
-        more.btih = QByteArray::fromHex(tid.toLatin1());
-        ed->emitHashes(id, more);
+        libraryNamesTorrent(env, id, tid);   // a link of this program's library names it
         QTRY_VERIFY_WITH_TIMEOUT(be.active.contains(tid), 10000);
         QTRY_VERIFY_WITH_TIMEOUT(!be.active.contains(tid), 10000);   // the torrent let go after the move was refused
         QTest::qWait(1500);   // not taken up again
@@ -1521,9 +1745,7 @@ void TstEngineRemove::promotedFromUsersFile()
         QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("part"), 10000);
         QCOMPARE(env.engine->diskInfo(id).inPlaceFile, chosen);   // the question warns: it writes into the user's file
         QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 600 * 1024, 20000);
-        FileHashes more;
-        more.btih = QByteArray::fromHex(tid.toLatin1());
-        ed->emitHashes(id, more);
+        libraryNamesTorrent(env, id, tid);   // a link of this program's library names it
         QTRY_COMPARE_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("torrent"), 20000);
         const QString file = in + QLatin1Char('/') + name;
         QVERIFY(QFileInfo::exists(file) && !QFileInfo::exists(chosen));   // moved to the torrent's place
@@ -1588,9 +1810,7 @@ void TstEngineRemove::promotionCopyCut()
     const QString id = env.engine->download(r);
     QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 600 * 1024, 20000);
     const QString part = env.engine->incompleteDir() + QLatin1Char('/') + id + QStringLiteral(".part");
-    FileHashes more;
-    more.btih = QByteArray::fromHex(tid.toLatin1());
-    ed->emitHashes(id, more);
+    libraryNamesTorrent(env, id, tid);   // a link of this program's library names it
     QTRY_VERIFY_WITH_TIMEOUT(be.active.contains(tid), 10000);
     QTRY_VERIFY_WITH_TIMEOUT(!be.active.contains(tid), 10000);   // the copy failed: the torrent let go
     QCOMPARE(env.engine->debugInfo(id).value(QStringLiteral("store")).toString(), QStringLiteral("part"));
@@ -1644,9 +1864,7 @@ void TstEngineRemove::promotedUsersFileDuringCopy()
     const QString id = env.engine->download(r);
     const auto store = [&] { return env.engine->debugInfo(id).value(QStringLiteral("store")).toString(); };
     QTRY_VERIFY_WITH_TIMEOUT(env.engine->debugInfo(id).value(QStringLiteral("held")).toLongLong() > 600 * 1024, 20000);
-    FileHashes more;
-    more.btih = QByteArray::fromHex(tid.toLatin1());
-    ed->emitHashes(id, more);
+    libraryNamesTorrent(env, id, tid);   // a link of this program's library names it
     // the copy runs (its hidden file beside the place): the user's file comes to the other file's place
     QVERIFY2(QTest::qWaitFor([&] { return !QDir(folder).entryList(QDir::Files | QDir::Hidden).isEmpty(); }, 120000), "no copy seen");
     QCOMPARE(store(), QStringLiteral("part"));
@@ -2302,22 +2520,188 @@ void TstEngineRemove::zerosDeleteTakenUpAfterQuit()
     QSignalSpy deleted(env.engine.get(), &TransferService::downloadFilesDeleted);
     env.engine->removeDownload(id, FileRemoval::Delete);
     QTest::qWait(700);   // the torrent has left, the look reads the file
+    // [i77c-618] the list writer writes the list of deletes (not the window's thread), and the look waits for that write:
+    // on a loaded disk it can come after these 700 ms (a full test run once)
+    QVERIFY(QTest::qWaitFor([&] { return mx::fileIdentityOf(env.root + QStringLiteral("/pending-deletes.json")).known; }, 10000));
+    // [small2-618] the list of deletes written when the delete was taken; the quit has nothing new to add to it
+    const mx::FileIdentity listed = mx::fileIdentityOf(env.root + QStringLiteral("/pending-deletes.json"));
+    const QByteArray listedBytes = readFile(env.root + QStringLiteral("/pending-deletes.json"));
+    QVERIFY(listed.known);
     QElapsedTimer t;
     t.start();
+    QuitWatch quit;
     env.engineDown(true);
     const qint64 downMs = t.elapsed();
     qunsetenv("MX_TEST_SLOW_ZERO_READ_MS");
     const QByteArray journal = readFile(env.root + QStringLiteral("/pending-deletes.json"));
-    qInfo("the quit took %lld ms; the file there: %d; pending-deletes.json names the download: %d", downMs,
-          int(QFileInfo::exists(path)), int(journal.contains(id.toUtf8())));
-    QVERIFY2(downMs < 1500, "the quit waited for the look at the file");
+    qInfo("the quit took %lld ms; the file there: %d; pending-deletes.json names the download: %d; %s", downMs,
+          int(QFileInfo::exists(path)), int(journal.contains(id.toUtf8())), qUtf8Printable(quit.lastLine()));
+    // [small2-618] what this row is about: the quit without the syncs a busy disk can hold for seconds (2.4 s under a full
+    // test run's load; it failed this row once with 6.3 s). [small3-618] Only the database's commits: the list of deletes
+    // has nothing new at this quit and is not written, so its write (and anything else in the records stage) counts
+    const qint64 syncs = quit.syncsMs(QuitWatch::Syncs::Database);
+    QVERIFY2(syncs >= 0, qPrintable(QStringLiteral("no quit line of a known shape: ") + quit.lastLine()));
+    QVERIFY2(downMs - syncs < 1500, qPrintable(quit.why("the look at the file", downMs - syncs)));
+    // (on a busy machine the delete may still have moved on after the look above, from waiting for its torrent to the
+    // look itself: then the list is another and was written before the quit; the row then cannot tell whether the quit
+    // wrote it again and says so in its outcome: skipped at its end)
+    const mx::FileIdentity after = mx::fileIdentityOf(env.root + QStringLiteral("/pending-deletes.json"));
+    // (and on a file system whose change time is not trusted every save writes: [small3-618])
+    const bool sameList = journal == listedBytes && listed.ctimeTrusted;
+    if (sameList)
+        QVERIFY2(after.sameFile(listed) && after.changed == listed.changed, "the quit wrote the same list of deletes again");
     QVERIFY(QFileInfo::exists(path));
     QVERIFY2(journal.contains(id.toUtf8()), "the delete was forgotten");
     env.engineUp(&be);
     QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(path), 20000);
     QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(env.root + QStringLiteral("/pending-deletes.json"))
                              || !readFile(env.root + QStringLiteral("/pending-deletes.json")).contains(id.toUtf8()), 10000);
+    if (!sameList)   // [small3-618] everything else held; a run that never checks it shows in the totals
+        QSKIP("the list of deletes changed between the look at it and the quit, or its file system keeps no change time to "
+              "trust: not judged whether the quit wrote it again");
+}
+
+// [small2-618] pending-deletes.json is written only when its bytes differ from the last write of the session or the file
+// is no longer that write; a failed write is forgotten (engine::saveIfChanged, saveDeletes)
+void TstEngineRemove::deletesListWrittenOnlyWhenChanged()
+{
+    const QString dir = testRoot() + QStringLiteral("/rm-saved-once");
+    QDir(dir).removeRecursively();
+    QVERIFY(QDir().mkpath(dir));
+    const QString path = dir + QStringLiteral("/pending-deletes.json");
+    const QByteArray a = R"({"deletes":[{"id":"aaaa","name":"Sample Show 03.mkv"}],"v":2})";
+    const QByteArray b = R"({"deletes":[{"id":"bbbb","name":"Sample Show 04.mkv"}],"v":2})";
+    engine::SavedFile last;
+    // (a) the first save of a session writes; the same bytes again: not written (the same file, the same change time)
+    QCOMPARE(engine::saveIfChanged(path, a, &last), engine::SaveOutcome::Written);
+    const mx::FileIdentity first = mx::fileIdentityOf(path);
+    QVERIFY(first.known && first.changed != 0);
+    QTest::qWait(20);
+    if (first.ctimeTrusted) {
+#ifdef MX_FILE_IDENTITY_TEST_HOOKS
+        // [small3-618] on a file system whose change time a program can set back (FAT, network, FUSE, tmpfs): always
+        // written
+        mx::setTestUntrustedChangeTimes(true);
+        const engine::SaveOutcome untrusted = engine::saveIfChanged(path, a, &last);
+        mx::setTestUntrustedChangeTimes(false);
+        QCOMPARE(untrusted, engine::SaveOutcome::Written);
+        QCOMPARE(readFile(path), a);
+#endif
+        const mx::FileIdentity now = mx::fileIdentityOf(path);
+        QCOMPARE(engine::saveIfChanged(path, a, &last), engine::SaveOutcome::Same);
+        const mx::FileIdentity same = mx::fileIdentityOf(path);
+        QVERIFY(same.sameFile(now) && same.changed == now.changed);
+    } else {   // [small3-618] this file system's change time is not trusted (tmpfs here): always written
+        qInfo("the test folder's file system keeps no change time to trust: every save writes");
+        QCOMPARE(engine::saveIfChanged(path, a, &last), engine::SaveOutcome::Written);
+    }
+    QCOMPARE(readFile(path), a);
+    // (b) other bytes: written
+    QCOMPARE(engine::saveIfChanged(path, b, &last), engine::SaveOutcome::Written);
+    QCOMPARE(readFile(path), b);
+    QVERIFY(!mx::fileIdentityOf(path).sameFile(first));
+    // the file removed or replaced behind the engine (the same bytes in another file): written again
+    QVERIFY(QFile::remove(path));
+    QCOMPARE(engine::saveIfChanged(path, b, &last), engine::SaveOutcome::Written);
+    QCOMPARE(readFile(path), b);
+    {
+        QFile::remove(path);
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(b);
+    }
+    const mx::FileIdentity other = mx::fileIdentityOf(path);
+    QCOMPARE(engine::saveIfChanged(path, b, &last), engine::SaveOutcome::Written);
+    QVERIFY(!mx::fileIdentityOf(path).sameFile(other));
+    // (c) a failed write, then the bytes on the disk: written again (the failed write forgot what was written)
+#ifdef Q_OS_WIN
+    QSKIP("(c): a folder without write rights stops no write on Windows");
+#else
+    const mx::FileIdentity before = mx::fileIdentityOf(path);
+    const QFile::Permissions rights = QFile(dir).permissions();
+    QVERIFY(QFile(dir).setPermissions(QFile::ReadOwner | QFile::ExeOwner));
+    const auto restore = qScopeGuard([&] { QFile(dir).setPermissions(rights); });
+    if (QFile probe(dir + QStringLiteral("/probe")); probe.open(QIODevice::WriteOnly)) {
+        probe.remove();
+        QSKIP("(c): this process writes into a folder without write rights (root)");
+    }
+    QCOMPARE(engine::saveIfChanged(path, a, &last), engine::SaveOutcome::Failed);
+    QVERIFY(QFile(dir).setPermissions(rights));
+    QCOMPARE(readFile(path), b);   // as it was
+    QCOMPARE(engine::saveIfChanged(path, b, &last), engine::SaveOutcome::Written);
+    QVERIFY(!mx::fileIdentityOf(path).sameFile(before));
+    QCOMPARE(readFile(path), b);
+#endif
+}
+
+// [small2-618 review] the file written over in place behind the engine (the same file, the same size, other bytes: an
+// editor or a restore that writes into the file): its change time moved, so the next save writes again and the bytes
+// on the disk are the engine's. The row of the change time: identity and size alone would take it for the last write
+void TstEngineRemove::deletesListEditedInPlaceWrittenAgain()
+{
+    const QString dir = testRoot() + QStringLiteral("/rm-saved-inplace");
+    QDir(dir).removeRecursively();
+    QVERIFY(QDir().mkpath(dir));
+    const QString path = dir + QStringLiteral("/pending-deletes.json");
+    const QByteArray a = R"({"deletes":[{"id":"aaaa","name":"Sample Show 03.mkv"}],"v":2})";
+    const QByteArray c = R"({"deletes":[{"id":"cccc","name":"Sample Show 05.mkv"}],"v":2})";   // the same size
+    QCOMPARE(a.size(), c.size());
+    engine::SavedFile last;
+    QCOMPARE(engine::saveIfChanged(path, a, &last), engine::SaveOutcome::Written);
+    const mx::FileIdentity written = mx::fileIdentityOf(path);
+    QTest::qWait(50);   // past the change time's grain
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadWrite));   // in place: no truncation, no new file
+        QCOMPARE(f.write(c), c.size());
+    }
+    const mx::FileIdentity edited = mx::fileIdentityOf(path);
+    QVERIFY2(edited.sameFile(written) && edited.size == written.size, "not written in place");
+    QCOMPARE(readFile(path), c);
+    QCOMPARE(engine::saveIfChanged(path, a, &last), engine::SaveOutcome::Written);
+    QCOMPARE(readFile(path), a);
+    // (written again on a file system whose change time is not trusted: [small3-618])
+    QCOMPARE(engine::saveIfChanged(path, a, &last), written.ctimeTrusted ? engine::SaveOutcome::Same : engine::SaveOutcome::Written);
 }
 
 QTEST_GUILESS_MAIN(TstEngineRemove)
+// [i77c-618] round 4 (L5): 500 removals at once with their files (Clear Complete with files): the time on the window's
+// thread. Each removal saves pending-deletes.json, whose entries are all the deletes not done yet; the list was turned
+// into JSON on the window's thread at each save (a list that grows: 500 removals serialized 125,000 entries there) and
+// each write queued held its own bytes. Now the window's thread takes a snapshot of the lists, and the list writer turns
+// the newest one into JSON once per run
+void TstEngineRemove::manyRemovalsAtOnce()
+{
+    Env env(QStringLiteral("rm-many"));
+    env.addPlugin(Net::ED2K, NetworkPlugin::CanFetchRanges | NetworkPlugin::CanFindSources);
+    env.engineUp();
+    constexpr int kRows = 500;
+    QStringList ids;
+    for (int i = 0; i < kRows; ++i) {
+        const QByteArray data = randomBytes(1000 + i, 7000 + quint32(i));
+        DownloadRequest r = req(QStringLiteral("Sample Show %1.bin").arg(i), data, hashesOf(data, 2), {});
+        r.startPaused = true;
+        ids << env.engine->download(r);
+    }
+    QCOMPARE(env.engine->downloads().size(), kRows);
+    // the engine's lines of 500 deletes would pass the test's limit of messages (and take the window's thread's time)
+    QLoggingCategory::setFilterRules(QStringLiteral("mx.engine.info=false"));
+    auto rules = qScopeGuard([] { QLoggingCategory::setFilterRules(QString()); });
+    const QString pending = env.root + QStringLiteral("/pending-deletes.json");
+    QElapsedTimer t;
+    t.start();
+    for (const QString &id : std::as_const(ids)) env.engine->removeDownload(id, FileRemoval::Delete);
+    const qint64 mainMs = t.elapsed();
+    QVERIFY(env.engine->downloads().isEmpty());
+    // the deletes run and end (nothing of these downloads is on the disk): the list is written and goes again
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(pending), 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(pending), 60000);
+    qInfo("%d removals with their files at once: %lld ms on the window's thread; the deletes done after %lld ms", kRows, mainMs,
+          t.elapsed());
+    // the rows are gone from the database once the lists are written: none comes back
+    env.engineDown(true);
+    env.engineUp();
+    QVERIFY(env.engine->downloads().isEmpty());
+}
+
 #include "tst_engine_remove.moc"

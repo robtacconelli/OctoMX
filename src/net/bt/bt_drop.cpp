@@ -297,14 +297,19 @@ bool Worker::startSwap(Torrent &t, const QList<int> &going0, const lt::torrent_s
 }
 
 // the peers it connected to itself (their listen address is known): connected again at once when it is back. The resume
-// data keeps peers too, but not one that failed once, and a seed does not connect to a downloading peer it has dropped
+// data keeps peers too, but not one libtorrent counts failed (torrent_peer::failcount) or sending bad data (trust points
+// under 0), and a seed does not connect to a downloading peer it has dropped. [lt4-618] The peers it had dialled and
+// that were not connected any more were given back too ([flakes-618] r2): libtorrent left out of the resume data the
+// seed that had sent it 8 to 15 good pieces, for a fault of its own, which the patch -trust-points mends (tools/patches,
+// level 4). A peer it leaves out now failed or sent bad data, and is not given back
 void Worker::swapKeepPeers(Torrent &t)
 {
     std::vector<lt::peer_info> peers;
     t.h.get_peer_info(peers);
     for (const lt::peer_info &pi : peers) {
         const lt::tcp::endpoint ep = pi.remote_endpoint();
-        if ((pi.flags & lt::peer_info::outgoing_connection) && ep.port() != 0
+        // [flakes-618] r2 not a WebRTC peer: its ICE address is no listen address (it was given back as a TCP/uTP peer)
+        if ((pi.flags & lt::peer_info::outgoing_connection) && !(pi.flags & lt::peer_info::rtc_socket) && ep.port() != 0
             && std::find(t.pendingPeers.begin(), t.pendingPeers.end(), ep) == t.pendingPeers.end())
             t.pendingPeers.push_back(ep);
     }
@@ -825,6 +830,7 @@ void Worker::swapRemoved(Torrent &t)
     t.fenceAt = 0;
     if (std::exchange(t.saveAfterFlush, false) && m_resumePending > 0)   // a quit's save: the swap wrote the resume data
         --m_resumePending;
+    t.settleAskedMs = m_clock.elapsed();   // [btfix11-618] also one that grew since the last ask
     settleOrigins(t);   // libtorrent writes none of its files any more: those being written are noted now
     if (t.engineFlushAt > 0) {
         t.engineFlushAt = 0;
@@ -1045,8 +1051,9 @@ bool Worker::swapPutBack(Torrent &t)
     const lt::file_storage *fs = t.ti ? &t.ti->layout() : nullptr;
     const std::string save = t.haveStatus && !t.st.save_path.empty() ? t.st.save_path : t.rec.savePath.toStdString();
     auto indexOf = [&](const QString &path) {
+        const QString p = QDir::cleanPath(QDir::fromNativeSeparators(path));   // [btfix11-618]
         for (int i : std::as_const(t.swap.files))
-            if (fs && QString::fromStdString(diskPath(*fs, t.rec.names, lt::file_index_t(i), save)) == path) return i;
+            if (fs && QDir::cleanPath(QDir::fromNativeSeparators(QString::fromStdString(diskPath(*fs, t.rec.names, lt::file_index_t(i), save)))) == p) return i;
         return -1;
     };
     for (auto it = t.swap.aside.cbegin(); it != t.swap.aside.cend(); ++it) {
@@ -1299,7 +1306,9 @@ void Worker::swapFilesDone(Torrent &t, bool removed)
                 continue;
             }
             const QFileInfo named(QString::fromStdString(diskPath(fs, t.rec.names, lt::file_index_t(c.index), save)));
-            const QString to = QDir(named.absolutePath()).filePath(mx::names::freeName(named.absolutePath(), named.fileName()));
+            // [btaway-618] never the name of another file of the torrent (one not on the disk yet)
+            const QString to = QDir(named.absolutePath()).filePath(mx::names::freeName(named.absolutePath(), named.fileName(),
+                                                                                        otherNamesIn(fs, t.rec.names, c.index, named.absolutePath(), save)));
             if (mx::names::renameNoReplace(c.at, to) == mx::names::MoveResult::Done) {
                 qCWarning(lcBt).noquote() << "torrent" << t.id.left(8) << "file" << c.index << "of a drop stays and its name holds another file: it is now" << userText(to);
                 c.at.clear();

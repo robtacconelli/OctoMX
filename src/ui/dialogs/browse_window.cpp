@@ -401,7 +401,12 @@ void BrowseWindow::showContextMenu(const QModelIndex &vi, const QPoint &globalPo
     if (m_model->isFolderRow(s)) {
         const QModelIndex first = vi.sibling(vi.row(), 0);
         const bool exp = m_list->isExpanded(first);
-        QAction *e = menu->addAction(exp ? tr("Collapse") : tr("Expand"), this, [this, first, exp] { m_list->setExpanded(first, !exp); });
+        // persistent: the list may be filled again while the menu is open (a plain index would name freed rows)
+        const QPersistentModelIndex row(first);
+        QAction *e = menu->addAction(exp ? tr("Collapse") : tr("Expand"), this, [this, row, exp] {
+            if (row.isValid())
+                m_list->setExpanded(row, !exp);
+        });
         selmenu::oneRow(e, n);
         if (n == 1)
             menu->setDefaultAction(e);

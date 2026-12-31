@@ -133,6 +133,7 @@ class TstEngineSources : public QObject {
 private slots:
     void aichHintNotHandedOn();   // [aich-615] r2
     void revAichClaimAfterTrust();   // [rev-aich-615] r2 reviewer
+    void networkAnswersVouchOnlyForWhatTheyCan();
     void revAichLinkRootHandedOn();  // [rev-aich-615] r2 reviewer
     void everyKnownSourceListed();
     void manySourcesSummarised();
@@ -631,7 +632,9 @@ void TstEngineSources::provisionalNeedsWholeFileHash()
 // [core-5] A Gnutella servent names a wrong TTH for the file (its hit and a THEX tree that fits the
 // lie). The hashes a Gnutella source teaches are provisional: the tree is kept aside instead of
 // judging every honest unit as bad (which ended in "File Mismatch" for the whole download), the
-// whole-file check against the trusted SHA-1 decides, the liar is banned and the download completes.
+// whole-file check against the trusted SHA-1 decides and the download completes. Nobody is banned for
+// what a hit named (a hit declares its servent's id and address itself: it can name an honest one);
+// bytes are judged, and the "liar" here sent the right ones.
 void TstEngineSources::gnutellaLyingTreeHashBanned()
 {
     Env env(QStringLiteral("gnut-liar"));
@@ -675,7 +678,7 @@ void TstEngineSources::gnutellaLyingTreeHashBanned()
         if (m.value(QStringLiteral("key")).toString().endsWith(QLatin1String("|liar"))) liarBanned = m.value(QStringLiteral("banned")).toBool();
         if (m.value(QStringLiteral("key")).toString().endsWith(QLatin1String("|honest"))) honestBanned = m.value(QStringLiteral("banned")).toBool();
     }
-    QVERIFY(liarBanned);
+    QVERIFY2(!liarBanned, "a source was banned for the hashes a hit named, not for its bytes");
     QVERIFY(!honestBanned);
 }
 
@@ -776,6 +779,46 @@ void TstEngineSources::aichHintNotHandedOn()
     ed->emitHashes(id, trusted);
     env.engine->findMoreSources(id);
     QTRY_VERIFY_WITH_TIMEOUT(!ed->findCalls.isEmpty() && ed->findCalls.last().first.aich == trusted.aich, 5000);
+}
+
+// What a network's answer (hashesLearned) is trusted for is listed per network: the eD2k network vouches for an AICH root
+// only, an HTTP server's Digest only for the user's own URL; every other kind is a hint until the whole file decides
+void TstEngineSources::networkAnswersVouchOnlyForWhatTheyCan()
+{
+    Env env(QStringLiteral("vouch-list"));
+    auto *ed = env.addPlugin(Net::ED2K, NetworkPlugin::CanFindSources | NetworkPlugin::CanFetchRanges);
+    auto *web = env.addPlugin(Net::Http, NetworkPlugin::CanFetchRanges);
+    auto *bt = env.addPlugin(Net::BitTorrent, NetworkPlugin::CanFindSources);
+    const QByteArray data = randomBytes(1000 * 1000, 641);
+    env.engineUp();
+    const FileHashes h = hashesOf(data, 2);
+    const QString id = env.engine->download(req(QStringLiteral("Sample Show - Episode 41.bin"), data, h, {}));
+    QVERIFY(!id.isEmpty());
+    FileHashes said;
+    said.sha1 = QByteArray(20, '\x31');
+    said.aich = QByteArray(20, '\x52');
+    ed->emitHashes(id, said);   // the AICH root trusted, the SHA-1 a hint
+    QTRY_COMPARE_WITH_TIMEOUT(env.info(id).hashes.aich, said.aich, 5000);
+    QVERIFY(env.info(id).hashes.sha1.isEmpty());
+    QCOMPARE(env.engine->debugInfo(id).value(QStringLiteral("hinted")).toMap().value(QStringLiteral("sha1")).toByteArray(), said.sha1.toHex());
+    FileHashes md5;
+    md5.md5 = QByteArray(16, '\x35');
+    web->emitHashes(id, md5);   // a Digest header for a download that is no URL of the user's: a hint
+    FileHashes tor;
+    tor.btih = QByteArray(20, '\x5b');
+    bt->emitHashes(id, tor);    // BitTorrent: a hint
+    QTest::qWait(300);
+    QVERIFY(env.info(id).hashes.md5.isEmpty());
+    QVERIFY(env.info(id).hashes.btih.isEmpty());
+    // the user's own URL: its server's Digest is trusted
+    DownloadRequest r;
+    r.name = QStringLiteral("Sample Show - Episode 42.bin");
+    r.uri = QStringLiteral("http://198.51.100.51/Sample%20Show%20-%20Episode%2042.bin");
+    r.size = data.size();
+    const QString id2 = env.engine->download(r);
+    QVERIFY(!id2.isEmpty());
+    web->emitHashes(id2, md5);
+    QTRY_COMPARE_WITH_TIMEOUT(env.info(id2).hashes.md5, md5.md5, 5000);
 }
 
 // [rev-aich-615] r2 reviewer: a candidate eD2k source whose claim names AICH root W is listed while the download has

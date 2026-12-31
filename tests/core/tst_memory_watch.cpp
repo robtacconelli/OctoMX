@@ -31,6 +31,8 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #else
+#include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -361,6 +363,55 @@ private slots:
         QVERIFY(!c3->lastStopWasUnclean());
         QVERIFY(!report::text(c3, QString(), false).contains(QStringLiteral("What it wrote about itself")));
         shutdownAndDelete(c3);
+    }
+
+    // [macsafe-618] SIGPIPE ignored by what main() calls first: a write to a pipe whose reader is gone fails with EPIPE
+    // and the program goes on. The programs it starts have the default again (a shell that sends itself SIGPIPE ends
+    // by it), through mx::child (start and detached) and through a QProcess of its own (Qt resets it in the child)
+    void brokenPipe()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("Windows has no SIGPIPE");
+#else
+        mx::ignoreBrokenPipe();
+        struct sigaction now = {};
+        QVERIFY(sigaction(SIGPIPE, nullptr, &now) == 0);
+        QVERIFY(!(now.sa_flags & SA_SIGINFO) && now.sa_handler == SIG_IGN);
+        int fds[2] = {-1, -1};
+        QVERIFY(::pipe(fds) == 0);
+        ::close(fds[0]);
+        errno = 0;
+        const ssize_t n = ::write(fds[1], "x", 1);
+        const int err = errno;
+        ::close(fds[1]);
+        QCOMPARE(n, ssize_t(-1));
+        QCOMPARE(err, EPIPE);
+
+        const QString probe = QStringLiteral("kill -PIPE $$; echo alive");
+        auto ended = [](bool prepared, const QString &script) {
+            QProcess p;
+            if (prepared) child::prepare(&p);
+            p.start(QStringLiteral("sh"), {QStringLiteral("-c"), script});
+            if (!p.waitForFinished(10000)) return QStringLiteral("still running");
+            const QString out = QString::fromLatin1(p.readAllStandardOutput()).trimmed();
+            return p.exitStatus() == QProcess::CrashExit ? QStringLiteral("ended by signal %1%2").arg(QString::number(p.exitCode()), out)
+                                                         : QStringLiteral("exit %1: %2").arg(QString::number(p.exitCode()), out);
+        };
+        QCOMPARE(ended(true, probe), QStringLiteral("ended by signal %1").arg(SIGPIPE));
+        QCOMPARE(ended(false, probe), QStringLiteral("ended by signal %1").arg(SIGPIPE));
+        QCOMPARE(ended(true, QStringLiteral("trap '' PIPE; ") + probe), QStringLiteral("exit 0: alive"));   // the probe tells them apart
+        // detached (the player, the file manager, the new OctoMX after an update)
+        const QString out = QDir(QDir::tempPath()).filePath(QStringLiteral("mx-child-pipe-%1.txt").arg(QCoreApplication::applicationPid()));
+        QFile::remove(out);
+        QVERIFY(child::startDetached(QStringLiteral("sh"), {QStringLiteral("-c"),
+                                                            QStringLiteral("echo started > '%1'; kill -PIPE $$; echo alive >> '%1'").arg(out)}));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(out).size() > 0, 10000);
+        QTest::qWait(500);
+        QFile f(out);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromLatin1(f.readAll()).trimmed(), QStringLiteral("started"));
+        f.remove();
+#endif
     }
 };
 

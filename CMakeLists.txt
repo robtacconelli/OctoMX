@@ -3,7 +3,7 @@
 # Modules are picked up automatically when their directory contains a CMakeLists.txt, so workers
 # never need to edit this file: just create src/<module>/CMakeLists.txt and tests/<module>/CMakeLists.txt.
 cmake_minimum_required(VERSION 3.21)
-project(OctoMX VERSION 6.17.0 LANGUAGES C CXX)
+project(OctoMX VERSION 6.18.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -24,7 +24,7 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Sql Concurrent Tes
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 endif()
-# [post-1] the one version number: MX_VERSION_FULL "6.17.0" and MX_VERSION_STRING "6.17" (title bar,
+# [post-1] the one version number: MX_VERSION_FULL "6.18.0" and MX_VERSION_STRING "6.18" (title bar,
 # About, user agents, update check) come from project() above.
 # [ver-1] The shown version: <major>.<minor>, from 6 on with at least two digits in the minor (6.0.0 ->
 # "6.00", 6.1.0 -> "6.01", 6.12.0 -> "6.12"); 5.x kept its names ("5.15", "5.9"). The patch is not part
@@ -99,6 +99,16 @@ if(MX_BUILD_TESTS)
             get_property(env TEST ${test} DIRECTORY ${dir} PROPERTY ENVIRONMENT)
             if(NOT env MATCHES "MX_LOOPBACK_ONLY=")
                 set_property(TEST ${test} DIRECTORY ${dir} APPEND PROPERTY ENVIRONMENT "MX_LOOPBACK_ONLY=1")
+            endif()
+            # [pub-618] nor does a test's hashing pace depend on the pressure of the computer that runs it (mx/hash_gate.h
+            # PressureHold; the rows of the back-off bring their own figures)
+            if(NOT env MATCHES "MX_GATE_PRESSURE=")
+                set_property(TEST ${test} DIRECTORY ${dir} APPEND PROPERTY ENVIRONMENT "MX_GATE_PRESSURE=0")
+            endif()
+            # [hashkeep-618] nor does a file a test wrote a moment before the library lists it wait 10 seconds first
+            # (Library: a new file whose time is seconds old waits to be still). core_library_keep tests the wait itself
+            if(NOT env MATCHES "MX_TEST_NEW_FILE_MS=")
+                set_property(TEST ${test} DIRECTORY ${dir} APPEND PROPERTY ENVIRONMENT "MX_TEST_NEW_FILE_MS=0")
             endif()
         endforeach()
         get_property(subs DIRECTORY ${dir} PROPERTY SUBDIRECTORIES)

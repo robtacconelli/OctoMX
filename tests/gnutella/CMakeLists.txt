@@ -53,3 +53,9 @@ add_executable(tst_gnutella_map tst_gnutella_map.cpp)
 target_link_libraries(tst_gnutella_map PRIVATE mxnet_gnutella gnutella_test_support Qt6::Test Qt6::Network)
 add_test(NAME gnutella_map COMMAND tst_gnutella_map)
 set_tests_properties(gnutella_map PROPERTIES TIMEOUT 120)
+
+# a web cache's reply that names many new caches: the answering cache's record is kept in the list as it is after it
+add_executable(tst_gnutella_gwc tst_gnutella_gwc.cpp)
+target_link_libraries(tst_gnutella_gwc PRIVATE mxnet_gnutella gnutella_test_support Qt6::Test Qt6::Network)
+add_test(NAME gnutella_gwc COMMAND tst_gnutella_gwc)
+set_tests_properties(gnutella_gwc PROPERTIES TIMEOUT 120)

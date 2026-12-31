@@ -256,7 +256,10 @@ private slots:
         const SharedFile otter = fx.file(fx.far + QStringLiteral("/otter-notes.bin"));
         QVERIFY(!sl->ctx.library->findByHash(otter.hashes, nullptr));
         QVERIFY(gn->ctx.library->findByHash(otter.hashes, nullptr));
+        const qsizetype slBefore = sl->sharedLists.size(), gnBefore = gn->sharedLists.size();
         net.setSharedFiles(lib.sharedFiles());
+        // [i77c-618] one network per turn of the event loop
+        QTRY_VERIFY(sl->sharedLists.size() > slBefore && gn->sharedLists.size() > gnBefore);
         QCOMPARE(sl->sharedLists.last().size(), 1);
         QCOMPARE(gn->sharedLists.last().size(), 4);
         lib.stop();

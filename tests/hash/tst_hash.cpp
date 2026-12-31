@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unit tests for mxhash: published test vectors + structural checks.
 #include "mxhash/aich.h"
+#include "mxhash/blake3.h"
 #include "mxhash/bt_pieces.h"
 #include "mxhash/ed2k.h"
+#include "mxhash/ed3k_blocks.h"
 #include "mxhash/encoding.h"
 #include "mxhash/hasher.h"
 #include "mxhash/links.h"
@@ -10,6 +12,7 @@
 #include "mxhash/tiger_tree.h"
 #include "aich_recovery_check.h"
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QTemporaryDir>
@@ -84,6 +87,11 @@ private slots:
     void revAichRecoveryFuzz();   // [rev-aich-616] reviewer
     void btPieces();
     void multiHasherFile();
+    void ed3kBlocks_data();       // [onepass-618]
+    void ed3kBlocks();
+    void ed3kBlocksTreeMerge();
+    void btAutoPieceLength();
+    void onePassCpu();            // prints only
     void base32Rfc4648_data();
     void base32Rfc4648();
     void hexHelpers();
@@ -630,6 +638,123 @@ void TestHash::multiHasherFile()
     QVERIFY(!MultiHasher::hashFile(path, m3, &cancel, {}, &err));
     QVERIFY(!MultiHasher::hashFile(dir.filePath(QStringLiteral("missing")), m3, nullptr, {}, &err));
     QVERIFY(!err.isEmpty());
+}
+
+// ---------------------------------------------------------------- [onepass-618] ed3k values in the library's pass
+void TestHash::ed3kBlocks_data()
+{
+    QTest::addColumn<qint64>("size");
+    QTest::addColumn<qint64>("chunk");
+    constexpr qint64 B = Ed3kBlockHasher::kBlock;
+    const struct { const char *name; qint64 size; } sizes[] = {
+        {"0", 0}, {"1", 1}, {"1024", 1024}, {"256K-1", B - 1}, {"256K", B}, {"256K+1", B + 1}, {"512K", 2 * B},
+        {"3 blocks+7", 3 * B + 7}, {"5 MiB+333", 5 * 1024 * 1024 + 333}};
+    for (const auto &z : sizes)
+        for (const qint64 chunk : {qint64(1), qint64(7), qint64(65536), B, B + 1, qint64(2 * 1024 * 1024), qint64(0)}) {
+            if (chunk == 1 && z.size > 3 * B + 7) continue;   // a byte at a time: the small ones are enough
+            QTest::addRow("%s/%lld", z.name, chunk) << z.size << chunk;   // chunk 0: all in one update()
+        }
+}
+
+void TestHash::ed3kBlocks()
+{
+    QFETCH(qint64, size);
+    QFETCH(qint64, chunk);
+    constexpr qint64 B = Ed3kBlockHasher::kBlock;
+    const QByteArray d = pattern(size);
+    MultiHasher m(MultiHasher::Ed3kBlocks | MultiHasher::Sha1);
+    const qint64 step = chunk > 0 ? chunk : qMax<qint64>(1, size);
+    for (qint64 off = 0; off < size; off += step)
+        m.update(d.constData() + off, qMin(step, size - off));
+    QVERIFY(m.ed3kRoot().isEmpty());                    // nothing before finish()
+    m.finish();
+    // direct: each block's chaining value as ShareIndex::next() makes it, only above one block; the root is the
+    // BLAKE3 of the whole data
+    QByteArray values;
+    if (size > B)
+        for (qint64 at = 0; at < size; at += B)
+            values += Blake3::subtreeCv(QByteArrayView(d).sliced(at, qMin(B, size - at)), quint64(at / 1024));
+    QCOMPARE(m.ed3kBlockValues().size(), size > B ? ((size + B - 1) / B) * 32 : 0);
+    QCOMPARE(m.ed3kBlockValues(), values);
+    QCOMPARE(m.ed3kRoot(), Blake3::hash(d));
+    QCOMPARE(m.ed3kRoot().size(), 32);
+    QCOMPARE(m.hashes().sha1, sha1(d));                 // the other kinds see the same bytes
+    if (size > B) QCOMPARE(Ed3kBlockHasher::rootOf(values), m.ed3kRoot());
+    // reset() starts again
+    m.reset();
+    m.update(d);
+    m.finish();
+    QCOMPARE(m.ed3kRoot(), Blake3::hash(d));
+    // not asked for: nothing
+    MultiHasher none;
+    none.update(d);
+    none.finish();
+    QVERIFY(none.ed3kRoot().isEmpty() && none.ed3kBlockValues().isEmpty());
+}
+
+// the tree over the block values gives the BLAKE3 of the file for every count of blocks up to 70 (every shape of
+// the left-balanced tree up to 7 levels), and nothing for fewer than two values or a cut value
+void TestHash::ed3kBlocksTreeMerge()
+{
+    constexpr qint64 B = Ed3kBlockHasher::kBlock;
+    const QByteArray d = pattern(70 * B);
+    QByteArray values;
+    for (int n = 1; n <= 70; ++n) {
+        values += Blake3::subtreeCv(QByteArrayView(d).sliced((n - 1) * B, B), quint64((n - 1) * B / 1024));
+        if (n == 1) {
+            QVERIFY(Ed3kBlockHasher::rootOf(values).isEmpty());
+            continue;
+        }
+        QCOMPARE(Ed3kBlockHasher::rootOf(values), Blake3::hash(QByteArrayView(d).first(n * B)));
+    }
+    QVERIFY(Ed3kBlockHasher::rootOf(values.left(values.size() - 1)).isEmpty());
+}
+
+// libtorrent's automatic piece size (create_torrent.cpp): on both sides of every step
+void TestHash::btAutoPieceLength()
+{
+    const qint64 steps[] = {2684355LL, 10737418LL, 42949673LL, 171798692LL, 687194767LL, 2748779069LL,
+                            10995116278LL, 43980465111LL, 175921860444LL, 703687441777LL};
+    QCOMPARE(mx::hash::btAutoPieceLength(1), qint64(16 * 1024));
+    QCOMPARE(mx::hash::btAutoPieceLength(0), qint64(16 * 1024));
+    qint64 len = 16 * 1024;
+    for (const qint64 s : steps) {
+        QCOMPARE(mx::hash::btAutoPieceLength(s), len);
+        QCOMPARE(mx::hash::btAutoPieceLength(s + 1), len * 2);
+        len *= 2;
+    }
+    QCOMPARE(len, qint64(16 * 1024 * 1024));
+    QCOMPARE(mx::hash::btAutoPieceLength(1LL << 50), len);
+    QCOMPARE(mx::hash::btAutoPieceLength(1LL << 30), qint64(512 * 1024));   // a 1 GiB file: 2,048 pieces
+}
+
+// the CPU of the library's pass with and without what the networks take (a 256 MiB buffer in 2 MiB, as the library
+// reads); printed, not checked
+void TestHash::onePassCpu()
+{
+    constexpr qint64 N = 256LL * 1024 * 1024, R = 2 * 1024 * 1024;
+    QByteArray d(N, Qt::Uninitialized);
+    QRandomGenerator64 g(618);
+    g.fillRange(reinterpret_cast<quint64 *>(d.data()), N / 8);
+    const struct { const char *name; int kinds; } runs[] = {
+        {"Ed2k", MultiHasher::Ed2k},
+        {"Aich", MultiHasher::Aich},
+        {"Sha1", MultiHasher::Sha1},
+        {"Tth", MultiHasher::Tth},
+        {"Sha256", MultiHasher::Sha256},
+        {"Default", MultiHasher::Default},
+        {"Ed3kBlocks", MultiHasher::Ed3kBlocks},
+        {"BtPieces", MultiHasher::BtPieces},
+        {"Default|Ed3kBlocks|BtPieces", MultiHasher::Default | MultiHasher::Ed3kBlocks | MultiHasher::BtPieces}};
+    for (const auto &r : runs) {
+        MultiHasher m(r.kinds, mx::hash::btAutoPieceLength(N));
+        QElapsedTimer t;
+        t.start();
+        for (qint64 at = 0; at < N; at += R) m.update(d.constData() + at, R);
+        m.finish();
+        const qint64 ms = qMax<qint64>(1, t.elapsed());
+        qInfo("[onepass-618] %-28s 256 MiB in %5lld ms: %6.0f MB/s", r.name, ms, double(N) / 1e6 / (double(ms) / 1000));
+    }
 }
 
 // ---------------------------------------------------------------- encodings

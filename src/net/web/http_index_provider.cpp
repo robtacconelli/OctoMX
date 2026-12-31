@@ -328,22 +328,52 @@ void HttpIndexProvider::pumpQueue()
         // drop entries of cancelled jobs
         while (!m_queue.empty() && !m_jobs.contains(m_queue.front().serial)) m_queue.pop_front();
         if (m_queue.empty()) return;
-        if (m_running >= kMaxRunning) return;   // [maps-618] the end of one of them pumps again (send())
-        const auto gapOf = [this](const Queued &q) { return q.intervalMs >= 0 ? q.intervalMs : m_def.minIntervalMs; };
-        const qint64 since = m_lastRequest.isValid() ? m_lastRequest.elapsed() : LLONG_MAX;
         const int gap = gapOf(m_queue.front());
+        if (gap > 0 && goingOut()) return;      // [macsafe-618] paced: the ones before must be out first (wentOut() pumps again)
+        if (m_running >= kMaxRunning) return;   // [maps-618] the end of one of them pumps again (send())
+        const qint64 since = m_lastRequest.isValid() ? m_lastRequest.elapsed() : LLONG_MAX;
         if (since < gap) {
             m_gate.start(int(gap - since));
             return;
         }
         auto fn = std::move(m_queue.front().start);
         m_queue.pop_front();
-        if (fn()) {   // a request went out: the next one waits its interval
-            m_lastRequest.start();
-            if (!m_queue.empty() && !m_gate.isActive()) m_gate.start(qMax(0, gapOf(m_queue.front())));
+        const quint64 before = m_wentOut;
+        const qsizetype goingBefore = m_goingOut.size();
+        if (fn()) {   // a request went out, or is on its way (its name, its host): the next one waits its interval from then
+            const bool going = goingOut() && m_goingOut.size() > goingBefore;   // wentOut() starts the interval then
+            if (!going && m_wentOut == before) m_lastRequest.start();          // refused at once: counted as sent, as before
+            paceNext();
             return;
         }
     }
+}
+
+int HttpIndexProvider::gapOf(const Queued &q) const
+{
+    return q.intervalMs >= 0 ? q.intervalMs : m_def.minIntervalMs;
+}
+
+bool HttpIndexProvider::goingOut()
+{
+    m_goingOut.removeIf([](const QPointer<WebSending> &p) { return p.isNull(); });   // aborted, or refused at once
+    return !m_goingOut.isEmpty();
+}
+
+void HttpIndexProvider::paceNext()
+{
+    if (m_queue.empty() || m_gate.isActive()) return;
+    const int gap = gapOf(m_queue.front());
+    if (gap > 0 && goingOut()) return;   // wentOut() of the last one calls again
+    m_gate.start(qMax(0, gap));
+}
+
+void HttpIndexProvider::wentOut(WebSending *s)
+{
+    m_goingOut.removeIf([s](const QPointer<WebSending> &p) { return p.isNull() || p == s; });
+    m_lastRequest.start();
+    ++m_wentOut;
+    paceNext();
 }
 
 // ---------------------------------------------------------------- [maps-618] HostSlots
@@ -452,20 +482,63 @@ bool isAddress(const QString &host)
 }
 } // namespace
 
-void lookUpSide(const QUrl &url, mx::netpolicy::HostClass side, QObject *ctx, std::function<void(WebRefusal)> then)
+#ifdef MX_TEST_HOOKS
+namespace {
+LookUpForTests &lookUpForTests()
+{
+    static LookUpForTests f;
+    return f;
+}
+} // namespace
+#endif
+
+bool setLookUpForTests(LookUpForTests f)
+{
+#ifdef MX_TEST_HOOKS
+    lookUpForTests() = std::move(f);
+    return true;
+#else
+    Q_UNUSED(f)
+    return false;
+#endif
+}
+
+void lookUpSide(const QUrl &url, mx::netpolicy::HostClass side, QObject *ctx, std::function<void(WebRefusal)> then, int limitMs)
 {
     using mx::netpolicy::HostClass;
     if (mx::netpolicy::hostClassOf(url) != side) { then(WebRefusal::OtherSide); return; }
     if (isAddress(url.host())) { then(WebRefusal::None); return; }
     const int port = url.port(url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0 ? 443 : 80);
-    QHostInfo::lookupHost(url.host(), ctx, [then, port, side](const QHostInfo &hi) {
-        if (hi.error() != QHostInfo::NoError || hi.addresses().isEmpty()) { then(WebRefusal::NameNotFound); return; }
-        for (const QHostAddress &a : hi.addresses())
+    // [macsafe-618] one answer only: the resolver's, or "not found" when it has not answered within limitMs (a late
+    // answer is dropped; it is not kept as a failure anywhere, and Qt's cache keeps only names that were found)
+    auto answered = std::make_shared<bool>(false);
+    QTimer::singleShot(qMax(1, limitMs), ctx, [then, answered] {
+        if (*answered) return;
+        *answered = true;
+        then(WebRefusal::NameNotFound);
+    });
+    auto judge = [then, port, side, answered](const QList<QHostAddress> &addresses) {
+        if (*answered) return;
+        *answered = true;
+        if (addresses.isEmpty()) { then(WebRefusal::NameNotFound); return; }
+        for (const QHostAddress &a : addresses)
             if (mx::netpolicy::addressClass(a, port) != side) {
                 then(side == HostClass::Outside ? WebRefusal::NameIsLocal : WebRefusal::NameIsOutside);
                 return;
             }
         then(WebRefusal::None);
+    };
+#ifdef MX_TEST_HOOKS
+    if (const LookUpForTests &f = lookUpForTests()) {   // [macsafe-618] the test's resolver: later, and with ctx alive only
+        const QPointer<QObject> alive(ctx);
+        f(url.host(), [alive, judge](const QList<QHostAddress> &addresses) {
+            if (alive) QMetaObject::invokeMethod(alive.data(), [judge, addresses] { judge(addresses); }, Qt::QueuedConnection);
+        });
+        return;
+    }
+#endif
+    QHostInfo::lookupHost(url.host(), ctx, [judge](const QHostInfo &hi) {
+        judge(hi.error() == QHostInfo::NoError ? hi.addresses() : QList<QHostAddress>());
     });
 }
 
@@ -532,19 +605,22 @@ WebSending *HttpIndexProvider::send(const QNetworkRequest &reqIn, const QString 
     auto *sending = new WebSending(this);
     // [maps-618] on its way until it is gone (kMaxRunning): its end lets the queue go on
     ++m_running;
+    m_goingOut << QPointer<WebSending>(sending);   // [macsafe-618] a paced request waits until this is out (fire) or refused
     connect(sending, &QObject::destroyed, this, [this] {
         --m_running;
         if (!m_queue.empty() && !m_gate.isActive()) m_gate.start(0);
     });
     const std::weak_ptr<HostSlots> hosts = m_env->hosts;
     const QString hostKey = req.url().host().toLower();
-    auto refuse = [sending, done, gate](WebRefusal why) {   // only after a lookup or a wait: never during send()
+    auto refuse = [this, sending, done, gate](WebRefusal why) {   // only after a lookup or a wait: never during send()
         logRefusal(gate, why);
+        wentOut(sending);   // [macsafe-618] its turn is over
         sending->deleteLater();
         done(nullptr, false, why);
     };
     // the request itself, once its host has a free slot (HostSlots)
     auto fire = [this, sending, req, method, body, maxBytes, done, gate, hosts, hostKey, refuse] {
+        wentOut(sending);   // [macsafe-618] the interval of the next request counts from the moment this one goes out
         WebRefusal refused = WebRefusal::None;
         QNetworkReply *reply = sendWebRequest(m_env->nam, req, method, body, gate, &refused);
         if (!reply) {
@@ -582,7 +658,9 @@ WebSending *HttpIndexProvider::send(const QNetworkRequest &reqIn, const QString 
     };
     // [maps-618] a name is looked up before anything is sent (lookUpSide()); an address is not
     if (gate.lookUp && !isAddress(req.url().host())) {
-        lookUpSide(req.url(), gate.side, sending, go);
+        // [macsafe-618] within the request's own timeout, at most kLookUpLimitMs
+        const int limit = req.transferTimeout() > 0 ? qMin(req.transferTimeout(), kLookUpLimitMs) : kLookUpLimitMs;
+        lookUpSide(req.url(), gate.side, sending, go, limit);
         return sending;
     }
     if (!m_env->hosts->acquire(hostKey, sending, fire)) {   // refused at once: nothing is called back

@@ -67,6 +67,7 @@ private slots:
     void tcpAckConnectionDirection();   // [kad-2]
     void udpReask();
     void partialFileSharing();
+    void partsOfManyDownloadsWhenThePartCacheIsCleared();
     // [share-kad]
     void buddySearchOtherTargets();
     void buddySearchPaceAndCap();
@@ -1844,6 +1845,36 @@ void TstKad::partialFileSharing()
     rs->close();
     delete rs;
     b.stop();
+    a.stop();
+}
+
+// the parts of running downloads that the engine does not report as ranges are read from the library and kept in a
+// cache of 64 files; the call that adds the 65th clears the cache: its answer must be taken before the clear (it was
+// read from the cleared entry)
+void TstKad::partsOfManyDownloadsWhenThePartCacheIsCleared()
+{
+    QTemporaryDir dir;
+    PartialLibrary plib;   // knows none of these files: no part is readable
+    mxtest::MemSettings sa;
+    mxtest::NullLimiter la;
+    sa.setValue(QStringLiteral("ed2k/tcpPort"), 0);
+    sa.setValue(QStringLiteral("ed2k/udpPort"), 0);
+    sa.setValue(QStringLiteral("ed2k/autoConnect"), false);
+    sa.setValue(QStringLiteral("ed2k/autoUpdateServerList"), false);
+    sa.setValue(QStringLiteral("ed2k/udpPing"), false);
+    Ed2kPlugin a;
+    a.init(mxtest::makeContext(&sa, &plib, &la, dir.filePath(QStringLiteral("a"))));
+    a.start();
+    const qint64 size = 3 * 9728000 + 1000;
+    for (int i = 0; i < 130; ++i) {
+        mx::FileHashes h;
+        h.ed2k = QByteArray(15, 'p') + char(i);
+        a.core()->ensureDownload(QStringLiteral("dl-%1").arg(i), h, size, QStringLiteral("file %1.bin").arg(i));
+        QVERIFY(a.core()->isPartialFile(h.ed2k));
+        // a long answer (a QList of its own on the heap) for each: 4 parts, none verified
+        QCOMPARE(a.core()->availableParts(h.ed2k, size), QList<bool>(4, false));
+        QCOMPARE(a.core()->partStatus(h.ed2k, size).toHex(), QByteArray("0000"));   // no verified part: the short form
+    }
     a.stop();
 }
 

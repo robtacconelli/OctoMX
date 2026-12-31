@@ -23,6 +23,7 @@
 #include "mx/plugin.h"
 #include "mxhash/bt_pieces.h"
 #include "mxhash/encoding.h"
+#include "plugin_users.h"
 
 namespace mx::etest {
 
@@ -487,6 +488,8 @@ struct FakeTorrent {
     QMap<int, QString> origPaths;        // [readd-617] r6 TorrentSnapshot::origPaths (files[i].path: where it is)
     bool renaming = false;               // [readd-617] r6 TorrentSnapshot::renaming
     bool namesUntold = false;            // [readd-617] r6 TorrentSnapshot::namesUntold
+    QString folderWaiting;               // [btaway-618] TorrentSnapshot::folderWaiting
+    bool isPrivate = false;              // [priv-618] TorrentSnapshot::isPrivate (known with the metadata)
     int numPieces() const { return int((payload.size() + pieceLength - 1) / pieceLength); }
 };
 
@@ -499,6 +502,8 @@ public:
         connect(&m_timer, &QTimer::timeout, this, &FakeTorrentBackend::step);
         m_timer.start();
     }
+    // [i77f-618] an engine that runs on it is shut down first (plugin_users.h): its shutdown still asks it (leftWord)
+    ~FakeTorrentBackend() override { backendGoes(this); }
     TorrentEvents *events;
     QHash<QString, FakeTorrent> known;   // "swarm knowledge": id → torrent (metadata + data)
     QHash<QString, FakeTorrent> active;
@@ -545,9 +550,11 @@ public:
     void setManualSteps(bool on) { if (on) m_timer.stop(); else m_timer.start(); }
     void stepOnce() { step(); }
 
+    int addCalls = 0;   // every addTorrent asked for (a swarm joined, announced to)
     QString addTorrent(const QString &uri, const QByteArray &, const QString &saveDir, bool paused,
                        const QList<int> &wantedFiles, QString *error) override
     {
+        ++addCalls;
         QString id;
         if (uri.startsWith(QLatin1String("magnet:"))) {
             const int i = uri.indexOf(QLatin1String("btih:"));
@@ -599,7 +606,7 @@ public:
     void resumeTorrent(const QString &id) override { if (active.contains(id)) active[id].paused = false; }
     void setWantedFiles(const QString &id, const QList<int> &idx) override { if (active.contains(id)) active[id].wanted = idx; }
     void setTorrentPriority(const QString &, int) override {}
-    void recheck(const QString &id) override
+    void recheck(const QString &id, unsigned = RecheckFresh) override   // [crashlie-618] r2m
     {
         if (!active.contains(id)) return;
         rechecks << id;
@@ -691,9 +698,11 @@ public:
         s.uploadedBytes = t.uploaded;  // [ui-l]
         s.uploadedSession = t.uploadedSession;
         s.seededPath = t.seededPath;
+        s.folderWaiting = t.folderWaiting;   // [btaway-618]
         s.rateUpBps = t.upBps;
         if (!t.metadata) { s.state = TransferState::FindingSources; s.peers = t.metaPeers; return s; }
         s.hasMetadata = true;
+        s.isPrivate = t.isPrivate;   // [priv-618]
         s.name = t.name;
         s.pieceLength = t.pieceLength;
         s.numPieces = t.numPieces();

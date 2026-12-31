@@ -12,6 +12,11 @@ add_library(mxcore STATIC ${MXCORE_SOURCES})
 # Includes are written as "core/xxx.h" / "core/engine/engine.h".
 target_include_directories(mxcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(mxcore PUBLIC mxapi mxhash Qt6::Core Qt6::Network Qt6::Sql Qt6::Concurrent)
+if(MX_TEST_HOOKS)   # dev builds only: [btaway-618] the part file read that fails (MX_TEST_PART_READ_FAIL);
+                    # [i77b-618] engine::PartStore::setTestSyncFails
+    target_compile_definitions(mxcore PRIVATE MX_TEST_HOOKS=1)
+    target_compile_definitions(mxcore PUBLIC MX_PART_STORE_TEST_HOOKS=1)
+endif()
 # [diag-1] default gateway lookup (GetBestRoute) and the firewall check (COM) on Windows
 if(WIN32)
     target_link_libraries(mxcore PUBLIC iphlpapi ws2_32 ole32 oleaut32 psapi)   # psapi: [iss-11] the memory line

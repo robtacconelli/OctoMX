@@ -19,6 +19,7 @@
 #include "bt_plugin.h"
 #include "bt_worker.h"
 #include "mx/dht_counts.h"
+#include "mx/file_pass.h"   // [onepass-618]
 #include "mx/file_identity.h"   // [seed-611]
 #include "mx/torrent_announce.h"
 #include "mx/torrent_walk.h"
@@ -38,7 +39,8 @@ class BtPlugin : public NetworkPlugin, public TorrentBackend, public BitTorrentC
                  public OfflineFilesSink,    // [iss-47] B6
                  public DhtCountsSource,     // [iss-47] round 3
                  public TorrentAnnouncer,    // [iss-51]
-                 public TorrentWalker {      // [load-604]
+                 public TorrentWalker,       // [load-604]
+                 public FilePassSink {       // [onepass-618] bt_file_pass.cpp
     Q_OBJECT
 public:
     explicit BtPlugin(QObject *parent = nullptr);
@@ -63,6 +65,7 @@ public:
     void init(const PluginContext &ctx) override;
     void start() override;
     void stop() override;
+    void stopSoon() override;   // [i77-618]
     void prepareStop(bool closeNow) override;   // [safe-1]
     bool savePending() const override;
     NetworkStatus status() const override { return m_status; }
@@ -82,6 +85,13 @@ public:
     // late on a loaded computer. lateRemovalsHeld(): reports held back now
     void setLateRemovalsForTests(bool on) { m_testLateRemovals = on; }
     int lateRemovalsHeld() const { return int(m_testLateHeld.size()); }
+    // [i77e-618] tests, builds with MX_TEST_HOOKS only: the worker takes a removal this many ms after it was asked (the
+    // torrent goes on meanwhile), as on a loaded computer where its queue is long
+    void setRemoveDelayForTests(int ms) { m_testRemoveDelayMs = ms; }
+    // [i77e-618] tests, MX_TEST_HOOKS only: fileOrigins answers "not known" (the worker's book not caught up yet, as under load)
+    void setOriginsUnknownForTests(bool on) { m_testOriginsUnknown = on; }
+    // [i77e-618] r2 tests, MX_TEST_HOOKS only: leftWord answers "not known" (the word had not reached the engine by a quit)
+    void setWithholdLeftWordForTests(bool on) { m_testWithholdWord = on; }
     // [readd-617] tests: the worker's watchdog of m_leaving looks now (what is certain only: a torrent libtorrent has let
     // go, a rename that has ended), and the alerts MX_TEST_READD_SWALLOW took away (both do something with MX_TEST_HOOKS only)
     void lookAtLeavingNowForTests()
@@ -106,6 +116,8 @@ public:
     }
     bool shownForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->shownForTests(id); }); }
     bool knownForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->knownForTests(id); }); }
+    void leaveNotesForTests(const QString &id) { askWorkerForTests([id](Worker *w) { w->leaveNotesForTests(id); return true; }); }   // [btfix11-618]
+    bool runsForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->runsForTests(id); }); }   // [i77c-618]
     bool rowlessForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->rowlessForTests(id); }); }
     bool quietForTests(const QString &id, bool noTrackers) { return askWorkerForTests([id, noTrackers](Worker *w) { return w->quietForTests(id, noTrackers); }); }
     void lookAsAtWatchTimeForTests()
@@ -126,8 +138,11 @@ public:
     bool keepWithoutRow(const QString &id) override;
     bool takeRowBack(const QString &id) override;
     void torrentsWithRows(const QStringList &ids) override;   // [readd-617] r5
+    void rowsAdded(const QStringList &ids) override;          // [ghost-618] r2
     void torrentNamesTaken(const QString &id, const QMap<int, QString> &names) override;   // [readd-617] r6
     QList<int> foreignFiles(const QString &id, const QList<int> &indexes) override;   // [seed-611]
+    void askForeignFiles(const QString &id, const QList<int> &indexes, QObject *context,
+                         std::function<void(const QList<int> &)> done) override;   // [i77-618]
     FileOrigins fileOrigins(const QString &id) override;   // [own2-612]
     void wantLeftWord(const QString &id) override;   // [own2-612]
     FileOrigins leftWord(const QString &id) override;
@@ -176,9 +191,26 @@ public:
     QList<Worker::PeerBytes> peerBytesForTests(const QString &id) const { return m_worker ? m_worker->peerBytesForTests(id) : QList<Worker::PeerBytes>{}; }
     // [limit-617] r3 tests: stop() waits this long on the session's thread before it saves the resume data (a slow disk)
     void setStopHoldMsForTests(int ms) { m_stopHoldMsForTests = ms; }
+    void loseResumeDataForTests()   // [i77c-618] the waits for resume data at a stop last their whole time
+    {
+        if (Worker *w = m_worker)
+            toWorker([w] { w->m_testResumeLost = true; });
+    }
     // [limit-617] r4 tests: the worker's thread does nothing else for this long (a worker that hangs), from now
     void hangWorkerForTests(int ms);
+    void setForeignAnswerDelayForTests(int ms) { m_foreignDelayForTests = ms; }   // [i77c-618] askForeignFiles answers that late
+    int foreignAsksForTests() const { return m_foreignAsksForTests; }             // [i77c-618] review L4: how often asked
+    // [i77-618] tests: each question to the disk for the real path of a shared file takes this long (a slow disk), and
+    // how many of them were asked on the window's thread so far (every plugin of the process)
+    static void setSlowPathsForTests(int us);
+    static int pathAsksOnMainForTests();
 #endif
+    // [ghost-618] r2 tests: libtorrent's flags of a torrent (either session), asked now; 0 when it is not in libtorrent
+    quint64 flagsForTests(const QString &id) const
+    {
+        const BtPlugin *side = hiddenSide(id) ? m_hidden : this;
+        return side->m_worker ? side->m_worker->flagsForTests(id) : 0;
+    }
     TorrentDiag torrentDiagnostics(const QString &id) const override { return (hiddenSide(id) ? m_hidden : this)->m_torrentDiag.value(id); }
 
     // TorrentBackend
@@ -190,10 +222,11 @@ public:
     bool setSeedingPaused(const QString &id, bool paused) override;   // [iss-5]
     void setWantedFiles(const QString &id, const QList<int> &indexes) override;
     void setTorrentPriority(const QString &id, int priority) override;
-    void recheck(const QString &id) override;
+    void recheck(const QString &id, unsigned how = RecheckFresh) override;   // [crashlie-618] r2m
     void dropFiles(const QString &id, const QList<int> &files) override;   // [after-files]
     void dropFilesDone(const QString &id, bool removed) override;         // [after-files]
     bool moveStorage(const QString &id, const QString &newSaveDir) override;   // [engine-3]
+    bool takeHeldAt(const QString &id, const QString &dir) override;           // [btaway-618] round 6
     void cutMoveSettled(const QString &id) override;                           // [net-611]
     void reannounce(const QString &id) override;
     QStringList torrents() const override;
@@ -210,6 +243,7 @@ public:
     bool setDownloadOrder(const QString &id, bool sequential, bool firstLast) override;   // [dl-1]
     bool setStreamPieces(const QString &id, const QList<QPair<int, int>> &pieceDeadlines, bool restrict, int mode) override;   // [str-1]
     void setStreamCacheDir(const QString &dir) override;   // [str-1]
+    void expectRows() override;   // [ghost-618]
     bool confirmPiecesOnDisk(const QString &id, const QList<int> &pieces) override;   // [str-1]
     bool flushTorrent(const QString &id) override;   // [safe-1]
     bool requestTrackers(const QString &id) override;   // [trk-1]
@@ -249,6 +283,10 @@ public:
         qint64 seedIndexSteps = 0;   // entries of the seeded-file index looked at (SeedIndex)
         qint64 pieceFlushSteps = 0;  // torrents the worker looked at for piece events to pass on
         qint64 rowlessWrites = 0;    // [seed-611] synced writes of the notes of the rowless torrents
+        int listsApplied = 0;        // [i77-618] lists of shared files taken in full (their real paths known)
+        int seedAsks = 0;            // [onepass-618] files asked of the library (askFilePass) instead of read here
+        int seedPushed = 0;          // [onepass-618] torrents made from the pieces the library gave (no read here)
+        int seedMoved = 0;           // [onepass-618] library seeds that went on at a new place by their content key
     };
     Counts counts() const
     {
@@ -290,7 +328,9 @@ public:
     int m_upFlows = 0;                                // [limit-616] its peers that take data (last report)
     bool m_reportsEnded = true;                       // [limit-617] r2 the limiter was told that its reports ended
     void endLimiterReports();                         // [limit-617] r2
-    int m_stopHoldMsForTests = 0;                     // [limit-617] r3 setStopHoldMsForTests()
+    int m_stopHoldMsForTests = 0;
+    int m_foreignDelayForTests = 0;   // [i77c-618]
+    int m_foreignAsksForTests = 0;    // [i77c-618]                     // [limit-617] r3 setStopHoldMsForTests()
     // [limit-617] r4 the worker's reports (wFlows()), timed: none for kWorkerLostMs while they run is a worker that
     // hangs; libtorrent's upload limit is then set from here (pollRates()), until the worker reports again
     QElapsedTimer m_flowsClock;
@@ -301,13 +341,41 @@ public:
     void wProbeDone(const QString &id, const std::shared_ptr<const lt::torrent_info> &ti, const QString &failure) override;   // [parent-files]
     void wProbeGone(const QString &id) override;
     void wRowlessEnded(const QString &id, const QString &path) override { m_rowlessEnded.insert(id, path); }   // [seed-611]
+    void wSeedKeys(const QHash<QString, QString> &keys) override;   // [onepass-618]
+
+    // [onepass-618] FilePassSink (bt_file_pass.cpp): the library reads a shared file once and gives the pieces of its
+    // torrent; a library seed is made of them without a read here
+    int filePassWants() const override;
+    void takeFilePass(const FilePass &pass) override;
+    bool takeListNumber(quint64 number) override;   // r3
+    // the .torrent of one file from its pieces, as startSeed() makes it after its read (empty, *why: not the torrent
+    // libtorrent would make for that size: another piece length or count)
+    static QByteArray torrentFromPieces(const QString &name, qint64 size, qint64 pieceLength, const QList<QByteArray> &pieces,
+                                        const QString &creator, QString *why);
+    // the library's key of a file's content: its size, '-', the hex of its SHA-1 (as ed3k's ShareIndex::keyOf); empty
+    // without a SHA-1
+    static QString contentKeyOf(qint64 size, const FileHashes &h);
+    QString seedKeyForTests(const QString &id) const { return m_seedKeys.value(id); }
+    int pushedKeptForTests() const { return int(m_pushed.size()); }
+    bool seedModeForTests(const QString &id) { return askWorkerForTests([id](Worker *w) { return w->seedModeForTests(id); }); }
 
 private:
+    // [i77c-618] the commands reach the worker in the order this thread gave them: while a removal waits for the notes
+    // of the private torrents (m_afterPrivateSave, written on m_privatePool), every later command waits behind it
     template <typename F> void toWorker(F &&fn)
     {
-        if (m_worker)
-            QMetaObject::invokeMethod(m_worker, std::forward<F>(fn), Qt::QueuedConnection);
+        if (!m_worker)
+            return;
+        if (commandsWait()) {
+            m_afterPrivateSave << AfterNotes{[this, f = std::function<void()>(std::forward<F>(fn))] {
+                if (m_worker)
+                    QMetaObject::invokeMethod(m_worker, f, Qt::QueuedConnection);
+            }, false};
+            return;
+        }
+        QMetaObject::invokeMethod(m_worker, std::forward<F>(fn), Qt::QueuedConnection);
     }
+    bool commandsWait() const { return !m_notesFailing && (!m_afterPrivateSave.isEmpty() || m_privateThenWaits); }
     template <typename F> void toWorkerBlocking(F &&fn);
     // [readd-617] a command for the facade's add of torrent id: the worker gives it to that add, also while it waits as the
     // readd of the one before (Worker::forAdd)
@@ -381,6 +449,9 @@ private:
     QHash<QString, quint64> m_gen;
     quint64 m_genNext = 0;
     bool m_testLateRemovals = false;                    // [readd-617] setLateRemovalsForTests
+    int m_testRemoveDelayMs = 0;                        // [i77e-618] setRemoveDelayForTests
+    bool m_testOriginsUnknown = false;                  // [i77e-618] setOriginsUnknownForTests
+    bool m_testWithholdWord = false;                    // [i77e-618] r2 setWithholdLeftWordForTests
     QList<QPair<QString, quint64>> m_testLateHeld;
     // [i2p-616] the open side: torrents that left the hidden session in this run (removed, or moved here): their hidden
     // record may still be on the disk a moment (its worker deletes it), they are no unread record
@@ -391,6 +462,9 @@ private:
     QString m_dataDir;
     Config m_cfg;
     QString m_streamDir;   // [str-1] stream caches: sparse, not persisted
+    bool m_expectRows = false;   // [ghost-618]
+    QStringList m_lastRowIds;    // [ghost-618] r2 the last torrentsWithRows (for the session of the torrents only over I2P)
+    bool m_rowsTold = false;
     bool m_inited = false;
     bool m_started = false;
     bool m_quitPrepared = false, m_quitHurry = false;   // [safe-1]
@@ -468,8 +542,19 @@ private:
             }
             return false;
         }
+        // [seedcopy-618] one of the places of the torrent that is in `paths` (empty: none)
+        QString pathIn(const QString &id, const QSet<QString> &paths) const
+        {
+            for (auto it = m_byId.constFind(id); it != m_byId.cend() && it.key() == id; ++it) {
+                ++m_steps;
+                if (paths.contains(it.value())) return it.value();
+            }
+            return QString();
+        }
+        QStringList pathsOf(const QString &id) const { ++m_steps; return m_byId.values(id); }   // [seedcopy-618]
         void note(const QString &path, const QString &id);
         void forgetId(const QString &id);
+        void forgetPath(const QString &path);   // [seedcopy-618] only this place of its torrent (a copy): the torrent stays
         template <typename F> void forEach(F &&f) const
         {
             for (auto it = m_byPath.cbegin(); it != m_byPath.cend(); ++it) {
@@ -487,6 +572,7 @@ private:
     void forgetQuietly(const QString &id);   // [iss-9]
     QSet<QString> m_hashing;                      // canonical paths being hashed
     QList<SharedFile> m_lastShared;               // [net-3] the Library's last list
+    QSet<QString> m_lastSharedSet;   // [i77c-618] the paths of m_lastShared (files with bytes)
     QStringList m_lastOffline;                    // [net-611] the last setOfflineFiles (for the I2P session)
     QStringList m_lastAway;                       // [seedkeep-617] the last setAwayFiles (the same)
     QHash<QString, QString> m_canon;    // [hash-1] shared path -> canonicalPath()
@@ -500,8 +586,85 @@ private:
     struct KeptAs {
         qint64 size = -1;
         qint64 mtimeMs = -1;
+        QByteArray sha1;   // [hashkeep-618] the library's SHA-1 of it then (empty: not known)
     };
     QHash<QString, KeptAs> m_keptAs;              // canonical path -> as it was listed
+    // [i77-618] the real path of a file is a question to the disk (milliseconds each on a slow or busy one, 47,000 at
+    // the first list after a start in issue 77): never asked on the window's thread. A list (or the offline files)
+    // with paths not known yet waits while m_pathPool asks for them; the latest list is the one taken (takeLists), and
+    // the files that left it stop being offered at once meanwhile (unshareAtOnce)
+    void takeLists();
+    void pathsKnown(const QHash<QString, QString> &paths, const QHash<QString, QString> &folders);
+    void applyList(const QList<SharedFile> &files);   // every path of the list known
+    void applyOffline(const QStringList &paths);
+    void unshareAtOnce(const QList<SharedFile> &files);
+    // [i77c-618] a file of m_sharedCanon out of the newest list under its spelling while a file of the same name in it
+    // waits for the disk (it may be the same file spelled another way): its torrent is held, neither served nor
+    // stopped, until the list is taken (cleared by applyList)
+    QSet<QString> m_unsureCanon;
+    void sharingToWorker();   // m_sharedCanon without m_unsureCanon, and m_unsureCanon held
+    void dropSeed(const QString &path, const QString &id, bool seedLibrary);
+    bool knownCanon(const QString &path, QString *canon) const;   // never the disk
+    QString canonOrClean(const QString &path) const;              // the same; a path not known yet as it is spelled
+    QStringList heldPaths() const;   // [mine-614b] files of torrents held for a download of OctoMX, as the torrents spell them
+    std::shared_ptr<Worker::OriginBook> m_book;   // [i77-618] Worker::OriginBook: what fileOrigins answers
+    QThreadPool m_pathPool;
+    std::shared_ptr<std::atomic<bool>> m_cancelPaths = std::make_shared<std::atomic<bool>>(false);
+    bool m_pathsAsked = false;     // m_pathPool asks the disk now
+    bool m_listWaits = false;      // m_lastShared is not taken yet
+    bool m_offlineWaits = false;   // m_lastOffline is not taken yet
+    QList<SharedFile> m_takenShared;          // the last list taken in full
+    QHash<QString, QString> m_answers;        // path -> real path, answers not taken yet
+    QHash<QString, QString> m_folderCanon;    // shared folder -> its real path (empty: not there), until the offline files change
+    QHash<QString, QString> m_heldCanon;      // heldPaths() -> real path
+    QSet<QString> m_takenOfflineSeeds, m_takenHeld;   // what the worker got with the last list taken in full
+    // [seedcopy-618] a copy: a shared file read in this session that made a torrent already here (the same name and
+    // bytes at another place), with the size and time (ms) it had at that reading. Such a copy can carry the torrent
+    // without a reading when the place the torrent was made at leaves the list (seedFromCopy)
+    struct CopyRead {
+        QString id;
+        qint64 size = -1;
+        qint64 mtimeMs = -1;
+    };
+    QHash<QString, CopyRead> m_copyRead;          // canonical path -> its reading
+    bool seedFromCopy(const QString &id, const QString &to, qint64 size, qint64 mtimeMs);
+    // [onepass-618] bt_file_pass.cpp. A library seed's torrent made of the pieces the library gave before the plugin's
+    // first list (the start): kept for the lists that may name it (r2: by its bytes and by lists only, never by a count
+    // or a time that can end before the library's next list)
+    struct Pushed {
+        QByteArray torrent;
+        qint64 size = -1, mtimeMs = -1;
+        QString key;
+        int lists = 0;     // lists taken since, without it
+        qint64 atMs = 0;   // m_clock
+    };
+    QHash<QString, Pushed> m_pushed;              // canonical path -> its torrent
+    qint64 m_pushedBytes = 0;
+    static constexpr qint64 kPushedMaxBytes = 64 * 1024 * 1024;
+    static constexpr int kPushedLists = 3;
+    // r2: canonical path -> the number of the last list made before its torrent was made at once of a pass (takeFilePass)
+    // without naming it. r3: a list made before it leaves it alone; the first list made after it that does not name it
+    // ends it (FilePass::listsBefore; a test's lists without numbers: as they come here)
+    QHash<QString, quint64> m_madeAhead;
+    quint64 m_listNoNext = 0;     // r3 takeListNumber(), for the list that comes next
+    quint64 m_lastSharedNo = 0;   // r3 the number of m_lastShared
+    quint64 m_listsCame = 0;      // r3 lists that came (the number of one without a number)
+    bool m_listsNumbered = false;   // r3 a number came with a list (NetworkManager): the passes' numbers are of the same lists
+    void keepPushed(const QString &c, const QByteArray &torrent, qint64 size, qint64 mtimeMs, const QString &key);
+    void dropPushed(const QString &c);
+    bool usePushed(const SharedFile &f, const QString &c);   // applyList: its torrent from what was kept (no read)
+    bool askLibrary(const SharedFile &f, const QString &c);  // applyList: asked of the library (no read here)
+    void agePushed();                                        // applyList: after the files
+    QSet<QString> m_asked;                        // canonical paths asked of the library (also in m_hashing)
+    // [onepass-618] library seed id -> the content key of its file when its torrent was made (Record::contentKey)
+    QHash<QString, QString> m_seedKeys;
+    struct ListedKey { QString key; qint64 size = -1, mtimeMs = -1; QByteArray sha1; };
+    QHash<QString, ListedKey> m_listedKeys;       // the last list taken: canonical path -> its content key
+    QString m_madePath, m_madeKey;                // the file onSeedHashed() makes a torrent of now from given pieces
+    QSet<QString> m_passBad;                      // given pieces that made no torrent: read here (canonical paths)
+    void makeFromPushed(const QString &c, const QByteArray &torrent, qint64 mtimeMs, const QString &key);
+    QString seedKeyFor(const QString &path, qint64 size, qint64 mtimeMs) const;   // onSeedHashed(): for its record
+    void keySeeds(const QList<SharedFile> &files, const QSet<QString> &paths);    // applyList: before the seeds are judged
     QHash<QString, TorrentTrace> m_traces;        // [iss-47] the worker's, as it last told them
     QHash<QString, FileOrigins> m_leftWords;      // [own2-612] TorrentBackend::leftWord, until the engine takes it
     DhtCounts m_dhtCounts;                        // [iss-47] round 3
@@ -528,6 +691,10 @@ private:
     // session with its files kept, while it is unchanged (private-files.json)
     void buildOwnFiles() const;                    // m_ownFiles when older than m_ownMaxAgeMs
     bool sharedOnBitTorrent(const QString &path) const;   // in the library's last list (net-611: and on for BitTorrent)
+    // [i77c-618] as sharedOnBitTorrent, by the newest list the window's thread has: while a list waits for the real
+    // paths of its files (m_listWaits), that one (a file in it under the same spelling or a real path known already);
+    // never the disk, never a wait
+    bool sharedNow(const QString &path) const;
     QSet<QString> m_sharedCanon;                   // the canonical paths of that list
     // [net-611] G4 the folders switched off per network, as the library spells them and canonical (setSharedFiles)
     FolderNets m_nets;
@@ -551,17 +718,41 @@ private:
     bool notePrivateOrigin(const TorrentSnapshot &sn);   // it leaves the session, its files stay (true: a file noted)
     void loadPrivateOrigins();
     bool savePrivateOrigins() const;
+    QByteArray privateOriginsData() const;   // [i77-618]
+    static bool writePrivateOrigins(const QString &dataDir, const QByteArray &data);
+    void flushPrivateOriginsNow();   // [i77-618] the stop's
     // the file is written once for every change of one pass of the event loop (150 private rows removed at once: one
     // synced write, not 150 on the window's thread); the removals that wait for their notes are posted after it
     void privateOriginsChanged();
     void flushPrivateOrigins();
     bool m_privateDirty = false, m_privateFlushQueued = false;
-    QList<std::function<void()>> m_afterPrivateSave;
+    bool m_privateWriting = false;   // [i77-618] the notes are being written on m_privatePool
+    bool m_privateThenWaits = false;   // [i77c-618] commands wait for the write that runs
+    // [i77c-618] the last write of the notes failed (tried again every 5 s): only the removals wait for it, as in 6.17;
+    // the other commands go to the worker (a profile that cannot be written does not stop the session)
+    bool m_notesFailing = false;
+    struct AfterNotes {
+        std::function<void()> send;
+        bool removal = false;   // of a private torrent whose files are noted: waits for the notes on the disk
+    };
+    void sendWaiting(const QList<AfterNotes> &then);
+    void notesFailed(const QList<AfterNotes> &then);
+    QThreadPool m_privatePool;       // [i77-618] one thread: the writes in their order
+    QList<AfterNotes> m_afterPrivateSave;
     // setSharedFiles: an entry whose file was deleted goes (mx::fileFate), unless a shared file is it under another
     // name (the entry follows it); else it stays: it restricts, so no end by time and none when the file changed
     void sweepPrivateOrigins(const QHash<QString, qint64> &sharedSizes);
+    bool m_privateSweeping = false, m_privateSweepWaits = false;   // [i77-618] m_pathPool looks; a list came meanwhile
+    QHash<QString, qint64> m_privateSweepAgain;
+    // [i77c-618] review L2: entries the last sweep found deleted; one goes when the next sweep finds it deleted again
+    // (a sweep follows after privateSweepAgainMs() if no list comes)
+    QSet<QString> m_privateGoneOnce;
+    QHash<QString, qint64> m_lastSharedSizes;   // the sizes of the last list taken (canonical path -> size)
+    static int privateSweepAgainMs() { return 3000; }
     struct PrivateOrigin { qint64 size = -1, mtimeMs = 0; QString infoHash, root; FileIdentity ident; };
     QHash<QString, PrivateOrigin> m_privateOrigins;   // canonical path -> the file as its private torrent had it
+    void takePrivateSweep(const QHash<QString, PrivateOrigin> &entries, const QStringList &gone,
+                          const QHash<QString, std::pair<QString, PrivateOrigin>> &moved);   // [i77-618]
     QMultiHash<qint64, QString> m_privateBySize;      // size -> the paths of m_privateOrigins (made by indexPrivateOrigins)
     void indexPrivateOrigins();
     QString privateMatch(const QString &canonPath, qint64 size) const;   // the entry that is this file (by identity or hint)
@@ -578,6 +769,7 @@ private:
     void saveEndedWithRow();
     void noteEndedWithRow(const QStringList &shared, const QString &unshared);
     void sweepEndedWithRow();
+    bool m_endedSweeping = false, m_endedSweepAgain = false;   // [i77-618] m_pathPool looks; a list came meanwhile
     QHash<QString, QString> m_rowlessEnded;        // id -> its file that was deleted or changed (not noted as private)
     QSet<QString> m_confirmed;                    // ids the worker confirmed (torrentAdded emitted)
     QSet<QString> m_metaEmitted;
@@ -587,6 +779,7 @@ private:
     QHash<QString, qint64> m_lastChanged;
     QSet<QString> m_dirty;
     QElapsedTimer m_clock;
+    qint64 m_startedEpochMs = 0;   // [pub-618] review 4: the wall clock at the start, taken once (a suspend, a clock step)
     QTimer m_changedTimer, m_cfgTimer, m_rateTimer;
     bool m_manualRates = false;
     int m_appliedDown = -1, m_appliedUp = -1;
@@ -597,7 +790,9 @@ private:
     int m_announcePort = 0;
     // [lt-1] background: a file of the library: lowest priority, one at a time, after the library's own
     // hashing, and the library's gate holds for it (pause, speed limit, slower while downloads run)
-    bool startSeed(const QString &path, QString *error, bool background);
+    // [i77-618] canon: its real path, known (a file of the library's list): the file is looked at by the hashing
+    // thread, not here (background only)
+    bool startSeed(const QString &path, QString *error, bool background, const QString &canon = QString());
     std::shared_ptr<HashGate> m_gate;
     std::shared_ptr<HashGate::Job> m_gateJob = std::make_shared<HashGate::Job>(true);
     QThreadPool m_hashPool, m_libraryPool;

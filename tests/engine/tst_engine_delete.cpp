@@ -38,6 +38,7 @@
 #endif
 
 #include "bt_node.h"
+#include "bt_plugin_impl.h"
 #include "core/engine/disposer.h"
 #include "engine_env.h"
 #include "mx/file_fate.h"
@@ -47,6 +48,38 @@
 
 using namespace mx;
 using namespace mx::etest;
+
+// [i77-618] the syncs of the program (fsync, fdatasync: QSaveFile's commit, the durable writes) made slow here and
+// counted on the window's thread, while g_slowSyncMs > 0 (listWritesOffTheWindow); the C library's calls taken on Linux
+#if defined(Q_OS_LINUX)
+#include <dlfcn.h>
+namespace {
+std::atomic<int> g_slowSyncMs{0}, g_syncsOnMain{0}, g_syncsElsewhere{0};
+void slowSync()
+{
+    const int ms = g_slowSyncMs.load();
+    if (ms <= 0) return;
+    const QCoreApplication *app = QCoreApplication::instance();
+    if (app && QThread::currentThread() == app->thread()) ++g_syncsOnMain;
+    else ++g_syncsElsewhere;
+    usleep(useconds_t(ms) * 1000);
+}
+} // namespace
+extern "C" {
+int fsync(int fd)
+{
+    static const auto fn = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "fsync"));
+    slowSync();
+    return fn(fd);
+}
+int fdatasync(int fd)
+{
+    static const auto fn = reinterpret_cast<int (*)(int)>(dlsym(RTLD_NEXT, "fdatasync"));
+    slowSync();
+    return fn(fd);
+}
+}
+#endif
 
 namespace {
 
@@ -371,6 +404,50 @@ private slots:
         QVERIFY2(delCpu < kBlockCpuMs, qPrintable(QStringLiteral("the delete held the main thread %1 ms").arg(delCpu)));
     }
 
+    // [i77-618] a delete with every sync of the program slow (800 ms, on every thread, as a disk under write load whose
+    // journal makes each sync wait): the writes of pending-deletes.json (before the files go, as before) are made on the
+    // list writer's thread, the window's thread makes none and does not wait for one; the outcome and the file's end as before
+    void listWritesOffTheWindow()
+    {
+#if !defined(Q_OS_LINUX)
+        QSKIP("the C library's calls are taken on Linux");
+#else
+        Rig r(QStringLiteral("del-listwrites"));
+        r.env.tuning.removeEventDelayMs = 2000;   // the delete is written down while the torrent leaves the session
+        QVERIFY(r.up(2 * 1000 * 1000));
+        QVERIFY(r.add(0));
+        QVERIFY(QTest::qWaitFor([&] { return !filesOnly(entriesUnder(r.inc)).isEmpty(); }, 10000));
+        Watchdog dog;
+        const int ms = qEnvironmentVariableIsSet("MX_LISTWRITES_SYNC_MS") ? qEnvironmentVariableIntValue("MX_LISTWRITES_SYNC_MS") : 800;
+        const QString journal = r.env.root + QStringLiteral("/pending-deletes.json");
+        bool written = false;   // the delete written down while it was not done
+        QSignalSpy deleted(r.env.engine.get(), &TransferService::downloadFilesDeleted);
+        g_syncsOnMain = 0;
+        g_syncsElsewhere = 0;
+        g_slowSyncMs = ms;
+        const qint64 clickAt = dog.now();
+        r.env.engine->removeDownload(r.id, FileRemoval::Delete);
+        const bool came = QTest::qWaitFor([&] {
+            written = written || (deleted.isEmpty() && QFileInfo::exists(journal));
+            return !deleted.isEmpty();
+        }, 120000);
+        const bool settled = QTest::qWaitFor([&] { return !QFileInfo::exists(journal); }, 60000);
+        const qint64 endAt = dog.now();
+        g_slowSyncMs = 0;
+        const auto del = dog.longest(clickAt, endAt);
+        const QStringList left = entriesUnder(r.inc);
+        qInfo("each sync %d ms: the delete's outcome %s, written down while it ran %d, the file gone %d; syncs on the window's "
+              "thread %d, on other threads %d; longest block %lld ms; left %lld entries", ms, came ? "came" : "did NOT come",
+              int(written), int(settled), g_syncsOnMain.load(), g_syncsElsewhere.load(), del.first, qint64(left.size()));
+        QVERIFY(came);
+        QVERIFY(written);
+        QVERIFY(settled);
+        QVERIFY2(left.isEmpty(), qPrintable(left.join(QStringLiteral(", "))));
+        QCOMPARE(g_syncsOnMain.load(), 0);
+        QVERIFY2(del.first < ms, qPrintable(QStringLiteral("the window's thread stood still %1 ms").arg(del.first)));
+#endif
+    }
+
     // the fallback timer before the torrent's removal (the test seam hears of it 4 s later): what is there goes at once,
     // and what is made after that (a file planted here, as libtorrent's last writes would: one it was writing) goes when
     // it has left
@@ -434,6 +511,7 @@ private slots:
     {
         Rig r(QStringLiteral("del-quit"));
         r.env.tuning.removeEventDelayMs = 60000;   // the engine hears of the removal only after the quit
+        r.env.tuning.removeFallbackMs = 60000;     // [i77f-618] nor goes on its own while the row waits for libtorrent
         QVERIFY(r.up(2 * 1000 * 1000));
         QVERIFY(r.add(0));
         QVERIFY(QTest::qWaitFor([&] { return !filesOnly(entriesUnder(r.inc)).isEmpty(); }, 10000));
@@ -443,22 +521,236 @@ private slots:
         });
         r.env.engine->removeDownload(r.id, FileRemoval::Delete);
         QVERIFY(r.waitLeft(10000));
+        // [i77f-618] the quit after libtorrent let the torrent go (the engine hears of it only later, the seam above): the
+        // backend's word is there at the quit and goes into the delete (leftWordsAtQuit). Was: the quit at once, and under
+        // load the worker took the removal only after it; without the word the next start takes a file first made after
+        // the click only by another proof (r2 rule) and names those that stay (here 20 of 401 stayed so). That case is
+        // quitKeepsTheUsersFiles(word not come)
+        QVERIFY(QTest::qWaitFor([&] { return removed; }, 30000));
         r.env.engineDown(true);
         const QString journal = r.env.root + QStringLiteral("/pending-deletes.json");
         QVERIFY2(QFileInfo::exists(journal), "the delete was not written down");
         QVERIFY2(!entriesUnder(r.inc).isEmpty(), "deleted before the quit: the test did not test the quit");
-        // the next start comes after the session of this one has ended (here the session goes on: until libtorrent let
-        // the torrent go, as when the program ends)
-        QVERIFY(QTest::qWaitFor([&] { return removed; }, 30000));
-        r.b.plugin->stop();   // the session ends with the program (under wine a handle of it stayed open until then)
+        const QVariantList l = QJsonDocument::fromJson(readFile(journal)).toVariant().toMap().value(QStringLiteral("deletes")).toList();
+        QVERIFY(!l.isEmpty());
+        QVERIFY2(l.first().toMap().value(QStringLiteral("worded")).toBool(), "written down without the backend's word");
+        // the next start comes after the session of this one has ended
+        r.b.plugin->stop();  // the session ends with the program (under wine a handle of it stayed open until then)
         QVERIFY(r.b.start());
         r.env.tuning.removeEventDelayMs = 0;
+        r.env.tuning.removeFallbackMs = engine::Tuning().removeFallbackMs;
         r.env.engineUp(r.b.be, r.b.plugin.get());
         // [del2] the delete's end, not a listing of the folder (on Windows a folder being listed cannot be moved)
         QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(journal); }, 15000), "still written down");
         QTest::qWait(300);
         QVERIFY2(entriesUnder(r.inc).isEmpty(), qPrintable(QStringLiteral("left: ") + entriesUnder(r.inc).join(QStringLiteral(", "))));
         QVERIFY(r.env.engine->downloads().isEmpty());
+    }
+
+    // [i77e-618] as quitBeforeTorrentLeft, on a loaded computer: what the click knows of libtorrent's files is behind
+    // (the worker's book of what it wrote and made: not known here), and the worker takes the removal late, the torrent
+    // writes on meanwhile (under load 27 of 401 files were left so at the next start, counted nowhere). The backend's
+    // word as the torrent was taken out, taken at the quit, proves what it wrote: the next start takes every file. A
+    // file the user changed after the quit stays, and the outcome names it
+    void quitWhileItsLastFilesAreWritten()
+    {
+        Rig r(QStringLiteral("del-quit-late"));
+        r.env.tuning.removeEventDelayMs = 60000;   // the engine hears of the removal only after the quit
+        QVERIFY(r.up(2 * 1000 * 1000));
+        QVERIFY(r.add(0));
+        QVERIFY(QTest::qWaitFor([&] { return !filesOnly(entriesUnder(r.inc)).isEmpty(); }, 10000));
+        bool removed = false;
+        QObject::connect(r.b.ev, &TorrentEvents::torrentRemoved, r.b.ev, [&](const QString &t) {
+            if (t == r.f.tid) removed = true;
+        });
+        auto *impl = static_cast<mx::bt::BtPlugin *>(r.b.plugin.get());
+        impl->setOriginsUnknownForTests(true);
+        impl->setRemoveDelayForTests(1500);
+        r.env.engine->removeDownload(r.id, FileRemoval::Delete);
+        QVERIFY(r.waitLeft(10000));
+        QVERIFY(QTest::qWaitFor([&] { return removed; }, 30000));   // the worker's word came before it (the engine hears it later)
+        r.env.engineDown(true);
+        const QString journal = r.env.root + QStringLiteral("/pending-deletes.json");
+        QVERIFY2(QFileInfo::exists(journal), "the delete was not written down");
+        r.b.plugin->stop();
+        const QStringList made = filesOnly(entriesUnder(r.inc));
+        QVERIFY2(!made.isEmpty(), "deleted before the quit: the test did not test the quit");
+        // one of them changed by the user after the quit (its last change later than any write of the torrent): stays,
+        // and the outcome names it
+        const QString own = r.inc + QLatin1Char('/') + made.last();
+        {
+            QFile f(own);
+            QVERIFY(f.open(QIODevice::ReadWrite) && f.setFileTime(QDateTime::currentDateTime().addSecs(3600), QFileDevice::FileModificationTime));
+        }
+        static std::atomic<int> stays{0};
+        static QtMessageHandler previous = nullptr;
+        stays = 0;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext &c, const QString &m) {
+            if (m.contains(QLatin1String("of its files stay"))) stays.fetch_add(1);
+            if (previous) previous(t, c, m);
+        });
+        const auto restore = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QVERIFY(r.b.start());
+        r.env.tuning.removeEventDelayMs = 0;
+        r.env.engineUp(r.b.be, r.b.plugin.get());
+        QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(journal); }, 15000), "still written down");
+        QTest::qWait(300);
+        const QStringList left = filesOnly(entriesUnder(r.inc));
+        QVERIFY2(left == QStringList{QDir(r.inc).relativeFilePath(own)}, qPrintable(QStringLiteral("left: ") + left.join(QStringLiteral(", "))));
+        QVERIFY2(stays.load() >= 1, "the file that stays is not named");
+    }
+
+    // [i77e-618] review: as quitWhileItsLastFilesAreWritten, with the user's files where the delete looks: one at a
+    // torrent file's name before the download, one of another name put into the download's folder while it ran, and one
+    // put at the name of a torrent file libtorrent never made, after the torrent left the session and before the quit
+    // (the click's plan has that name as "born after the click: libtorrent's"; the backend's word says libtorrent wrote
+    // nothing there). The next start takes every file of the torrent and none of the three, each byte for byte
+    // [i77e-618] r2: "word not come": the backend's word had not reached the engine by the quit. A file made after the
+    // click is then not taken by its birth time (it may be the user's, as the third here): the three stay byte for byte,
+    // and what else stays is named in the outcome (the torrent's files first made after the click)
+    void quitKeepsTheUsersFiles_data()
+    {
+        QTest::addColumn<bool>("word");
+        QTest::newRow("word") << true;
+        QTest::newRow("word not come") << false;
+    }
+    void quitKeepsTheUsersFiles()
+    {
+        QFETCH(bool, word);
+        Rig r(QStringLiteral("del-quit-users-%1").arg(word ? 1 : 0));
+        const QString pre = r.file(1, 1, 1);
+        const QByteArray preBytes("the user's own file at a torrent file's name, there before the download");
+        writeFile(pre, preBytes);
+        r.env.tuning.removeEventDelayMs = 60000;   // the engine hears of the removal only after the quit
+        QVERIFY(r.up(2 * 1000 * 1000));
+        QVERIFY(r.add(0));
+        QVERIFY(QTest::qWaitFor([&] { return filesOnly(entriesUnder(r.inc)).size() >= 3; }, 30000));
+        // the download's own folder (beside the user's: "Name (2)", or the same one when the user's file is used)
+        QString dlTop;
+        for (const QString &e : filesOnly(entriesUnder(r.inc)))
+            if (r.inc + QLatin1Char('/') + e != pre) {
+                dlTop = r.inc + QLatin1Char('/') + e.section(QLatin1Char('/'), 0, 0);
+                break;
+            }
+        QVERIFY(!dlTop.isEmpty());
+        const QString foreign = dlTop + QStringLiteral("/Disc 01/my notes written meanwhile.txt");
+        const QByteArray foreignBytes("the user's notes, put into the download's folder while it ran");
+        writeFile(foreign, foreignBytes);
+        bool removed = false;
+        QObject::connect(r.b.ev, &TorrentEvents::torrentRemoved, r.b.ev, [&](const QString &t) {
+            if (t == r.f.tid) removed = true;
+        });
+        auto *impl = static_cast<mx::bt::BtPlugin *>(r.b.plugin.get());
+        impl->setOriginsUnknownForTests(true);
+        impl->setRemoveDelayForTests(1500);
+        r.env.engine->removeDownload(r.id, FileRemoval::Delete);
+        QVERIFY(r.waitLeft(10000));
+        QVERIFY(QTest::qWaitFor([&] { return removed; }, 30000));
+        // libtorrent let the torrent go: a torrent file's name it never wrote into (it makes every file at its size at
+        // once: one that holds only zeros, or none), in the download's folder; the user's file is put there (a new file)
+        QString atName;
+        for (int d = kDiscs; d >= 1 && atName.isEmpty(); --d)
+            for (int p = kParts; p >= 1 && atName.isEmpty(); --p)
+                for (int k = kPerPart; k >= 1 && atName.isEmpty(); --k) {
+                    const QString c = QStringLiteral("%1/Disc %2/Part %3/Sample Show %2x%3 note %4.txt").arg(dlTop).arg(d, 2, 10, QLatin1Char('0')).arg(p).arg(k, 2, 10, QLatin1Char('0'));
+                    const QByteArray b = readFile(c);
+                    if (!QFileInfo::exists(c) || b.count('\0') == b.size()) atName = c;
+                }
+        QVERIFY2(!atName.isEmpty(), "every file of the torrent was written: nothing to test");
+        const QByteArray atNameBytes("the user's own file put at a torrent file's name after the torrent left, before the quit");
+        QTest::qWait(300);   // born well after the click
+        writeFile(atName + QStringLiteral(".new"), atNameBytes);
+        QVERIFY(renameOver(atName + QStringLiteral(".new"), atName));
+        QTest::qWait(300);
+        impl->setWithholdLeftWordForTests(!word);
+        r.env.engineDown(true);
+        const QString journal = r.env.root + QStringLiteral("/pending-deletes.json");
+        QVERIFY2(QFileInfo::exists(journal), "the delete was not written down");
+        r.b.plugin->stop();
+        const QStringList madeBefore = filesOnly(entriesUnder(r.inc));
+        QVERIFY2(madeBefore.size() > 3, "deleted before the quit: the test did not test the quit");
+        static std::atomic<int> named{-1};
+        static QtMessageHandler previous = nullptr;
+        named = -1;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext &c, const QString &m) {
+            static const QRegularExpression stayed(QStringLiteral(" (\\d+) stay as named,"));
+            if (const QRegularExpressionMatch x = stayed.match(m); x.hasMatch() && m.contains(QLatin1String("deleted the data of")))
+                named = x.captured(1).toInt();
+            if (previous) previous(t, c, m);
+        });
+        const auto restore = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QVERIFY(r.b.start());
+        r.env.tuning.removeEventDelayMs = 0;
+        r.env.engineUp(r.b.be, r.b.plugin.get());
+        QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(journal); }, 15000), "still written down");
+        QTest::qWait(300);
+        const QStringList left = filesOnly(entriesUnder(r.inc));
+        QStringList expected{QDir(r.inc).relativeFilePath(pre), QDir(r.inc).relativeFilePath(foreign), QDir(r.inc).relativeFilePath(atName)};
+        expected.sort();
+        qInfo("left %s (of %d before the next start)", qPrintable(left.join(QStringLiteral(", "))), int(madeBefore.size()));
+        QCOMPARE(readFile(pre), preBytes);
+        QCOMPARE(readFile(foreign), foreignBytes);
+        QCOMPARE(readFile(atName), atNameBytes);
+        // every file of the torrent's folder the delete left is named (the user's notes of another name are not the torrent's)
+        int inTorrentsFolder = 0;
+        for (const QString &e : std::as_const(left)) {
+            const QString full = r.inc + QLatin1Char('/') + e;
+            if (full.startsWith(dlTop + QLatin1Char('/')) && full != foreign) ++inTorrentsFolder;
+        }
+        QCOMPARE(named.load(), inTorrentsFolder);
+        if (word) {
+            QCOMPARE(left, expected);
+        } else {
+            for (const QString &e : std::as_const(expected)) QVERIFY2(left.contains(e), qPrintable(e));
+            qInfo("word not come: %d files of the torrent stay, named", int(left.size() - expected.size()));
+        }
+    }
+
+    // [i77e-618] r2: as quitWhileItsLastFilesAreWritten, and the torrent does not leave within removeFallbackMs: the
+    // fallback's copy of the delete waits in its queue (300 ms; longer behind other deletes) when the quit comes. That
+    // copy is written down before the second look and taken up in its place at the next start: it carries the backend's
+    // word too, and the next start takes every file of the torrent
+    void quitWhileTheFallbackCopyWaits()
+    {
+        Rig r(QStringLiteral("del-quit-fallback"));
+        r.env.tuning.removeEventDelayMs = 60000;   // the engine hears of the removal only after the quit
+        r.env.tuning.removeFallbackMs = 3000;      // after the worker's word (below), before the engine hears of the removal
+        QVERIFY(r.up(2 * 1000 * 1000));
+        QVERIFY(r.add(0));
+        QVERIFY(QTest::qWaitFor([&] { return !filesOnly(entriesUnder(r.inc)).isEmpty(); }, 10000));
+        bool removed = false;
+        QObject::connect(r.b.ev, &TorrentEvents::torrentRemoved, r.b.ev, [&](const QString &t) {
+            if (t == r.f.tid) removed = true;
+        });
+        static std::atomic<bool> fallback{false};
+        static QtMessageHandler previous = nullptr;
+        fallback = false;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext &c, const QString &m) {
+            if (m.contains(QLatin1String("its torrent has not left the session in"))) fallback = true;
+            if (previous) previous(t, c, m);
+        });
+        const auto restore = qScopeGuard([] { qInstallMessageHandler(previous); });
+        auto *impl = static_cast<mx::bt::BtPlugin *>(r.b.plugin.get());
+        impl->setOriginsUnknownForTests(true);
+        impl->setRemoveDelayForTests(300);
+        r.env.engine->removeDownload(r.id, FileRemoval::Delete);
+        QVERIFY(QTest::qWaitFor([&] { return removed; }, 30000));   // the worker's word came before it
+        QVERIFY2(QTest::qWaitFor([&] { return fallback.load(); }, 10000), "the fallback did not come");
+        r.env.engineDown(true);   // the fallback's copy still waits in its queue
+        const QString journal = r.env.root + QStringLiteral("/pending-deletes.json");
+        QVERIFY2(QFileInfo::exists(journal), "the delete was not written down");
+        const QVariantList l = QJsonDocument::fromJson(readFile(journal)).toVariant().toMap().value(QStringLiteral("deletes")).toList();
+        QVERIFY(!l.isEmpty());
+        QVERIFY2(l.first().toMap().value(QStringLiteral("worded")).toBool(), "the entry taken up first has no word of the backend");
+        r.b.plugin->stop();
+        QVERIFY2(!filesOnly(entriesUnder(r.inc)).isEmpty(), "deleted before the quit: the test did not test the quit");
+        QVERIFY(r.b.start());
+        r.env.tuning.removeEventDelayMs = 0;
+        r.env.engineUp(r.b.be, r.b.plugin.get());
+        QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(journal); }, 15000), "still written down");
+        QTest::qWait(300);
+        const QStringList left = filesOnly(entriesUnder(r.inc));
+        QVERIFY2(left.isEmpty(), qPrintable(QStringLiteral("left: ") + left.join(QStringLiteral(", "))));
     }
 
     // [own3-613] the look at the records of files that may be gone (sweepRecords) at the start leaves out the files the
@@ -1305,8 +1597,8 @@ private slots:
         QVERIFY2(reason.contains(QStringLiteral("it is not certain any more that they are the same files")), qPrintable(reason));
         QCOMPARE(told.first().at(2).toStringList(), QStringList{save + QStringLiteral("/Sample Show")});
         QVERIFY(failed.isEmpty());   // left on purpose: not reported as a failed delete
-        QVERIFY(QFileInfo(env.root + QStringLiteral("/withheld-files.json")).size() > 0);   // not shared: it was not finished
-        QVERIFY(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(QStringLiteral("note 01.txt")));
+        // not shared: it was not finished ([i77c-618] on the disk when the user is told)
+        QVERIFY(QString::fromUtf8(readList(env.root + QStringLiteral("/withheld-files.json"))).contains(QStringLiteral("note 01.txt")));
     }
 
     // [del-611] (review) the question's size counts libtorrent's .parts file too (it goes with the files; not a file of
@@ -1413,8 +1705,7 @@ private slots:
                                        .toJson(QJsonDocument::Compact);
         writeFile(journal, written);
         env.engineUp();
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(env.root + QStringLiteral("/withheld-files.json")).size() > 0, 10000);
-        QVERIFY(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(QStringLiteral("note 01.txt")));
+        QTRY_VERIFY_WITH_TIMEOUT(QString::fromUtf8(readFile(env.root + QStringLiteral("/withheld-files.json"))).contains(QStringLiteral("note 01.txt")), 10000);
         QTest::qWait(1500);
         QVERIFY(QFileInfo::exists(file));
         QCOMPARE(readFile(journal), written);   // left as it is
@@ -1614,9 +1905,11 @@ private slots:
             QVERIFY2(QTest::qWaitFor([&] { return !told.isEmpty(); }, 5000), "the user was not told");
             QCOMPARE(told.first().at(2).toStringList(), QStringList{save + QStringLiteral("/Sample Show")});
             QVERIFY2(told.first().at(3).toString().contains(QLatin1String("no longer uses")), qPrintable(told.first().at(3).toString()));
-            const QByteArray withheld = readFile(env.root + QStringLiteral("/withheld-files.json"));
-            if (kind != QLatin1String("changed"))   // (changed: its stamp is the user's file now, withheld as it is)
+            if (kind != QLatin1String("changed")) {   // (changed: its stamp is the user's file now, withheld as it is)
+                // [i77c-618] on the disk when the user is told
+                const QByteArray withheld = readList(env.root + QStringLiteral("/withheld-files.json"));
                 QVERIFY2(withheld.contains("note 01.txt"), withheld.constData());
+            }
         } else if (!direct) {
             QVERIFY(told.isEmpty());
         }

@@ -925,6 +925,10 @@ private slots:
                     QVERIFY2(wrong.isEmpty() && checked > 0, qPrintable(QLatin1String(theme) + QLatin1String(": ") + wrong));
                 }
             }
+            if (scale != 1.25) {                   // [kadfit-618] the low windows (maptest::lowWindowLies), at 100, 150 and 200 %
+                const QString low = maptest::lowWindowLies(m_app.mw, tab());
+                QVERIFY2(low.isEmpty(), qPrintable(low));
+            }
             m_app.stop();
         }
         setUiScale(1.0);

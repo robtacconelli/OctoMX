@@ -258,6 +258,10 @@ QString sizeOf(qint64 done, qint64 total)
         double v = double(done);
         for (int i = 0; i < u; ++i)
             v /= 1024.0;
+        // [up0-618] an amount that would read "0.00" in the total's unit (1.4 MB of a 1.1 GB file) is not nothing: it
+        // gets its own unit ("1.43 MB of 1.10 GB"), as "0" stays for nothing at all
+        if (v < 0.005)
+            return words().of.arg(size(done), size(total));
         const int places = v < 9.995 ? 2 : v < 99.95 ? 1 : 0;
         d = decimals(v, places);
     }

@@ -37,6 +37,8 @@
 #include "mx/log_text.h"
 #include "mx/ui_text.h"
 
+#include <QtCore/QCoreApplication>
+#include <QtCore/QEvent>
 #include <QtCore/QDateTime>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -336,6 +338,68 @@ QMap<QString, Worker::RowStamp> Worker::stampsNow(Torrent &t)
     return stamps;
 }
 
+// [ghost-618] issue 73: a torrent without its row is only the files it covers. A file it wants that it does not cover
+// (deleted, or shorter, before its row went: the library's list still named it) is one libtorrent would fetch again at
+// the next start (its resume data rejected, a full check), and a file of the user's put at its name would be given to
+// peers as the torrent's. Its priorities: libtorrent's own in the session, else those of its add (held), else all wanted
+QString Worker::rowlessUncovered(const Torrent &t, const QMap<QString, RowStamp> &stamps) const
+{
+    if (!t.ti || !t.ti->is_valid())
+        return QString();
+    const lt::file_storage &fs = t.ti->layout();
+    std::vector<lt::download_priority_t> prio;
+    if (t.later)   // its add's (none: libtorrent wants every file, unless the record holds the wish)
+        prio = !t.later->file_priorities.empty() || t.rec.wantFiles.isEmpty() ? t.later->file_priorities : wantedPriorities(t);
+    else if (!t.inSession || !t.h.is_valid())
+        return QString();   // on its way into the session: looked at again at the next list
+    else if (!t.filePrio.empty())
+        prio = t.filePrio;   // (checkRowless looks at every rowless torrent at each list: no call into libtorrent's thread)
+    else
+        prio = t.h.get_file_priorities();
+    const QString save = t.later && !t.later->save_path.empty() ? QString::fromStdString(t.later->save_path)
+                         : !t.st.save_path.empty()               ? QString::fromStdString(t.st.save_path)
+                                                                 : t.rec.savePath;
+    // a file is named by its folder as the system spells it now (the note's paths are canonical) and its name; on Windows
+    // in any case. A file whose folder is not there is not judged now (a drive away, a folder deleted: its covered files
+    // end it, or it waits)
+    const auto key = [](const QString &path) {
+#ifdef Q_OS_WIN
+        return path.toLower();
+#else
+        return path;
+#endif
+    };
+    QSet<QString> covered;
+    for (auto it = stamps.cbegin(); it != stamps.cend(); ++it)
+        covered.insert(key(it.key()));
+    QHash<QString, QString> folderNow;   // one look a folder
+    for (int i = 0; i < fs.num_files(); ++i) {
+        const lt::file_index_t fi(i);
+        if (fs.pad_file_at(fi))
+            continue;
+        if (std::size_t(i) < prio.size() && prio[std::size_t(i)] == lt::dont_download)
+            continue;
+        const QFileInfo f(QDir(save).filePath(filePathOf(fs, t.rec.names, i)));
+        if (fs.file_size(fi) <= 0) {
+            // [ghost-618] r2 an empty file is never in the library's list (nothing to share). libtorrent makes a wanted empty
+            // file that is not there, and its folders, at every add and every full check (initialize_storage): one the
+            // user deleted would come back in the folder. Not there while the torrent's folder is: not whole
+            if (!(fs.file_flags(fi) & lt::file_storage::flag_symlink) && QFileInfo(save).isDir() && !f.exists() && !f.isSymLink())
+                return QDir::cleanPath(f.absoluteFilePath());
+            continue;
+        }
+        const QString dir = f.absolutePath();
+        auto d = folderNow.find(dir);
+        if (d == folderNow.end())
+            d = folderNow.insert(dir, QFileInfo(dir).canonicalFilePath());
+        if (d->isEmpty())
+            continue;
+        if (!covered.contains(key(*d + QLatin1Char('/') + f.fileName())))
+            return QDir::cleanPath(f.absoluteFilePath());
+    }
+    return QString();
+}
+
 void Worker::rowlessChanged()
 {
     if (m_rowlessFrozen)   // the file is kept as it is (loadRowless())
@@ -397,22 +461,30 @@ bool Worker::flushRowless()
 // [seed-611] the reviewer's third finding: without a row nothing in the window shows what a torrent gives, so it gives
 // only while EVERY file it covers (each complete wanted file with bytes, as noted when the row went) is in the library's
 // last list: a file never in the list is not shared. "?": it covers nothing that is noted (it waits, it is not ended)
-QString Worker::rowlessUnshared(const Torrent &t) const
+QString Worker::rowlessUnshared(const Torrent &t, bool *unsure) const
 {
     const auto st = m_rowStamps.constFind(t.id);
     if (st == m_rowStamps.cend() || st->isEmpty())
         return QStringLiteral("?");
-    for (auto it = st->cbegin(); it != st->cend(); ++it)
+    for (auto it = st->cbegin(); it != st->cend(); ++it) {
         // an empty file is never listed (a note of a test build); [mine-614b] one a download of OctoMX holds (the row that
         // takes it back) is not unshared
-        if (it->size > 0 && !m_sharedPaths.contains(it.key()) && !m_heldPaths.contains(it.key()))
-            return it.key();
+        if (it->size <= 0 || m_sharedPaths.contains(it.key()) || m_heldPaths.contains(it.key()))
+            continue;
+        if (m_unsurePaths.contains(it.key())) {   // [i77c-618] the list decides when it is taken
+            if (unsure)
+                *unsure = true;
+            continue;
+        }
+        return it.key();
+    }
     return QString();
 }
 
 bool Worker::rowlessMayRun(const Torrent &t) const
 {
-    return m_haveSharing && !m_offlineSeeds.contains(t.id) && rowlessUnshared(t).isEmpty();
+    bool unsure = false;   // [i77c-618] held until the list decides
+    return m_haveSharing && !m_offlineSeeds.contains(t.id) && rowlessUnshared(t, &unsure).isEmpty() && !unsure;
 }
 
 void Worker::keepWithoutRow(const QString &id, quint64 seq)
@@ -446,6 +518,15 @@ void Worker::keepWithoutRow(const QString &id, quint64 seq)
         noRowSettled(id);
         return;
     }
+    // [ghost-618] a file it wants is not whole on the disk (deleted or cut while the library's list still named it): it
+    // would fetch that file again at the next start: it leaves with its row (its files stay)
+    if (const QString un = rowlessUncovered(*t, stamps); !un.isEmpty()) {
+        qCInfo(lcBt) << "torrent" << id << "leaves with its row:" << userText(QFileInfo(un).fileName()) << "of it is not whole on the disk";
+        t->rec.noRow = true;      // its part file goes with it (removeTorrent)
+        removeTorrent(id, false);
+        noRowSettled(id);
+        return;
+    }
     // first its note on the disk (flushRowless, with the others that go now), then it runs as a rowless torrent
     m_rowStamps.insert(id, stamps);
     m_rowlessPending.insert(id);
@@ -471,14 +552,24 @@ void Worker::applyRowless(const QString &id)
     noRowSettled(id);
     const bool priv = t->ti && t->ti->priv();
     qCInfo(lcBt) << "torrent" << id << "stays without its row:" << m_rowStamps.value(id).size() << "files" << (priv ? "(private)" : "");
+    if (t->later)   // [ghost-618] upload only from its add on (restoreRecord gives it at the next start)
+        t->later->flags |= lt::torrent_flags::upload_mode;
+    // [i77c-618] judged by the list as it is now: one that came while its note was written (a file unshared meanwhile)
+    // was judged as for a torrent with its row, by the files it had shared (none, when the list that shared them had
+    // not reached this thread yet): without its row it gives only files of the list
+    if (m_haveSharing) {
+        t->sharingChecked = false;
+        checkSharing(*t);
+    }
     if (t->inSession) {
         t->h.unset_flags(lt::torrent_flags::auto_managed);
-        t->h.set_flags(lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_dht);
+        // [ghost-618] never fetches from now on (libtorrent leaves upload mode by itself only for an auto-managed torrent)
+        t->h.set_flags(lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_dht | lt::torrent_flags::upload_mode);
         if (!priv)
             libDhtJoin(*t);
         const bool queued = (t->st.flags & lt::torrent_flags::paused) && (t->st.flags & lt::torrent_flags::auto_managed);
         if (queued && m_cfg.seedCompleted && !t->rec.seedLimitReached && !t->rec.seedPaused && !t->rec.notShared)
-            runAgain(*t);
+            runAgain(*t, "its row that went");
         // no resume data written for it: its note gives these flags at every start (restoreRecord, the add alert)
     }
     refreshSoon(id);
@@ -490,18 +581,30 @@ QList<int> Worker::foreignFiles(const QString &id, const QList<int> &indexes)
     Torrent *t = find(id);
     const bool known = t && !t->removing && t->ti && t->ti->is_valid();
     const QString save = !known ? QString() : !t->rec.savePath.isEmpty() ? t->rec.savePath : QString::fromStdString(t->st.save_path);
-    for (int i : indexes) {
-        if (!known || save.isEmpty() || i < 0 || i >= t->ti->num_files()) {
-            out << i;
-            continue;
-        }
+    const auto foreign = [&](int i) {
         const QString path = QDir(save).filePath(filePathOf(t->ti->layout(), t->rec.names, i));
         if (!QFileInfo::exists(path))
-            continue;   // nothing there to write over
-        const QVariantMap origin = t->rec.origins.value(i);
-        if (origin.isEmpty() || !FileIdentity::fromVariant(origin).sameFile(fileIdentityOf(path)))
+            return false;   // nothing there to write over
+        const FileIdentity noted = FileIdentity::fromVariant(t->rec.origins.value(i)), now = fileIdentityOf(path);
+        // [btfix11-618] the same file, but written over in place since libtorrent's last write was noted: the user's now (the
+        // engine lets the torrent write into every file that is not named here)
+        const auto w = t->watch.find(i);
+        const bool writing = (w != t->watch.end() && !w->second.settled) || libtorrentWriting(*t, i);
+        return t->rec.origins.value(i).isEmpty() || !noted.sameFile(now)
+               || (!writing && noted.changed != 0 && now.changed != 0 && now.changed != noted.changed);
+    };
+    const auto stays = [&](int k) {   // [btfix11-618] not wanted now, nor from this answer on
+        return !(std::size_t(k) < t->filePrio.size() && t->filePrio[std::size_t(k)] != lt::dont_download) && !(indexes.contains(k) && !foreign(k));
+    };
+    for (int i : indexes) {
+        if (!known || save.isEmpty() || i < 0 || i >= t->ti->num_files() || foreign(i)) {
+            if (!out.contains(i)) out << i;
+        } else if (const int k = writesNeighbour(*t, i, stays); k >= 0) {   // with the file in its way, so that the row names it
             out << i;
+            if (!out.contains(k)) out << k;
+        }
     }
+    std::sort(out.begin(), out.end());
     return out;
 }
 
@@ -520,6 +623,88 @@ TorrentBackend::FileOrigins Worker::fileOrigins(const QString &id)
     out.written.reserve(qsizetype(fp.size()));
     for (std::int64_t v : fp) out.written << qint64(v);
     return out;
+}
+
+// [i77-618] OriginBook (bt_worker.h): kept as fileOrigins would answer now, for the window's thread
+void Worker::bookOrigins(const Torrent &t)
+{
+    if (!m_book)
+        return;
+    const bool known = !t.removing && t.ti && t.ti->is_valid() && t.h.is_valid();
+    QMutexLocker l(&m_book->mutex);
+    if (!known) {
+        m_book->byId.remove(t.id);
+        m_book->seedCounted.remove(t.id);
+        return;
+    }
+    TorrentBackend::FileOrigins &e = m_book->byId[t.id];
+    e.known = true;
+    e.origins = t.rec.origins;   // (shared: no copy of its data)
+}
+
+void Worker::bookWritten(Torrent &t)
+{
+    if (!m_book || t.removing || !t.ti || !t.ti->is_valid() || !t.h.is_valid())
+        return;
+    if (t.haveStatus && (t.st.state == lt::torrent_status::checking_files || t.st.state == lt::torrent_status::checking_resume_data)) {
+        bookForgetWritten(t);   // its pieces are counted again: nothing proven by them meanwhile
+        return;
+    }
+    const bool seed = t.haveStatus && t.st.is_seeding;
+    if (seed) {   // a seed has it all: counted once (as a seed)
+        QMutexLocker l(&m_book->mutex);
+        if (m_book->seedCounted.contains(t.id) && m_book->byId.contains(t.id)) {
+            m_book->byId[t.id].origins = t.rec.origins;
+            return;
+        }
+    }
+    std::vector<std::int64_t> fp;
+    writtenProgress(t, fp);
+    QList<qint64> written;
+    written.reserve(qsizetype(fp.size()));
+    for (std::int64_t v : fp) written << qint64(v);
+    QMutexLocker l(&m_book->mutex);
+    TorrentBackend::FileOrigins &e = m_book->byId[t.id];
+    e.known = true;
+    e.origins = t.rec.origins;
+    e.written = written;
+    if (seed)
+        m_book->seedCounted.insert(t.id);
+    else
+        m_book->seedCounted.remove(t.id);
+}
+
+void Worker::bookIfMissing(Torrent &t)
+{
+    if (!m_book || t.removing || !t.ti || !t.ti->is_valid() || !t.h.is_valid())
+        return;
+    {
+        QMutexLocker l(&m_book->mutex);
+        if (m_book->byId.contains(t.id))
+            return;   // (one forgotten for a check or a move is counted at the state that follows it)
+    }
+    if (t.haveStatus && (t.st.state == lt::torrent_status::checking_files || t.st.state == lt::torrent_status::checking_resume_data))
+        return;
+    bookWritten(t);
+}
+
+void Worker::bookForgetWritten(const Torrent &t)
+{
+    if (!m_book)
+        return;
+    QMutexLocker l(&m_book->mutex);
+    if (auto it = m_book->byId.find(t.id); it != m_book->byId.end())
+        it->written.clear();
+    m_book->seedCounted.remove(t.id);
+}
+
+void Worker::bookDrop(const QString &id)
+{
+    if (!m_book)
+        return;
+    QMutexLocker l(&m_book->mutex);
+    m_book->byId.remove(id);
+    m_book->seedCounted.remove(id);
 }
 
 void Worker::wantLeftWord(const QString &id)
@@ -579,14 +764,20 @@ void Worker::takeRowBack(const QString &id, quint64 seq)
     rowlessChanged();   // a row with a note left by a crash: the row wins (the engine takes the row back)
     qCInfo(lcBt) << "torrent" << id << "has its row again";
     if (t->later) {   // held while its files were not shared: as a row's torrent, in the session, paused
+        // [btaway-618] round 8 (the merge): one held upload-only (Torrent::uploadHold) stays so; its row's run lets it fetch
         t->later->flags = (t->later->flags | lt::torrent_flags::paused) & ~lt::torrent_flags::auto_managed;
+        if (!t->uploadHold)
+            t->later->flags &= ~lt::torrent_flags::upload_mode;
         releaseTorrent(id);
         return;
     }
     if (t->inSession) {
+        // [ghost-618] its row's torrent fetches again (what Select Files wants)
         t->h.unset_flags(lt::torrent_flags::disable_lsd | lt::torrent_flags::disable_dht);
+        if (!t->uploadHold)   // [btaway-618] round 8 (the merge): one held upload-only stays so until its row runs it
+            t->h.unset_flags(lt::torrent_flags::upload_mode);
         if (!(t->st.flags & lt::torrent_flags::paused))
-            t->h.set_flags(lt::torrent_flags::auto_managed);
+            giveAuto(*t, "its row that is back");   // [btaway-618] round 8: not while held upload-only
         t->resumeDirty = true;
     }
     refreshSoon(id);
@@ -607,9 +798,10 @@ void Worker::checkRowless()
         auto st = m_rowStamps.find(kv.first);
         if (st == m_rowStamps.end())
             continue;
-        bool noteChanged = false, end = false;
+        bool noteChanged = false, end = false, away = false;
         for (auto it = st->begin(); it != st->end() && !end; ++it) {
             FileFate fate = fileFate(it.key(), it.value().size, it.value().mtimeMs, it.value().root);
+            away = away || fate == FileFate::Away;
             if (fate == FileFate::Away) {
                 if (it.value().awaySinceMs <= 0 || it.value().awaySinceMs > now + ProfileClock::kFutureSlackMs) {   // (from another clock: anew)
                     it.value().awaySinceMs = now;
@@ -627,6 +819,16 @@ void Worker::checkRowless()
                 qCInfo(lcBt) << "torrent" << kv.first << "without its row ends:" << userText(QFileInfo(it.key()).fileName())
                              << (fate == FileFate::Changed ? "was changed" : "was deleted");
                 postFor(kv.second, [sink = m_sink, id = kv.first, path = it.key()] { sink->wRowlessEnded(id, path); });
+                end = true;
+            }
+        }
+        // [ghost-618] a note of 6.11 to 6.17 whose torrent wants a file it does not cover (not whole when its row went): it
+        // ends (its files stay; it is upload only from its add on, restoreRecord, so it never fetched it meanwhile)
+        if (!end && !away) {   // (a covered file away: nothing is judged while it waits)
+            if (const QString un = rowlessUncovered(t, *st); !un.isEmpty()) {
+                qCInfo(lcBt) << "torrent" << kv.first << "without its row ends:" << userText(QFileInfo(un).fileName())
+                             << "is not whole on the disk";
+                postFor(kv.second, [sink = m_sink, id = kv.first, un] { sink->wRowlessEnded(id, un); });
                 end = true;
             }
         }
@@ -679,9 +881,19 @@ bool BtPlugin::keepWithoutRow(const QString &id)
     if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
         return h->keepWithoutRow(id);
     auto it = m_snap.find(id);
-    if (it == m_snap.end() || !it->seededPath.isEmpty() || !it->hasMetadata || !it->finished || !m_haveShared
-        || (m_worker && m_worker->rowlessFrozen()))
+    // [i77c-618] by the newest list (sharedNow): one pushed a moment ago that waits for the disk's answer on its paths
+    // decides, not the one taken before it (the engine asks right after a push: the answer must not depend on when
+    // the look on m_pathPool answers)
+    if (it == m_snap.end() || !it->seededPath.isEmpty() || !it->hasMetadata || !it->finished || (!m_haveShared && !m_listWaits)
+        || (m_worker && m_worker->rowlessFrozen())) {
+        // [i77e-618] said why (a row of the tests found it leaving with its row once, under load, with nothing in the log)
+        if (it != m_snap.end() && it->seededPath.isEmpty()) {
+            const char *rowWhy = !it->hasMetadata ? "no metadata" : !it->finished ? "not finished in its last report"
+                                 : (!m_haveShared && !m_listWaits) ? "no shared list yet" : "its notes cannot be kept";
+            qCInfo(lcBt) << "torrent" << id.left(8) << "leaves with its row:" << rowWhy;
+        }
         return false;
+    }
     // [seed-611] only while EVERY complete wanted file with bytes is offered on BitTorrent now (until step 4: a file
     // the user does not share must not be given by a torrent nobody sees). Empty files are never listed and give
     // nothing; pad files are not in the snapshot
@@ -693,7 +905,7 @@ bool BtPlugin::keepWithoutRow(const QString &id)
         if (tf.size <= 0 || padFile(tf) || (tf.priority <= 0 && tf.done < tf.size))
             continue;
         const QString p = QDir::cleanPath(dir.filePath(QDir::fromNativeSeparators(tf.path)));
-        if (tf.done >= tf.size && sharedOnBitTorrent(p))
+        if (tf.done >= tf.size && sharedNow(p))
             shared << p;
         else if (unshared.isEmpty())
             unshared = p;
@@ -702,8 +914,26 @@ bool BtPlugin::keepWithoutRow(const QString &id)
         noteEndedWithRow(shared, unshared);
         qCInfo(lcBt) << "torrent" << id << "leaves with its row:" << userText(QFileInfo(unshared).fileName()) << "of it is not shared";
     }
+    if (shared.isEmpty() && !unshared.isEmpty()) {   // [i77e-618] said too (with another file shared: said above)
+        const char *fileWhy = sharedNow(unshared) ? "is not whole in its last report" : "is not shared";
+        qCInfo(lcBt) << "torrent" << id.left(8) << "leaves with its row:" << userText(QFileInfo(unshared).fileName()) << fileWhy;
+    }
     if (shared.isEmpty() || !unshared.isEmpty())
         return false;
+    // [i77c-618] decided by a list that waits for its paths: its files are shared from now on for the worker too (the
+    // list it has is the one taken before; by that one it would stop the torrent until this list is taken). Before
+    // the first list is taken the worker judges no sharing at all: nothing to add
+    QSet<QString> add;
+    for (const QString &p : m_haveShared ? shared : QStringList()) {
+        QString c;
+        const QString real = knownCanon(p, &c) ? c : p;
+        if (!m_sharedCanon.contains(real))
+            add.insert(real);
+    }
+    if (!add.isEmpty()) {
+        m_sharedCanon.unite(add);
+        sharingToWorker();
+    }
     it->noRow = true;
     const quint64 seq = ++m_noRowSeq;   // [mine-614e] kept in its snapshot until the worker has settled it
     m_noRowWord.insert(id, {seq, true});
@@ -809,21 +1039,56 @@ void BtPlugin::noteEndedWithRow(const QStringList &shared, const QString &unshar
 }
 
 // setSharedFiles: an entry whose file was deleted or changed, or that a torrent of the session has again, goes
+// [i77-618] the fates are looked up on m_pathPool (a stat, more for a file that is not there, per entry: not on the
+// window's thread at every list); an entry kept a moment longer only names a reason a moment longer
 void BtPlugin::sweepEndedWithRow()
 {
     loadEndedWithRow();
     bool changed = false;
+    QHash<QString, EndedWithRow> look;
     for (auto it = m_endedWithRow.begin(); it != m_endedWithRow.end();) {
-        const FileFate fate = fileFate(it.key(), it->size, it->mtimeMs, it->root);
-        if (fate == FileFate::Deleted || fate == FileFate::Changed || !coveringTorrent(it.key(), -1).isEmpty()) {
+        if (!coveringTorrent(it.key(), -1).isEmpty()) {
             it = m_endedWithRow.erase(it);
             changed = true;
         } else {
+            look.insert(it.key(), it.value());
             ++it;
         }
     }
     if (changed)
         saveEndedWithRow();
+    if (look.isEmpty())
+        return;
+    if (std::exchange(m_endedSweeping, true)) {
+        m_endedSweepAgain = true;
+        return;
+    }
+    m_pathPool.start([this, look, cancel = m_cancelPaths] {
+        QStringList gone;
+        for (auto it = look.cbegin(); it != look.cend(); ++it) {
+            if (cancel->load())
+                return;   // (only at the end: the plugin goes)
+            const FileFate fate = fileFate(it.key(), it->size, it->mtimeMs, it->root);
+            if (fate == FileFate::Deleted || fate == FileFate::Changed)
+                gone << it.key();
+        }
+        QMetaObject::invokeMethod(this, [this, look, gone] {
+            m_endedSweeping = false;
+            bool changedNow = false;
+            for (const QString &p : gone) {
+                const auto it = m_endedWithRow.find(p);
+                const EndedWithRow &was = look[p];
+                if (it != m_endedWithRow.end() && it->size == was.size && it->mtimeMs == was.mtimeMs && it->root == was.root) {
+                    m_endedWithRow.erase(it);   // (one noted again meanwhile is looked at with the next list)
+                    changedNow = true;
+                }
+            }
+            if (changedNow)
+                saveEndedWithRow();
+            if (std::exchange(m_endedSweepAgain, false))
+                sweepEndedWithRow();
+        }, Qt::QueuedConnection);
+    });
 }
 
 void BtPlugin::afterSessionThread(std::function<void()> fn)
@@ -854,10 +1119,23 @@ bool BtPlugin::holdsTorrent(const QString &id) const
 // [readd-617] r5: TorrentBackend::torrentsWithRows, to both sides (each keeps its own notes)
 void BtPlugin::torrentsWithRows(const QStringList &ids)
 {
+    m_lastRowIds = ids;   // [ghost-618] r2 for a session made later (makeHiddenSide)
+    m_rowsTold = true;
     if (m_hidden)
         m_hidden->torrentsWithRows(ids);
     Worker *w = m_worker;
     toWorker([w, ids] { w->torrentsWithRows(ids); });
+}
+
+// [ghost-618] r2 TorrentBackend::rowsAdded, to both sides; kept for a session made later (makeHiddenSide)
+void BtPlugin::rowsAdded(const QStringList &ids)
+{
+    if (m_rowsTold)
+        m_lastRowIds += ids;
+    if (m_hidden)
+        m_hidden->rowsAdded(ids);
+    Worker *w = m_worker;
+    toWorker([w, ids] { w->rowsAdded(ids); });
 }
 
 bool BtPlugin::takeRowBack(const QString &id)
@@ -883,25 +1161,64 @@ QList<int> BtPlugin::foreignFiles(const QString &id, const QList<int> &indexes)
         return h->foreignFiles(id, indexes);
     QList<int> out = indexes;   // not answered (offline, no session): every one counts as somebody else's
     Worker *w = m_worker;
+    // [i77-618] asked on another thread: not answered either (no wait for the worker: askForeignFiles)
     if (w && !indexes.isEmpty() && w->thread() == QThread::currentThread())
         out = w->foreignFiles(id, indexes);
-    else if (w && !indexes.isEmpty())
-        QMetaObject::invokeMethod(w, [w, id, indexes, &out] { out = w->foreignFiles(id, indexes); }, Qt::BlockingQueuedConnection);
     return out;
 }
 
-// [own2-612] TorrentBackend::fileOrigins: as foreignFiles, from the session's thread (no look at the disk there)
+// [i77-618] TorrentBackend::askForeignFiles: the worker looks at the files, the answer comes back on this plugin's thread
+// (the window's), to `context` while it is there
+void BtPlugin::askForeignFiles(const QString &id, const QList<int> &indexes, QObject *context, std::function<void(const QList<int> &)> done)
+{
+    if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
+        return h->askForeignFiles(id, indexes, context, std::move(done));
+#ifdef MX_TEST_HOOKS
+    ++m_foreignAsksForTests;
+#endif
+    Worker *w = m_worker;
+    if (!w || indexes.isEmpty() || !context) {
+        done(indexes);
+        return;
+    }
+    QPointer<QObject> ctx(context);   // (read on this thread only)
+    toWorker([this, w, id, indexes, ctx, done = std::move(done)] {
+        const QList<int> out = w->foreignFiles(id, indexes);
+        QMetaObject::invokeMethod(this, [this, ctx, done, out] {
+#ifdef MX_TEST_HOOKS
+            if (m_foreignDelayForTests > 0) {   // [i77c-618] tests: the answer comes late
+                QTimer::singleShot(m_foreignDelayForTests, this, [ctx, done, out] {
+                    if (ctx)
+                        done(out);
+                });
+                return;
+            }
+#else
+            Q_UNUSED(this);
+#endif
+            if (ctx)
+                done(out);
+        }, Qt::QueuedConnection);
+    });
+}
+
+// [own2-612] TorrentBackend::fileOrigins: as foreignFiles, from the session's thread (no look at the disk there); [i77-618] from
+// what that thread keeps for it
 TorrentBackend::FileOrigins BtPlugin::fileOrigins(const QString &id)
 {
     if (BtPlugin *h = hiddenSide(id))   // [i2p-1]
         return h->fileOrigins(id);
-    FileOrigins out;
-    Worker *w = m_worker;
-    if (w && w->thread() == QThread::currentThread())
-        out = w->fileOrigins(id);
-    else if (w)
-        QMetaObject::invokeMethod(w, [w, id, &out] { out = w->fileOrigins(id); }, Qt::BlockingQueuedConnection);
-    return out;
+#ifdef MX_TEST_HOOKS
+    if (m_testOriginsUnknown)   // [i77e-618] setOriginsUnknownForTests
+        return {};
+#endif
+    // [i77-618] read where the worker keeps it (Worker::OriginBook): no question to the worker, no wait for it
+    if (Worker *w = m_worker; w && w->thread() == QThread::currentThread())
+        return w->fileOrigins(id);
+    if (!m_book)
+        return {};
+    QMutexLocker l(&m_book->mutex);
+    return m_book->byId.value(id);
 }
 
 // [own2-612] TorrentBackend::wantLeftWord: before removeTorrent's own post to the worker (they run in order)
@@ -915,6 +1232,10 @@ void BtPlugin::wantLeftWord(const QString &id)
 
 TorrentBackend::FileOrigins BtPlugin::leftWord(const QString &id)
 {
+#ifdef MX_TEST_HOOKS
+    if (m_testWithholdWord)   // [i77e-618] r2 setWithholdLeftWordForTests
+        return {};
+#endif
     if (m_leftWords.contains(id))
         return m_leftWords.take(id);
     return m_hidden ? m_hidden->leftWord(id) : FileOrigins();   // [i2p-1] it left that session
@@ -925,6 +1246,31 @@ TorrentBackend::FileOrigins BtPlugin::leftWord(const QString &id)
 // switched off for BitTorrent ([net-611] G4: the core leaves them out, G1, and setSharedFiles judges every file by the
 // library's folders, as they are spelled there and canonical). The paths the session gets (applySharing) are the same
 // set, so both answer alike. A path as the library spells it, or as the torrent does
+bool BtPlugin::sharedNow(const QString &path) const
+{
+    if (!m_listWaits)
+        return sharedOnBitTorrent(path);
+    QString pc, c;
+    const bool pKnown = knownCanon(path, &pc);
+    // [i77c-618] held (unshareAtOnce): kept, and the worker holds it until the list decides (nothing ends on a guess)
+    if (const QString held = pKnown ? pc : QDir::cleanPath(path); m_unsureCanon.contains(held))
+        return !offByFolder(held) && !offByFolder(path);
+    if (m_lastSharedSet.contains(path)) {   // under the same spelling (the common case: no walk through the list)
+        const QString real = pKnown ? pc : path;
+        return !offByFolder(real) && !offByFolder(path);
+    }
+    for (const SharedFile &f : std::as_const(m_lastShared)) {
+        if (f.size <= 0)
+            continue;
+        const bool known = knownCanon(f.path, &c);
+        if (!(f.path == path || (pKnown && f.path == pc) || (known && (c == path || (pKnown && c == pc)))))
+            continue;
+        const QString real = known ? c : pKnown ? pc : f.path;
+        return !offByFolder(real) && !offByFolder(f.path);   // [net-611] G4 as the list taken would have it
+    }
+    return false;
+}
+
 bool BtPlugin::sharedOnBitTorrent(const QString &path) const
 {
     if (m_canon.contains(path))
@@ -1027,10 +1373,9 @@ void BtPlugin::indexPrivateOrigins()
         m_privateBySize.insert(it->size, it.key());
 }
 
-bool BtPlugin::savePrivateOrigins() const
+// [i77-618] what the file of the notes holds now (empty: no file); written by writePrivateOrigins on any thread
+QByteArray BtPlugin::privateOriginsData() const
 {
-    if (m_privateFrozen)   // kept as it is (the notes of this session are in memory: the library seeds nothing anyway)
-        return true;
     QJsonArray a;
     for (auto it = m_privateOrigins.cbegin(); it != m_privateOrigins.cend(); ++it) {
         QJsonObject f{{QStringLiteral("path"), it.key()},
@@ -1042,13 +1387,27 @@ bool BtPlugin::savePrivateOrigins() const
             f.insert(QStringLiteral("identity"), QJsonObject::fromVariantMap(it.value().ident.toVariant()));
         a.append(f);
     }
-    if (a.isEmpty())   // nothing to keep: no file
-        return !QFileInfo::exists(privateOriginsFile(m_dataDir)) || QFile::remove(privateOriginsFile(m_dataDir));
+    if (a.isEmpty())
+        return QByteArray();
+    return QJsonDocument(QJsonObject{{QStringLiteral("v"), 1}, {QStringLiteral("files"), a}}).toJson();
+}
+
+bool BtPlugin::writePrivateOrigins(const QString &dataDir, const QByteArray &data)
+{
+    if (data.isEmpty())   // nothing to keep: no file
+        return !QFileInfo::exists(privateOriginsFile(dataDir)) || QFile::remove(privateOriginsFile(dataDir));
     QString err;
-    if (writeFileAtomic(privateOriginsFile(m_dataDir), QJsonDocument(QJsonObject{{QStringLiteral("v"), 1}, {QStringLiteral("files"), a}}).toJson(), &err))
+    if (writeFileAtomic(privateOriginsFile(dataDir), data, &err))
         return true;
     qCWarning(lcBt) << "cannot write the files of private torrents:" << err;
     return false;
+}
+
+bool BtPlugin::savePrivateOrigins() const
+{
+    if (m_privateFrozen)   // kept as it is (the notes of this session are in memory: the library seeds nothing anyway)
+        return true;
+    return writePrivateOrigins(m_dataDir, privateOriginsData());
 }
 
 void BtPlugin::privateOriginsChanged()
@@ -1067,18 +1426,81 @@ void BtPlugin::privateOriginsChanged()
 // still there at the next start and covers its files). A write that fails holds them and is tried again in 5 s
 void BtPlugin::flushPrivateOrigins()
 {
-    if (m_privateDirty && !savePrivateOrigins()) {
-        if (!std::exchange(m_privateFlushQueued, true))
-            QTimer::singleShot(5000, this, [this] {
-                m_privateFlushQueued = false;
-                flushPrivateOrigins();
-            });
+    // [i77-618] written on a thread of its own (a synced write: seconds on a busy disk, the window's thread waited); what
+    // waits for the notes runs when they are on the disk, in the order it came. [i77c-618] So does every command given
+    // to the worker meanwhile (toWorker: they wait behind the removals, which are sent before them)
+    if (m_privateWriting)
+        return;   // again when that write is done
+    if (!m_privateDirty || m_privateFrozen) {
+        m_privateDirty = false;
+        m_notesFailing = false;
+        sendWaiting(std::exchange(m_afterPrivateSave, {}));
         return;
     }
     m_privateDirty = false;
-    const QList<std::function<void()>> then = std::exchange(m_afterPrivateSave, {});
-    for (const auto &fn : then)
-        fn();
+    m_privateWriting = true;
+    const QList<AfterNotes> then = std::exchange(m_afterPrivateSave, {});
+    m_privateThenWaits = !then.isEmpty() && !m_notesFailing;
+    const QByteArray data = privateOriginsData();
+    const QString dir = m_dataDir;
+    m_privatePool.start([this, dir, data, then] {
+        const bool ok = writePrivateOrigins(dir, data);
+        QMetaObject::invokeMethod(this, [this, ok, then] {
+            m_privateWriting = false;
+            m_privateThenWaits = false;
+            if (!ok) {   // held, and tried again in 5 s
+                m_privateDirty = true;
+                notesFailed(then);
+                if (!std::exchange(m_privateFlushQueued, true))
+                    QTimer::singleShot(5000, this, [this] {
+                        m_privateFlushQueued = false;
+                        flushPrivateOrigins();
+                    });
+                return;
+            }
+            m_notesFailing = false;
+            sendWaiting(then);
+            if (m_privateDirty || !m_afterPrivateSave.isEmpty())
+                flushPrivateOrigins();
+        }, Qt::QueuedConnection);
+    });
+}
+
+// [i77c-618] what waited, to the worker now and before anything given later (that waits in m_afterPrivateSave for its
+// turn, or comes after these on the worker's queue)
+void BtPlugin::sendWaiting(const QList<AfterNotes> &then)
+{
+    for (const AfterNotes &a : then)
+        a.send();
+}
+
+// [i77c-618] the notes could not be written: the removals wait for the next try, in their order and before those that
+// come later; every other command that waited goes now, and later ones go at once (as in 6.17, where only the removals
+// were held: a profile that cannot be written does not hold the session's commands)
+void BtPlugin::notesFailed(const QList<AfterNotes> &then)
+{
+    m_notesFailing = true;
+    QList<AfterNotes> held, go;
+    for (const AfterNotes &a : then + std::exchange(m_afterPrivateSave, {}))
+        (a.removal ? held : go) << a;
+    m_afterPrivateSave = held;
+    sendWaiting(go);
+}
+
+// [seed-611] the stop: the notes and what waits for them, now (the session ends after it)
+void BtPlugin::flushPrivateOriginsNow()
+{
+    m_privatePool.waitForDone();
+    QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);   // the answer of the write that ran
+    m_privatePool.waitForDone();
+    QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);   // and of the one it started
+    if (m_privateDirty && !savePrivateOrigins()) {
+        notesFailed({});   // held: the next start notes them again (the torrents are still there and cover their files)
+        return;
+    }
+    m_privateDirty = false;
+    m_notesFailing = false;
+    sendWaiting(std::exchange(m_afterPrivateSave, {}));
 }
 
 // a private torrent leaves the session and its files stay: each complete file is noted as it is now, with its identity
@@ -1166,51 +1588,103 @@ bool BtPlugin::privateOrigin(const QString &canonPath, qint64 size) const
 // every entry, at each list of the library: one whose file was deleted (mx::fileFate: its folder was listed and does
 // not name it) goes, unless a shared file of its size is it under another name (the entry follows it there). Changed
 // or away: it stays (it restricts; no end by time)
+// [i77-618] the looks at the disk on m_pathPool (a stat or more per entry, an identity per shared file of an entry's
+// size: not on the window's thread at every list); the result is taken here for the entries that are as they were. An
+// entry kept a moment longer only keeps its file from being seeded a moment longer (one under another name is found
+// by privateMatch meanwhile)
 void BtPlugin::sweepPrivateOrigins(const QHash<QString, qint64> &sharedSizes)
 {
     loadPrivateOrigins();
     if (m_privateOrigins.isEmpty())
         return;
+    if (std::exchange(m_privateSweeping, true)) {
+        m_privateSweepAgain = sharedSizes;
+        m_privateSweepWaits = true;
+        return;
+    }
     QMultiHash<qint64, QString> bySize;   // the shared files of the sizes of the entries
     for (auto it = sharedSizes.cbegin(); it != sharedSizes.cend(); ++it)
         if (m_privateBySize.contains(it.value()))
             bySize.insert(it.value(), it.key());
-    int gone = 0, followed = 0;
-    QHash<QString, PrivateOrigin> moved;
-    for (auto it = m_privateOrigins.begin(); it != m_privateOrigins.end();) {
-        if (fileFate(it.key(), it->size, it->mtimeMs, it->root) != FileFate::Deleted) {
-            ++it;
-            continue;
-        }
-        QString now;
-        for (const QString &c : bySize.values(it->size)) {
-            if (m_privateOrigins.contains(c) || moved.contains(c))
+    const QHash<QString, PrivateOrigin> entries = m_privateOrigins;
+    m_pathPool.start([this, entries, bySize, cancel = m_cancelPaths] {
+        QStringList gone;
+        QHash<QString, std::pair<QString, PrivateOrigin>> moved;   // entry -> the shared file it is now, as noted there
+        QSet<QString> taken;
+        for (auto it = entries.cbegin(); it != entries.cend(); ++it) {
+            if (cancel->load())
+                return;   // (only at the end: the plugin goes)
+            if (fileFate(it.key(), it->size, it->mtimeMs, it->root) != FileFate::Deleted)
                 continue;
-            const FileIdentity id = fileIdentityOf(c);
-            if ((id.known && it->ident.sameFile(id)) || sameTimeAsCopy(it->mtimeMs, QFileInfo(c).lastModified().toMSecsSinceEpoch())) {
-                now = c;
-                break;
+            QString now;
+            for (const QString &c : bySize.values(it->size)) {
+                if (entries.contains(c) || taken.contains(c))
+                    continue;
+                const FileIdentity id = fileIdentityOf(c);
+                if ((id.known && it->ident.sameFile(id)) || sameTimeAsCopy(it->mtimeMs, QFileInfo(c).lastModified().toMSecsSinceEpoch())) {
+                    now = c;
+                    break;
+                }
             }
-        }
-        if (!now.isEmpty()) {
+            if (now.isEmpty()) {
+                gone << it.key();
+                continue;
+            }
             PrivateOrigin po = it.value();
             po.root = storageRootOf(now);
             po.mtimeMs = QFileInfo(now).lastModified().toMSecsSinceEpoch();
-            moved.insert(now, po);
-            ++followed;
-        } else {
+            moved.insert(it.key(), {now, po});
+            taken.insert(now);
+        }
+        QMetaObject::invokeMethod(this, [this, entries, gone, moved] { takePrivateSweep(entries, gone, moved); }, Qt::QueuedConnection);
+    });
+}
+
+void BtPlugin::takePrivateSweep(const QHash<QString, PrivateOrigin> &entries, const QStringList &goneList,
+                                const QHash<QString, std::pair<QString, PrivateOrigin>> &movedList)
+{
+    m_privateSweeping = false;
+    const auto same = [&](const QString &p) {
+        const auto it = m_privateOrigins.constFind(p);
+        const PrivateOrigin &was = entries[p];
+        return it != m_privateOrigins.cend() && it->size == was.size && it->mtimeMs == was.mtimeMs && it->root == was.root
+               && it->infoHash == was.infoHash;
+    };
+    int gone = 0, followed = 0;
+    // [i77c-618] one listed again by a list given while the look was out (its file put back meanwhile) stays: the sweep
+    // that follows looks at it again. Review L2: and one found deleted goes only when the next sweep finds it deleted
+    // too (a file put back between the look and this, listed after it, kept its note: never seeded as a public torrent)
+    const bool newer = m_privateSweepWaits;
+    QSet<QString> goneNow;
+    for (const QString &p : goneList)
+        if (same(p) && !(newer && m_privateSweepAgain.contains(p))) {
+            goneNow.insert(p);
+            if (!m_privateGoneOnce.contains(p))
+                continue;   // (noted below: the next sweep decides)
+            m_privateOrigins.remove(p);
             ++gone;
         }
-        it = m_privateOrigins.erase(it);
-    }
-    for (auto it = moved.cbegin(); it != moved.cend(); ++it)
-        m_privateOrigins.insert(it.key(), it.value());
+    const int marked = int(goneNow.size()) - gone;
+    m_privateGoneOnce = goneNow;
+    if (marked > 0 && !m_privateSweepWaits)
+        QTimer::singleShot(privateSweepAgainMs(), this, [this] {   // the next look (no list may come for a while)
+            if (!m_privateGoneOnce.isEmpty() && !m_privateSweeping)
+                sweepPrivateOrigins(m_lastSharedSizes);
+        });
+    for (auto it = movedList.cbegin(); it != movedList.cend(); ++it)
+        if (same(it.key()) && !m_privateOrigins.contains(it->first)) {
+            m_privateOrigins.remove(it.key());
+            m_privateOrigins.insert(it->first, it->second);
+            ++followed;
+        }
     if (followed > 0)
         qCInfo(lcBt) << followed << "files of private torrents are shared under another name: still never seeded as a torrent of OctoMX";
     if (gone > 0)
         qCInfo(lcBt) << gone << "files of private torrents were deleted: no longer noted";
     if (gone + followed > 0)
         privateOriginsChanged();
+    if (std::exchange(m_privateSweepWaits, false))
+        sweepPrivateOrigins(std::exchange(m_privateSweepAgain, {}));
 }
 
 } // namespace bt

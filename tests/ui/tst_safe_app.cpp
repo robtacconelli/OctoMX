@@ -12,6 +12,7 @@
 // src/app/main.cpp and mx/quit_signals.cpp).
 #include <QtCore/QCryptographicHash>
 #include <QtCore/QDir>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QFile>
 #include <QtCore/QProcess>
 #include <QtTest/QTest>
@@ -19,6 +20,8 @@
 #include "test_server.h"
 
 #ifndef Q_OS_WIN
+#include <sys/stat.h>
+
 #include <csignal>
 #endif
 
@@ -49,6 +52,7 @@ private slots:
     void sigkill() { scenario(QStringLiteral("sigkill")); }
     void slowquit() { scenario(QStringLiteral("slowquit")); }
     void closenow() { scenario(QStringLiteral("closenow")); }
+    void brokenPipe();
 
 private:
     void scenario(const QString &how);
@@ -142,7 +146,43 @@ void TstSafeApp::scenario(const QString &how)
     QVERIFY2(QTest::qWaitFor([&] { return partBytes() >= (qint64(8) << 20); }, 60000), "the download did not start");
     if (how == QLatin1String("sigterm")) ::kill(pid_t(a.processId()), SIGTERM);   // the program this test started
     else if (how == QLatin1String("sigkill")) ::kill(pid_t(a.processId()), SIGKILL);
-    QVERIFY(a.waitForFinished(180000));
+    if (how == QLatin1String("slowquit")) {
+        // [mac-617] the slow quit writes every piece the network handed over before the quit, one by one, each 60 ms
+        // late: how long that takes follows the number of pieces, not the bytes. With loopback segments of 1500 bytes
+        // (the Mac test machines, .github/workflows) the pieces are small and many: the Mac runners wrote for about 110 s
+        // to more than 180 s, Linux for 25 to 35 s. The wait goes on while the program writes to the part file (its
+        // blocks on the disk or its time of change move) and ends with a fault when nothing is written for 60 s, or at
+        // 9 minutes (the program's own last resort is 10)
+        auto written = [&] {
+            QList<qint64> sig;
+            for (const QFileInfo &fi : QDir(profile + QStringLiteral("/incomplete")).entryInfoList({QStringLiteral("*.part")}, QDir::Files)) {
+                struct stat st {};
+                sig << (::stat(QFile::encodeName(fi.filePath()).constData(), &st) == 0 ? qint64(st.st_blocks) : -1)
+                    << fi.lastModified().toMSecsSinceEpoch();
+            }
+            return sig << QFileInfo(incoming).size();
+        };
+        QElapsedTimer all, still;
+        all.start();
+        still.start();
+        QList<qint64> last = written();
+        while (a.state() != QProcess::NotRunning && !a.waitForFinished(1000)) {
+            if (const QList<qint64> now = written(); now != last) {
+                last = now;
+                still.restart();
+            }
+            if (still.elapsed() > 60000 || all.elapsed() > 540000) break;
+        }
+        const QString said = QString::fromUtf8(readAll(profile + QStringLiteral("/stdout.txt")));
+        const qsizetype at = said.indexOf(QLatin1String("safe quit: waited"));
+        qInfo("slowquit: ended %lld s after the download was seen%s%s", all.elapsed() / 1000, at >= 0 ? ", the program: " : "",
+              at >= 0 ? qPrintable(said.mid(at, said.indexOf(QLatin1Char('\n'), at) - at)) : "");
+        QVERIFY2(a.state() == QProcess::NotRunning,
+                 qPrintable(QStringLiteral("still running after %1 s, nothing written for %2 s; its log:\n%3")
+                                .arg(all.elapsed() / 1000).arg(still.elapsed() / 1000).arg(QString::fromUtf8(readAll(log)).right(1500))));
+    } else {
+        QVERIFY(a.waitForFinished(180000));
+    }
     const QString text = QString::fromUtf8(readAll(log));
     const QString out = QString::fromUtf8(readAll(profile + QStringLiteral("/stdout.txt")));
     if (how == QLatin1String("sigkill")) {
@@ -185,6 +225,30 @@ void TstSafeApp::scenario(const QString &how)
     QCOMPARE(announced(), before);
     QVERIFY(!QFileInfo::exists(profile + QStringLiteral("/octomx.running")));
     QCOMPARE(QDir(profile + QStringLiteral("/incoming")).entryList(QDir::Files | QDir::Hidden), QStringList{QStringLiteral("safe-app.bin")});
+}
+
+// [macsafe-618] SIGPIPE is ignored from the start of main(), not only once Qt has written to a TCP socket: the program,
+// told to start with no download and no network of its own in use, gets SIGPIPE as soon as its log is there and again
+// over two seconds, and goes on; SIGTERM then ends it safely
+void TstSafeApp::brokenPipe()
+{
+    const QString profile = root() + QStringLiteral("/brokenpipe");
+    QDir(profile).removeRecursively();
+    writeSettings(profile);
+    const QString log = profile + QStringLiteral("/logs/octomx.log");
+    QProcess a;
+    QVERIFY(startApp(a, profile, {QStringLiteral("wait 600000")}, {}));
+    QVERIFY2(QTest::qWaitFor([&] { return QFileInfo::exists(log) || a.state() == QProcess::NotRunning; }, 30000), "no log");
+    for (int i = 0; i < 5 && a.state() == QProcess::Running; ++i) {
+        ::kill(pid_t(a.processId()), SIGPIPE);   // the program this test started
+        QTest::qWait(500);
+    }
+    QVERIFY2(a.state() == QProcess::Running,
+             qPrintable(QStringLiteral("ended (exit status %1, code %2) by SIGPIPE").arg(int(a.exitStatus())).arg(a.exitCode())));
+    ::kill(pid_t(a.processId()), SIGTERM);
+    QVERIFY(a.waitForFinished(60000));
+    QCOMPARE(a.exitStatus(), QProcess::NormalExit);
+    QCOMPARE(a.exitCode(), 0);
 }
 
 QTEST_GUILESS_MAIN(TstSafeApp)

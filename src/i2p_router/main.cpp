@@ -14,6 +14,7 @@
 //         tunnels of OctoMX's destinations, and what it passes on for others: passed=)
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -147,6 +148,11 @@ bool SAMClientAllowed(const boost::asio::ip::tcp::endpoint &from, const boost::a
 
 int main(int argc, char **argv)
 {
+#ifndef _WIN32
+    // [macsafe-618] as OctoMX (mx::ignoreBrokenPipe): a socket or pipe whose other end is gone fails a write instead of
+    // ending the program; when OctoMX is gone the end of stdin ends it (readCommands)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--any-client") g_anyClient = true;
     if (argc > 1 && std::string(argv[1]) == "--version") {

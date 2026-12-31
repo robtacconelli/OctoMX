@@ -46,7 +46,112 @@ struct HashGate::Disk {
     int changes = 0;                 // state changes since that line
 };
 
+// ------------------------------------------------------------------------------------------- [pub-618] PressureHold
+// the system's figures; MX_GATE_PRESSURE=0 (every ctest test, CMakeLists.txt): none, so that a test's pace does not
+// depend on what else the computer that runs it does (rows that test the back-off bring their own, setPressure)
+static pressure::Now systemPressure()
+{
+    static const bool off = qgetenv("MX_GATE_PRESSURE").trimmed() == "0";
+    return off ? pressure::Now{} : pressure::system();
+}
+
+PressureHold::PressureHold(Source source, Clock clock)
+    : m_source(source ? std::move(source) : Source(systemPressure))
+    , m_clock(clock ? std::move(clock) : Clock([] { return nowUs() / 1000; }))
+{
+}
+
+qint64 PressureHold::restUs(Level level, qint64 workUs)
+{
+    return level == Level::Slow ? std::clamp<qint64>(4 * workUs, 0, 5000000) : 0;
+}
+
+PressureHold::Level PressureHold::level(QString *log)
+{
+    const qint64 now = m_clock();
+    if (m_askedMs >= 0 && now - m_askedMs < kAskEveryMs) return m_level;
+    m_askedMs = now;
+    // round 3: memory only (the disks' figure counts our own reader waiting for its blocks: see the header)
+    const pressure::Now p = m_source();
+    const double memory = p.memory.known ? p.memory.some.avg10 : 0;
+    const Level before = m_level;
+    if (m_standing && memory < kStandEndMemory) m_standing = false;
+    if (!m_standing && memory > kStandMemory) {
+        m_standing = true;
+        m_standSinceMs = now;
+        m_sliceUntilMs = -1;
+    }
+    Level next = Level::None;
+    if (m_standing) {
+        if (m_sliceUntilMs >= 0 && now >= m_sliceUntilMs) {   // the slice of work is over: standing again
+            m_sliceUntilMs = -1;
+            m_standSinceMs = now;
+        }
+        if (m_sliceUntilMs < 0 && now - m_standSinceMs >= kStandMaxMs) m_sliceUntilMs = now + kSliceMs;
+        next = m_sliceUntilMs >= 0 ? Level::Slow : Level::Stand;
+    } else if (memory > kSlowMemory || (before != Level::None && memory >= kCalmMemory)) {
+        next = Level::Slow;
+    }
+    // the time stood still, for the line at the end
+    if (next == Level::Stand && m_stoodFromMs < 0) m_stoodFromMs = now;
+    if (next != Level::Stand && m_stoodFromMs >= 0) {
+        m_stoodMs += now - m_stoodFromMs;
+        m_stoodFromMs = -1;
+    }
+    m_level = next;
+    // one start line per episode; its end line after kQuietEndMs without pressure
+    if (next != Level::None) {
+        m_calmSinceMs = -1;
+        if (!m_episode) {
+            m_episode = true;
+            m_heldSinceMs = now;
+            m_stoodMs = 0;
+            if (log)
+                *log = QStringLiteral("hashing of the shares holds back: programs wait for memory %1 % of the time (%2)")
+                           .arg(QString::number(memory, 'f', 1),
+                                next == Level::Stand ? QStringLiteral("it stands still until memory is under 10 %")
+                                                     : QStringLiteral("it rests four times as long as it works"));
+        }
+    } else if (m_episode) {
+        if (m_calmSinceMs < 0) m_calmSinceMs = now;
+        if (now - m_calmSinceMs >= kQuietEndMs) {
+            m_episode = false;
+            if (log)
+                *log = QStringLiteral("hashing of the shares goes on at its pace: programs wait for memory %1 % of the time (held back %2 s, of them %3 s standing still)")
+                           .arg(QString::number(memory, 'f', 1), QString::number((m_calmSinceMs - m_heldSinceMs) / 1000),
+                                QString::number(m_stoodMs / 1000));
+        }
+    }
+    return m_level;
+}
+
+// ------------------------------------------------------------------------------------------- HashGate
 HashGate::HashGate() = default;
+
+void HashGate::setPressure(PressureHold::Source source, PressureHold::Clock clock)
+{
+    std::lock_guard<std::mutex> l(m_mutex);
+    m_pressure = PressureHold(source ? std::move(source) : PressureHold::Source([] { return pressure::Now{}; }), std::move(clock));
+    m_pressureLevel = int(PressureHold::Level::None);
+}
+
+void HashGate::setOnPressureHeld(std::function<void()> changed)
+{
+    std::lock_guard<std::mutex> l(m_mutex);
+    m_onPressureHeld = std::move(changed);
+}
+
+// [pub-618] the background reading only: never a finished download's own hashes (prompt) nor Verify File (asked)
+void HashGate::askPressureLocked(const Job &job)
+{
+    if (job.prompt || job.asked) return;
+    QString line;
+    const PressureHold::Level level = m_pressure.level(&line);
+    if (!line.isEmpty()) qCInfo(lcHashGate).noquote() << line;
+    const bool was = m_pressureLevel.load() != int(PressureHold::Level::None);
+    m_pressureLevel = int(level);
+    if (was != (level != PressureHold::Level::None) && m_onPressureHeld) m_onPressureHeld();   // the status says it
+}
 HashGate::~HashGate() = default;
 
 void HashGate::setSystem(std::shared_ptr<DiskSystem> system)
@@ -71,6 +176,20 @@ void HashGate::onFile(const Job &job, const QString &path)
 {
     std::unique_lock<std::mutex> l(m_mutex);
     job.path = path;
+    if (job.last && !job.prompt && !job.asked) {   // [pub-618] review 3: the turn of its disk
+        if (!m_system) m_system = DiskSystem::real();
+        const auto sys = m_system;
+        l.unlock();
+        const DiskSystem::Disk info = sys->diskOf(path);   // a stat; the rest once per file system
+        l.lock();
+        // not found ("?") is the turn of the files not looked up (""): one line for all the unknown
+        const QString key = info.key == QLatin1String("?") ? QString() : info.key;
+        if (key != job.turnDisk) dropTurnsLocked(job);   // a turn on the disk of its last file
+        job.turnDisk = key;
+        job.turnFree = info.kind == QLatin1String("ssd") || info.kind == QLatin1String("nvme");
+        if (job.turnFree) dropTurnsLocked(job);
+    }
+    takeTurnLocked(job);
     // [hash-612c] off: nothing is looked up and no controller is made (6.11); pace() finds the disk when the
     // control is switched on while this file is read
     job.disk = m_byDisk ? attach(l, path) : -1;
@@ -243,13 +362,22 @@ void HashGate::setBulkJobs(int n)
 
 void HashGate::cancel(Job &job)
 {
-    { std::lock_guard<std::mutex> l(m_mutex); job.cancelled = true; }
+    {
+        std::lock_guard<std::mutex> l(m_mutex);
+        job.cancelled = true;
+        dropTurnsLocked(job);   // [pub-618]
+        dropPlaceLocked(job);   // [onereader-618]
+    }
     m_cond.notify_all();
 }
 
 void HashGate::promote(Job &job)
 {
-    { std::lock_guard<std::mutex> l(m_mutex); job.prompt = true; }
+    {
+        std::lock_guard<std::mutex> l(m_mutex);
+        job.prompt = true;
+        dropPlaceLocked(job);   // [onereader-618] a prompt job is not counted
+    }
     m_cond.notify_all();
 }
 
@@ -264,13 +392,141 @@ void HashGate::reset()
     std::lock_guard<std::mutex> l(m_mutex);
     m_cancelled = false;
     m_bulkJobs = 0;
+    m_places.clear();   // [onereader-618] the jobs of before are cancelled
+}
+
+// ------------------------------------------------------------------------------------------- [onereader-618] places
+void HashGate::setReaders(int n)
+{
+    { std::lock_guard<std::mutex> l(m_mutex); m_readers = qMax(1, n); }
+    m_cond.notify_all();
+}
+
+int HashGate::readersNow() const
+{
+    std::lock_guard<std::mutex> l(m_mutex);
+    const qint64 now = nowUs();
+    return int(std::count_if(m_places.begin(), m_places.end(), [now](const Place &p) { return now - p.touchUs < kTurnStaleUs; }));
+}
+
+int HashGate::readersWaiting() const
+{
+    std::lock_guard<std::mutex> l(m_mutex);
+    return int(m_line.size());
+}
+
+bool HashGate::holdsPlaceLocked(const Job &job) const
+{
+    return std::any_of(m_places.begin(), m_places.end(), [&job](const Place &p) { return p.job == &job; });
+}
+
+void HashGate::dropPlaceLocked(const Job &job)
+{
+    m_places.erase(std::remove_if(m_places.begin(), m_places.end(), [&job](const Place &p) { return p.job == &job; }), m_places.end());
+}
+
+int HashGate::libraryWantsLocked() const
+{
+    const int has = int(std::count_if(m_places.begin(), m_places.end(), [](const Place &p) { return !p.last; }));
+    return qMax(0, qMin(m_bulkJobs, m_readers) - has);
+}
+
+bool HashGate::yieldsLocked(const Job &job) const
+{
+    if (!job.last) return false;
+    if (turnTakenLocked(job)) return true;
+    // the library's pass wants a place and none is free: a last job that reads gives its own
+    const int free = m_readers - int(m_places.size());
+    return holdsPlaceLocked(job) && libraryWantsLocked() > free;
+}
+
+bool HashGate::placeBarredLocked(const Job &job) const
+{
+    const qint64 now = nowUs();
+    for (Place &p : m_places)
+        if (p.job == &job) {
+            p.touchUs = now;
+            return false;
+        }
+    // a job that ended without a word (no fileDone): its place is free after kTurnStale
+    m_places.erase(std::remove_if(m_places.begin(), m_places.end(), [now](const Place &p) { return now - p.touchUs >= kTurnStaleUs; }),
+                   m_places.end());
+    // the library's pass first: a last job only in a place it leaves; then first come first served, among those that
+    // could go now (a last job that waits for its disk's turn keeps no place from another)
+    int left = m_readers - int(m_places.size()) - (job.last ? libraryWantsLocked() : 0);
+    for (const Job *j : m_line) {
+        if (left <= 0) break;
+        if (j == &job) break;
+        if (j->cancelled || j->last != job.last || holdsPlaceLocked(*j) || (j->last && turnTakenLocked(*j))) continue;
+        --left;
+    }
+    if (left <= 0) return true;
+    m_places.push_back({&job, now, job.last});
+    return false;
 }
 
 bool HashGate::mustWaitLocked(const Job &job) const
 {
     // [hash-614] a rename holds its file: every job lets go of it, also one somebody waits for
     if (background::heldFile(job.path)) return true;
-    return !job.prompt && !job.asked && (m_paused || m_promptJobs > 0 || (job.last && m_bulkJobs > 0));
+    if (job.prompt || job.asked) return false;
+    // [pub-618] round 3: standing still for the memory is a pause: the file is closed meanwhile (askPressureLocked)
+    if (m_paused || m_promptJobs > 0 || m_pressureLevel.load() == int(PressureHold::Level::Stand) || yieldsLocked(job)) return true;
+    return placeBarredLocked(job);   // [onereader-618] one number for all background readers; "go" takes the place
+}
+
+// [pub-618] the turn of the long reads
+bool HashGate::turnTakenLocked(const Job &job) const
+{
+    if (job.turnFree) return false;   // review 3: a disk without heads
+    const auto it = m_turns.find(job.turnDisk);
+    return it != m_turns.end() && it->second.job && it->second.job != &job && nowUs() - it->second.touchUs < kTurnStaleUs;
+}
+
+void HashGate::takeTurnLocked(const Job &job)
+{
+    if (!job.last || job.prompt || job.asked || job.turnFree) return;
+    Turn &t = m_turns[job.turnDisk];
+    if (t.job == &job) {
+        t.touchUs = nowUs();
+    } else if (!turnTakenLocked(job)) {
+        t.job = &job;
+        t.bytes = 0;
+        t.touchUs = nowUs();
+    }
+}
+
+void HashGate::passTurnLocked(Turn &t)
+{
+    // review 2: the one handed the turn stays in the line until it leaves wait() (it may still wait, for the library;
+    // robbed of the turn by the stale rule meanwhile, it is still the first in the line)
+    const auto next = std::find_if(t.queue.begin(), t.queue.end(), [&t](const Job *j) { return j != t.job; });
+    t.job = next == t.queue.end() ? nullptr : *next;
+    t.bytes = 0;
+    t.touchUs = nowUs();
+}
+
+void HashGate::dropTurnsLocked(const Job &job)
+{
+    for (auto &kv : m_turns)
+        if (kv.second.job == &job) passTurnLocked(kv.second);
+}
+
+void HashGate::fileDone(const Job &job)
+{
+    {
+        std::lock_guard<std::mutex> l(m_mutex);
+        dropTurnsLocked(job);
+        dropPlaceLocked(job);   // [onereader-618]
+    }
+    m_cond.notify_all();
+}
+
+bool HashGate::hasTurn(const Job &job) const
+{
+    std::lock_guard<std::mutex> l(m_mutex);
+    const auto it = m_turns.find(job.turnDisk);
+    return it != m_turns.end() && it->second.job == &job;
 }
 
 quint64 HashGate::hold(const QString &path)
@@ -309,8 +565,43 @@ bool HashGate::mustWait(const Job &job) const
 bool HashGate::wait(const Job &job)
 {
     std::unique_lock<std::mutex> l(m_mutex);
-    m_cond.wait(l, [&] { return m_cancelled || job.cancelled || !mustWaitLocked(job); });
-    return !m_cancelled && !job.cancelled;
+    // [pub-618] a last job waits in line for the turn; it is looked at again when the one that has it went quiet
+    const QString disk = job.turnDisk;   // set by onFile() on this thread, before
+    if (job.last && !job.turnFree) {
+        std::vector<const Job *> &queue = m_turns[disk].queue;
+        if (std::find(queue.begin(), queue.end(), &job) == queue.end()) queue.push_back(&job);
+    }
+    // [onereader-618] in the line for a place, in the order it came (also with a place: it keeps it while everybody
+    // stands still, and stays in the line if it gives it up)
+    const bool background = !job.prompt && !job.asked;
+    if (background && std::find(m_line.begin(), m_line.end(), &job) == m_line.end()) m_line.push_back(&job);
+    askPressureLocked(job);
+    bool stood = false;
+    while (!(m_cancelled || job.cancelled || !mustWaitLocked(job))) {
+        stood = stood || m_pressureLevel.load() == int(PressureHold::Level::Stand);
+        for (Place &p : m_places)
+            if (p.job == &job) p.touchUs = nowUs();      // standing still keeps its place
+        if (yieldsLocked(job) && holdsPlaceLocked(job)) {   // the library's pass, or its disk's turn: the place goes
+            dropPlaceLocked(job);
+            m_cond.notify_all();
+        }
+        m_cond.wait_for(l, std::chrono::seconds(1));
+        askPressureLocked(job);   // [pub-618] once a second: the end of a stand is seen within a second
+    }
+    m_line.erase(std::remove(m_line.begin(), m_line.end(), &job), m_line.end());
+    if (stood) m_lastWait.stood = true;
+    const auto it = m_turns.find(disk);
+    if (it != m_turns.end()) it->second.queue.erase(std::remove(it->second.queue.begin(), it->second.queue.end(), &job), it->second.queue.end());
+    const bool go = !m_cancelled && !job.cancelled;
+    if (go) {
+        takeTurnLocked(job);
+    } else {
+        dropTurnsLocked(job);
+        dropPlaceLocked(job);   // [onereader-618]
+        l.unlock();
+        m_cond.notify_all();
+    }
+    return go;
 }
 
 qint64 HashGate::restUs(Load load, qint64 workUs, qint64 readUs)
@@ -324,6 +615,17 @@ qint64 HashGate::restUs(Load load, qint64 workUs, qint64 readUs)
 bool HashGate::pace(const Job &job, qint64 bytes, qint64 workUs, qint64 readUs)
 {
     std::unique_lock<std::mutex> l(m_mutex);
+    if (job.last && !job.prompt && !job.asked) {   // [pub-618] the turn of the long reads, a slice at most while another waits
+        takeTurnLocked(job);
+        const auto it = m_turns.find(job.turnDisk);
+        if (it != m_turns.end() && it->second.job == &job && (it->second.bytes += bytes) >= kTurnSlice) {
+            const std::vector<const Job *> &queue = it->second.queue;
+            if (std::any_of(queue.begin(), queue.end(), [&job](const Job *j) { return j != &job; })) {
+                passTurnLocked(it->second);
+                m_cond.notify_all();
+            }
+        }
+    }
     // [hash-612] the disk below: its bytes, its read times, a step at most every half second. [hash-612c] Only
     // with the control on; switched on while this file is read: its disk is found now
     if (m_byDisk && job.disk < 0 && !job.path.isEmpty()) job.disk = attach(l, job.path);
@@ -360,11 +662,20 @@ bool HashGate::pace(const Job &job, qint64 bytes, qint64 workUs, qint64 readUs)
         if (m_cancelled || job.cancelled) return false;
         // a pause is the caller's to handle. [hash-614b] Not for an asked job (Verify File): it never stands still, also
         // not for a rename's hold (it does not ask mustWait), so it keeps its pace under one
+        askPressureLocked(job);   // [pub-618] once a second at most; Stand makes mustWait true
         if (job.prompt || (!job.asked && mustWaitLocked(job))) return true;
         // every change (a download that started or ended, another limit) is looked at again at once
         qint64 until = job.asked ? start : start + restUs(m_load, workUs, readUs);
         w.restUs = until - start;
-        w.limitUs = w.diskUs = w.holdUs = 0;
+        w.limitUs = w.diskUs = w.holdUs = w.pressureUs = 0;
+        // [pub-618] the system's pressure: background reading only (never a finished download's own hashes, prompt,
+        // which returned above, nor Verify File, asked). Stand: mustWait above, the caller closes the file and waits
+        if (!job.asked) {
+            if (m_pressureLevel.load() == int(PressureHold::Level::Slow)) {
+                w.pressureUs = PressureHold::restUs(PressureHold::Level::Slow, workUs);
+                until = qMax(until, start + w.pressureUs);
+            }
+        }
         if (limitNow > 0 && m_limit == limitNow) {
             until = qMax(until, paidUs);
             w.limitUs = paidUs - start;

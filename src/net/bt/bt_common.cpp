@@ -12,11 +12,13 @@
 #include <QtCore/QMutex>
 #include <QtCore/QRandomGenerator>
 #include <QtCore/QSaveFile>
+#include <QtCore/QTemporaryFile>
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QUdpSocket>
 
 #include <atomic>
+#include <filesystem>
 
 #include <libtorrent/add_torrent_params.hpp>
 #include <libtorrent/alert.hpp>
@@ -129,6 +131,8 @@ QVariantMap Record::toVariant() const
         m.insert(QStringLiteral("seededPath"), seededPath);
     if (seededMtimeMs > 0)   // [seedkeep-617]
         m.insert(QStringLiteral("seededMtimeMs"), seededMtimeMs);
+    if (!contentKey.isEmpty())   // [onepass-618]
+        m.insert(QStringLiteral("contentKey"), contentKey);
     if (seedLimitReached)
         m.insert(QStringLiteral("seedLimitReached"), true);
     if (seedBaseUpload > 0 || seedBaseSecs > 0) {   // [iss-47]
@@ -159,6 +163,8 @@ QVariantMap Record::toVariant() const
     };
     if (!names.isEmpty())
         m.insert(QStringLiteral("names"), namesMap(names));
+    if (!sharedAt.isEmpty())   // [btfix11-618]
+        m.insert(QStringLiteral("sharedAt"), namesMap(sharedAt));
     if (!namesTo.isEmpty())
         m.insert(QStringLiteral("namesTo"), namesMap(namesTo));
     if (!namesFrom.isEmpty())
@@ -175,9 +181,13 @@ QVariantMap Record::toVariant() const
         m.insert(QStringLiteral("movingOwn"), own);
         if (!movingFromRoot.isEmpty())
             m.insert(QStringLiteral("movingFromRoot"), movingFromRoot);
+        if (!movingToRoot.isEmpty())   // [btaway-618] round 6
+            m.insert(QStringLiteral("movingToRoot"), movingToRoot);
     }
     if (fullCheck)
         m.insert(QStringLiteral("fullCheck"), true);
+    if (takePending)   // [btaway-618] review r6
+        m.insert(QStringLiteral("takePending"), true);
     if (afterRename)
         m.insert(QStringLiteral("afterRename"), afterRename);
     if (namesUntold)
@@ -216,8 +226,38 @@ QVariantMap Record::toVariant() const
             w << i;
         m.insert(QStringLiteral("wantFiles"), w);
     }
+    if (wishKnown) {   // [btaway-618] round 6
+        QVariantList w;
+        for (int i : wish)
+            w << i;
+        m.insert(QStringLiteral("wish"), w);
+    }
+    if (completeKnown)   // [btaway-618] round 6
+        m.insert(QStringLiteral("complete"), complete);
     if (!drop.isEmpty())   // [frag-611]
         m.insert(QStringLiteral("drop"), drop);
+    if (!dataDrive.isEmpty()) {   // [btaway-618]
+        m.insert(QStringLiteral("dataDrive"), dataDrive);
+        m.insert(QStringLiteral("dataDriveOf"), dataDriveOf);
+    }
+    if (!leftOwn.isEmpty()) {   // [btaway-618] round 5
+        QVariantMap o;
+        for (auto it = leftOwn.cbegin(); it != leftOwn.cend(); ++it)
+            o.insert(QString::number(it.key()), it.value());
+        m.insert(QStringLiteral("leftOwn"), o);
+    }
+    if (!changedKept.isEmpty()) {   // [btaway-618] round 8c
+        QVariantMap o;
+        for (auto it = changedKept.cbegin(); it != changedKept.cend(); ++it)
+            o.insert(QString::number(it.key()), it.value());
+        m.insert(QStringLiteral("changedKept"), o);
+    }
+    if (!freeNamed.isEmpty()) {   // [btaway-618]
+        QVariantList f;
+        for (int i : freeNamed)
+            f << i;
+        m.insert(QStringLiteral("freeNamed"), f);
+    }
     if (!absent.isEmpty()) {   // [frag-611]
         QVariantList a;
         for (int i : absent)
@@ -243,6 +283,7 @@ Record Record::fromVariant(const QVariantMap &m)
     r.priority = m.value(QStringLiteral("priority")).toInt();
     r.seededPath = m.value(QStringLiteral("seededPath")).toString();
     r.seededMtimeMs = m.value(QStringLiteral("seededMtimeMs")).toLongLong();   // [seedkeep-617]
+    r.contentKey = m.value(QStringLiteral("contentKey")).toString();   // [onepass-618]
     r.seedLimitReached = m.value(QStringLiteral("seedLimitReached")).toBool();
     r.seedBaseUpload = qMax<qint64>(0, m.value(QStringLiteral("seedBaseUpload")).toLongLong());   // [iss-47]
     r.seedBaseSecs = qMax<qint64>(0, m.value(QStringLiteral("seedBaseSecs")).toLongLong());
@@ -282,6 +323,7 @@ Record Record::fromVariant(const QVariantMap &m)
         return n;
     };
     r.names = namesOf(m.value(QStringLiteral("names")).toMap());
+    r.sharedAt = namesOf(m.value(QStringLiteral("sharedAt")).toMap());   // [btfix11-618]
     r.namesTo = namesOf(m.value(QStringLiteral("namesTo")).toMap());
     r.namesFrom = namesOf(m.value(QStringLiteral("namesFrom")).toMap());
     r.heldRun = qBound(0, m.value(QStringLiteral("heldRun")).toInt(), 3);
@@ -289,6 +331,7 @@ Record Record::fromVariant(const QVariantMap &m)
     if (!r.movingTo.isEmpty()) {   // [net-611]
         r.movingSince = m.value(QStringLiteral("movingSince")).toLongLong();
         r.movingFromRoot = m.value(QStringLiteral("movingFromRoot")).toString();
+        r.movingToRoot = m.value(QStringLiteral("movingToRoot")).toString();   // [btaway-618] round 6
         const QVariantMap own = m.value(QStringLiteral("movingOwn")).toMap();
         for (auto it = own.cbegin(); it != own.cend(); ++it) {
             bool ok = false;
@@ -298,6 +341,7 @@ Record Record::fromVariant(const QVariantMap &m)
         }
     }
     r.fullCheck = m.value(QStringLiteral("fullCheck")).toBool();
+    r.takePending = m.value(QStringLiteral("takePending")).toBool();   // [btaway-618] review r6
     r.afterRename = m.value(QStringLiteral("afterRename")).toInt() & 15;
     r.namesUntold = m.value(QStringLiteral("namesUntold")).toBool();   // [readd-617] r4
     r.addKey = m.value(QStringLiteral("addKey")).toString();   // [readd-617] r8
@@ -310,7 +354,32 @@ Record Record::fromVariant(const QVariantMap &m)
     for (const QVariant &v : m.value(QStringLiteral("wantFiles")).toList())
         if (v.toInt() >= -1)
             r.wantFiles << v.toInt();
+    r.wishKnown = m.contains(QStringLiteral("wish"));   // [btaway-618] round 6
+    for (const QVariant &v : m.value(QStringLiteral("wish")).toList())
+        if (v.toInt() >= 0)
+            r.wish << v.toInt();
+    r.completeKnown = m.contains(QStringLiteral("complete"));   // [btaway-618] round 6
+    r.complete = m.value(QStringLiteral("complete")).toBool();
     r.drop = m.value(QStringLiteral("drop")).toMap();   // [frag-611]
+    r.dataDrive = m.value(QStringLiteral("dataDrive")).toString();   // [btaway-618]
+    r.dataDriveOf = m.value(QStringLiteral("dataDriveOf")).toString();
+    for (const QVariant &v : m.value(QStringLiteral("freeNamed")).toList())   // [btaway-618]
+        if (v.toInt() >= 0)
+            r.freeNamed.insert(v.toInt());
+    const QVariantMap left = m.value(QStringLiteral("leftOwn")).toMap();   // [btaway-618] round 5
+    for (auto it = left.cbegin(); it != left.cend(); ++it) {
+        bool ok = false;
+        const int i = it.key().toInt(&ok);
+        if (ok && i >= 0)
+            r.leftOwn.insert(i, it.value().toMap());
+    }
+    const QVariantMap kept = m.value(QStringLiteral("changedKept")).toMap();   // [btaway-618] round 8c
+    for (auto it = kept.cbegin(); it != kept.cend(); ++it) {
+        bool ok = false;
+        const int i = it.key().toInt(&ok);
+        if (ok && i >= 0)
+            r.changedKept.insert(i, it.value().toMap());
+    }
     for (const QVariant &v : m.value(QStringLiteral("absent")).toList())   // [frag-611]
         if (v.toInt() >= 0)
             r.absent.insert(v.toInt());
@@ -575,6 +644,10 @@ lt::settings_pack makeSettingsPack(const Config &c, bool online, int port, const
     p.set_int(sp::send_buffer_watermark, 64 * 1024);
     p.set_int(sp::checking_mem_usage, 1024);      // 16 KiB blocks = 16 MiB read ahead by a hash check
     applyI2pSettings(p, c);   // [i2p-1]
+    // [btaway-618] round 8 test seam: libtorrent ends the upload mode of an AUTO-MANAGED torrent by itself after this many
+    // seconds (torrent::second_tick, 600 by default): the rows of the holds wait past it (they must stay upload-only)
+    if (const int s = qEnvironmentVariableIntValue("MX_TEST_DISK_RETRY_S"); Q_UNLIKELY(s > 0))
+        p.set_int(sp::optimistic_disk_retry, s);
     return p;
 }
 
@@ -690,11 +763,37 @@ bool writeFileAtomic(const QString &path, const QByteArray &data, QString *error
     }
     QDir().mkpath(QFileInfo(path).absolutePath());
     if (!synced) {   // QSaveFile syncs the file itself in commit()
-        QFile f(path);
-        if (f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.flush())
+        // [btaway-618] review item 5: not in place (a cut while it was written left a record truncated or empty, and a
+        // record that does not read restored the torrent from its resume data with nothing of what the record said):
+        // a file of its own beside it, then put in its place at once (POSIX rename; MoveFileExW with
+        // MOVEFILE_REPLACE_EXISTING on Windows). No sync: a cut leaves the old file or the new one, the new one maybe
+        // damaged by a disk that had not written it yet (a record that does not read holds its torrent: restoreRecord)
+        QString tmpPath;
+        {   // the object ends before the rename: Windows renames no open file
+            QTemporaryFile tmp(path + QStringLiteral(".XXXXXX"));
+            tmp.setAutoRemove(false);
+            if (!tmp.open() || tmp.write(data) != data.size() || !tmp.flush()) {
+                if (error)
+                    *error = tmp.errorString();
+                tmp.remove();
+                return false;
+            }
+            tmpPath = tmp.fileName();
+        }
+#ifdef MX_TEST_HOOKS
+        // test seam (tst_bt_drop): a cut between the write of the new file and its rename
+        if (Q_UNLIKELY(qEnvironmentVariableIsSet("MX_TEST_STOP_BEFORE_RENAME"))
+            && path.endsWith(qEnvironmentVariable("MX_TEST_STOP_BEFORE_RENAME")))
+            return true;
+#endif
+        std::error_code ec;
+        std::filesystem::rename(std::filesystem::path(QDir::toNativeSeparators(tmpPath).toStdWString()),
+                                std::filesystem::path(QDir::toNativeSeparators(path).toStdWString()), ec);
+        if (!ec)
             return true;
         if (error)
-            *error = f.errorString();
+            *error = QString::fromStdString(ec.message());
+        QFile::remove(tmpPath);
         return false;
     }
     QSaveFile f(path);

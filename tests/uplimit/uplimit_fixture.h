@@ -53,6 +53,12 @@ struct DownOpts {
     // whether or not it read (-1: never)
     qint64 askBytes = 0;
     qint64 reaskEveryMs = -1;
+    // [stall-618] r2 Gnutella: first only that many bytes of its file, read at firstFileBps; then, once all of them came,
+    // the next file of the uploader on the same connection (kept alive), read at slowBps (0: the whole file at once)
+    qint64 firstFileBytes = 0, firstFileBps = 0;
+    // [i69b-618] eD2k: reads in bursts, burstBytes at once every burstEveryMs (its socket's buffers as one that stops
+    // reading: what it does not read meanwhile waits in them and with the uploader); -1: not in bursts
+    qint64 burstBytes = 0, burstEveryMs = -1;
 };
 
 // one download from the uploader = one upload there
@@ -188,6 +194,8 @@ int ed2kOutOfParts(Down *d);
 bool ed2kConnected(Down *d);
 // [ed2kslots-617] r2 the uploader's connection to it is open (a slow downloader sees the close only after what waits)
 bool ed2kUploaderOpen(Side *side, Down *d);
+// [mac-617] an eD2k downloader asks for nothing more from now on (as DownOpts::stopAskAfterMs, decided later)
+void ed2kStopAsking(Down *d);
 
 std::unique_ptr<Side> makeEd2k();
 std::unique_ptr<Side> makeGnutella();

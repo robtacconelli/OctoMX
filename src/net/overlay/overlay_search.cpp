@@ -93,6 +93,27 @@ void OverlayPlugin::addTorrentHint(SearchSource *out, const QJsonObject &o, cons
     out->extra.insert(QStringLiteral("hint"), true);
 }
 
+// A torrent inside "h" is no hash of the file: the answerer names it, nobody proved that it holds the file. Before this,
+// one answer with a file's real hash and the info-hash of a torrent of the answerer's choosing joined the genuine row
+// and the download ran as that torrent, judged by its pieces only. It is a hint now, as "bt" is.
+void OverlayPlugin::torrentOfHashesAsHint(QList<SearchSource> *out, FileHashes *h, const QString &name, qint64 size) const
+{
+    const QByteArray bt = h->btih;
+    const bool whole = h->btFileIndex < 0;
+    h->btih.clear();
+    h->btFileIndex = -1;
+    if (bt.size() != 20 || !whole) return;   // a file inside a torrent: the torrent's other files are unknown here
+    FileHashes t;
+    t.btih = bt;
+    SearchSource s;
+    s.net = Net::BitTorrent;
+    s.uri = t.toMagnet(name, size);
+    for (const SearchSource &o : std::as_const(*out))
+        if (o.net == Net::BitTorrent && o.uri == s.uri) return;   // "bt" named it already
+    s.extra.insert(QStringLiteral("hint"), true);
+    *out << s;
+}
+
 void OverlayPlugin::setSharedFiles(const QList<SharedFile> &files)
 {
     m_allShared = files;
@@ -130,7 +151,24 @@ void OverlayPlugin::useShared(const QList<SharedFile> &files)
         else
             closeUpload(s, QStringLiteral("unshared"), true, TransferState::Error, MX_TT("Stopped: the file is no longer shared"));
     }
-    if (m_running && before != m_shared.size() && nowMs() - m_lastPresenceMs > 5000) announcePresence();
+    // [chatfiles-618] told again (presence, room heartbeats) from tick(), at most once every filesAnnounceGapMs: it
+    // used to be a presence only, and none when the last one was less than 5 s old (a count that came right
+    // after the start stayed unsaid until the next presence, a minute later)
+    if (before != m_shared.size()) m_filesChanged = true;
+    m_libraryFiles = -1;
+}
+
+int OverlayPlugin::filesToAnnounce() const
+{
+    if (m_haveSharedList || !m_ctx.library || hiddenMode()) return int(m_shared.size());
+    // asked once: a listing copies the whole library under its lock (about 50 ms per 100 000 files), and the count is
+    // read every second (status) and at every hello, heartbeat and re-read of a room list until the first push
+    // [libfix3-618] before the library has its list (a start: the hash cache is read on a thread of its own), the
+    // length of its last one, not 0 (not kept: asked again until the list is there)
+    if (m_libraryFiles < 0)
+        if (const int stored = m_ctx.library->storedSharedCount(); stored >= 0) return qMin(kMaxShared, stored);
+    if (m_libraryFiles < 0) m_libraryFiles = int(qMin<qsizetype>(kMaxShared, m_ctx.library->sharedFiles().size()));
+    return m_libraryFiles;
 }
 
 // [pubview] the OctoMX network has no index of its own: a file is in the list searches are answered from, or not
@@ -272,7 +310,12 @@ void OverlayPlugin::onSearchEnvelope(const QString &uid, const QJsonObject &b)
                 a[QStringLiteral("t")] = QStringLiteral("src");
                 a[QStringLiteral("v")] = kWireVersion;
                 a[QStringLiteral("qid")] = qid;
-                a[QStringLiteral("h")] = hashesToJson(f.hashes);
+                FileHashes fh = f.hashes;
+                if (isPrivateTorrent(fh.btih)) {   // [priv-618] a private torrent is named in its own swarm only
+                    fh.btih.clear();
+                    fh.btFileIndex = -1;
+                }
+                a[QStringLiteral("h")] = hashesToJson(fh);
                 if (const QByteArray bt = seedBtih(f); bt.size() == 20) a[QStringLiteral("bt")] = QString::fromLatin1(bt.toHex());   // [iss-47] round 3
                 a[QStringLiteral("size")] = static_cast<double>(f.size);
                 a[QStringLiteral("n")] = f.name;
@@ -290,7 +333,7 @@ void OverlayPlugin::onSearchEnvelope(const QString &uid, const QJsonObject &b)
         FileHashes all;
         qint64 sz = 0;
         QString name;
-        if (!lookupLocal(h, size, &all, &sz, &name) || !hasMoreThan(all, h)) return;
+        if (!lookupLocal(h, size, &all, &sz, &name, true) || !hasMoreThan(all, h)) return;   // only links we proved
         QJsonObject a;
         a[QStringLiteral("t")] = QStringLiteral("hl");
         a[QStringLiteral("v")] = kWireVersion;
@@ -348,6 +391,11 @@ void OverlayPlugin::onHits(const QString &nodeId, const QJsonObject &o)
         h.bitrateKbps = static_cast<int>(jInt(f, "b", -1));
         h.sampleRateHz = static_cast<int>(jInt(f, "r", -1));
         h.hashes = hashesFromJson(jObj(f, "h"));
+        QList<SearchSource> hints;
+        SearchSource bt;   // [iss-47] round 3
+        addTorrentHint(&bt, f, h.fileName, h.size);
+        if (bt.net == Net::BitTorrent) hints << bt;
+        torrentOfHashesAsHint(&hints, &h.hashes, h.fileName, h.size);
         const QString key = uid + QLatin1Char('/') + (h.hashes.isEmpty() ? h.fileName + QString::number(h.size)
                                                                          : QString::fromLatin1(h.hashes.sha1.toHex() + h.hashes.ed2k.toHex() + h.hashes.sha256.toHex()));
         if (s.seen.contains(key)) continue;
@@ -365,9 +413,7 @@ void OverlayPlugin::onHits(const QString &nodeId, const QJsonObject &o)
         src.totalSlots = static_cast<int>(qBound(qint64(-1), jInt(o, "total", -1), qint64(1000)));
         src.extra.insert(QStringLiteral("node"), nodeId);
         h.sources << src;
-        SearchSource bt;   // [iss-47] round 3
-        addTorrentHint(&bt, f, h.fileName, h.size);
-        if (bt.net == Net::BitTorrent) h.sources << bt;
+        h.sources << hints;
         hits << h;
     }
     if (hits.isEmpty()) return;
@@ -422,7 +468,7 @@ void OverlayPlugin::onSources(const QString &nodeId, const QJsonObject &o)
     for (FindReq &r : m_find)
         if (r.qid == qid) { req = &r; break; }
     if (!req) return;
-    const FileHashes all = hashesFromJson(jObj(o, "h"));
+    FileHashes all = hashesFromJson(jObj(o, "h"));
     const qint64 size = jInt(o, "size", 0);
     if (!all.matches(req->h) || all.conflicts(req->h)) return;
     if (req->size > 0 && size > 0 && size != req->size) return;
@@ -440,19 +486,23 @@ void OverlayPlugin::onSources(const QString &nodeId, const QJsonObject &o)
     src.totalSlots = static_cast<int>(qBound(qint64(-1), jInt(o, "total", -1), qint64(1000)));
     src.extra.insert(QStringLiteral("node"), nodeId);
     const QString downloadId = req->downloadId;
-    if (hasMoreThan(all, req->h)) {
-        req->h.mergeFrom(all);
-        Q_EMIT hashesLearned(downloadId, all);
-    }
+    const QString reqName = req->name;   // req is not used after hashesLearned below: its slots may change m_find
+    const qint64 reqSize = req->size;
     QList<SearchSource> found{src};
     SearchSource bt;   // [iss-47] round 3: the torrent this user seeds the file as
-    addTorrentHint(&bt, o, req->name, req->size > 0 ? req->size : size);
+    addTorrentHint(&bt, o, reqName, reqSize > 0 ? reqSize : size);
     if (bt.net == Net::BitTorrent) found << bt;
+    // a torrent we did not ask by: a hint, never a hash of the download (the engine takes the other kinds as hints too)
+    if (all.btih != req->h.btih) torrentOfHashesAsHint(&found, &all, reqName, reqSize > 0 ? reqSize : size);
+    if (hasMoreThan(all, req->h)) {
+        req->h.mergeFrom(all);
+        Q_EMIT hashesLearned(downloadId, all);   // req may be gone from here on
+    }
     Q_EMIT sourcesFound(downloadId, found);
 }
 
 // -------------------------------------------------------------------------------- hash links
-bool OverlayPlugin::lookupLocal(const FileHashes &h, qint64 size, FileHashes *all, qint64 *outSize, QString *name) const
+bool OverlayPlugin::lookupLocal(const FileHashes &h, qint64 size, FileHashes *all, qint64 *outSize, QString *name, bool mineOnly) const
 {
     for (const SharedFile &f : m_shared) {
         if (!f.hashes.matches(h) || (size > 0 && f.size != size)) continue;
@@ -478,6 +528,10 @@ bool OverlayPlugin::lookupLocal(const FileHashes &h, qint64 size, FileHashes *al
     for (int i = m_hashLinks.size() - 1; i >= 0; --i) {
         const HashLink &l = m_hashLinks[i];
         if (!l.h.matches(h) || (size > 0 && l.size > 0 && l.size != size)) continue;
+        // a link another user told us is answered to nobody as ours: before this, a link anyone published was cached
+        // and handed on to every asker as if we had proved it
+        if (mineOnly && !l.mine && !l.seed) continue;
+        if (isPrivateTorrent(l.h.btih)) continue;   // [priv-618]
         *all = l.h;
         // [iss-47] round 3: a link to a torrent of our library names it only while we seed it (paused, library seeding
         // off, the file not shared or its folder away: the other hashes only)
@@ -493,13 +547,19 @@ bool OverlayPlugin::lookupLocal(const FileHashes &h, qint64 size, FileHashes *al
     return false;
 }
 
-void OverlayPlugin::cacheHashLink(const FileHashes &h, qint64 size, const QString &name)
+void OverlayPlugin::cacheHashLink(const FileHashes &h, qint64 size, const QString &name, bool mine)
 {
-    if (hashKinds(h) < 2) return;
+    if (hashKinds(h) < 2 || isPrivateTorrent(h.btih)) return;   // [priv-618] no link to a private torrent is kept
     for (int i = m_hashLinks.size() - 1; i >= 0; --i) {
         HashLink &l = m_hashLinks[i];
         if (l.h.conflicts(h) || !l.h.matches(h) || (l.size > 0 && size > 0 && l.size != size)) continue;
-        l.h.mergeFrom(h);
+        if (!mine && l.mine) {   // ours stays as we proved it: what another user adds to it is not ours
+            l.lastMs = nowMs();
+            return;
+        }
+        if (mine && !l.mine) l.h = h;   // what we proved replaces what we were told
+        else l.h.mergeFrom(h);
+        l.mine = l.mine || mine;
         if (l.size <= 0) l.size = size;
         if (l.name.isEmpty()) l.name = name;
         l.lastMs = nowMs();
@@ -507,7 +567,9 @@ void OverlayPlugin::cacheHashLink(const FileHashes &h, qint64 size, const QStrin
         m_hashLinksDirty = true;
         return;
     }
-    m_hashLinks.append(HashLink{h, size, cleanText(name, 256), nowMs()});
+    HashLink nl{h, size, cleanText(name, 256), nowMs()};
+    nl.mine = mine;
+    m_hashLinks.append(nl);
     while (m_hashLinks.size() > kMaxHashLinks) m_hashLinks.removeFirst();
     m_hashLinksDirty = true;
 }
@@ -518,7 +580,7 @@ void OverlayPlugin::lookupHashLinks(const FileHashes &known, qint64 size)
     FileHashes all;
     qint64 sz = 0;
     QString name;
-    if (lookupLocal(known, size, &all, &sz, &name) && hasMoreThan(all, known) && !all.conflicts(known)) {
+    if (lookupLocal(known, size, &all, &sz, &name, false) && hasMoreThan(all, known) && !all.conflicts(known)) {   // hints
         QTimer::singleShot(0, this, [this, known, all, sz] { Q_EMIT hashLinksFound(known, all, sz); });
     }
     if (!m_running) return;
@@ -547,14 +609,14 @@ void OverlayPlugin::onHashLinkAnswer(const QString &, const QJsonObject &o)
     if (!hasMoreThan(all, it->known)) return;
     const FileHashes known = it->known;
     const qint64 sz = size > 0 ? size : it->size;
-    cacheHashLink(all, sz, QString());
+    cacheHashLink(all, sz, QString(), false);
     Q_EMIT hashLinksFound(known, all, sz);
 }
 
 void OverlayPlugin::publishHashLinks(const FileHashes &all, qint64 size, const QString &name)
 {
-    if (hashKinds(all) < 2 || hiddenMode()) return;
-    cacheHashLink(all, size, name);
+    if (hashKinds(all) < 2 || hiddenMode() || isPrivateTorrent(all.btih)) return;   // [priv-618]
+    cacheHashLink(all, size, name, true);   // our engine and library publish what they proved
     if (!setting(QString(keys::overlay::ShareHashLinks), true).toBool()) return;
     // [iss-47] B11 nobody would hear it now: held until users are here (it was kept here, but never sent)
     if (!m_running || m_hlUsersSinceMs == 0 || nowMs() - m_hlUsersSinceMs < 2000) {
@@ -605,7 +667,7 @@ void OverlayPlugin::onHashLinkPublish(const QJsonObject &b)
     const FileHashes h = hashesFromJson(jObj(b, "h"));
     const qint64 size = jInt(b, "size", 0);
     if (hashKinds(h) < 2 || size <= 0) return;
-    cacheHashLink(h, size, cleanText(jStr(b, "n", 256), 256));
+    cacheHashLink(h, size, cleanText(jStr(b, "n", 256), 256), false);
 }
 
 void OverlayPlugin::loadHashLinks()
@@ -624,6 +686,7 @@ void OverlayPlugin::loadHashLinks()
         l.name = jStr(o, "n", 256);
         l.lastMs = jInt(o, "t", 0);
         l.seed = jBool(o, "o", false);   // [iss-47] round 3
+        l.mine = jBool(o, "m", false);   // a link of a list before 6.18 is taken as heard (ours are published again)
         if (hashKinds(l.h) >= 2) m_hashLinks << l;
         if (m_hashLinks.size() >= kMaxHashLinks) break;
     }
@@ -640,6 +703,7 @@ void OverlayPlugin::saveHashLinks()
         if (!l.name.isEmpty()) o[QStringLiteral("n")] = l.name;
         o[QStringLiteral("t")] = static_cast<double>(l.lastMs);
         if (l.seed) o[QStringLiteral("o")] = true;   // [iss-47] round 3
+        if (l.mine) o[QStringLiteral("m")] = true;
         arr << o;
     }
     QDir().mkpath(m_dataDir);

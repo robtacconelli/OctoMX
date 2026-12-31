@@ -3,6 +3,7 @@
 
 #include <QtCore/QRegularExpression>
 #include <QtCore/QSaveFile>
+#include <QtCore/QScopeGuard>
 
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDataStream>
@@ -18,6 +19,7 @@
 
 #include "ed3k_words.h"
 #include "mx/background.h"
+#include "mx/log_text.h"
 #include "mx/upload_slots.h"
 #include "mxhash/blake3.h"
 
@@ -157,6 +159,7 @@ void ShareIndex::sweep()
             m_seen.remove(k);
             if (kept.contains(root) || m_files.contains(root)) continue;
             m_trees.remove(root);
+            m_treeThere.remove(root);
             const QFileInfo tf(treeFile(root));
             if (tf.exists()) {
                 bytes += tf.size();
@@ -209,6 +212,14 @@ QByteArray ShareIndex::keyOf(const SharedFile &f)
     return h.isEmpty() ? QByteArray() : QByteArray::number(f.size) + '-' + h.toHex();
 }
 
+bool ShareIndex::treeThere(const QByteArray &root)
+{
+    if (m_treeThere.contains(root)) return true;
+    if (!QFile::exists(treeFile(root))) return false;
+    m_treeThere.insert(root);
+    return true;
+}
+
 QString ShareIndex::treeFile(const QByteArray &root) const
 {
     return QDir(m_dir).filePath(QStringLiteral("trees/") + QString::fromLatin1(root.toHex()));
@@ -219,6 +230,7 @@ void ShareIndex::setFiles(const QList<SharedFile> &files)
     m_files.clear();
     m_queue.clear();
     m_queuedPaths.clear();
+    m_waitPass.clear();     // [onepass-618] asked again below, or still waiting for the pass asked (m_asked)
     m_listedKeys.clear();   // [audit-611]
     const qint64 now = sweepNow();
     for (const SharedFile &f : files)
@@ -232,10 +244,7 @@ void ShareIndex::setFiles(const QList<SharedFile> &files)
         if (key.isEmpty() || f.size <= 0) continue;            // not hashed by the library yet
         const QByteArray root = m_roots.value(key);
         if (m_busy && !keyOf(m_reading).isEmpty() && key == keyOf(m_reading) && f.path == m_reading.path) reading = true;   // not read twice
-        else if (root.isEmpty() || (f.size > kBlock && !QFile::exists(treeFile(root)))) {
-            m_queue << f;
-            m_queuedPaths.insert(f.path);
-        }
+        else if (root.isEmpty() || (f.size > kBlock && !treeThere(root))) needTree(f);
         else m_files.insert(root, {root, f});
     }
     // review 2, Medium 1: a file no longer shared (unshared, or its torrent now only over I2P) is not read to its
@@ -269,7 +278,7 @@ QByteArray ShareIndex::rootOf(const SharedFile &f) const
 bool ShareIndex::waitsForTree(const SharedFile &f) const
 {
     // [net-612] by key: the Shared Files page asks for every file (a pass over 10,000 went through the queue each time)
-    return (m_busy && m_reading.path == f.path) || m_queuedPaths.contains(f.path);
+    return (m_busy && m_reading.path == f.path) || m_queuedPaths.contains(f.path) || m_waitPass.contains(f.path);
 }
 
 const SharedRoot *ShareIndex::find(const QByteArray &root) const
@@ -291,6 +300,7 @@ void ShareIndex::next()
         // [ed3k-12] as the library reads the shares: the thread at idle priority for the CPU and the disk, the
         // library's gate between two blocks, the disk cache left to other programs (background::Reader)
         background::lowerThread(background::Level::Idle);
+        const auto turn = qScopeGuard([gate, job] { if (gate) gate->fileDone(*job); });   // [pub-618] the next long read's turn
         QByteArray root, values;
         if (gate) gate->onFile(*job, f.path);   // [hash-614b] its job is this file's now: a rename's hold on the last one does not stop it
         bool ok = !gate || !gate->mustWait(*job) || gate->wait(*job);
@@ -302,8 +312,11 @@ void ShareIndex::next()
         QDateTime mtime;                                         // of the file read from the disk
         if (ok && !path.isEmpty() && before.size() == f.size) {
             mtime = before.lastModified();
-            background::Reader in(kBlock);
-            QByteArray buf(kBlock, Qt::Uninitialized), pending;
+            // [pub-618] read in 2 MiB, as the library and the torrents read: in 256 KiB a hard disk shared with another
+            // reader of the shares spent most of its time seeking between the two files (issue 79: 60 trees to 625 torrents)
+            constexpr qint64 kRead = 8 * kBlock;
+            background::Reader in(kRead);
+            QByteArray buf(kRead, Qt::Uninitialized), pending;
             QElapsedTimer clock;
             ok = in.open(path);
             if (ok && gate) gate->onFile(*job, path);   // [hash-612] the disk below it decides how fast too
@@ -321,16 +334,19 @@ void ShareIndex::next()
                 const qint64 got = in.read(buf.data());
                 const qint64 readUs = clock.nsecsElapsed() / 1000;
                 if (got < 0) { ok = false; break; }
+                if (got) ++ShareIndex::s_diskReads;
                 if (got) pending.append(buf.constData(), got);
                 // whole blocks, the last one shorter
-                while (pending.size() >= kBlock || (got == 0 && !pending.isEmpty())) {
-                    const QByteArrayView d = QByteArrayView(pending).first(qMin<qsizetype>(kBlock, pending.size()));
+                qsizetype used = 0;
+                while (pending.size() - used >= kBlock || (got == 0 && pending.size() > used)) {
+                    const QByteArrayView d = QByteArrayView(pending).sliced(used, qMin<qsizetype>(kBlock, pending.size() - used));
                     ++ShareIndex::s_reads;
                     if (f.size > kBlock) values += hash::Blake3::subtreeCv(d, quint64(at / 1024));
                     else one.add(d);
                     at += d.size();
-                    pending.remove(0, d.size());
+                    used += d.size();
                 }
+                pending.remove(0, used);
                 if (got == 0) break;
                 if (gate && !gate->pace(*job, got, clock.nsecsElapsed() / 1000, readUs)) { ok = false; break; }
                 clock.start();
@@ -358,31 +374,115 @@ void ShareIndex::next()
             if (!self) return;
             self->m_busy = false;
             self->m_reading = {};
-            if (!root.isEmpty() && *gen == mine && self->stillShared(f, mtime)) {
-                bool saved = values.isEmpty();
-                if (!saved) {
-                    QSaveFile t(self->treeFile(root));
-                    saved = t.open(QIODevice::WriteOnly) && t.write(values) == values.size() && t.commit();
-                }
-                if (saved) {
-                    self->m_roots.insert(keyOf(f), root);
-                    self->m_seen[keyOf(f)] = {self->sweepNow(), 0};   // [audit-611]
-                    QFile r(QDir(self->m_dir).filePath(QStringLiteral("roots.txt")));
-                    if (r.open(QIODevice::Append)) r.write(keyOf(f) + ' ' + root.toHex() + '\n');
-                    self->m_files.insert(root, {root, f});
-                    ++self->m_hashedNow;
-                    // the last one of the queue at once (tests, a single new file), else at most once a second
-                    if (self->m_queue.isEmpty()) {
-                        self->m_changeSoon.stop();
-                        emit self->changed();
-                    } else if (!self->m_changeSoon.isActive()) {
-                        self->m_changeSoon.start();
-                    }
-                }
+            // [onepass-618] a pass of the library may have brought this tree meanwhile: not written twice
+            const bool had = self->m_roots.value(keyOf(f)) == root && (values.isEmpty() || self->treeThere(root));
+            if (!root.isEmpty() && *gen == mine && self->stillShared(f, mtime) && (had || self->keepTree(keyOf(f), root, values))) {
+                if (!had) ++self->m_hashedNow;
+                self->shareReady(f, root);
             }
             self->next();
         });
     });
+}
+
+bool ShareIndex::keepTree(const QByteArray &key, const QByteArray &root, const QByteArray &values)
+{
+    bool saved = values.isEmpty();
+    if (!saved) {
+        QSaveFile t(treeFile(root));
+        saved = t.open(QIODevice::WriteOnly) && t.write(values) == values.size() && t.commit();
+        if (saved) m_treeThere.insert(root);   // [i77c-618]
+    }
+    if (!saved) return false;
+    m_roots.insert(key, root);
+    m_seen[key] = {sweepNow(), 0};   // [audit-611]
+    QFile r(QDir(m_dir).filePath(QStringLiteral("roots.txt")));
+    if (r.open(QIODevice::Append)) r.write(key + ' ' + root.toHex() + '\n');
+    return true;
+}
+
+void ShareIndex::shareReady(const SharedFile &f, const QByteArray &root)
+{
+    m_files.insert(root, {root, f});
+    // the last one waiting at once (tests, a single new file), else at most once a second
+    if (m_queue.isEmpty() && m_waitPass.isEmpty()) {
+        m_changeSoon.stop();
+        emit changed();
+    } else if (!m_changeSoon.isActive()) {
+        m_changeSoon.start();
+    }
+}
+
+void ShareIndex::needTree(const SharedFile &f)
+{
+    m_waitPass.insert(f.path, f);
+    if (m_asked.contains(f.path)) return;                     // its pass is on its way
+    m_asked.insert(f.path, keyOf(f));                          // before the ask: a pass may come within it
+    if (m_lib && m_lib->askFilePass(f, FilePass::Ed3kValues)) return;
+    m_asked.remove(f.path);
+    m_waitPass.remove(f.path);
+    m_queue << f;
+    m_queuedPaths.insert(f.path);
+}
+
+// [onepass-618] see the header. Counted: m_hashedNow for a tree written from a pass (as for a read); s_reads and
+// s_diskReads not (nothing is read here)
+void ShareIndex::takePass(const FilePass &pass)
+{
+    if (!((pass.kinds | pass.asked) & FilePass::Ed3kValues)) return;
+    SharedFile f;
+    f.path = pass.path;
+    f.size = pass.size;
+    f.hashes = pass.hashes;
+    const QByteArray key = keyOf(f);
+    const bool asked = m_asked.contains(pass.path);
+    const QByteArray askedKey = m_asked.take(pass.path);
+    const auto w = m_waitPass.constFind(pass.path);
+    const SharedFile listed = w != m_waitPass.constEnd() ? *w : SharedFile();
+    m_waitPass.remove(pass.path);
+    // values that make the tree of this size: above one block one per block and the root theirs, else none
+    const bool has = (pass.kinds & FilePass::Ed3kValues) && pass.ed3kRoot.size() == 32;
+    const bool fits = has && (pass.size > kBlock
+                                  ? pass.blockValues.size() == blockCount(pass.size) * 32
+                                        && HashTree(pass.blockValues).root() == pass.ed3kRoot
+                                  : pass.blockValues.isEmpty());
+    if (!key.isEmpty() && pass.size > 0 && fits) {
+        const QByteArray had = m_roots.value(key);
+        const bool kept = had == pass.ed3kRoot && (pass.size <= kBlock || treeThere(had));
+        if (!kept && keepTree(key, pass.ed3kRoot, pass.blockValues)) ++m_hashedNow;
+    } else if (has) {
+        qWarning("ed3k: [onepass-618] the library's values of %s not taken (no key, or not a tree of its size)",
+                 qUtf8Printable(userText(pass.path)));
+    }
+    // the listed file at this path: shared with its root when its tree is there now
+    const auto ready = [this](const SharedFile &l) {
+        const QByteArray root = m_roots.value(keyOf(l));
+        return !keyOf(l).isEmpty() && !root.isEmpty() && (l.size <= kBlock || treeThere(root)) ? root : QByteArray();
+    };
+    if (!listed.path.isEmpty()) {
+        if (const QByteArray root = ready(listed); !root.isEmpty()) shareReady(listed, root);
+        // the file changed while it was asked (the pass is of other content, or a later list has other content): asked
+        // again now; a read that failed for the content asked: asked again with the next list
+        else if (asked && (fits || keyOf(listed) != askedKey)) needTree(listed);
+    }
+    // a pass not asked for a file that waits for this index's own reader: not read, or its read ends now (as setFiles()
+    // ends the read of a file no longer shared)
+    if (m_busy && m_reading.path == pass.path && !key.isEmpty() && keyOf(m_reading) == key)
+        if (const QByteArray root = ready(m_reading); !root.isEmpty()) {
+            const SharedFile r = m_reading;
+            ++*m_readGen;
+            m_reading = {};
+            shareReady(r, root);
+        }
+    for (qsizetype i = 0; i < m_queue.size(); ++i) {
+        if (m_queue.at(i).path != pass.path || keyOf(m_queue.at(i)) != key) continue;
+        if (const QByteArray root = ready(m_queue.at(i)); !root.isEmpty()) {
+            const SharedFile q = m_queue.takeAt(i);
+            m_queuedPaths.remove(q.path);
+            shareReady(q, root);
+        }
+        break;
+    }
 }
 
 std::shared_ptr<HashTree> ShareIndex::tree(const QByteArray &root)
@@ -391,7 +491,10 @@ std::shared_ptr<HashTree> ShareIndex::tree(const QByteArray &root)
     const SharedRoot *s = find(root);
     if (!s || s->file.size <= kBlock) return {};
     QFile f(treeFile(root));
-    if (!f.open(QIODevice::ReadOnly)) return {};
+    if (!f.open(QIODevice::ReadOnly)) {
+        m_treeThere.remove(root);   // [i77c-618] the next list reads the file again
+        return {};
+    }
     auto t = std::make_shared<HashTree>(f.readAll());
     if (t->blocks() != blockCount(s->file.size) || t->root() != root) return {};
     if (m_trees.size() >= 16) m_trees.clear();
@@ -403,6 +506,7 @@ void ShareIndex::forget(const QByteArray &root)
 {
     m_files.remove(root);
     m_trees.remove(root);
+    m_treeThere.remove(root);
     QFile::remove(treeFile(root));                             // hashed again when the library lists it again
     emit changed();
 }
@@ -1745,8 +1849,8 @@ void Uploads::badBlock(const QByteArray &peer, quint64 offset)
     if (m_badChecked.contains(key) && Node::now() - m_badChecked.value(key) < 3600 * Node::second()) return;
     if (lastDay(m_badReports, peer) >= 16) return;
     addNow(m_badReports, peer, 1);
+    if (m_badChecked.size() >= 10000) m_badChecked.clear();   // before the insert: this block's hour stays
     m_badChecked.insert(key, Node::now());
-    if (m_badChecked.size() > 10000) m_badChecked.clear();
     ++m_badChecks;
     const qint64 i = qint64(offset) / kBlock;
     const auto t = m_share->tree(u->root);

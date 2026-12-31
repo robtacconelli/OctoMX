@@ -3,7 +3,10 @@
 
 #include "core/dao.h"
 #include "core/database.h"
+#include "mx/services.h"
 
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QDir>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QTemporaryDir>
 #include <QtCore/QTimer>
@@ -43,6 +46,373 @@ private slots:
         Database again;
         QVERIFY(again.open(path()));
         QCOMPARE(again.schemaVersion(), Database::latestSchemaVersion());
+    }
+
+    // [hashkeep-618] (the review of round 2) the first migration that ALTERs a table of existing profiles (v1 -> v2: the library's UTC
+    // offset columns). When it cannot run now (the file read-only: a profile on a medium mounted read-only, rights
+    // taken away; another program holding a write lock for longer than the busy timeout: a database browser, a backup
+    // tool, an antivirus on Windows; a full disk), the profile must not be taken for a damaged one: today open() sets
+    // it aside as .bad and, the .bak being v1 too, starts a NEW database (every hash, download and setting of the
+    // library gone: the whole library read again)
+    void migrationRefusedKeepsTheProfile_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::addRow("v1 file read-only") << 0;
+        QTest::addRow("v1 file write-locked by another program") << 1;
+        QTest::addRow("v1 file in WAL, another program writing for longer than the busy timeout") << 2;
+    }
+    void migrationRefusedKeepsTheProfile()
+    {
+        QFETCH(int, kind);
+        QTemporaryDir dir;
+        const QString p = dir.filePath(QStringLiteral("octomx.db"));
+        LibraryRecord r;
+        r.path = QStringLiteral("/share/Sample Show.mkv");
+        r.size = 1000;
+        r.mtimeMs = 42;
+        r.hashes.ed2k = h('1', 16);
+        {
+            Database db;
+            QVERIFY(db.open(p));
+            LibraryDao(&db).store(r);
+            db.flush();
+            db.close();
+        }
+        QFile::remove(p + QStringLiteral(".bak"));   // a profile whose last good copy is of v1 too: none here
+        {   // back to a profile of version 1 (6.17)
+            QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("rev-v1"));
+            raw.setDatabaseName(p);
+            QVERIFY(raw.open());
+            QSqlQuery q(raw);
+            QVERIFY(q.exec(QStringLiteral("ALTER TABLE library_files DROP COLUMN utc_offset_at")));
+            QVERIFY(q.exec(QStringLiteral("ALTER TABLE library_files DROP COLUMN utc_offset")));
+            QVERIFY(q.exec(QStringLiteral("PRAGMA user_version=1")));
+            if (kind != 2) q.exec(QStringLiteral("PRAGMA journal_mode=DELETE"));
+            q.finish();
+            raw.close();
+        }
+        QSqlDatabase::removeDatabase(QStringLiteral("rev-v1"));
+        QSqlDatabase lock;
+        if (kind == 0) {
+            QVERIFY(QFile::setPermissions(p, QFile::ReadOwner | QFile::ReadGroup | QFile::ReadOther));
+        } else {
+            lock = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("rev-lock"));
+            lock.setDatabaseName(p);
+            QVERIFY(lock.open());
+            QVERIFY(QSqlQuery(lock).exec(kind == 1 ? QStringLiteral("BEGIN EXCLUSIVE") : QStringLiteral("BEGIN IMMEDIATE")));
+        }
+        auto bytes = [&] {
+            QFile f(p);
+            return f.open(QIODevice::ReadOnly) ? QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha1) : QByteArray();
+        };
+        const QByteArray before = bytes();
+        const QStringList filesBefore = QDir(dir.path()).entryList(QDir::Files);
+        bool ok = false;
+        QElapsedTimer took;
+        took.start();
+        {
+            // round 4: a session that cannot write would store nothing: the open fails in every kind (a read-only file:
+            // the migration step and the one write of the open; a lock: after the retries), nothing set aside
+            Database db;
+            QString err;
+            ok = db.open(p, &err);
+            qInfo("open: %s (%s), recovered: %d, %lld ms", ok ? "yes" : "no", qPrintable(err), int(db.recovered()),
+                  took.elapsed());
+            QCOMPARE(db.recovered(), Database::NotNeeded);
+            QVERIFY(!ok);
+            if (kind != 0) QVERIFY(took.elapsed() >= Database::kBusyRetryMs);
+        }
+        if (kind != 0) {
+            QSqlQuery(lock).exec(QStringLiteral("ROLLBACK"));
+            lock.close();
+            lock = QSqlDatabase();
+            QSqlDatabase::removeDatabase(QStringLiteral("rev-lock"));
+        }
+        QCOMPARE(bytes(), before);
+        if (kind == 0) QCOMPARE(QDir(dir.path()).entryList(QDir::Files), filesBefore);   // no -wal, -shm left beside it
+        QFile::setPermissions(p, QFile::ReadOwner | QFile::WriteOwner);
+        const bool setAside = QFileInfo::exists(p + QStringLiteral(".bad"));
+        QVERIFY(!setAside);
+        Database later;   // the next start, the obstacle gone: the hashes are there, and schema 2
+        QVERIFY(later.open(p));
+        QVERIFY(LibraryDao(&later).lookup(r.path, r.size, r.mtimeMs, nullptr));
+        QCOMPARE(later.schemaVersion(), Database::latestSchemaVersion());
+        QVERIFY(later.libraryOffsets());
+    }
+
+    // [hashkeep-618] (the review of round 3) a profile whose database file is read-only (rights taken away, a copy from a read-only medium)
+    // in a folder that can be written: SQLite opens it (WAL: -wal and -shm are made beside it) and reads it, and every
+    // write fails. The start's look (main.cpp: "never run with empty lists, never read files without storing them")
+    // must stop the program: here it passes, the program runs, stores nothing (every start reads the whole library
+    // again, downloads and choices are lost at the end). Schema 2 and schema 1 (whose migration is "left for later")
+    void readOnlyProfileStopsTheStart_data()
+    {
+        QTest::addColumn<bool>("v1");
+        QTest::addRow("schema 2, read-only file") << false;
+        QTest::addRow("schema 1, read-only file") << true;
+    }
+    void readOnlyProfileStopsTheStart()
+    {
+        QFETCH(bool, v1);
+        QTemporaryDir dir;
+        const QString p = dir.filePath(QStringLiteral("octomx.db"));
+        {
+            Database db;
+            QVERIFY(db.open(p));
+            LibraryRecord r;
+            r.path = QStringLiteral("/share/Sample Show.mkv");
+            r.size = 1000;
+            r.mtimeMs = 42;
+            r.hashes.ed2k = h('3', 16);
+            LibraryDao(&db).store(r);
+            db.flush();
+            db.close();
+        }
+        if (v1) {
+            QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("ro-v1"));
+            raw.setDatabaseName(p);
+            QVERIFY(raw.open());
+            QSqlQuery q(raw);
+            QVERIFY(q.exec(QStringLiteral("ALTER TABLE library_files DROP COLUMN utc_offset_at")));
+            QVERIFY(q.exec(QStringLiteral("ALTER TABLE library_files DROP COLUMN utc_offset")));
+            QVERIFY(q.exec(QStringLiteral("PRAGMA user_version=1")));
+            q.finish();
+            raw.close();
+            QSqlDatabase::removeDatabase(QStringLiteral("ro-v1"));
+        }
+        const QStringList filesBefore = QDir(dir.path()).entryList(QDir::Files);
+        QByteArray before;
+        {
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            before = QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha1);
+        }
+        QVERIFY(QFile::setPermissions(p, QFile::ReadOwner | QFile::ReadGroup | QFile::ReadOther));
+        QString reason;
+        const QString said = mx::databaseCannotOpen(dir.path(), &reason);
+        bool writes = false, opened = false;
+        {
+            Database db;
+            if ((opened = db.open(p, nullptr, 0))) {
+                QSqlQuery q(db.db());
+                writes = q.exec(QStringLiteral("INSERT OR REPLACE INTO kv (ns, key, value, updated) VALUES ('t', 't', 'x', 1)"));
+                qInfo("opened read-only profile; a write: %s", writes ? "ok" : qPrintable(q.lastError().text()));
+            }
+        }
+        QFile::setPermissions(p, QFile::ReadOwner | QFile::WriteOwner);
+        qInfo("start's look said: '%s' (%s)", qPrintable(said), qPrintable(reason));
+        QVERIFY(!QFileInfo::exists(p + QStringLiteral(".bad")));
+        QCOMPARE(said, QDir::toNativeSeparators(p));
+        QVERIFY(!opened);   // nor a second open (the core's)
+        QVERIFY(!writes);
+        {
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha1), before);
+        }
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files), filesBefore);   // no -wal, -shm left beside it
+        Database later;   // writable again: it opens, schema 2, its row there
+        QVERIFY(later.open(p, nullptr, 0));
+        QCOMPARE(later.schemaVersion(), Database::latestSchemaVersion());
+        QVERIFY(LibraryDao(&later).lookup(QStringLiteral("/share/Sample Show.mkv"), 1000, 42, nullptr));
+    }
+
+    // [hashkeep-618] round 6: the empty -wal a clean stop leaves (6.17 does) beside a database made read-only: SQLite gives
+    // it the database's mode. Refused; the user makes the database writable as the message says: the FIRST start after
+    // that opens. A read-only -wal that holds bytes is never touched: refused, its bytes as they were
+    void readOnlyEmptyLogAfterwards()
+    {
+        QTemporaryDir dir;
+        const QString p = dir.filePath(QStringLiteral("octomx.db")), wal = p + QStringLiteral("-wal");
+        {
+            Database db;
+            QVERIFY(db.open(p));
+            KvStore(&db).put(QStringLiteral("t"), QStringLiteral("k"), QByteArray("v"));
+            db.flush();
+            db.close();
+        }
+        if (!QFileInfo::exists(wal)) {   // as 6.17's clean stop leaves it
+            QFile f(wal);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+        }
+        QCOMPARE(QFileInfo(wal).size(), 0);
+        const QFile::Permissions rw = QFile::ReadOwner | QFile::WriteOwner, ro = QFile::ReadOwner | QFile::ReadGroup | QFile::ReadOther;
+        QVERIFY(QFile::setPermissions(p, ro));
+        QCOMPARE(mx::databaseCannotOpen(dir.path()), QDir::toNativeSeparators(p));
+        qInfo("the empty -wal after the refused start: %s", QFileInfo(wal).isWritable() ? "writable" : "read-only");
+        QVERIFY(QFile::setPermissions(p, rw));
+        QVERIFY(QFile::setPermissions(wal, ro));   // what SQLite does (whether it did above or not)
+        QCOMPARE(mx::databaseCannotOpen(dir.path()), QString());   // the first start after the user's change
+        {
+            Database db;
+            QVERIFY(db.open(p, nullptr, 0));
+            QCOMPARE(KvStore(&db).get(QStringLiteral("t"), QStringLiteral("k")), QByteArray("v"));
+            QVERIFY(KvStore(&db).put(QStringLiteral("t"), QStringLiteral("k2"), QByteArray("w")));
+            db.close();
+        }
+        // a read-only -wal with bytes in it: not touched
+        QFile::remove(p + QStringLiteral("-shm"));
+        {
+            QFile f(wal);
+            QVERIFY(QFile::setPermissions(wal, rw) || !f.exists());
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(4096, 'W'));
+        }
+        QVERIFY(QFile::setPermissions(wal, ro));
+        QCOMPARE(mx::databaseCannotOpen(dir.path()), QDir::toNativeSeparators(p));
+        QCOMPARE(QFileInfo(wal).size(), 4096);
+        QVERIFY(!QFileInfo(wal).isWritable());
+        QVERIFY(!QFileInfo::exists(p + QStringLiteral(".bad")));
+        QFile::setPermissions(wal, rw);
+    }
+
+    // [hashkeep-618] (the review of round 3) what is damage and what is not: a file of garbage (NOTADB) is set aside (a new database); a
+    // directory where the file should be (CANTOPEN) and an empty file (a valid empty database in SQLite) are not
+    void damageOrNot()
+    {
+        {
+            QTemporaryDir dir;
+            const QString p = dir.filePath(QStringLiteral("octomx.db"));
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QByteArray(8192, 'G'));
+            f.close();
+            Database db;
+            QVERIFY(db.open(p, nullptr, 0));
+            QVERIFY(QFileInfo::exists(p + QStringLiteral(".bad")));
+            QCOMPARE(db.recovered(), Database::Fresh);
+        }
+        {
+            QTemporaryDir dir;
+            const QString p = dir.filePath(QStringLiteral("octomx.db"));
+            QVERIFY(QDir().mkpath(p));
+            QString reason;
+            QCOMPARE(mx::databaseCannotOpen(dir.path(), &reason), QDir::toNativeSeparators(p));
+            QVERIFY(!QFileInfo::exists(p + QStringLiteral(".bad")));
+            QVERIFY(QFileInfo(p).isDir());
+        }
+        {
+            QTemporaryDir dir;
+            const QString p = dir.filePath(QStringLiteral("octomx.db"));
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.close();
+            Database db;
+            QVERIFY(db.open(p, nullptr, 0));
+            QCOMPARE(db.recovered(), Database::NotNeeded);
+            QCOMPARE(db.schemaVersion(), Database::latestSchemaVersion());
+        }
+    }
+
+    // [hashkeep-618] round 4 (the review of round 3): the core's open right after the start's look in the same process
+    // does not run quick_check again (one full read of the file at a start); a later open does, and so does one after
+    // the file changed since the look. The look writes no .bak, the core's close exactly one
+    void lookCheckedOnce()
+    {
+        QTemporaryDir dir;
+        const QString p = dir.filePath(QStringLiteral("octomx.db"));
+        {
+            Database db;
+            QVERIFY(db.open(p));
+            KvStore(&db).put(QStringLiteral("t"), QStringLiteral("k"), QByteArray("v"));
+            db.flush();
+            db.close();
+        }
+        QFile::remove(p + QStringLiteral(".bak"));
+        QCOMPARE(mx::databaseCannotOpen(dir.path()), QString());
+        QVERIFY(!QFileInfo::exists(p + QStringLiteral(".bak")));
+        int n = Database::quickChecksForTest();
+        {
+            Database db;
+            QVERIFY(db.open(p));
+            QCOMPARE(Database::quickChecksForTest(), n);   // skipped
+            QCOMPARE(KvStore(&db).get(QStringLiteral("t"), QStringLiteral("k")), QByteArray("v"));
+            db.close();
+        }
+        QVERIFY(QFileInfo::exists(p + QStringLiteral(".bak")));
+        {
+            Database db;
+            QVERIFY(db.open(p));
+            QCOMPARE(Database::quickChecksForTest(), n + 1);   // a later open: checked
+        }
+        QCOMPARE(mx::databaseCannotOpen(dir.path()), QString());
+        n = Database::quickChecksForTest();
+        {   // changed after the look (another program, a copy put back): checked
+            QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("look-chg"));
+            raw.setDatabaseName(p);
+            QVERIFY(raw.open());
+            QVERIFY(QSqlQuery(raw).exec(QStringLiteral("INSERT OR REPLACE INTO kv (ns, key, value, updated) VALUES ('t', 'x', 'y', 1)")));
+            raw.close();
+            raw = QSqlDatabase();
+            QSqlDatabase::removeDatabase(QStringLiteral("look-chg"));
+        }
+        Database db;
+        QVERIFY(db.open(p));
+        QCOMPARE(Database::quickChecksForTest(), n + 1);
+    }
+
+    // [hashkeep-618] round 3: the start's look at the database (main.cpp, before the core is made). Held by another
+    // program for longer than the retries: "cannot open" within about 35 s, the file's bytes as they were, nothing set
+    // aside, no new database; a healthy one: nothing said, no copy written by the look
+    void startStopsOnALockedDatabase()
+    {
+        QTemporaryDir dir;
+        const QString p = dir.filePath(QStringLiteral("octomx.db"));
+        LibraryRecord r;
+        r.path = QStringLiteral("/share/Sample Show.mkv");
+        r.size = 1000;
+        r.mtimeMs = 42;
+        r.hashes.ed2k = h('2', 16);
+        {
+            Database db;
+            QVERIFY(db.open(p));
+            LibraryDao(&db).store(r);
+            db.flush();
+            QSqlQuery(db.db()).exec(QStringLiteral("PRAGMA journal_mode=DELETE"));   // a lock that keeps readers out
+            db.close();
+        }
+        QFile::remove(p + QStringLiteral(".bak"));
+        QVERIFY(mx::databaseCannotOpen(dir.path()).isEmpty());   // healthy: opens
+        QVERIFY(!QFileInfo::exists(p + QStringLiteral(".bak")));
+        auto bytes = [&] {
+            QFile f(p);
+            return f.open(QIODevice::ReadOnly) ? QCryptographicHash::hash(f.readAll(), QCryptographicHash::Sha1) : QByteArray();
+        };
+        {
+            QSqlDatabase raw = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("start-mode"));
+            raw.setDatabaseName(p);
+            QVERIFY(raw.open());
+            QSqlQuery(raw).exec(QStringLiteral("PRAGMA journal_mode=DELETE"));
+            raw.close();
+        }
+        QSqlDatabase::removeDatabase(QStringLiteral("start-mode"));
+        const QByteArray before = bytes();
+        QVERIFY(!before.isEmpty());
+        const QStringList filesBefore = QDir(dir.path()).entryList(QDir::Files);
+        QSqlDatabase lock = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), QStringLiteral("start-lock"));
+        lock.setDatabaseName(p);
+        QVERIFY(lock.open());
+        QVERIFY(QSqlQuery(lock).exec(QStringLiteral("BEGIN EXCLUSIVE")));
+        QElapsedTimer t;
+        t.start();
+        QString reason;
+        const QString said = mx::databaseCannotOpen(dir.path(), &reason);
+        const qint64 took = t.elapsed();
+        QSqlQuery(lock).exec(QStringLiteral("ROLLBACK"));
+        lock.close();
+        lock = QSqlDatabase();
+        QSqlDatabase::removeDatabase(QStringLiteral("start-lock"));
+        qInfo("said: %s (%s) after %lld ms", qPrintable(said), qPrintable(reason), took);
+        QCOMPARE(said, QDir::toNativeSeparators(p));
+        QVERIFY(!reason.isEmpty());
+        QVERIFY(took >= Database::kBusyRetryMs && took < Database::kBusyRetryMs + 10000);
+        QCOMPARE(bytes(), before);
+        QVERIFY(!QFileInfo::exists(p + QStringLiteral(".bad")));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files), filesBefore);
+        Database later;   // the lock gone: the same database, its rows
+        QVERIFY(later.open(p));
+        QCOMPARE(later.recovered(), Database::NotNeeded);
+        QVERIFY(LibraryDao(&later).lookup(r.path, r.size, r.mtimeMs, nullptr));
     }
 
     // [freeze-611] the timer's flush of many deferred rows runs in slices of about 8 ms, each in a transaction of its
@@ -118,6 +488,51 @@ private slots:
     }
 
     // [freeze-611] while the window says a menu is open, the timer's writes wait, each queue at most 10 s; flush() does not
+    // [i77-618] the main connection never copies the write-ahead log into the database (that copy and its fsyncs ran in a
+    // commit on the window's thread each time the log passed 1,000 pages): the log grows over 12 commits of 1 MB, and the
+    // copy made by checkpointNow() on its own thread takes all of it
+    void walIsCopiedOffTheWindowsThread()
+    {
+        const QString file = m_dir.filePath(QStringLiteral("wal.db"));
+        Database db;
+        QVERIFY(db.open(file));
+        {
+            QSqlQuery q(db.db());
+            QVERIFY(q.exec(QStringLiteral("PRAGMA wal_autocheckpoint")) && q.next());
+            QCOMPARE(q.value(0).toInt(), 0);
+        }
+        for (int c = 0; c < 12; ++c) {
+            for (int i = 0; i < 8; ++i)
+                db.deferWrite([c, i](QSqlDatabase &d) {
+                    QSqlQuery q(d);
+                    q.prepare(QStringLiteral("INSERT OR REPLACE INTO kv (ns, key, value, updated) VALUES ('walrow', ?, ?, 0)"));
+                    q.addBindValue(QStringLiteral("k%1-%2").arg(c).arg(i));
+                    q.addBindValue(QByteArray(128 * 1024, char('a' + (c + i) % 26)));
+                    q.exec();
+                });
+            db.flush();   // one commit
+        }
+        const qint64 wal = QFileInfo(file + QStringLiteral("-wal")).size();
+        qInfo("write-ahead log after 12 commits of 1 MB: %lld bytes", static_cast<long long>(wal));
+        QVERIFY2(wal > 9 * 1024 * 1024, "the main connection copied the log into the database (in a commit)");
+        const int before = db.checkpointsDone();
+        db.checkpointNow();
+        QVERIFY(QTest::qWaitFor([&] { return db.checkpointsDone() > before; }, 30000));
+        {
+            QSqlDatabase other = Database::openThreadConnection(file, QStringLiteral("walrow-look"));
+            QVERIFY(other.isOpen());
+            QSqlQuery q(other);
+            QVERIFY(q.exec(QStringLiteral("PRAGMA wal_checkpoint(PASSIVE)")) && q.next());
+            qInfo("pages in the log %d, copied %d", q.value(1).toInt(), q.value(2).toInt());
+            QVERIFY(q.value(1).toInt() > 2500);
+            QCOMPARE(q.value(2).toInt(), q.value(1).toInt());
+            QVERIFY(q.exec(QStringLiteral("SELECT COUNT(*) FROM kv WHERE ns='walrow'")) && q.next());
+            QCOMPARE(q.value(0).toInt(), 96);
+        }
+        Database::closeThreadConnection(QStringLiteral("walrow-look"));
+        db.close();
+    }
+
     void deferredWritesWaitForAnOpenMenu()
     {
         Database db;

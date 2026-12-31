@@ -379,6 +379,66 @@ private slots:
         r.verifyFiles({0, 1, 2});
     }
 
+    // [btfix11-618] the one file chosen shares a piece with a file that is not chosen, and somebody else's file is at that
+    // one's name. Come while the row waited for the choice: the torrent's file takes a free name, the chosen one is
+    // downloaded. Come after the names were decided, in a session that wants nothing: not downloaded, said with the name of
+    // the file in the way, and the row is paused (it has nothing else to do). Resume asks again; with that file moved away
+    // it downloads
+    void chosenFileHasAForeignNeighbour_data()
+    {
+        QTest::addColumn<bool>("late");
+        QTest::newRow("there at the first choice") << false;
+        QTest::newRow("after its names were decided") << true;
+    }
+    void chosenFileHasAForeignNeighbour()
+    {
+        QFETCH(bool, late);
+        Rig r(QStringLiteral("ask_foreign%1").arg(int(late)));
+        QVERIFY(r.up());
+        DownloadRequest q;
+        q.uri = r.torrentFilePath();
+        q.askFiles = true;
+        const QString id = r.env.engine->download(q);
+        QVERIFY(!id.isEmpty());
+        QVERIFY2(r.waitWaiting(id), qPrintable(r.row(id)));
+        const QByteArray mine(700 * 1000, 'U');
+        QStringList told;
+        connect(r.env.engine.get(), &TransferService::downloadNotice, this, [&](const QString &, const QString &t) { told << t; });
+        const auto priority = [&](int i) { return r.b.be->snapshot(r.f.tid).files.value(i).priority; };
+        if (late) {   // (no peer yet: nothing is fetched)
+            r.env.engine->setWantedFiles(id, {0});
+            QTRY_VERIFY_WITH_TIMEOUT(priority(0) > 0 && !r.b.be->namesWait(r.f.tid), 15000);
+            r.b.be->setWantedFiles(r.f.tid, {-1});
+            QTRY_VERIFY_WITH_TIMEOUT(priority(0) == 0, 15000);
+            QTest::qWait(1500);
+        }
+        const TorrentSnapshot sn = r.b.be->snapshot(r.f.tid);
+        const QString over = QDir(sn.savePath).filePath(QDir::fromNativeSeparators(sn.files.value(1).path));
+        writeFile(over, mine);
+        r.env.engine->setWantedFiles(id, {2});
+        QString kept = over;
+        for (int round = 1; late && round <= 2; ++round) {
+            (void)QTest::qWaitFor([&] { return told.size() >= round && r.env.engine->transfer(id).state == TransferState::Paused; }, 15000);
+            QTest::qWait(3000);
+            qInfo() << "round" << round << r.row(id) << told;
+            QCOMPARE(told.size(), round);
+            QVERIFY(told.last().contains(kFiles.at(1)) && told.last().contains(kFiles.at(2)));
+            QCOMPARE(r.env.engine->transfer(id).state, TransferState::Paused);
+            QCOMPARE(readFile(over), mine);
+            if (round == 2) {
+                kept = r.env.root + QStringLiteral("/kept by the user.bin");
+                QVERIFY(QFile::rename(over, kept));
+            }
+            r.env.engine->resume(id);
+        }
+        QVERIFY(r.peer(r.f.tid));
+        QVERIFY2(waitEvent(QStringLiteral("download complete"), [&] { return r.env.engine->transfer(id).state == TransferState::Completed; }, 120000),
+                 qPrintable(r.row(id)));
+        QCOMPARE(told.size(), late ? 2 : 0);
+        QCOMPARE(readFile(kept), mine);
+        QCOMPARE(readFile(r.inc + QLatin1Char('/') + kTorrentName + QLatin1Char('/') + kFiles.at(2)), r.f.data.at(2));
+    }
+
     void pauseResumeKeepsWaiting()
     {
         Rig r(QStringLiteral("ask_pause"));
@@ -641,6 +701,47 @@ private slots:
         QVERIFY(!QFileInfo::exists(dir + kPadFiles.at(1)));
         for (const QString &e : entriesUnder(r.inc)) QVERIFY2(!e.contains(QLatin1String("padding")), qPrintable(e));
         QCOMPARE(r.env.engine->transfer(id).size, qint64(40007 + 20001));
+    }
+
+    // [btaway-618] round 3 (review): an eD2k download of the middle file of a torrent learns the torrent (a hash link); the
+    // user's own file is at the name of the first file of that torrent in the folder the torrent would use, and the two
+    // files share a piece. The download is not promoted to the torrent (libtorrent would write that piece's part into
+    // the user's file, an unwanted file that is there): it goes on without it and completes from eD2k; the user's file is
+    // as it was
+    void promotionKeepsUsersNeighbour()
+    {
+        Rig r(QStringLiteral("ask_promote_neighbour"));
+        QVERIFY(r.up(false));
+        r.env.addPlugin(Net::Overlay, NetworkPlugin::CanHashLinks);
+        const QByteArray data = r.f.data.at(1);
+        r.ed->hashSetOnFind << qMakePair(hash::Ed2kHasher::PartSize, ed2kParts(data));
+        SourceConfig c;
+        c.data = data;
+        c.bytesPerSec = 150 * 1024;   // the torrent's metadata comes first
+        c.pref = 64 * 1024;
+        const SearchSource s = r.ed->addSource(QStringLiteral("ed2k://neighbour"), c, QStringLiteral("30.0.0.9:4662"));
+        r.engineUp();
+        const QString usersFile = r.inc + QLatin1Char('/') + kTorrentName + QLatin1Char('/') + kFiles.at(0);
+        writeFile(usersFile, randomBytes(kSizes.at(0), 9777));   // the user's own, at the first file's name
+        const QByteArray mine = readFile(usersFile);
+        DownloadRequest q;
+        q.name = kFiles.at(1);
+        q.size = data.size();
+        q.hashes = hashesOf(data, 2);
+        q.sources = {s};
+        const QString id = r.env.engine->download(q);
+        QVERIFY(!id.isEmpty());
+        QTest::qWait(2000);   // a few of its pieces are on the disk (one eD2k part: nothing is verified before the end)
+        QVERIFY(r.env.engine->transfer(id).state != TransferState::Completed);
+        // a link of this program's library names the torrent: one it may be promoted to (one only another party named is
+        // a hint and is never considered); the user's file beside it keeps it from that promotion
+        libraryNamesTorrent(r.env, id, r.f.tid);
+        QVERIFY(r.peer(r.f.tid));
+        QVERIFY2(waitEvent(QStringLiteral("download complete"), [&] { return r.env.engine->transfer(id).state == TransferState::Completed; }, 120000),
+                 qPrintable(r.row(id)));
+        QCOMPARE(readFile(r.env.engine->transfer(id).savePath), data);
+        QVERIFY2(readFile(usersFile) == mine, "the user's file at the neighbour's name was written into");
+        QVERIFY2(r.env.engine->debugInfo(id).value(QStringLiteral("store")).toString() != QLatin1String("torrent"), "promoted");
     }
 
 private:

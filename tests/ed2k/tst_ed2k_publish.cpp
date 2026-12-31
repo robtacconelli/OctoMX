@@ -304,6 +304,8 @@ private slots:
     void newServerFlagsCompleteId();
     void highIdOffersItsAddress();
     void offeredAgainAfterReconnect();
+    void removedFileOffersNothingAgain();  // [pub-618] issue 79
+    void revGoneFilesBackKeepTheirPlace(); // [pubrev-618] review
     void fileOfferedPerServer();           // [iss-15] #41 the Network column's eD2k fact
     void publishInfoSaysWhatTheServerGot();   // [pubview] the Published column's eD2k entry
     void biggerServerReplacesFasterOne();
@@ -427,6 +429,63 @@ void TstEd2kPublish::offeredAgainAfterReconnect()
     QTest::qWait(31000);   // [iss-11] a session of more than 30 s: a drop then is no refusal (no back-off)
     a.dropAll();   // the server goes away; the client reconnects and offers the whole list again
     QVERIFY2(waitFor([&] { return a.logins >= 2 && a.offeredFiles() >= 60; }, 40000), qPrintable(x.log.join(QLatin1Char('\n'))));
+}
+
+// [pub-618] issue 79: a shared file that leaves the list is forgotten here only (the server keeps what it was offered
+// until the next login; asked for it we answer "no such file"): the others stay offered and are not sent again, a new
+// one is offered alone. 6.17 offered the whole list again from its first file, at 200 a minute
+void TstEd2kPublish::removedFileOffersNothingAgain()
+{
+    FakeServer a, spare1, spare2;
+    QVERIFY(a.listen() && spare1.listen() && spare2.listen());
+    spare1.delayMs = spare2.delayMs = 60000;
+    Instance x;
+    x.start({serverAt(a.port(), QStringLiteral("only"), 1000), serverAt(spare1.port(), QStringLiteral("spare 1"), 10),
+             serverAt(spare2.port(), QStringLiteral("spare 2"), 10)});
+    const QList<mx::SharedFile> files = makeFiles(6);
+    x.plugin->setSharedFiles(files.mid(0, 5));
+    QVERIFY(waitFor([&] { return a.offeredFiles() >= 5; }, 20000));
+    QTest::qWait(3000);
+    QCOMPARE(a.offeredFiles(), 5);
+    x.plugin->setSharedFiles(files.mid(1, 4));                     // the first one is no longer shared
+    QVERIFY(waitFor([&] { return !x.plugin->fileOffered(files[0]); }, 10000));
+    for (int i = 1; i < 5; ++i) QVERIFY(x.plugin->fileOffered(files[i]));
+    QTest::qWait(5000);                                            // two offer turns
+    QCOMPARE(a.offeredFiles(), 5);                                 // nothing sent again
+    x.plugin->setSharedFiles(files.mid(1, 5));                     // a new one: offered alone
+    QVERIFY(waitFor([&] { return a.offeredFiles() >= 6; }, 20000));
+    QTest::qWait(5000);
+    QCOMPARE(a.offeredFiles(), 6);
+    QCOMPARE(a.offersOf(files[5].hashes.ed2k).size(), 1);
+    QCOMPARE(a.logins, 1);
+}
+
+// [pubrev-618] review: files that leave the list and come back on the same login (a folder switched off and on, a
+// drive away for a while) are the same files to the server, which keeps them (OP_OFFERFILES adds). m_goneOffered
+// counts them twice against the server's limit: once gone, once offered again; the server holds 8 of 10 and the rest
+// is held back as "over the server's limit" until the next login
+void TstEd2kPublish::revGoneFilesBackKeepTheirPlace()
+{
+    FakeServer a;
+    QVERIFY(a.listen());
+    ServerInfo only = serverAt(a.port(), QStringLiteral("only"), 1000);
+    only.softFiles = 10;
+    Instance x;
+    x.start({only});
+    const QList<mx::SharedFile> files = makeFiles(10);
+    x.plugin->setSharedFiles(files.mid(0, 8));
+    QVERIFY(waitFor([&] { return a.offeredFiles() >= 8; }, 20000));
+    x.plugin->setSharedFiles(files.mid(4, 4));                    // four away
+    QVERIFY(waitFor([&] { return !x.plugin->fileOffered(files[0]); }, 10000));
+    x.plugin->setSharedFiles(files);                              // back, and two new ones
+    QTest::qWait(7000);                                           // three offer turns
+    int offeredHere = 0;
+    for (const mx::SharedFile &f : files) offeredHere += x.plugin->fileOffered(f) ? 1 : 0;
+    QSet<QByteArray> onServer;
+    for (const auto &l : a.offers) for (const Offer &o : l) onServer.insert(o.hash);
+    qInfo("the server holds %lld different files (limit 10); offered here: %d of 10", static_cast<long long>(onServer.size()), offeredHere);
+    QCOMPARE(a.logins, 1);
+    QCOMPARE(offeredHere, 10);
 }
 
 // [iss-15] #41 a file counts as offered on eD2k only once it was offered to the server we are logged in to: not

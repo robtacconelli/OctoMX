@@ -802,6 +802,9 @@ void UploadManager::onStartUpload(PeerConnection *pc, const QByteArray &hash)
             c->pc = pc;
             c->pc->uploadRole = true;
             countSentOn(*c);
+            // [stall-618] before, the rules kept the old connection's figures: the new one's are below them, and the
+            // stall rule was late (never early) until the new connection had made up the old figure
+            restartWatches(*c);
             pc->send(PROT_EDONKEY, OP_ACCEPTUPLOADREQ);
             return;
         }
@@ -1074,20 +1077,16 @@ void UploadManager::startSession(Client &c)
     c.noRequestFromMs = c.lastRequestMs;   // [upwin-617]
     c.rateWindowBytes = 0;
     c.rateBps = 0;
+    c.shown.reset();   // [upspeed-618]
     c.counter = ++m_counter;
     c.forced = false;
-    c.stallSinceMs = m_clock.elapsed();   // [ed2kslots-617]
     if (c.pc) {   // [upwin-617] nothing sent before the slot is owed a request (Ed2kConnection::systemUnsent)
         c.pc->conn()->requestReceived();
         noteAsked(c);
     }
-    c.stallTaken = c.pc ? c.pc->conn()->bytesTaken() : 0;
-    c.requestTaken = c.stallTaken;   // [upwin-617] r2
-    c.stallSocketMs = c.pc ? c.pc->conn()->upWaits().socketMs : 0;
-    c.stallLastMs = -1;   // [ed2kslots-617] r3
+    restartWatches(c);
     c.shareSum = 0;
     c.shareSamples = 0;
-    c.slow.reset(c.pc ? c.pc->conn()->bytesTaken() : -1);   // [ed2kslots-617] r2
     c.reportedRank = -1;
     if (c.uploadId.isEmpty())   // [glue-3] a queued client keeps its row id
         c.uploadId = QStringLiteral("ed2k-up-%1-%2").arg(c.key.left(12)).arg(c.counter);
@@ -1336,7 +1335,11 @@ void UploadManager::onReadDone(const ReadJob &job, const QList<QPair<QByteArray,
         return;
     }
     if (packed) ++m_packedBlocks; else ++m_plainBlocks;
+    // the block is handed over whole: a packet written at once (dataSent → pumpClient) must not end the session while
+    // the rest of the block is still to be queued (its packets went after OP_OUTOFPARTREQS)
+    c.readPending = true;
     for (const auto &pk : packets) c.pc->queueData(pk.first, pk.second);
+    c.readPending = false;
     pumpClient(c);
 }
 
@@ -1350,6 +1353,7 @@ mx::TransferInfo UploadManager::info(const Client &c) const
     t.size = c.file.size;
     t.done = c.sessionBytes;
     t.rateUpBps = c.rateBps;
+    t.shownUpBps = c.uploading ? c.shown.rowBps() : 0;   // [upspeed-618]
     const int rank = c.uploading ? -1 : int(m_waiting.indexOf(c.key)) + 1;
     t.state = c.uploading ? mx::TransferState::Transferring
                           : rank > 0 ? mx::TransferState::Queued
@@ -1387,13 +1391,26 @@ void UploadManager::report(Client &c, bool finished)
     if (finished) emit m_core->uploadFinished(c.uploadId);
 }
 
+void UploadManager::restartWatches(Client &c)
+{
+    const Ed2kConnection *conn = c.pc ? c.pc->conn() : nullptr;
+    c.stallSinceMs = m_clock.elapsed();   // [ed2kslots-617]
+    c.stallTaken = conn ? conn->bytesTaken() : 0;
+    c.requestTaken = c.stallTaken;   // [upwin-617] r2
+    c.stallSocketMs = conn ? conn->upWaits().socketMs : 0;
+    c.stallLastMs = -1;   // [ed2kslots-617] r3
+    c.slow.reset(conn ? c.stallTaken : -1);   // [ed2kslots-617] r2
+}
+
 // [ed2kslots-617] a slot whose client does not take the data waiting for it: under mx::kStallBytes taken in s_stallMs while
 // data waited (in our queue, our socket buffer or the system's), most of that time for the socket and not for the limit
 // (an upload the limit holds back is not the client's doing), while a queued client could have the slot (ours, or with
 // the shared slots one of another network). The window starts again whenever it took mx::kStallBytes, and whenever
 // nothing waits (then it is a slot without requests, the rule of s_noRequestMs). bytesTaken() leaves out what the system
 // still holds unsent or unacknowledged where it tells (mx::systemUnsent: Linux, macOS; on Windows the unacknowledged
-// part only); what it does not tell counts as taken, so a client that stops reading is seen once that buffer is full
+// part only); what it does not tell counts as taken, so a client that stops reading is seen once that buffer is full.
+// [stall-618] bytesTaken() never goes back (mx::TakenMeter): a window's rise is what the client took in it, give or take
+// what the system held for the connection, and that slack is had once per connection, not once a window
 bool UploadManager::stalled(Client &c, qint64 now)
 {
     Ed2kConnection *conn = c.pc->conn();
@@ -1485,6 +1502,15 @@ void UploadManager::tick()
             c.rateBps = int(c.rateWindowBytes);   // bytes during the last second
             c.rateWindowBytes = 0;
             if (!c.pc || !c.pc->isOpen()) { endSession(c, QStringLiteral("connection lost"), false); continue; }
+            // [upspeed-618] the Speed column: what the client took of the file data on its connection (written to it less
+            // what waits in our socket and, as far as the system tells, in its queue), over about 5 s; a connection it
+            // moved to starts a new count. r3 Of the file data only: our requests of a download from the same client and
+            // other packets on the same connection make no steps. Read beside the rules, never by them (their meter is
+            // the connection's bytesTaken())
+            {
+                const Ed2kConnection *conn = c.pc->conn();
+                c.shown.sample(now, conn->dataOut(), conn->dataUnsentKnown(), quintptr(conn));
+            }
             c.pc->conn()->refreshUpWait();   // [ed2kslots-617]
             if (mx::RateLimiter *lim = m_core->ctx().limiter) {   // [ed2kslots-617] the upload line's part: its mean
                 c.shareSum += lim->flowShareBps(mx::RateLimiter::Up, mx::Net::ED2K, c.pc->conn());
@@ -1607,16 +1633,24 @@ void UploadManager::logUploads()
         c.logDataMs = w.dataMs;
         c.logReadMs = readMs;
         c.logRequests = c.requests;
+        // [up0-618] what the system tells of the link: the window the client advertises now, and in the 10 s the bytes
+        // sent again and the retransmission timeouts (a window of 0 with nothing sent again: the client does not read;
+        // bytes sent again and timeouts: the path loses packets; the first line of a connection: since it began). Left out
+        // where the system does not tell them
+        const mx::LinkFigures link = conn->linkFigures();
+        const QString linkText = mx::linkFiguresText(link, c.logLinkConn == quintptr(conn) ? c.logLink : mx::LinkFigures());
+        c.logLinkConn = quintptr(conn);
+        c.logLink = link;
         if (limit <= 0) continue;
         least = least < 0 ? sent : qMin(least, sent);
         // [ed2kslots-617] "unsent": our socket buffer and the system's send queue (before: ours only); a peer of the
         // local network is not limited (bandwidth/limitLan off): said, its bytes are not the limit's
         each << QStringLiteral("#%1%2 %3 KiB of file data, the client took %4 KiB, part %5 KiB/s, unsent %6 KiB, waited for the limit %7 %, "
-                               "the socket %8 %, a request %9 % (%10 requests), our read %11 %")
+                               "the socket %8 %, a request %9 % (%10 requests), our read %11 %%12")
                     .arg(QString::number(each.size() + 1), conn->limitExempt() ? QStringLiteral(" not limited (local network),") : QString(),
                          QString::number(sent / 1024), QString::number(took / 1024), QString::number(part / 1024),
                          QString::number(conn->unsentBytes() / 1024), QString::number(l * 100 / all), QString::number(s * 100 / all),
-                         QString::number((d - read) * 100 / all), QString::number(requests), QString::number(read * 100 / all));
+                         QString::number((d - read) * 100 / all), QString::number(requests), QString::number(read * 100 / all), linkText);
     }
     if (limit <= 0) return;
     const int others = lim->uploadNetworks();   // networks that moved 1 KiB/s or more (eD2k among them if it did)

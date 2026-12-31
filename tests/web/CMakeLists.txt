@@ -29,3 +29,8 @@ add_test(NAME web_actions COMMAND tst_web_actions)
 add_executable(tst_rev2_web tst_rev2_web.cpp)
 target_link_libraries(tst_rev2_web PRIVATE mxnet_web Qt6::Test Qt6::Network)
 add_test(NAME web_rev2 COMMAND tst_rev2_web)
+
+# [localidx-618] an index of the user's files that asks only this computer or its network waits for the user's yes
+add_executable(tst_web_local tst_web_local.cpp)
+target_link_libraries(tst_web_local PRIVATE mxnet_web Qt6::Test Qt6::Network)
+add_test(NAME web_local COMMAND tst_web_local)

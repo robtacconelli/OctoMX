@@ -849,6 +849,10 @@ private slots:
             for (const fit::Finding &f : fit::check(m_app.mw, false))
                 QVERIFY2(!f.path.contains(QStringLiteral("mapPanes_soulseek")), qPrintable(f.describe()));
         }
+        if (scale == 1.25) return;
+        // [kadfit-618] the low windows (maptest::lowWindowLies), at 100, 150 and 200 %
+        const QString low = maptest::lowWindowLies(m_app.mw, tab());
+        QVERIFY2(low.isEmpty(), qPrintable(low));
     }
 
     // the most a map has: the time goes to the log; the bound only catches a hang

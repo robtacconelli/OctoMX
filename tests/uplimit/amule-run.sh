@@ -15,7 +15,8 @@ B=${BUILD_DIR:-$HERE/../../build/linux}
 R=${AMULE_ROOT:?AMULE_ROOT}
 TEMPLATE=${AMULE_CONF:?AMULE_CONF: an amule.conf written by aMule 2.3.3 (every key present)}
 mkdir -p "$W"
-export W N BT OBF COMP SECS HERE B R TEMPLATE NETEM=${NETEM:-} KBS=${KBS:-300} SAME_HASH=${SAME_HASH:-0}
+# [i69b-618] MAXDL="0 50 40 15": aMule n downloads at most the n-th figure in KB/s (its MaxDownload; 0 or none: no limit)
+export W N BT OBF COMP SECS HERE B R TEMPLATE NETEM=${NETEM:-} KBS=${KBS:-300} SAME_HASH=${SAME_HASH:-0} MAXDL=${MAXDL:-}
 exec unshare -rn bash -c '
 set -u
 ip link set lo up; ip link add d0 type dummy; ip link set d0 up
@@ -30,9 +31,10 @@ SRV=$!
 PIDS=""
 for i in $(seq 1 $N); do
   H=$W/home$i; rm -rf $H; mkdir -p $H/.aMule/Temp $H/.aMule/Incoming $H/.run
+  DL=$(echo "$MAXDL" | cut -d" " -f$i); DL=${DL:-0}
   sed -e "s|^Nick=.*|Nick=limit-amule-$i|" -e "s|^Address=.*|Address=198.51.100.$((1 + i))|" -e "s|^ECPort=.*|ECPort=$((4711 + i))|" \
       -e "s|^TempDir=.*|TempDir=$H/.aMule/Temp|" -e "s|^IncomingDir=.*|IncomingDir=$H/.aMule/Incoming|" \
-      -e "s|^MaxUpload=.*|MaxUpload=0|" -e "s|^MaxDownload=.*|MaxDownload=0|" -e "s|^ConnectToKad=.*|ConnectToKad=0|" \
+      -e "s|^MaxUpload=.*|MaxUpload=0|" -e "s|^MaxDownload=.*|MaxDownload=$DL|" -e "s|^ConnectToKad=.*|ConnectToKad=0|" \
       -e "s|^Autoconnect=.*|Autoconnect=0|" -e "s|^Reconnect=.*|Reconnect=0|" -e "s|^Serverlist=.*|Serverlist=0|" \
       -e "s|^IsClientCryptLayerSupported=.*|IsClientCryptLayerSupported=$([ $OBF = on ] && echo 1 || echo 0)|" \
       -e "s|^IsCryptLayerRequested=.*|IsCryptLayerRequested=$([ $OBF = on ] && echo 1 || echo 0)|" \

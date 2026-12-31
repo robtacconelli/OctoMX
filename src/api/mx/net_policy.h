@@ -135,6 +135,31 @@ QNetworkProxy adapterRelayProxy(const QString &bind, bool ipv6);
 // [iss-10] a text of the program about the policy, for its log line: the adapter's name and the proxy's address marked
 QString forLog(const Settings *s, const QString &text);
 QString bindAddressFor(const Settings *s, bool *ok, QString *why = nullptr, QString *logWhy = nullptr);   // [iss-10] logWhy: for the log
+// [addr-618] The own addresses a network whose sockets are bound to `bound` (what bindAddressFor() gave: "" every
+// address, "0.0.0.0" IPv4 only, or the chosen adapter's address) may tell other peers it listens at. Bound to an
+// address: that address only (no other adapter's address, not the home address beside a VPN). Otherwise the
+// interface addresses `all` without link-local ones (169.254/16, fe80::/10), IPv6 ones only with `withV6`, loopback
+// last (another program on this computer). Pure: the caller gives the interface addresses.
+QList<QHostAddress> announceAddresses(const QString &bound, const QList<QHostAddress> &all, bool withV6);
+// [addr-618] An address that means something only on this computer or its own network: loopback, private (10/8,
+// 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), shared carrier space (100.64/10), unique-local IPv6
+// (fc00::/7), the same as an IPv4-mapped IPv6 address
+bool localOnlyAddress(const QHostAddress &a);
+// [addr-618] An adapter of a virtual machine, container or tunnel program (its addresses are this computer's own
+// inner network): of the type "virtual", or named so (docker, veth, virbr, vmnet, vboxnet, VirtualBox, Hyper-V,
+// vEthernet, tun, tap, utun, wg, ...). `name` is the system name, `humanName` the one shown (Windows: the friendly name)
+bool virtualAdapter(const QString &name, const QString &humanName, bool virtualType);
+// [addr-618] To whom a network tells its own addresses: the whole mesh (a message that is flooded or relayed: presence,
+// relay requests, searches, source and hash link lookups), one peer that is itself on a local-only address (a hello to
+// a peer of this network or computer), or a link over I2P (an I2P destination: never a clear-net address)
+enum class TellTo { Mesh, LanPeer, I2pLink };
+// "1.2.3.4:5", "[2001:db8::1]:5", "1.2.3.4" → the host; a null address for anything else (an I2P destination)
+QHostAddress endpointHost(const QString &endpoint);
+// [addr-618] Of the own endpoints `own` ("ip:port", "[v6]:port", "<52>.b32.i2p"), in their order, those that may be
+// told to `to`: the mesh hears no local-only address and no address of a virtual adapter (`virtualHosts`); a peer on a
+// local-only address hears all; an I2P link hears the I2P destinations alone. `loopbackMesh` (tests: every node on one
+// computer) lets the mesh hear loopback addresses
+QStringList addressesToTell(const QStringList &own, TellTo to, const QList<QHostAddress> &virtualHosts, bool loopbackMesh = false);
 // Host names: true when a SOCKS5 proxy resolves them (do not look them up here then).
 bool proxyResolvesNames(const Settings *s);
 
@@ -251,6 +276,11 @@ QNetworkReply *sendLink(QNetworkAccessManager *nam, QNetworkRequest req, const S
                         const QByteArray &body = QByteArray());
 bool redirectedHome(const QNetworkReply *reply);
 QString redirectedHomeText();
+
+// [pub-618] What a finished reply brought (at most `max` bytes, -1: all). A reply Qt ended itself (its transfer timeout,
+// an abort()) is closed before it says finished: reading it then prints "QIODevice::read (...): device not open"
+// (issue 78's report); this gives nothing then
+QByteArray replyBody(QNetworkReply *reply, qint64 max = -1);
 
 } // namespace netpolicy
 } // namespace mx

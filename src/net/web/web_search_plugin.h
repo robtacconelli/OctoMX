@@ -53,6 +53,9 @@ public:
     void removeServer(const QString &id) override;
     void connectServer(const QString &id) override;
     void disconnectServer(const QString &id) override;
+    // [localidx-618] the window's answer about indexes of this computer or its network (mx/services.h): taken only for an
+    // index that waits for it (heldLocal()) and whose definition is still the one asked about (ProviderDef::fingerprint)
+    void answerLocalIndexes(const QMap<QString, QString> &keyById, bool allow) override;
 
     PluginDiagnostics diagnostics() const override;   // [diag-1] index hosts + their health
     void search(const SearchQuery &q) override;
@@ -154,6 +157,16 @@ private:
     };
     QHash<QString, RemoveState> m_removeStates;
     void noteRemoveState(const QString &id);
+    // [localidx-618] An index of the user's files that sends its requests only to this computer or its network
+    // (needsLocalAnswer()) is used only once the user said yes to it in the window: until then it is off whatever its
+    // own on or off says, and connectServer() leaves it off (the command line, scripts and the first start have no
+    // window to ask in). The answer is kept per index for its definition as it is (web/localIndexAnswers: the id ->
+    // {"sha256": ProviderDef::fingerprint, "allow": bool}); it goes when the definition changes, is no index of the
+    // user's own network any more, or is gone (as web/providerEnabled: only when every file was read without a fault)
+    enum class LocalAnswer : quint8 { None, Allowed, Refused };
+    LocalAnswer localAnswer(const ProviderDef &d) const;
+    void switchOff(SearchBackend *b);   // Switch Off without its setting (disconnectServer(), an index that waits again)
+    QSet<QString> m_heldLocal;   // the ids waiting for the user's yes (reloadProviders())
     std::function<qint64()> m_tryClock;          // [maps-618] Try Now's floor; empty: the monotonic clock
     QHash<QString, qint64> m_lastTry;           // [maps-618] id -> when Try Now last asked it (m_tryClock)
     qint64 tryNow() const;

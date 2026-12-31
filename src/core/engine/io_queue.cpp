@@ -22,7 +22,7 @@ void IoQueue::run(std::function<void()> task)
     {
         QMutexLocker l(&st->mutex);
         st->tasks.push_back(std::move(task));
-        if (!st->running) {
+        if (!st->running && !st->held) {
             st->running = true;
             start = true;
         }
@@ -32,7 +32,7 @@ void IoQueue::run(std::function<void()> task)
 
 void IoQueue::pump(const std::shared_ptr<State> &st)
 {
-    m_pool->start([st] {
+    m_pool.load()->start([st] {
         for (;;) {
             std::function<void()> t;
             {
@@ -50,6 +50,11 @@ void IoQueue::pump(const std::shared_ptr<State> &st)
     });
 }
 
+void IoQueue::replacePool(QThreadPool *from, QThreadPool *to)
+{
+    m_pool.compare_exchange_strong(from, to);
+}
+
 int IoQueue::pending() const
 {
     QMutexLocker l(&m_state->mutex);
@@ -61,7 +66,29 @@ bool IoQueue::drain(int timeoutMs)
     QMutexLocker l(&m_state->mutex);
     QDeadlineTimer dl(timeoutMs);
     while (m_state->running && !dl.hasExpired()) m_state->idle.wait(&m_state->mutex, dl);
-    return !m_state->running;
+    return !m_state->running && m_state->tasks.empty();   // (not held: no task waits unless one runs)
+}
+
+void IoQueue::hold()
+{
+    QMutexLocker l(&m_state->mutex);
+    m_state->held = true;
+}
+
+void IoQueue::release()
+{
+    std::shared_ptr<State> st = m_state;
+    bool start = false;
+    {
+        QMutexLocker l(&st->mutex);
+        if (!st->held) return;
+        st->held = false;
+        if (!st->running && !st->tasks.empty()) {
+            st->running = true;
+            start = true;
+        }
+    }
+    if (start) pump(st);
 }
 
 void IoQueue::discardPending()

@@ -17,10 +17,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <vector>
 
+#include <libtorrent/address.hpp>
 #include <libtorrent/info_hash.hpp>
 
 namespace libtorrent { struct plugin; }
@@ -83,6 +86,40 @@ private:
 constexpr int kNamesRenewals = 10;
 
 std::shared_ptr<libtorrent::plugin> makeNamesWaitPlugin(std::shared_ptr<NamesWait> wait);
+
+// [flakes-618] The sources of one torrent whose connection ended while it was finished for libtorrent without being a
+// seed (a drop holding the pieces of a file that goes, names held, reservations, a stream between reads): when it
+// downloads again, libtorrent would dial them only min_reconnect_time (60 s) after that connection, so they are woken
+// (NamesWaitTorrent::wakeClosed; libtorrent's network thread only). A source is the torrent's entry of the peer and
+// its address, compared both (an entry freed and taken by another peer is another source). [flakes-618] r2:
+//   * kKept at most, the newest: on a torrent finished for long the list filled with stale downloaders and the seed
+//     that closed in the last minute before a file was ticked was not noted;
+//   * none older than libtorrent's own wait (`reconnect`): libtorrent dials such a source anyway;
+//   * a source woken is not woken again for kWakeAgain: a torrent whose finished state flips by itself (a stream between
+//     the player's reads, reservations given back and taken again) dialled the same seed at every flip, and the seed
+//     closed each time it turned upload-only
+class ClosedSources {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t kKept = 64;
+    static constexpr std::chrono::seconds kWakeAgain{15};
+    struct Source {
+        const void *peer = nullptr;   // never dereferenced: looked up in the torrent's list of peers by the address
+        libtorrent::address addr;
+        Clock::time_point at;
+    };
+    void closed(const void *peer, const libtorrent::address &addr, Clock::time_point now, std::chrono::seconds reconnect);
+    // the sources to wake now (they are forgotten here): not older than `reconnect`, not woken in the last kWakeAgain
+    std::vector<Source> take(Clock::time_point now, std::chrono::seconds reconnect);
+    void woken(const void *peer, const libtorrent::address &addr, Clock::time_point now);   // one take() gave and was woken
+    bool empty() const { return m_closed.empty(); }
+    std::size_t size() const { return m_closed.size(); }
+    void clear() { m_closed.clear(); }
+
+private:
+    std::vector<Source> m_closed;   // the oldest first
+    std::vector<Source> m_woken;
+};
 
 } // namespace bt
 } // namespace mx

@@ -110,6 +110,9 @@ struct Tuning {
     // [frag-611] unticked files of a torrent that still downloads go at once (the backend takes their pieces out while it
     // runs); false: they wait for the completion (6.10; tests of the completion's own steps)
     bool    dropWhileRunning = true;
+    // tests: a torrent only another party named takes a download with a chosen file hash over, as before 6.18 (rows of
+    // the records those versions saved)
+    bool    hintTorrentTakesOver = false;
     int     dropLateLooks = 0;      // tests: the backend says "finished" this many looks after the completion
     // [iss-7] a magnet with a web source (ws=) and its size (xl): the web source starts as a part file
     // when no peer gave the metadata after this long (three times as long while peers are connected);

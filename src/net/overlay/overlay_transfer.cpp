@@ -1025,7 +1025,14 @@ void OverlayPlugin::pumpUpload(UploadSession *s)
             const qint64 off = r.off + r.sent;
             const QByteArray frame = makeDataFrame(s->sid, r.rq, off, s->buf.constData() + s->bufPos, n);
             sendDataFrame(s->nodeId, frame);
-            m_upLinks[s->nodeId].handed += frame.size();   // [ed2kslots-617] r2 linkTaken()
+            const bool fresh = !m_upLinks.contains(s->nodeId);
+            UpLink &link = m_upLinks[s->nodeId];
+            link.handed += frame.size();   // [ed2kslots-617] r2 linkTaken()
+            // [upspeed-618] whose bytes these are, in the link's order (sampleShownRates()); a new order counts from the
+            // link's count now (what it acknowledged before is not these frames')
+            if (fresh && m_node) link.order.base(m_node->linkStats(s->nodeId).delivered);
+            link.order.hand(s->serial, frame.size());
+            s->framesHanded += frame.size();
             if (m_ctx.limiter && exempt) m_ctx.limiter->accountExempt(RateLimiter::Up, Net::Overlay, 0, n);   // [bw-1] the frame's wire is not charged
             else if (m_ctx.limiter) m_ctx.limiter->accountTraffic(RateLimiter::Up, Net::Overlay, 0, n);   // [glue-3] wire counted by RatsNode
             s->bufPos += n;
@@ -1112,6 +1119,7 @@ void OverlayPlugin::reportFinal(UploadSession *s, TransferState endState, const 
     t.size = s->size;
     t.done = qMin(s->bytesSent, s->size);
     t.rateUpBps = s->rateBps;
+    t.shownUpBps = s->active ? s->shown.rowBps() : 0;   // [upspeed-618]
     t.hashes = s->hashes;
     t.networks = {Net::Overlay};
     t.peer = userRefFor(s->userId);
@@ -1123,6 +1131,7 @@ void OverlayPlugin::reportFinal(UploadSession *s, TransferState endState, const 
         t.state = endState;
         t.statusText = endText;
         t.rateUpBps = 0;
+        t.shownUpBps = 0;   // [upspeed-618]
     }
     TransferSource ts;
     ts.net = Net::Overlay;
@@ -1228,6 +1237,11 @@ void OverlayPlugin::uploadsTick()
     const int t = qEnvironmentVariableIntValue("MX_TEST_MINUTE_MS", &testMinute);
     const qint64 minute = testMinute && t > 0 ? qint64(t) : qint64(60000);
     const qint64 queueTimeout = qMax<qint64>(2, setting(QString(keys::queue::TimeoutMin), 60).toLongLong()) * minute;
+    // [upspeed-618] about once a second, as the other networks (this tick comes every 250 ms)
+    if (m_shownAtMs < 0 || now - m_shownAtMs >= 1000 || now < m_shownAtMs) {
+        m_shownAtMs = now;
+        sampleShownRates(now);
+    }
     const QList<UploadSession *> all = m_uploads.values();
     for (UploadSession *s : all) {
         if (s->rateWindowStart == 0) s->rateWindowStart = now;
@@ -1280,6 +1294,33 @@ qint64 OverlayPlugin::linkTaken(const QString &nodeId, qint64 *backlog) const
     if (backlog) *backlog = l.backlog;
     if (l.delivered > 0) return l.delivered;
     return m_upLinks.value(nodeId).handed - qMax<qint64>(0, l.backlog);
+}
+
+// [upspeed-618] the Speed column of each upload with a slot (mx/shown_rate.h): its frames handed to the link less those
+// the link still holds (HandedOrder: several uploads of one node and its other traffic share a link). Read beside the
+// rules (closeIfStalled(), linkTaken()), never by them
+void OverlayPlugin::sampleShownRates(qint64 now)
+{
+    QHash<quint64, qint64> waits;
+    for (auto it = m_upLinks.begin(); it != m_upLinks.end(); ++it) {
+        const RatsNode::LinkStats st = m_node ? m_node->linkStats(it.key()) : RatsNode::LinkStats();
+        const QHash<quint64, qint64> lost = it->order.sample(st.backlog, st.delivered);
+        for (auto l = lost.cbegin(); l != lost.cend(); ++l)   // a path that started again: those frames never went
+            for (UploadSession *s : std::as_const(m_uploads))
+                if (s->serial == l.key()) s->framesHanded = qMax<qint64>(0, s->framesHanded - l.value());
+        const QHash<quint64, qint64> w = it->order.waits();
+        for (auto x = w.cbegin(); x != w.cend(); ++x) waits[x.key()] += x.value();
+    }
+    for (UploadSession *s : std::as_const(m_uploads))
+        if (s->active) s->shown.sample(now, s->framesHanded, waits.value(s->serial));
+}
+
+// [upspeed-618] r2 a control message, a page of our list, a chat line for a node that has a link with uploads: in the
+// link's order behind the frames before it
+void OverlayPlugin::noteHanded(const QString &nodeId, qint64 bytes)
+{
+    const auto it = m_upLinks.find(nodeId);
+    if (it != m_upLinks.end()) it->order.hand(0, bytes);
 }
 
 QList<std::pair<qint64, qint64>> OverlayPlugin::linkBooking() const

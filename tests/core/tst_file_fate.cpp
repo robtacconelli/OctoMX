@@ -73,6 +73,32 @@ bool privileged()
 class TstFileFate : public QObject {
     Q_OBJECT
 private slots:
+    // [btaway-618] the drive noted for a download's folder against the one there now
+    void notedDriveGone_data()
+    {
+        QTest::addColumn<QString>("noted");
+        QTest::addColumn<QString>("now");
+        QTest::addColumn<bool>("gone");
+        QTest::newRow("nothing noted") << QString() << QStringLiteral("/|uuid:A") << false;
+        QTest::newRow("the same drive") << QStringLiteral("/media/u/DISK|uuid:A") << QStringLiteral("/media/u/DISK|uuid:A") << false;
+        QTest::newRow("another drive at the same place") << QStringLiteral("/media/u/DISK|uuid:A") << QStringLiteral("/media/u/DISK|uuid:B") << true;
+        QTest::newRow("the mount point, the drive not mounted") << QStringLiteral("/media/u/DISK|uuid:A") << QStringLiteral("/|uuid:R") << true;
+        QTest::newRow("a drive mounted over the noted place") << QStringLiteral("/|uuid:R") << QStringLiteral("/media/u/DISK|uuid:A") << false;
+        QTest::newRow("a root that only begins the same") << QStringLiteral("/media/u/DISK2|uuid:A") << QStringLiteral("/media/u/DISK|uuid:B") << false;
+        QTest::newRow("noted without identity (a share)") << QStringLiteral("//server/share") << QStringLiteral("//server/share") << false;
+        QTest::newRow("identity not readable now") << QStringLiteral("/media/u/DISK|uuid:A") << QStringLiteral("/media/u/DISK") << true;
+        QTest::newRow("nothing told now") << QStringLiteral("/media/u/DISK|uuid:A") << QString() << true;
+        QTest::newRow("another stick at the same letter") << QStringLiteral("E:/|guid:\\\\?\\Volume{1}\\") << QStringLiteral("e:|guid:\\\\?\\Volume{2}\\") << true;
+        QTest::newRow("the same stick, the letter in another case") << QStringLiteral("E:/|guid:\\\\?\\Volume{1}\\") << QStringLiteral("e:|guid:\\\\?\\Volume{1}\\") << false;
+    }
+    void notedDriveGone()
+    {
+        QFETCH(QString, noted);
+        QFETCH(QString, now);
+        QFETCH(bool, gone);
+        QCOMPARE(mx::notedDriveGone(noted, now), gone);
+    }
+
     void sameAndChanged()
     {
         QTemporaryDir t;

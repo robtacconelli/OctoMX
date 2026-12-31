@@ -141,8 +141,12 @@ enum class ListMode {
     KeptOnly,   // only what stays (kept, keptWhy, inPlaceFile): a look at those files and nothing else
     Dispose     // paths and pruneDirs for the delete itself
 };
+// [i77e-618] stays (may be null; Dispose): every file of the plan that is on the disk and does not go, with why (stayWhy)
+struct Stays {
+    QStringList paths, why;
+};
 DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs = nullptr, ListMode mode = ListMode::Full,
-                          const ListLimits &limits = {}, Stamps *stamps = nullptr);
+                          const ListLimits &limits = {}, Stamps *stamps = nullptr, Stays *stays = nullptr);
 // [own2-612] the backend's word as the torrent left the session (TorrentBackend::leftWord: per file of the torrent the
 // bytes written, the origins noted) applied to plan.unproven: a file it wanted at the click and wrote into since is the
 // download's (it goes as one written before the click goes); of the others "born after the plan" proves nothing any
@@ -244,12 +248,31 @@ struct DisposeDone {
     int skipped = 0;               // stamped paths not taken: changed, claimed, below a link, outside the folder
     QStringList kept;              // [after2] content paths that stay, with keptWhy (same order)
     QStringList keptWhy;
+    // [i77e-618] a planned look: the files of the plan on the disk that do not go and why (listDisk's stays), so that
+    // every path of a delete ends in one count: deleted, not taken, failed, or one of these
+    Stays stays;
 };
 
 // One delete: the look at the disk (planned jobs), the deletes, the empty folders. Any
 // thread; `stop` (may be null) ends it after the path it is at. [own2-612] `closing` (may be null; `stop` too): a long
 // read for a proof (a file of zeros) ends, the file stays, and the outcome says stopped; deletes go on
 DisposeDone runDispose(const DisposeJob &job, const std::atomic<bool> *stop = nullptr, const std::atomic<bool> *closing = nullptr);
+
+// [small2-618] pending-deletes.json (the deletes not done yet) is written only when its bytes differ from the last write
+// of this session that was committed, or the file is no longer that write (its identity, size and change time: removed,
+// replaced or written by anything else since). The same bytes are on the disk then, synced by that commit: a quit with
+// nothing new does not wait for a sync. The first save of a session always writes; a failed write forgets, so the next
+// one writes; forget() when the file is removed. [small3-618] Only on a file system whose change time no program can set
+// back (FileIdentity::ctimeTrusted): elsewhere (FAT, network, FUSE, tmpfs) it always writes. *writeMs (may be null): the
+// ms of the write itself (the file opened, written and synced), 0 when nothing was written
+struct SavedFile {
+    bool known = false;
+    QByteArray bytes;
+    mx::FileIdentity id;   // the file right after the commit
+    void forget() { *this = SavedFile(); }
+};
+enum class SaveOutcome { Written, Same, Failed };
+SaveOutcome saveIfChanged(const QString &path, const QByteArray &bytes, SavedFile *last, qint64 *writeMs = nullptr);
 
 class Disposer {
 public:

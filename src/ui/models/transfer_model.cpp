@@ -7,6 +7,7 @@
 #include <utility>
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QDir>
 #include <QtCore/QTimer>
 
 #include "mx/services.h"
@@ -409,12 +410,12 @@ SortValue TransferModel::sortValue(const TransferInfo &t, int column) const
         return number(true, rank, t.size > 0 ? -qint64(1000.0 * double(t.done) / double(t.size)) : 0);
     }
     case DRate:
-        return number(running, m_uploads ? t.rateUpBps : t.rateDownBps);
+        return number(running, m_uploads ? shownUpRate(t) : t.rateDownBps);   // [upspeed-618] as the column shows it
     case DTimeLeft:
         return number(running && t.etaSec >= 0, t.etaSec);
     case DFileDown: case DFileUp: case DSession: case DTotal: case DRatio: {   // [ui-l]
-        if (m_uploads && column == DFileUp)   // [iss-1] this upload's own speed
-            return number(running && t.rateUpBps > 0, t.rateUpBps);
+        if (m_uploads && column == DFileUp)   // [iss-1] this upload's own speed ([upspeed-618] as its Speed column)
+            return number(running && shownUpRate(t) > 0, shownUpRate(t));
         if (m_uploads && column == DFileDown && peerSendsKnown(t))   // [iss-48] what this peer sends us
             return number(t.rateDownBps > 0, t.rateDownBps);
         const auto it = m_traffic.constFind(t.id);
@@ -668,7 +669,7 @@ QString TransferModel::summaryText() const
         ++n;
         if (m_uploads) {
             ++users;
-            bps += t.rateUpBps;
+            bps += t.rateUpBps;   // [upspeed-618] the true total of the last second: never the rows' smoothed figures
         } else {
             int active = 0;
             for (const TransferSource &s : t.sources)
@@ -702,8 +703,8 @@ QVariant TransferModel::data(const QModelIndex &i, int role) const
     if (role == OverflowRole)
         return i.column() == 4;
     if (m_uploads && i.column() == DFileUp && (role == Qt::DisplayRole || role == Qt::ToolTipRole))   // [iss-1]
-        return role == Qt::DisplayRole && t.state == TransferState::Transferring && t.rateUpBps > 0 ? QVariant(fmt::rate(t.rateUpBps))
-                                                                                                    : QVariant();
+        return role == Qt::DisplayRole && t.state == TransferState::Transferring && shownUpRate(t) > 0 ? QVariant(fmt::rate(shownUpRate(t)))
+                                                                                                       : QVariant();   // [upspeed-618]
     if (m_uploads && i.column() == DFileDown && peerSendsKnown(t) && (role == Qt::DisplayRole || role == Qt::ToolTipRole))   // [iss-48]
         return role == Qt::DisplayRole && t.rateDownBps > 0 ? QVariant(fmt::rate(t.rateDownBps)) : QVariant();
     if (i.column() >= DFileDown && !isSourceRow(i) && (role == Qt::DisplayRole || role == Qt::ToolTipRole))   // [ui-l]
@@ -831,7 +832,7 @@ QVariant TransferModel::fileData(const TransferInfo &t, int col, int role) const
     case Qt::ToolTipRole:
         if (col == DFile) {
             // [ui-e] dates in the system locale
-            QString tip = mx::ui::oneLine(t.savePath.isEmpty() ? t.name : t.savePath);   // [iss-13] a name: one line
+            QString tip = mx::ui::oneLine(t.savePath.isEmpty() ? t.name : QDir::toNativeSeparators(t.savePath));   // [iss-13] a name: one line; [btaway-618] the path as the system writes it
             if (!t.isUpload && (t.sequential || t.firstLastFirst) && !transfers::isFinished(t))   // [dl-1]
                 tip += QLatin1Char('\n') + orderTip(t);
             if (t.added.isValid())
@@ -931,7 +932,8 @@ QVariant TransferModel::uploadData(const TransferInfo &t, int col, int role) con
         case USpeed: return networkText(t);
         case UBytes: return fmt::sizeOf(t.done, t.size);
         case UStatus: return displayStatus(t);
-        case URate: return t.state == TransferState::Transferring ? fmt::rate(t.rateUpBps) : QString();
+        // [upspeed-618] what the downloader took, over about 5 s (TransferInfo::shownUpBps; else what was handed)
+        case URate: return t.state == TransferState::Transferring ? fmt::rate(shownUpRate(t)) : QString();
         case UTimeLeft: return t.state == TransferState::Transferring ? fmt::etaText(t.etaSec) : QString();
         default: return {};
         }

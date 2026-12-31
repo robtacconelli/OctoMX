@@ -40,10 +40,12 @@
 #include "ui/dialogs/legal_notice.h"
 #include "ui/dialogs/problem_report_dialog.h"
 #include "ui/hotlist_pane.h"
+#include "ui/pages/networks/local_indexes.h"
 #include "ui/kit/colors.h"
 #include "ui/kit/fit_layout.h"
 #include "ui/kit/format.h"
 #include "ui/kit/icons.h"
+#include "ui/kit/logo_season.h"
 #include "ui/kit/list_view.h"
 #include "ui/kit/plain_text.h"
 #include "ui/kit/scale.h"
@@ -100,6 +102,7 @@ MainWindow::MainWindow(mx::Core *core, QWidget *parent) : QWidget(parent), m_cor
     registerUieScriptVerbs();
     setObjectName(QStringLiteral("mainWindow"));
     setWindowIcon(appIcon());
+    LogoSeason::instance();   // [xmas-618] the icon of the season, renewed on the day it changes (this window, the floating pages, open dialogs)
     setAutoFillBackground(true);
     // [theme-1] a theme's picture behind the news bar and the page buttons (the strip above the pages)
     themes::paintPictureOn(this, themes::Area::Toolbar, [this] { return QRect(0, 0, width(), S(kPageAreaY)); });
@@ -159,6 +162,8 @@ MainWindow::MainWindow(mx::Core *core, QWidget *parent) : QWidget(parent), m_cor
     });
     createChrome();
     createPages();
+    // [localidx-618] web search indexes of the user's own network: the one question, once this window is on the screen
+    new LocalIndexQuestion(core, this);
 
     // [ui-g] a Hotlist user who comes online: status-bar note + tray notification (hotlist/notifyOnline,
     // "Notify when Hot List users come online"; the setting existed but nothing read it)
@@ -528,7 +533,7 @@ QString MainWindow::titleText() const
     for (const TransferInfo &t : ups)
         if (t.state == TransferState::Transferring) {
             ++n;
-            rate += t.rateUpBps;
+            rate += t.rateUpBps;   // [upspeed-618] the true total (shownUpBps is the rows' display figure)
         }
     if (n > 0) {
         QChar sep = fmt::groupSeparator();

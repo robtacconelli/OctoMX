@@ -37,6 +37,7 @@ public:
     QList<SharedFile> awayFiles() const override { return m_lib->awayFiles(); }
     FolderNets folderNets() const override { return m_lib->folderNets(); }   // [net-611] G4
     bool heldForDownload(const QString &path) const override { return m_lib->heldForDownload(path); }   // [mine-614b]
+    bool askFilePass(const SharedFile &f, int kinds) override { return m_lib->askFilePassFor(f, kinds, m_deny); }   // [onepass-618]
 
 private:
     Library *m_lib;

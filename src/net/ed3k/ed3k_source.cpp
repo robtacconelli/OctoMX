@@ -91,7 +91,7 @@ void SourceHub::avoid(const QByteArray &root, const QByteArray &node, qint64 sec
 {
     const qint64 now = unixNow();
     m_avoid.removeIf([now](const auto &it) { return it.value() <= now; });
-    if (m_avoid.size() >= kMaxAvoid) m_avoid.erase(m_avoid.begin());
+    if (m_avoid.size() >= kMaxAvoid && !m_avoid.contains(root + node)) m_avoid.erase(m_avoid.begin());
     qint64 &until = m_avoid[root + node];
     until = qMax(until, now + seconds);
     save();

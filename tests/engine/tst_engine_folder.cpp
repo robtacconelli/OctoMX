@@ -549,7 +549,7 @@ private slots:
         QVERIFY(!linkedTo(env, fa.hashes, r.tid, 0));
         backAndSeeding(be, r);
         QTRY_VERIFY(linkedTo(env, fa.hashes, r.tid, 0));
-        QVERIFY(linkedTo(env, fb.hashes, r.tid, 1));
+        QTRY_VERIFY(linkedTo(env, fb.hashes, r.tid, 1));   // [libfix-618] its slice may come a turn later (Database::kSliceMs, a loaded machine)
     }
 
     // [up-615] two counts of one file not merged yet (one known by its eD2k hash only, one by its SHA-1 only): an upload

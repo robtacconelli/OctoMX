@@ -14,6 +14,7 @@
 // A row of 6.11 that is in this error already: tests/engine/tst_engine_partfile.cpp.
 #include <QtCore/QScopeGuard>
 #include <QtCore/QtEndian>
+#include <QtTest/QSignalSpy>
 
 #include "bt_test_util.h"
 
@@ -129,7 +130,16 @@ void tickedAndWhole(const Pack &p, Node &s, Node &d)
     QVERIFY2(QTest::qWaitFor([&] { return d.snap(p.id).files.value(1).done == 9 * kPiece + 777; }, 60000),
              qPrintable(QStringLiteral("b: %1 bytes, %2").arg(d.snap(p.id).files.value(1).done).arg(d.snap(p.id).errorText)));
     QVERIFY(idle(d, p.id));
-    QCOMPARE(sha1File(p.file(p.dl, QStringLiteral("b.bin"))), sha1File(p.file(p.src, QStringLiteral("b.bin"))));
+    // [btfix11-618] a piece counts as had when its hash is right: libtorrent hashes its blocks from the disk queue's memory,
+    // their writes may still wait there (a busy disk: b.bin read a moment too early, seen under wine). After the flush every
+    // piece that was reported is in the file
+    const QString want = QString::fromLatin1(sha1File(p.file(p.src, QStringLiteral("b.bin"))));
+    const auto bNow = [&] { return QString::fromLatin1(sha1File(p.file(p.dl, QStringLiteral("b.bin")))); };
+    if (const QString early = bNow(); early != want) qInfo("b.bin read before its last writes: %s", qPrintable(early));
+    QSignalSpy flushed(d.ev, &mx::TorrentEvents::torrentFlushed);
+    QVERIFY(d.be->flushTorrent(p.id));
+    QVERIFY(QTest::qWaitFor([&] { return !flushed.isEmpty(); }, 30000));
+    QCOMPARE(bNow(), want);
     QCOMPARE(sha1File(p.file(p.dl, QStringLiteral("a.bin"))), sha1File(p.file(p.src, QStringLiteral("a.bin"))));
     QVERIFY(d.snap(p.id).have.testBit(3));
 }

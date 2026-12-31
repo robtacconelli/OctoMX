@@ -17,6 +17,7 @@
 //    first start; build/rowless610.sh runs both): rows removed there stay removed, a fallback and a promotion in
 //    progress keep their rows and torrents, no row appears that the user did not have
 #include <QtCore/QDirIterator>
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtTest/QSignalSpy>
@@ -28,6 +29,9 @@
 #include <libtorrent/torrent_info.hpp>
 
 #include "bt_node.h"
+#ifdef MX_TEST_HOOKS
+#include "bt_plugin_impl.h"   // [i77c-618] hangWorkerForTests
+#endif
 #include "core/dao.h"
 #include "engine_env.h"
 #include "mx/publish_info.h"
@@ -232,6 +236,12 @@ private slots:
     void noPromotionToRowless();
     void userFileInOldFolder_data();
     void userFileInOldFolder();
+    void ownFileWrittenOverNeighbourTicked_data();   // [btfix11-618]
+    void ownFileWrittenOverNeighbourTicked();
+    void writtenOverThenNeighbourSelected_data();
+    void writtenOverThenVerified();
+    void writtenOverThenNeighbourSelected();
+    void pauseWhileItsFilesAreAsked();   // [i77c-618]
     void notBelowStreams();
     void from610();
 };
@@ -253,6 +263,12 @@ void TstEngineRowless::v2OnlyTorrent() { QSKIP("6.10"); }
 void TstEngineRowless::noPromotionToRowless() { QSKIP("6.10"); }
 void TstEngineRowless::userFileInOldFolder_data() {}
 void TstEngineRowless::userFileInOldFolder() { QSKIP("6.10"); }
+void TstEngineRowless::ownFileWrittenOverNeighbourTicked_data() {}
+void TstEngineRowless::ownFileWrittenOverNeighbourTicked() { QSKIP("6.10"); }
+void TstEngineRowless::writtenOverThenNeighbourSelected_data() {}
+void TstEngineRowless::writtenOverThenNeighbourSelected() { QSKIP("6.10"); }
+void TstEngineRowless::writtenOverThenVerified() { QSKIP("6.10"); }
+void TstEngineRowless::pauseWhileItsFilesAreAsked() { QSKIP("6.10"); }
 void TstEngineRowless::notBelowStreams() { QSKIP("6.10"); }
 #else
 
@@ -274,7 +290,7 @@ void TstEngineRowless::oneTickedFileGoesOn()
     QVERIFY(QTest::qWaitFor([&] { return fileComplete(*b, s, 1); }, 30000));
     const QString file = fileOn(*b, s, 1);
     QVERIFY(!QFileInfo::exists(fileOn(*b, s, 0)) || QFileInfo(fileOn(*b, s, 0)).size() < s.data.at(0).size());
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
 
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(env.engine->downloads().isEmpty());
@@ -291,7 +307,7 @@ void TstEngineRowless::oneTickedFileGoesOn()
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY(b->be->torrents().contains(s.id));
     QVERIFY(b->be->snapshot(s.id).noRow);
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(s.id).paused; }, 20000));
     {
         BtNode c(env.root + QStringLiteral("/nodeC"));
@@ -308,18 +324,18 @@ void TstEngineRowless::oneTickedFileGoesOn()
     }
 
     // unsharing it stops everything; after a restart the same
-    b->plugin->setSharedFiles({});
+    shareNow(*b->plugin, {});
     QVERIFY(QTest::qWaitFor([&] { return b->be->snapshot(s.id).paused; }, 20000));
     QVERIFY(b->be->snapshot(s.id).noRow);
     restart(env, b, profile);
     QVERIFY(env.engine->downloads().isEmpty());
-    b->plugin->setSharedFiles({});
+    shareNow(*b->plugin, {});
     QTest::qWait(1500);
     QVERIFY(b->be->torrents().contains(s.id));
     QVERIFY(b->be->snapshot(s.id).paused);
     QVERIFY(b->be->snapshot(s.id).noRow);
     // shared again: it seeds again
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(s.id).paused; }, 20000));
     QVERIFY(env.engine->downloads().isEmpty());
 }
@@ -340,7 +356,7 @@ void TstEngineRowless::unsharedFileLeavesWithRow()
     const QString id = download(env, a, *b, s, {});
     QVERIFY(QTest::qWaitFor([&] { return fileComplete(*b, s, 0) && fileComplete(*b, s, 1); }, 30000));
     const QString f0 = fileOn(*b, s, 0), f1 = fileOn(*b, s, 1);
-    b->plugin->setSharedFiles(sharedList({f0}));
+    shareNow(*b->plugin, sharedList({f0}));
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY(QTest::qWaitFor([&] { return !b->be->torrents().contains(s.id); }, 30000));
@@ -364,7 +380,7 @@ void TstEngineRowless::unsharedFileLeavesWithRow()
     restart(env, b, profile);
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY(!b->be->torrents().contains(s.id));
-    b->plugin->setSharedFiles(sharedList({f0}));
+    shareNow(*b->plugin, sharedList({f0}));
     QCOMPARE(reasonOf(*b, f0), PublishReason::BtEndedWithRow);
     for (const QString &p : cutOnes)
         QVERIFY2(QTest::qWaitFor([&] { return !QFileInfo::exists(p); }, 10000), qPrintable(p));
@@ -381,7 +397,7 @@ void TstEngineRowless::unsharedFileLeavesWithRow()
         b = std::make_unique<BtNode>(profile);
         QVERIFY(b->start());
         env.engineUp(b->be, b->plugin.get());
-        b->plugin->setSharedFiles(sharedList({f0}));
+        shareNow(*b->plugin, sharedList({f0}));
         QVERIFY(reasonOf(*b, f0) != PublishReason::BtEndedWithRow);
         // back as it was for the rest of this function
         env.engineDown(true);
@@ -390,7 +406,7 @@ void TstEngineRowless::unsharedFileLeavesWithRow()
         b = std::make_unique<BtNode>(profile);
         QVERIFY(b->start());
         env.engineUp(b->be, b->plugin.get());
-        b->plugin->setSharedFiles(sharedList({f0}));
+        shareNow(*b->plugin, sharedList({f0}));
         QCOMPARE(reasonOf(*b, f0), PublishReason::BtEndedWithRow);
     }
     // the file changed: the explanation goes
@@ -399,8 +415,9 @@ void TstEngineRowless::unsharedFileLeavesWithRow()
         QVERIFY(f.open(QIODevice::Append));
         f.write("x");
     }
-    b->plugin->setSharedFiles(sharedList({f0}));
-    QVERIFY(reasonOf(*b, f0) != PublishReason::BtEndedWithRow);
+    shareNow(*b->plugin, sharedList({f0}));
+    // [i77-618] the notes are looked at on the plugin's path thread after the list: a moment later
+    QTRY_VERIFY_WITH_TIMEOUT(reasonOf(*b, f0) != PublishReason::BtEndedWithRow, 5000);
 }
 
 // "Delete the files": the torrent ends at once, its files go
@@ -417,7 +434,7 @@ void TstEngineRowless::deleteEndsTorrent()
     const QString id = download(env, a, b, s, {});
     QVERIFY(QTest::qWaitFor([&] { return fileComplete(b, s, 0) && fileComplete(b, s, 1); }, 30000));
     const QString f0 = fileOn(b, s, 0), f1 = fileOn(b, s, 1);
-    b.plugin->setSharedFiles(sharedList({f0, f1}));
+    shareNow(*b.plugin, sharedList({f0, f1}));
     env.engine->removeDownload(id, FileRemoval::Delete);
     QVERIFY(QTest::qWaitFor([&] { return !b.be->torrents().contains(s.id); }, 30000));
     QVERIFY(QTest::qWaitFor([&] { return !QFileInfo::exists(f0) && !QFileInfo::exists(f1); }, 30000));
@@ -473,7 +490,7 @@ void TstEngineRowless::autoClearTakesSamePath()
             b.ctl->addPeer(s.id, a.endpoint());
         return env.info(id).state == TransferState::Completed && fileComplete(b, s, 2);
     }, 120000));
-    b.plugin->setSharedFiles(sharedList({fileOn(b, s, 2)}));   // as the library does it after the completion
+    shareNow(*b.plugin, sharedList({fileOn(b, s, 2)}));   // as the library does it after the completion
     QVERIFY(QTest::qWaitFor([&] { return env.engine->downloads().isEmpty(); }, 20000));
     QVERIFY(b.be->torrents().contains(s.id));
     QVERIFY(b.be->snapshot(s.id).noRow);
@@ -508,14 +525,14 @@ void TstEngineRowless::addedAgain()
     const QString id = download(env, a, *b, s, {1});
     QVERIFY(QTest::qWaitFor([&] { return fileComplete(*b, s, 1); }, 30000));
     const QString file = fileOn(*b, s, 1);
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(b->be->snapshot(s.id).noRow);
     if (kind == QLatin1String("held")) {
-        b->plugin->setSharedFiles({});
+        shareNow(*b->plugin, {});
         QVERIFY(QTest::qWaitFor([&] { return b->be->snapshot(s.id).paused; }, 20000));
         restart(env, b, profile);
-        b->plugin->setSharedFiles({});
+        shareNow(*b->plugin, {});
         QTest::qWait(1000);
         QVERIFY(b->be->snapshot(s.id).noRow);
     }
@@ -571,7 +588,7 @@ void TstEngineRowless::notesLost()
     const QString id = download(env, a, *b, s, {0});
     QVERIFY(QTest::qWaitFor([&] { return fileComplete(*b, s, 0); }, 30000));
     const QString file = fileOn(*b, s, 0);
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(b->be->snapshot(s.id).noRow);
     env.engineDown(true);
@@ -614,7 +631,7 @@ void TstEngineRowless::notesLost()
     restart(env, b, profile);
     QCOMPARE(env.engine->downloads().size(), 1);
     QVERIFY(QTest::qWaitFor([&] { return env.engine->downloads().value(0).state == TransferState::Completed; }, 30000));
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     env.engine->removeDownload(env.engine->downloads().value(0).id, FileRemoval::Keep);
     QVERIFY(b->be->snapshot(s.id).noRow);
 }
@@ -640,7 +657,7 @@ void TstEngineRowless::rowAndNoteAtStart()
     DownloadRecord rec;
     QVERIFY(dao.get(id, &rec));
     env.engineUp(b->be, b->plugin.get());
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(b->be->snapshot(s.id).noRow);
     env.engineDown(true);
@@ -660,7 +677,7 @@ void TstEngineRowless::rowAndNoteAtStart()
     QVERIFY(QTest::qWaitFor([&] { return env.info(id).state == TransferState::Completed; }, 30000));
     // held at the start without its row (no shared list yet): taken back at once, and with the list it seeds as the
     // finished row's torrent it is
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     QVERIFY2(QTest::qWaitFor([&] { return !b->be->snapshot(s.id).paused; }, 20000), "the row's torrent stays held");
     restart(env, b, profile);
     QCOMPARE(env.engine->downloads().size(), 1);
@@ -692,9 +709,12 @@ void TstEngineRowless::deleteWaitingAtStart()
     b = std::make_unique<BtNode>(profile);
     QVERIFY(b->start());
     env.engineUp(b->be, b->plugin.get());
-    b->plugin->setSharedFiles(sharedList({f0, f1}));
+    shareNow(*b->plugin, sharedList({f0, f1}));
     env.engine->removeDownload(id, FileRemoval::Delete);
     const QString journal = env.root + QStringLiteral("/pending-deletes.json");
+    // [i77-618] written on the list writer's thread before the delete runs (not on the window's): a moment later (no
+    // signal tells it; [i77c-618] the row stays in the database until it is written)
+    QTRY_VERIFY_WITH_TIMEOUT(bytesOf(journal).contains(s.id.toLatin1()), 5000);
     const QByteArray noted = bytesOf(journal);
     QVERIFY2(noted.contains(s.id.toLatin1()), noted.constData());
     QVERIFY(QTest::qWaitFor([&] { return !b->be->torrents().contains(s.id); }, 30000));
@@ -749,14 +769,14 @@ void TstEngineRowless::v2OnlyTorrent()
     const QString id = env.engine->downloads().value(0).id;
     QVERIFY2(QTest::qWaitFor([&] { return env.info(id).state == TransferState::Completed; }, 30000), qPrintable(env.info(id).statusText));
     QCOMPARE(b->be->torrents().size(), 1);   // the row has the torrent: no second one
-    b->plugin->setSharedFiles(sharedList(files));
+    shareNow(*b->plugin, sharedList(files));
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY(b->be->snapshot(tid).noRow);
     restart(env, b, profile);
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY(b->be->snapshot(tid).noRow);
-    b->plugin->setSharedFiles(sharedList(files));
+    shareNow(*b->plugin, sharedList(files));
     QVERIFY(QTest::qWaitFor([&] { return !b->be->snapshot(tid).paused; }, 20000));
 }
 
@@ -803,7 +823,7 @@ void TstEngineRowless::noPromotionToRowless()
     }, 120000));
     const QString file = env.info(first).savePath;
     QCOMPARE(bytesOf(file), data);
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     env.engine->removeDownload(first, FileRemoval::Keep);
     QVERIFY(b->be->snapshot(tid).noRow);
     const QString savePath = b->be->snapshot(tid).savePath;
@@ -862,7 +882,7 @@ void TstEngineRowless::userFileInOldFolder()
     const QString id = download(env, a, *b, s, {1});
     QVERIFY(QTest::qWaitFor([&] { return fileComplete(*b, s, 1); }, 30000));
     const QString file = fileOn(*b, s, 1);
-    b->plugin->setSharedFiles(sharedList({file}));
+    shareNow(*b->plugin, sharedList({file}));
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(b->be->snapshot(s.id).noRow);
     const QString old0 = QFileInfo(file).absolutePath() + QLatin1Char('/') + s.names.at(0);
@@ -902,6 +922,376 @@ void TstEngineRowless::userFileInOldFolder()
     QCOMPARE(env.engine->downloads().size(), 1);
 }
 
+void TstEngineRowless::ownFileWrittenOverNeighbourTicked_data()
+{
+    QTest::addColumn<bool>("whole");
+    QTest::addColumn<bool>("askForIt");
+    QTest::addColumn<QString>("then");   // what comes after the notice
+    QTest::addColumn<QString>("how");    // the user's file comes there
+    QTest::newRow("the file was whole") << true << true << QString() << QString();
+    QTest::newRow("the piece it shares was missing, only its neighbour ticked") << false << false << QString() << QString();
+    QTest::newRow("the piece it shares was missing, then Select Files") << false << true << QStringLiteral("select") << QString();
+    QTest::newRow("removed and written new, then Select Files") << false << true << QStringLiteral("select") << QStringLiteral("new");
+    QTest::newRow("another file renamed over it, then Select Files") << false << true << QStringLiteral("select") << QStringLiteral("rename");
+}
+
+// [btfix11-618] three files with shared pieces. The first two are ticked, the second is unticked (whole, or without the piece
+// it shares with the third), the torrent goes on without its row. The user writes over the second file in place, then
+// adds the torrent again, with every file or with the first and the third. libtorrent writes its share of a shared piece into an unwanted file that was on
+// the disk when it was unticked (not into its part file): the user's file must stay as it is byte for byte
+void TstEngineRowless::ownFileWrittenOverNeighbourTicked()
+{
+    QFETCH(bool, whole);
+    QFETCH(bool, askForIt);
+    QFETCH(QString, then);
+    QFETCH(QString, how);
+    Env env(QStringLiteral("rowless-over%1%2%3").arg(int(whole)).arg(int(askForIt)).arg(then + how));
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    const Swarm s = makeSwarm(env, a, 3, 1024 * 1024);
+    // a seeder without the piece the second and the third file share
+    const QString part = env.root + QStringLiteral("/partial/") + kPack + QLatin1Char('/');
+    for (int i = 0; i < 3; ++i) {
+        QByteArray d = s.data.at(i);
+        if (i == 1 && !whole) d.replace(d.size() - 100, 100, QByteArray(100, 'x'));
+        writeFile(part + s.names.at(i), d);
+    }
+    auto p = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeP"));
+    QVERIFY(p->start());
+    QString err;
+    QCOMPARE(p->be->addTorrent(QString(), s.torrent, env.root + QStringLiteral("/partial"), false, {}, &err), s.id);
+    QVERIFY(QTest::qWaitFor([&] { return p->be->snapshot(s.id).files.value(0).done == s.data.at(0).size(); }, 30000));
+    const QString profile = env.root + QStringLiteral("/nodeB");
+    auto b = std::make_unique<BtNode>(profile);
+    QVERIFY(b->start());
+    env.engineUp(b->be, b->plugin.get());
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    DownloadRequest r;
+    r.uri = s.torrentFile;
+    r.wantedFiles = {0, 1};
+    const QString id = env.engine->download(r);
+    int tick = 0;
+    QVERIFY(QTest::qWaitFor([&] {
+        if (tick++ % 100 == 0) b->ctl->addPeer(s.id, p->endpoint());
+        const TorrentSnapshot sn = b->be->snapshot(s.id);
+        return sn.files.value(0).done == s.data.at(0).size() && sn.files.value(1).done >= s.data.at(1).size() - (whole ? 0 : kPiece);
+    }, 60000));
+    QTest::qWait(3000);
+    env.engine->setWantedFiles(id, {0});
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).state == TransferState::Completed; }, 30000));
+    const QString file = fileOn(*b, s, 0), over = fileOn(*b, s, 1);
+    QCOMPARE(b->be->snapshot(s.id).files.value(1).done == s.data.at(1).size(), whole);
+    shareNow(*b->plugin, sharedList(whole ? QStringList{file, over} : QStringList{file}));
+    env.engine->removeDownload(id, FileRemoval::Keep);
+    QVERIFY(b->be->snapshot(s.id).noRow);
+    p.reset();
+    // (long after the untick for the last two: libtorrent looked then whether a file is there, and never again)
+    const QByteArray mine(QFileInfo(over).size(), 'U');
+    if (!how.isEmpty()) QTest::qWait(8000);
+    QVERIFY(QFileInfo::exists(over));
+    if (how == QLatin1String("new")) {
+        QVERIFY(QFile::remove(over));
+        writeFile(over, mine);
+    } else if (how == QLatin1String("rename")) {   // as an editor saves
+        writeFile(over + QStringLiteral(".tmp"), mine);
+        QVERIFY(QFile::remove(over) && QFile::rename(over + QStringLiteral(".tmp"), over));
+    } else {
+        QFile f(over);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QCOMPARE(f.write(mine), qint64(mine.size()));
+    }
+    QTest::qWait(3000);
+    QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+    const QString again = download(env, a, *b, s, askForIt ? QList<int>() : QList<int>{0, 2});
+    QTest::qWait(4000);
+    const auto changed = [&](const QString &path) {
+        const QByteArray now = bytesOf(path);
+        qsizetype n = qAbs(now.size() - mine.size());
+        for (qsizetype i = 0; i < qMin(now.size(), mine.size()); ++i) n += now.at(i) != mine.at(i);
+        return n;
+    };
+    const qsizetype differs = changed(over);
+    QStringList said;
+    for (const QList<QVariant> &n : std::as_const(notices)) said << n.value(1).toString();
+    qInfo() << "bytes of the user's file that changed:" << differs << "third file whole:" << fileComplete(*b, s, 2) << "the row says:"
+            << QString(env.info(again).statusText) << said;
+    QCOMPARE(differs, qsizetype(0));
+    QVERIFY(fileComplete(*b, s, 0));
+    QCOMPARE(fileComplete(*b, s, 2), whole);   // (else not downloaded, and the row says so)
+    QCOMPARE(said.isEmpty(), false);
+    QVERIFY(said.first().contains(s.names.at(1)));   // the file to move away is named
+    if (then.isEmpty()) return;
+    // the row said that the third file is not downloaded: the user ticks it in Select Files, again after a pause and a
+    // resume and after a restart: the tick does not stay, the row says it again, once each time
+    QStringList told;
+    const auto listen = [&] {
+        told.clear();
+        return connect(env.engine.get(), &TransferService::downloadNotice, this, [&](const QString &, const QString &t) { told << t; });
+    };
+    for (int round = 0; round < 3; ++round) {
+        if (round == 1) {
+            env.engine->pause(again);
+            QTest::qWait(1500);
+            env.engine->resume(again);
+            QTest::qWait(1500);
+        } else if (round == 2) {
+            restart(env, b, profile);
+            shareNow(*b->plugin, sharedList({file}));
+            QTest::qWait(3000);
+        }
+        const auto con = listen();
+        env.engine->setWantedFiles(again, {0, 2});
+        QTest::qWait(1000);
+        b->ctl->addPeer(s.id, a.endpoint());
+        QTest::qWait(7000);
+        disconnect(con);
+        qInfo() << "ticked in Select Files, round" << round << ": bytes changed" << changed(over) << "notices" << told.size() << "wanted"
+                << b->be->snapshot(s.id).files.value(2).priority << QString(env.info(again).statusText);
+        QCOMPARE(changed(over), qsizetype(0));
+        QCOMPARE(told.size(), 1);
+        QVERIFY(told.first().startsWith(s.names.at(1) + QStringLiteral(", ") + s.names.at(2)));
+        QVERIFY(b->be->snapshot(s.id).files.value(2).priority == 0);
+        QCOMPARE(env.info(again).state, TransferState::Completed);
+    }
+    // the way out: the user's file is moved away
+    const QString away = env.root + QStringLiteral("/kept by the user.bin");
+    QVERIFY(QFile::rename(over, away));
+    const auto con = listen();
+    env.engine->setWantedFiles(again, {0, 2});
+    tick = 0;
+    (void)QTest::qWaitFor([&] {
+        if (tick++ % 100 == 0) b->ctl->addPeer(s.id, a.endpoint());
+        return env.info(again).state == TransferState::Completed && fileComplete(*b, s, 2);
+    }, 60000);
+    QTest::qWait(6000);
+    disconnect(con);
+    // (libtorrent makes the second file again for its share of the piece: it holds only that; as in 6.17)
+    qInfo() << "moved away: third file whole:" << fileComplete(*b, s, 2) << "bytes of the user's file changed:" << changed(away)
+            << "at the second file's name:" << (QFileInfo::exists(over) ? QFileInfo(over).size() : -1) << "bytes, wanted"
+            << b->be->snapshot(s.id).files.value(1).priority << QString(env.info(again).statusText) << told;
+    QCOMPARE(changed(away), qsizetype(0));
+    QVERIFY(fileComplete(*b, s, 2));
+    QVERIFY(told.isEmpty());
+}
+
+void TstEngineRowless::writtenOverThenNeighbourSelected_data()
+{
+    QTest::addColumn<bool>("finished");
+    QTest::addColumn<bool>("users");
+    QTest::addColumn<int>("waitMs");
+    QTest::addColumn<bool>("player");   // a player reads the first file of the running download
+    QTest::newRow("the row finished, written over at once") << true << true << 0 << false;
+    QTest::newRow("the row finished, 8 s later") << true << true << 8000 << false;
+    QTest::newRow("it downloads, soon after") << false << true << 0 << false;
+    QTest::newRow("it downloads, 8 s later") << false << true << 8000 << false;
+    QTest::newRow("it downloads, a player reads") << false << true << 0 << true;
+    QTest::newRow("its own file, at once") << true << false << 0 << false;
+    QTest::newRow("it downloads, its own file, at once") << false << false << 0 << false;
+}
+
+// [btfix11-618] the same in one session, with its row (Select Files): the second file is unticked without the piece it
+// shares with the third, the user writes over it, then ticks the third. The torrent's own file: the third is downloaded
+void TstEngineRowless::writtenOverThenNeighbourSelected()
+{
+    QFETCH(bool, finished);
+    QFETCH(bool, users);
+    QFETCH(int, waitMs);
+    QFETCH(bool, player);
+    Env env(QStringLiteral("rowless-select%1%2%3%4").arg(int(finished)).arg(int(users)).arg(waitMs).arg(int(player)));
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    const Swarm s = makeSwarm(env, a, 3, 1024 * 1024);
+    const QString part = env.root + QStringLiteral("/partial/") + kPack + QLatin1Char('/');
+    for (int i = 0; i < 3; ++i) {
+        QByteArray d = s.data.at(i);
+        if (i == 1) d.replace(d.size() - 100, 100, QByteArray(100, 'x'));
+        if (i == 0 && !finished) d.replace(0, 100, QByteArray(100, 'x'));   // (its first piece comes later)
+        writeFile(part + s.names.at(i), d);
+    }
+    auto p = std::make_unique<BtNode>(env.root + QStringLiteral("/nodeP"));
+    QVERIFY(p->start());
+    QString err;
+    QCOMPARE(p->be->addTorrent(QString(), s.torrent, env.root + QStringLiteral("/partial"), false, {}, &err), s.id);
+    const qint64 first = s.data.at(0).size() - (finished ? 0 : kPiece);
+    QVERIFY(QTest::qWaitFor([&] { return p->be->snapshot(s.id).files.value(0).done >= first; }, 30000));
+    BtNode b(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b.start());
+    env.engineUp(b.be, b.plugin.get());
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    DownloadRequest r;
+    r.uri = s.torrentFile;
+    r.wantedFiles = {0, 1};
+    const QString id = env.engine->download(r);
+    int tick = 0;
+    QVERIFY(QTest::qWaitFor([&] {
+        if (tick++ % 100 == 0) b.ctl->addPeer(s.id, p->endpoint());
+        const TorrentSnapshot sn = b.be->snapshot(s.id);
+        return sn.files.value(0).done >= first && sn.files.value(1).done >= s.data.at(1).size() - kPiece;
+    }, 60000));
+    QTest::qWait(3000);
+    const QString over = fileOn(b, s, 1);
+    if (!users) {   // unticked and ticked again at once
+        env.engine->setWantedFiles(id, {0});
+        env.engine->setWantedFiles(id, {0, 1});
+        QVERIFY(QTest::qWaitFor([&] { return b.be->snapshot(s.id).files.value(1).priority > 0; }, 10000));
+        QTest::qWait(1500);
+        QVERIFY(b.be->snapshot(s.id).files.value(1).priority > 0);
+        QVERIFY(QFileInfo::exists(over));
+    }
+    env.engine->setWantedFiles(id, {0});
+    QVERIFY(QTest::qWaitFor([&] { return b.be->snapshot(s.id).files.value(1).priority == 0   // (snapshots come once a second)
+                                         && (!finished || env.info(id).state == TransferState::Completed); }, 30000));
+    p.reset();
+    QTest::qWait(waitMs);
+    const bool there = QFileInfo::exists(over);
+    const QByteArray mine(there ? QFileInfo(over).size() : 700 * 1024, 'U');
+    if (users) {
+        QFile f(over);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QCOMPARE(f.write(mine), qint64(mine.size()));
+    }
+    if (users) QTest::qWait(waitMs ? 3000 : 1000);
+    QSignalSpy notices(env.engine.get(), &TransferService::downloadNotice);
+    if (player) QVERIFY(b.be->setStreamPieces(s.id, {{0, 1000}}, false, 0));
+    env.engine->setWantedFiles(id, {0, 2});
+    tick = 0;
+    (void)QTest::qWaitFor([&] {
+        if (tick++ % 100 == 0) b.ctl->addPeer(s.id, a.endpoint());
+        return env.info(id).state == TransferState::Completed && fileComplete(b, s, 2);
+    }, users ? 15000 : 60000);
+    QTest::qWait(2000);
+    QStringList said;
+    for (const QList<QVariant> &n : std::as_const(notices)) said << n.value(1).toString();
+    const QByteArray now = bytesOf(over);
+    qsizetype differs = qAbs(now.size() - mine.size());
+    for (qsizetype i = 0; i < qMin(now.size(), mine.size()); ++i) differs += now.at(i) != mine.at(i);
+    qInfo() << "there before" << there << "bytes of the user's file that changed:" << (users ? differs : -1) << "third file whole:" << fileComplete(b, s, 2)
+            << "wanted:" << b.be->snapshot(s.id).files.value(2).priority << "the row says:" << QString(env.info(id).statusText) << said;
+    if (users) QCOMPARE(differs, qsizetype(0));
+    // (8 s later OctoMX had taken the unticked file off the disk, through an add that made libtorrent look again: the user's
+    // new file would not be written into. Refused all the same: nothing tells it from a file that came in its place)
+    const bool refused = users;
+    if (refused) QVERIFY(said.value(0).startsWith(s.names.at(1) + QStringLiteral(", ") + s.names.at(2)));
+    QCOMPARE(fileComplete(b, s, 2), !refused);
+    QCOMPARE(b.be->snapshot(s.id).files.value(2).priority > 0, !refused);
+    QCOMPARE(said.size(), refused ? 1 : 0);
+    QVERIFY(fileComplete(b, s, 0));
+    QCOMPARE(env.info(id).state, TransferState::Completed);
+}
+
+// [btfix11-618] a known limit of 6.18 (and of 6.17): the first and the third file finished, the second unticked but whole
+// on the disk; the user writes over it and runs Verify File in the same session. The piece it shares with the third no
+// longer hashes, the repair fetches it for the third file and libtorrent writes the second file's share too
+void TstEngineRowless::writtenOverThenVerified()
+{
+    Env env(QStringLiteral("rowless-verified"));
+    env.tuning.dropUnwanted = false;   // the unticked file stays on the disk
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    const Swarm s = makeSwarm(env, a, 3, 1024 * 1024);
+    BtNode b(env.root + QStringLiteral("/nodeB"));
+    QVERIFY(b.start());
+    env.engineUp(b.be, b.plugin.get());
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    const QString id = download(env, a, b, s, {});
+    QVERIFY(QTest::qWaitFor([&] { return env.info(id).state == TransferState::Completed; }, 60000));
+    env.engine->setWantedFiles(id, {0, 2});
+    QTest::qWait(3000);
+    const QString over = fileOn(b, s, 1);
+    QVERIFY(QFileInfo::exists(over));
+    QCOMPARE(b.be->snapshot(s.id).files.value(1).priority, 0);
+    const QByteArray mine(QFileInfo(over).size(), 'U');
+    {
+        QFile f(over);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QCOMPARE(f.write(mine), qint64(mine.size()));
+    }
+    QTest::qWait(3000);
+    QVERIFY(env.engine->verifyDownload(id));
+    // (two finished torrents hang up, and libtorrent may dial again only after 60 s: until the repair wrote, 150 s at most)
+    const auto differing = [&] {
+        const QByteArray now = bytesOf(over);
+        qsizetype n = qAbs(now.size() - mine.size());
+        for (qsizetype i = 0; i < qMin(now.size(), mine.size()); ++i) n += now.at(i) != mine.at(i);
+        return n;
+    };
+    QElapsedTimer waited;
+    waited.start();
+    int tick = 0;
+    (void)QTest::qWaitFor([&] {
+        if (tick++ % 100 == 0) b.ctl->addPeer(s.id, a.endpoint());
+        return tick % 20 == 0 && differing() > 0;
+    }, 150000);
+    const qint64 ms = waited.elapsed();
+    QTest::qWait(2000);
+    const qsizetype differs = differing();
+    qInfo() << "Verify File: after" << ms << "ms, bytes of the user's file that changed:" << differs << "third file whole:" << fileComplete(b, s, 2)
+            << "the row says:" << QString(env.info(id).statusText);
+    QVERIFY(fileComplete(b, s, 0));
+    QEXPECT_FAIL("", "known limit of 6.18: Verify File repairs a piece shared with an unticked file the user wrote over", Continue);
+    QCOMPARE(differs, qsizetype(0));
+}
+
+// [i77c-618] a row takes up the torrent that went on without its row and ticks a file it never had: whether that file
+// is the torrent's own is asked of the backend's thread (askForeignFiles), whose answer comes 6 s late here. The row
+// starts its torrent a second time meanwhile (the torrent left the session behind its back; the row adds it again): it
+// is not completed with the files it had (6.18 r3 forgot the question at the second start), it waits for an answer,
+// then downloads the file and completes with it
+void TstEngineRowless::pauseWhileItsFilesAreAsked()
+{
+#ifndef MX_TEST_HOOKS
+    QSKIP("BtPlugin::setForeignAnswerDelayForTests is in builds with MX_TEST_HOOKS only");
+#else
+    Env env(QStringLiteral("rowless-ask-again"));
+    BtNode a(env.root + QStringLiteral("/nodeA"));
+    QVERIFY(a.start());
+    const Swarm s = makeSwarm(env, a, 3, 1024 * 1024);
+    const QString profile = env.root + QStringLiteral("/nodeB");
+    BtNode b(profile);
+    QVERIFY(b.start());
+    env.engineUp(b.be, b.plugin.get());
+    struct Down { Env &e; ~Down() { e.engineDown(true); } } down{env};
+    const QString id = download(env, a, b, s, {1});
+    QVERIFY(QTest::qWaitFor([&] { return fileComplete(b, s, 1); }, 30000));
+    shareNow(*b.plugin, sharedList({fileOn(b, s, 1)}));
+    env.engine->removeDownload(id, FileRemoval::Keep);
+    QVERIFY(b.be->snapshot(s.id).noRow);
+    QTest::qWait(1000);
+    static_cast<mx::bt::BtPlugin *>(b.plugin.get())->setForeignAnswerDelayForTests(6000);
+    DownloadRequest r;
+    r.uri = s.torrentFile;
+    r.wantedFiles = {0, 1};
+    auto *bp = static_cast<mx::bt::BtPlugin *>(b.plugin.get());
+    const int asksBefore = bp->foreignAsksForTests();
+    const QString again = env.engine->download(r);
+    QVERIFY(!again.isEmpty());
+    QTest::qWait(300);
+    qInfo("the first take-up asked about its files %d time(s)", bp->foreignAsksForTests() - asksBefore);
+    QCOMPARE(bp->foreignAsksForTests() - asksBefore, 1);   // [i77c-618] review L4: once
+    b.be->removeTorrent(s.id, false);   // behind the row's back: it starts its torrent again
+    QVERIFY(QTest::qWaitFor([&] { return !b.be->torrents().contains(s.id); }, 10000));
+    QVERIFY2(QTest::qWaitFor([&] { return QString(env.info(again).statusText).contains(QLatin1String("removed")); }, 10000),
+             qPrintable(QString(env.info(again).statusText)));
+    env.engine->resume(again);   // the user's Resume: the row adds its torrent again
+    bool earlyComplete = false;
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < 4500) {
+        earlyComplete = earlyComplete || env.info(again).state == TransferState::Completed;
+        QTest::qWait(50);
+    }
+    qInfo("while the answer is out: in the session again %d, the row completed %d", int(b.be->torrents().contains(s.id)),
+          int(earlyComplete));
+    QVERIFY2(!earlyComplete, "the row completed with the files it had while its question was out");
+    int tick = 0;
+    QVERIFY2(QTest::qWaitFor([&] {
+        if (tick++ % 100 == 0 && b.be->torrents().contains(s.id)) b.ctl->addPeer(s.id, a.endpoint());
+        return env.info(again).state == TransferState::Completed;
+    }, 120000), qPrintable(QString(env.info(again).statusText)));
+    QVERIFY2(fileComplete(b, s, 0), "the file it ticked was not downloaded");
+#endif
+}
+
 // rev2-611: a finished torrent below <incomplete>/Streams (the folder the stream clean-up empties), its files shared and
 // its row removed with the files kept: it does not go on without its row there (it leaves with its row), also after a
 // restart
@@ -921,12 +1311,12 @@ void TstEngineRowless::notBelowStreams()
     QVERIFY(QTest::qWaitFor([&] { return fileComplete(*b, s, 0) && fileComplete(*b, s, 1); }, 30000));
     const QString f0 = fileOn(*b, s, 0), f1 = fileOn(*b, s, 1);
     QVERIFY(QDir::cleanPath(f0).startsWith(QDir::cleanPath(env.engine->streamCacheRoot()) + QLatin1Char('/')));
-    b->plugin->setSharedFiles(sharedList({f0, f1}));
+    shareNow(*b->plugin, sharedList({f0, f1}));
     env.engine->removeDownload(id, FileRemoval::Keep);
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY2(QTest::qWaitFor([&] { return !b->be->torrents().contains(s.id); }, 30000), "it goes on without its row below Streams");
     restart(env, b, profile);
-    b->plugin->setSharedFiles(sharedList({f0, f1}));
+    shareNow(*b->plugin, sharedList({f0, f1}));
     QTest::qWait(1500);
     QVERIFY(env.engine->downloads().isEmpty());
     QVERIFY(!b->be->torrents().contains(s.id));
@@ -962,7 +1352,7 @@ void TstEngineRowless::from610()
         const QString removed = download(env, a, b, s, {});
         QCOMPARE(env.info(removed).state, TransferState::Completed);
         QVERIFY(QTest::qWaitFor([&] { return fileComplete(b, s, 0) && fileComplete(b, s, 1); }, 30000));
-        b.plugin->setSharedFiles(sharedList({fileOn(b, s, 0), fileOn(b, s, 1)}));
+        shareNow(*b.plugin, sharedList({fileOn(b, s, 0), fileOn(b, s, 1)}));
         env.engine->removeDownload(removed, FileRemoval::Keep);
         QVERIFY(QTest::qWaitFor([&] { return !b.be->torrents().contains(s.id); }, 30000));
         // a torrent nobody serves, its row fell back to the part file (an HTTP source, slow)

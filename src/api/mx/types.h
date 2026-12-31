@@ -337,6 +337,15 @@ struct TransferInfo {
     // to say), shown in the status tooltip; level = int(mx::DiagLevel) (diagnostics.h)
     ShownText diagnosis;   // [plural-1] typed: its pieces reach the interface (a counted sentence is never read back)
     int       diagnosisLevel = 0;
+    // [btaway-618] round 6: downloads: the folder it waits for (its drive away: "Waiting for its folder"), empty when it
+    // does not wait; Change Destination on such a row takes the folder chosen as where its files are now
+    QString   waitingFolder;
+    // [btaway-618] 6.18: Change Destination can take it where its files are now (a part file, a finished file's move);
+    // false for a torrent held for its folder (no take of a torrent in this version: it waits for its folder)
+    bool      waitingTakeable = false;
+    // [btfix10-618] a finished download kept as changed (a file of it was changed after it finished, at its name): why it
+    // is not shared and what Verify File does (empty: not so). Verify File asks first; Select Files... is not offered
+    ShownText keptChanged;
     // [dl-1] downloads: the two order flags (TransferService::setSequentialDownload /
     // setFirstLastPiecesFirst; priorities, never conditions) and, for the status tool tip, which
     // networks of this download follow them right now (empty = none of its sources can)
@@ -348,6 +357,9 @@ struct TransferInfo {
     bool      finishedBefore = false;
     // [i2p-1] torrents: int(mx::I2pMode), 0 = normal; -1 = not a torrent (it cannot use I2P)
     int       i2pMode = -1;
+    // [uifix-618] a torrent whose I2P mode cannot be changed now (kept as changed, held for its folder, its files being
+    // moved or renamed): the I2P menu leaves it out; i2pMode still says that it is a torrent and which way it runs
+    bool      i2pLocked = false;
     bool      i2pOnlyClosed = false;   // [i2p-1] it ran openly, or its files were on the disk before it. [i2p-616] it may still become "only": the user is asked first
     // [ask-files] a torrent asked for with DownloadRequest::askFiles: 1 = its file list is being fetched (only the list,
     // no file data), 2 = the list is there and it waits for the user's choice (TransferService::setWantedFiles); it
@@ -376,7 +388,20 @@ struct TransferInfo {
     // empty otherwise
     QString   torrentName;
     QList<BundleFile> torrentFiles;
+    // [upspeed-618] uploads: the figure of the Speed column (issue 69): what the downloader really took, a mean over
+    // about 5 s (mx/shown_rate.h; eD2k, Gnutella, Soulseek, the OctoMX network). -1: not given (BitTorrent, ed3k, older
+    // plugins), rateUpBps is shown (shownUpRate()). rateUpBps keeps its meaning (what was handed in the last second;
+    // the sources' rateBps likewise): the totals add that up (the line under the uploads, the title, the Bandwidth page)
+    int       shownUpBps = -1;
+    // [uprow-618] uploads, from a plugin to the core only: the identity for joining upload sessions (one row per user
+    // and file, core/upload_tracker.h) where peer.id is not it. Gnutella: the downloader's address without the port
+    // (peer.id carries the port of the connection, a new one each time). Never shown, never stored, never given to the
+    // local API or the log: the core takes it and hands its rows on without it. Empty: peer.id is the identity
+    QString   uploadUser;
 };
+
+// [upspeed-618] what the Speed column of an upload row shows (its tip, its sorting, a file's upload speed likewise)
+inline int shownUpRate(const TransferInfo &t) { return t.shownUpBps >= 0 ? t.shownUpBps : t.rateUpBps; }
 
 // [ui-l] What moves for the file of a transfer row now and what was uploaded of it, over every network
 // together (TransferService::fileTraffic): the same numbers on its download row and all its upload rows.
@@ -533,6 +558,13 @@ enum class RemoveReason : quint8 {
     Gone,                   // no file of the user defines it any more
     DeleteFailed,           // Remove was pressed and removeFile could not be deleted: removeError says why
 };
+// [localidx-618] A web search index of the user's files that sends its requests only to this computer or its network
+// (ServerEntry::localAsk). Only such an index says it; every other row: None
+enum class LocalAsk : quint8 {
+    None = 0,      // nothing to ask: built in, of the internet, or the user said yes to it as it is
+    AskNow,        // never answered and it would be on: the window asks as soon as it can (one question for all)
+    AskBeforeOn,   // the user said no to it as it is, or it is off: Switch On asks first
+};
 
 struct ServerEntry {
     Net       net = Net::Unknown;
@@ -555,6 +587,16 @@ struct ServerEntry {
     RemoveReason removeReason = RemoveReason::None;
     QString   removeFile;
     QString   removeError;
+    // [localidx-618] web search indexes: a definition of the user's files whose requests go only to this computer or its
+    // network is not used before the user said yes to it once in the window (NetworkService::answerLocalIndexes). While
+    // it waits the row is off; localAskKey is the definition as it is now (the answer is for this content only)
+    LocalAsk  localAsk = LocalAsk::None;
+    QString   localAskKey;
+    // [localidx-618] review: every place the definition itself makes OctoMX send requests to, without a click: the
+    // "host:port" (or "host") of request.url and of details.url, each once, separated by single spaces (a host has none)
+    QString   localAskHost;
+    bool      localAskChanged = false; // [localidx-618] review: the user had allowed it before its definition changed
+    bool      localAskRefused = false; // [localidx-618] review: the user said no to it as it is (else it waits for an answer)
 };
 
 // [added by glue-2] the numbers behind the title bar / "Connection Status" box, so the UI does not

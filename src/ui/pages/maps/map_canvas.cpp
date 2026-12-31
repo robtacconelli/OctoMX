@@ -170,8 +170,10 @@ void MapCanvas::mousePressEvent(QMouseEvent *e)
 void MapCanvas::mouseDoubleClickEvent(QMouseEvent *e)
 {
     const int i = hitAt(e->position());
-    if (e->button() == Qt::LeftButton && i >= 0 && !m_hits.at(i).id.isEmpty())
-        emit activated(m_hits.at(i).id);
+    if (e->button() == Qt::LeftButton && i >= 0 && !m_hits.at(i).id.isEmpty()) {
+        const QString id = m_hits.at(i).id;   // a copy: a slot that draws the canvas rebuilds m_hits
+        emit activated(id);
+    }
 }
 
 void MapCanvas::contextMenuEvent(QContextMenuEvent *e)

@@ -162,6 +162,13 @@ endif()
 # (a real core with fake networks, the real main window)
 mx_ui_test(tst_network_tabs)   # [maps-1] one tab per network
 mx_ui_test(tst_protocol_tab)   # [27 Dec] the three tabs: Protocol Networks (6.16 restored) and Network Maps
+mx_ui_test(tst_local_index_question)   # [localidx-618] the question about web indexes of the user's own network
+# [webtext-618] the state of a web index's row in the language of the interface: rows of the real plugin, the Italian
+# catalogue, Hide Addresses off and on
+if(TARGET mxnet_web)
+    mx_ui_test(tst_web_rows_lang)
+    target_link_libraries(tst_web_rows_lang PRIVATE mxnet_web Qt6::Network)
+endif()
 mx_ui_test(tst_server_model)   # [maps-1] the list of a network's tab: merges, order, selection, signals counted
 # [maps-1] what the maps are drawn with (tst_map_canvas) and one test per network's map (tst_map_<network>.cpp)
 file(GLOB MX_MAP_TESTS CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} tst_map_*.cpp)
@@ -179,4 +186,12 @@ endif()
 mx_ui_test(tst_shared_start)
 if(TARGET tst_shared_start)
     target_link_libraries(tst_shared_start PRIVATE mxcore)
+endif()
+# [uprow-618] one row per user and file in the uploads list (the core's UploadTracker, the uploads model, the list
+# view), and the tip of a cell that follows its cell while it is shown
+mx_ui_test(tst_uprow)
+if(TARGET tst_uprow)
+    target_link_libraries(tst_uprow PRIVATE mxcore)
+    target_include_directories(tst_uprow PRIVATE ${CMAKE_SOURCE_DIR}/tests/core)
+    target_sources(tst_uprow PRIVATE ${CMAKE_SOURCE_DIR}/tests/core/fake_plugin.h)
 endif()

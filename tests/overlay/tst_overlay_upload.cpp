@@ -8,6 +8,9 @@
 //    other side: ...", "Cancelled by remote ...", "Finished"), a 5.2 downloader's close (no reason)
 //    reads "Finished"; the uploader stops sending at once; a vanished downloader times out.
 #include "ovl_test_support.h"
+#include "../shown_rate_rows.h"   // [upspeed-618]
+
+#include <QtCore/QScopeGuard>
 
 using namespace mx::ovl;
 using namespace ovltest;
@@ -118,6 +121,7 @@ class TstOverlayUpload : public QObject {
     CountingLimiter limB;
     mx::SharedFile part, whole, wrongSet;
     const qint64 MiB = 1024 * 1024;
+    const qint64 KiB = 1024;
 
 private slots:
     void initTestCase()
@@ -440,6 +444,196 @@ private slots:
         QCOMPARE(lastUpload(up, whole.name, gone.name).statusText, QStringLiteral("Disconnected"));
         QVERIFY(t.elapsed() < 20000);
         gone.node.stop();
+    }
+
+    // [upspeed-618] r2 whose bytes a link still holds (HandedOrder, the Speed column of each upload of one node), on the
+    // link's figures as librats gives them once a second. Two uploads on one link: what it took comes off them in the
+    // order their frames went
+    void handedOrderTwoUploads()
+    {
+        HandedOrder o;
+        o.base(1000);
+        o.hand(1, 100 * KiB);
+        o.hand(2, 100 * KiB);
+        o.hand(1, 100 * KiB);
+        QVERIFY(o.sample(300 * KiB, 1000).isEmpty());
+        QCOMPARE(o.waits(), (QHash<quint64, qint64>{{1, 200 * KiB}, {2, 100 * KiB}}));
+        o.sample(150 * KiB, 1000 + 150 * KiB);   // the first frames of 1 and half of 2's
+        QCOMPARE(o.waits(), (QHash<quint64, qint64>{{1, 100 * KiB}, {2, 50 * KiB}}));
+        o.hand(2, 64 * KiB);
+        o.sample(64 * KiB, 1000 + 300 * KiB);   // 2's half and 1's second
+        QCOMPARE(o.waits(), (QHash<quint64, qint64>{{2, 64 * KiB}}));
+    }
+
+    // a list browsed during an upload (pages of it on the control channel, here 512 KiB): the link's count covers them,
+    // they do not count as the upload's (before r2 they emptied its frames early: it showed the line's rate while its
+    // own data waited behind the list)
+    void handedOrderBrowseDuringUpload()
+    {
+        HandedOrder o;
+        o.base(5000);
+        o.hand(7, 64 * KiB);
+        o.hand(0, 512 * KiB);   // the list
+        o.hand(7, 64 * KiB);
+        o.sample(640 * KiB, 5000);
+        o.sample(300 * KiB, 5000 + 340 * KiB);   // the first frame and part of the list
+        QCOMPARE(o.waits(), (QHash<quint64, qint64>{{7, 64 * KiB}}));
+        o.sample(0, 5000 + 640 * KiB);   // all of it: nothing outstanding
+        QVERIFY(o.waits().isEmpty());
+        QVERIFY(o.isEmpty());
+    }
+
+    // the path started again (librats' count of the link went back) while the link's entry stays: what waited went with
+    // the old path, it is lost (its upload's count less that), not held at the front of a new request's frames (before:
+    // 2 MiB at 64 KiB/s, about 0 shown for 32 s)
+    void handedOrderPathReset()
+    {
+        HandedOrder o;
+        o.base(10 * 1024 * KiB);
+        o.hand(3, 2048 * KiB);
+        o.sample(2048 * KiB, 10 * 1024 * KiB + 64 * KiB);
+        QCOMPARE(o.waits().value(3), 1984 * KiB);
+        const QHash<quint64, qint64> lost = o.sample(0, 5 * KiB);   // a new path: its count from 0
+        QCOMPARE(lost.value(3), 1984 * KiB);
+        QVERIFY(o.waits().isEmpty());
+        o.hand(4, 64 * KiB);   // the request again
+        o.sample(32 * KiB, 5 * KiB + 32 * KiB);
+        QCOMPARE(o.waits(), (QHash<quint64, qint64>{{4, 32 * KiB}}));
+        // where librats has no count: how far all handed less its backlog went; nothing known: all taken
+        HandedOrder f;
+        f.hand(1, 100 * KiB);
+        f.hand(0, 10 * KiB);
+        f.hand(2, 100 * KiB);
+        f.sample(150 * KiB, 0);
+        QCOMPARE(f.waits(), (QHash<quint64, qint64>{{1, 40 * KiB}, {2, 100 * KiB}}));
+        f.sample(-1, 0);
+        QVERIFY(f.waits().isEmpty());
+        // librats' figures are up to a second old: a backlog of 0 right after a burst is from before it (the column of
+        // a new upload stayed at 0: its 2 MiB counted as taken at once, as its receive buffer's first fill)
+        HandedOrder b;
+        b.base(4000);
+        b.hand(5, 2048 * KiB);
+        b.sample(0, 4000);
+        QCOMPARE(b.waits().value(5), 2048 * KiB);
+        b.sample(2048 * KiB - 16 * KiB, 4000 + 16 * KiB);
+        QCOMPARE(b.waits().value(5), 2032 * KiB);
+        b.sample(0, 4000 + 2048 * KiB);   // all of it went (and nothing handed meanwhile: then a backlog of 0 is true)
+        b.sample(0, 4000 + 2048 * KiB);
+        QVERIFY(b.isEmpty());
+    }
+
+    // [upspeed-618] r3 a link that is always busy (its backlog never 0) and librats' count in other units than the bytes
+    // handed (its framing, the obfuscation's tags, its pings; or deliberately fewer): the order holds no more than the
+    // backlog and its slack, and what the upload took each 10 s stays within 10 % of what it handed (all of it went: the
+    // backlog stays the same) from 40 s on. Beyond what is turned (0.5 to 2): three times as many leads the figure until
+    // what the order held is gone (a backlog's worth, at most: about a minute here), then it is right again
+    void handedOrderUnitMismatch_data()
+    {
+        QTest::addColumn<double>("perHanded");   // librats' bytes for one handed
+        QTest::addColumn<qint64>("ownBytes");    // a second of librats' own (pings)
+        QTest::addColumn<int>("from");           // checked from this 10 s on
+        QTest::newRow("framing and pings: 1.03 and 300 B a second") << 1.03 << qint64(300) << 3;
+        QTest::newRow("a tenth more") << 1.10 << qint64(0) << 3;
+        QTest::newRow("a tenth fewer") << 0.90 << qint64(0) << 3;
+        QTest::newRow("a third (beyond what is turned)") << 0.33 << qint64(0) << 3;
+        QTest::newRow("three times (beyond what is turned)") << 3.0 << qint64(0) << 8;
+    }
+    void handedOrderUnitMismatch()
+    {
+        QFETCH(double, perHanded);
+        QFETCH(qint64, ownBytes);
+        QFETCH(int, from);
+        const qint64 backlog = 512 * KiB, rate = 16 * KiB;
+        HandedOrder o;
+        qint64 delivered = 4000, handed1 = 0, maxHeld = 0;
+        double wire = 0;
+        o.base(delivered);
+        o.hand(1, backlog);   // the link full from the start
+        handed1 += backlog;
+        QList<qint64> taken;   // upload 1's bytes taken at each second
+        for (int s = 1; s <= 180; ++s) {
+            for (int k = 0; k < 16; ++k) o.hand(1, rate / 16);
+            o.hand(0, 200);
+            handed1 += rate;
+            wire += double(rate + 200) * perHanded + double(ownBytes);   // a second's worth went: the backlog stays
+            delivered = 4000 + qint64(wire);
+            o.sample(backlog, delivered);
+            maxHeld = qMax(maxHeld, o.held());
+            taken << handed1 - o.waits().value(1);
+        }
+        QList<qint64> perSecond;
+        for (qsizetype i = 10; i < taken.size(); i += 10) perSecond << (taken.at(i) - taken.at(i - 10)) / 10;
+        qInfo("%s: KiB/s each 10 s %s; the order held %lld KiB at most", QTest::currentDataTag(),
+              qPrintable(shownrows::kib(perSecond)), maxHeld / KiB);
+        QVERIFY2(maxHeld <= backlog + HandedOrder::kSlackBytes + 2 * (rate + 200) + 16 * KiB, qPrintable(QString::number(maxHeld)));
+        for (qsizetype i = from; i < perSecond.size(); ++i)
+            QVERIFY2(qAbs(perSecond.at(i) - rate) <= rate / 10, qPrintable(QStringLiteral("%1 s: ").arg(10 * (i + 1)) + shownrows::kib(perSecond)));
+    }
+
+    // [upspeed-618] issue 69: B's line to A carries a fixed rate (librats' send ceiling of that link), no limit; the upload
+    // hands its frames to the link while librats takes them (up to its queue of about 2 MiB). After its first 10 s every
+    // second's figure within 25 % of what A received (shownrows::steady), the figure before (handed to the link in the last
+    // second) printed beside; the line stops: 0 while it keeps its slot. By default 16 KiB/s; 64 KiB/s with MX_REV_LIMIT
+    void speedColumnShowsWhatWasTaken_data()
+    {
+        QTest::addColumn<qint64>("rate");
+        QTest::addColumn<bool>("always");
+        QTest::newRow("a line of 16 KiB/s") << qint64(16 * 1024) << true;
+        QTest::newRow("a line of 64 KiB/s") << qint64(64 * 1024) << false;
+    }
+    void speedColumnShowsWhatWasTaken()
+    {
+        QFETCH(qint64, rate);
+        QFETCH(bool, always);
+        if (!always && !shownrows::longRows()) QSKIP("MX_REV_LIMIT");
+        QSignalSpy up(B->plugin, &mx::NetworkPlugin::uploadChanged);
+        const QString aNode = A->plugin->nodeId();
+        // a link whose line carries little stays (its pings wait behind the data), as in tests/uplimit
+        const mx::ovl::OverlayTimings ta = A->plugin->timings(), tb = B->plugin->timings();
+        for (Instance *i : {A.get(), B.get()}) {
+            mx::ovl::OverlayTimings t = i->plugin->timings();
+            t.linkDeadMs = 600000;
+            i->plugin->setTimings(t);
+        }
+        B->plugin->node()->setSendCeilingForTests(aNode, rate);
+        auto restore = qScopeGuard([&] {
+            B->plugin->node()->setSendCeilingForTests(aNode, 0);
+            A->plugin->setTimings(ta);
+            B->plugin->setTimings(tb);
+            // what B still holds for A (up to 2 MiB of frames behind the stopped line) goes before the next row starts
+            waitFor([&] { return B->plugin->node()->linkStats(aNode).backlog == 0; }, 15000);
+        });
+        mx::FileHashes h;
+        h.sha1 = whole.hashes.sha1;
+        std::unique_ptr<mx::RangeSource> src(A->plugin->openSource(QStringLiteral("dl-speed-%1").arg(rate), h, whole.size, sourceFor(*B)));
+        QVERIFY(src);
+        qint64 received = 0, next = 0;
+        int pending = 0;
+        auto pump = [&] {
+            if (src->state() != mx::RangeSource::Ready && src->state() != mx::RangeSource::Busy) return;
+            while (pending < src->maxPendingRequests()) {
+                if (next >= whole.size) next = 0;
+                const qint64 len = qMin(src->preferredRequestSize(), whole.size - next);
+                ++pending;
+                src->request(next, len);
+                next += len;
+            }
+        };
+        connect(src.get(), &mx::RangeSource::data, this, [&](qint64, const QByteArray &b) { received += b.size(); });
+        connect(src.get(), &mx::RangeSource::requestFinished, this, [&](qint64, qint64, bool, const QString &) { --pending; pump(); });
+        connect(src.get(), &mx::RangeSource::stateChanged, this, [&] { pump(); });
+        src->open();
+        const QString aName = A->me().name;
+        // (data flowing: a row of the run before may still hold the slot for a moment)
+        QVERIFY(waitFor([&] { return received > 0 && lastUpload(up, whole.name, aName).state == mx::TransferState::Transferring; }, 15000));
+        const shownrows::Steady r = shownrows::steady(QStringLiteral("OctoMX network, ") + QString::fromLatin1(QTest::currentDataTag()), rate, 26,
+                                                      [&] { return lastUpload(up, whole.name, aName); }, [&] { return received; },
+                                                      [&] { B->plugin->node()->setSendCeilingForTests(aNode, 1); });   // as one that stops taking
+        QCOMPARE(lastUpload(up, whole.name, aName).state, mx::TransferState::Transferring);
+        if (!r.skip.isEmpty()) QSKIP(qPrintable(r.skip));
+        QVERIFY2(r.fail.isEmpty(), qPrintable(r.fail));
+        src->disconnect(this);
+        src->close();
     }
 
     void cleanupTestCase()

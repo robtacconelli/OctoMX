@@ -28,7 +28,9 @@
 #include "app_log.h"
 #include "mock/mock_core.h"
 #include "mx/app_paths.h"
+#include "mx/child_process.h"
 #include "mx/crash_handler.h"
+#include "mx/stall_watch.h"
 #include "mx/legacy_names.h"
 #include "mx/net_policy.h"
 #include "mx/services.h"
@@ -63,6 +65,7 @@
 #include <QtCore/QDirIterator>
 #include <QtGui/QSessionManager>
 #include <QtWidgets/QMessageBox>
+#include <QtCore/QProcessEnvironment>
 #include <QtWidgets/QPushButton>
 
 #ifdef MX_HAVE_CORE
@@ -102,6 +105,7 @@
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 #endif
 #ifdef Q_OS_MACOS
@@ -444,6 +448,7 @@ int verifyCommand(int argc, char **argv)
 
 int main(int argc, char **argv)
 {
+    mx::ignoreBrokenPipe();   // [macsafe-618] first: before anything opens a socket (Linux, macOS; mx/child_process.h)
     mx::ProcessMemory::limitAllocatorArenas();   // [freeze-611] before any thread: the pools kept freed memory
 #ifdef Q_OS_WIN
     // GUI subsystem exe: still print to the console when started from one (--screenshot etc.)
@@ -568,6 +573,11 @@ int main(int argc, char **argv)
 #else
     mx::app::installAppLog(profile);
 #endif
+    // [i77] from here on a window's thread that stops turning for 20 s leaves what every thread does in the log
+    mx::stallwatch::start();
+    struct StallWatchEnd {   // [i77-618] stopped on every way out of main(), the early returns too
+        ~StallWatchEnd() { mx::stallwatch::stop(); }
+    } stallWatchEnd;
     // [upd-1] finish or undo an interrupted update of the program folder, remove the old files of
     // a finished one (logged in the profile); true = files were moved under this process: the
     // program now in place starts again
@@ -575,6 +585,28 @@ int main(int argc, char **argv)
         return 0;
 
     const bool demo = cl.isSet(oDemo) || cl.isSet(oFrozen);
+#ifdef MX_HAVE_CORE
+    // [hashkeep-618] a database that cannot be opened for writing and is not damaged (a read-only file, another program
+    // holds it, the disk is full, an I/O error): said, and the program ends before any window, the profile untouched.
+    // Going on with empty lists would look as if everything were lost and read the shared files without storing anything
+    if (!demo) {
+        QString reason;
+        const QString dbFile = mx::databaseCannotOpen(profile, &reason);
+        if (!dbFile.isEmpty()) {
+            //: At start, before any window: the database of the profile cannot be opened for writing (a read-only file,
+            //: another program holds it, the disk is full); the program ends. %1 the database file
+            const QString text = QObject::tr("OctoMX cannot open its database for writing:\n%1\n\nNothing was changed. Check that "
+                                             "this file can be written, that no other program is using it and that the disk has "
+                                             "free space, then start OctoMX again.").arg(dbFile);
+            std::fprintf(stderr, "octomx: %s\n", qUtf8Printable(text));   // the log has the reason (core: databaseCannotOpen)
+            // nothing to answer in a run of the tests (an MX_TEST_ variable) or a script
+            const QStringList env = QProcessEnvironment::systemEnvironment().keys();
+            const bool test = std::any_of(env.cbegin(), env.cend(), [](const QString &k) { return k.startsWith(QLatin1String("MX_TEST_")); });
+            if (!automation && !test) QMessageBox::critical(nullptr, QObject::tr("OctoMX"), text);
+            return 3;
+        }
+    }
+#endif
     mx::Core *core = createCore(profile, demo, cl.isSet(oFrozen));
     mx::ui::themes::Manager::instance()->setProfileDir(profile);   // [theme-1] <profile>/themes
     // [theme-1] --theme: shown instead of the chosen theme, which is then not read at all (the way back
@@ -870,6 +902,7 @@ int main(int argc, char **argv)
     }
 
     const int rc = app.exec();
+    mx::stallwatch::stop();   // [i77] what follows (the core's end) may wait, as it should
     delete mw;
     delete core;
     // [upd-1] a ready update is installed now that the core has shut down (Restart Now: the new

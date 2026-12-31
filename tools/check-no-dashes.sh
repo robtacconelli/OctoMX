@@ -8,7 +8,7 @@
 #
 # Checks the files that are published (the same exclusions as .gitignore: build trees, toolchain,
 # third-party sources, reference screenshots, internal notes), not the third-party licence texts
-# (LICENSE, COPYING*). Binary files are skipped. Prints file:line for each hit; exit 1 if any.
+# (LICENSE, COPYING*), and in a *.patch file only the added lines. Binary files are skipped. Prints file:line for each hit; exit 1 if any.
 # Wired into ctest as "tools_check_no_dashes".
 set -euo pipefail
 ROOT=$(cd "${1:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)
@@ -26,6 +26,8 @@ hits=$(find . \
     ! -name '*.log' ! -name '*.py[co]' ! -name '*.swp' ! -name '*~' ! -name compile_commands.json \
     ! -name CMakeUserPresets.json -print0 |
   xargs -0 grep -I -n -e "$EM" -e "$EN" -e "$ELL" 2>/dev/null || true)
+# a patch for a third-party source quotes that source: only the lines it adds are ours
+hits=$(printf '%s\n' "$hits" | grep -v -E '^\./[^:]*\.patch:[0-9]+:[ -]' || true)
 if [ -n "$hits" ]; then
     echo "$hits" | cut -c1-200
     echo "check-no-dashes: $(echo "$hits" | wc -l) line(s) with an em dash, en dash or ellipsis character" >&2

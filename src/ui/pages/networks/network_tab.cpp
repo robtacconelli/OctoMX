@@ -209,9 +209,9 @@ NetworkTab::NetworkTab(NetworksPage *page, const NetworkTabInfo &info, QWidget *
     if (m_can.can(A::Remove))
         connect(m_list, &MxListView::deleteRequested, this, &NetworkTab::removeServer);   // [qa-1] Del
     connect(m_list, &MxListView::rowActivated, this, [this](const QModelIndex &vi) {
-        const NetRow r = m_model->rowAt(m_list->mapToSource(vi));
-        if (r.hasServer && rowCan(net(), A::ConnectRow, r.server))
-            core()->network()->connectServer(net(), r.server.id);
+        // [localidx-618] review: through the one way of Switch On (a Web index that waits for the user's yes asks first),
+        // as the double click of the Protocol Networks tab
+        actions().connectRows({m_model->rowAt(m_list->mapToSource(vi))}, true);
     });
     // the buttons follow the selection and the rows (enableButtons() after every merge, below)
     connect(m_list->selectionModel(), &QItemSelectionModel::selectionChanged, this, &NetworkTab::selectionChanged);

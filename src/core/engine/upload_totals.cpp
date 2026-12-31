@@ -114,16 +114,20 @@ void UploadTotals::add(const FileHashes &fileIn, qint64 bytes, const QString &pa
     const Ids known = ofFile(file);
     const int id = known.isEmpty() ? newEntry(QString::fromLatin1(keys.first().left(1) + keys.first().mid(1).toHex()), file)
                                    : *std::min_element(known.cbegin(), known.cend());
-    Entry &e = m_entries[id];
-    // a network that knows more hashes shows that two counts were of one file
+    // a network that knows more hashes shows that two counts were of one file. `e` is bound only after the takes: taking
+    // another entry out of the hash can move this one in it
+    QList<Entry> merged;
     for (int other : known) {
         if (other == id) continue;
-        const Entry o = m_entries.take(other);
+        merged << m_entries.take(other);
+        m_byKey.remove(merged.last().key);
+        changed(merged.last().key);
+    }
+    Entry &e = m_entries[id];
+    for (const Entry &o : std::as_const(merged)) {
         e.hashes.mergeFrom(o.hashes);
         e.total += o.total;
         e.session += o.session;
-        m_byKey.remove(o.key);
-        changed(o.key);
     }
     e.hashes.mergeFrom(file);
     if (!path.isEmpty()) e.path = place(path);
@@ -305,7 +309,7 @@ QHash<QString, FileTraffic> fileTraffic(const QList<TrafficRow> &downloads, cons
     QHash<int, int> rate;   // what the other networks send of a file now
     for (const TransferInfo &u : uploads)
         if (u.state == TransferState::Transferring && !u.networks.contains(Net::BitTorrent))
-            for (int id : totals.ofFile(u.hashes)) rate[id] += u.rateUpBps;
+            for (int id : totals.ofFile(u.hashes)) rate[id] += shownUpRate(u);   // [upspeed-618] as the upload rows show it
 
     struct Parts {
         UploadTotals::Ids files;

@@ -11,6 +11,7 @@
 #include "uplimit_fixture.h"
 
 #include <optional>
+#include <random>   // [stall-618] winModelRules
 
 #include "core/rate_limiter.h"
 #include "mx/upload_slots.h"   // [rev-limit-616]
@@ -146,6 +147,25 @@ struct Lim : mx::CoreRateLimiter {
     }
 };
 
+struct TurnFlow {
+    qint64 nextMs = 0, credit = 0;
+    QList<qint64> by100;
+};
+// [i69b-618] r2 the rows lateTurns and lateStall: an upload in turns (tst_uplimit.cpp)
+static qint64 turnAsk(Lim &lim, TurnFlow &f, qint64 nowMs)
+{
+    qint64 got = 0;
+    for (int k = 0; k < 64; ++k) {   // one turn: packet after packet while it gets all
+        const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &f, 10240 - f.credit);
+        f.credit += n;
+        got += n;
+        if (f.credit < 10240) break;
+        f.credit = 0;
+    }
+    f.by100[int(nowMs / 100)] += got;
+    return got;
+}
+
 enum Kind { Ed2k, Gnut, Slsk, Ed3k, Ovl, Bt1, Bt2 };
 struct Want {
     Kind kind;
@@ -219,6 +239,79 @@ struct SlowTimesForRows {
     ~SlowTimesForRows() { mx::setSlowTimesForTests(mx::SlowTimes()); }
     Q_DISABLE_COPY(SlowTimesForRows)
 };
+
+// [stall-618] while it lives, the uploaders read their sockets as on Windows (10 1703 and later): mx::systemUnsent() tells
+// only what is in flight (SIO_TCP_INFO's BytesInFlight), never what the system holds unsent, and that part swings by up
+// to a window (`swing`) every round trip (`halfMs` with all of it in flight, `halfMs` with none): the figure of what a
+// downloader took, written less what waits, goes back and forth by that much once a round trip. Here the system's own
+// answer (Linux, macOS: unsent and not acknowledged) is what the system holds in all; what it holds unseen is measured as
+// on Windows (systemHoldsForAStoppedReader). Nothing to model where the system tells nothing
+struct WindowsFigure {
+    explicit WindowsFigure(qint64 swing = 64 * 1024, qint64 halfMs = 1300)
+    {
+        QElapsedTimer t;
+        t.start();
+        mx::setSystemUnsentModelForTests([t, swing, halfMs](const QAbstractSocket *, qint64 told) {
+            return (t.elapsed() / halfMs) % 2 ? qMin(told, swing) : 0;
+        });
+    }
+    ~WindowsFigure() { mx::setSystemUnsentModelForTests({}); }
+    Q_DISABLE_COPY(WindowsFigure)
+};
+
+namespace {
+// [stall-618] a Windows connection, without sockets (winModelRules).
+// What the rules read of one upload on Windows, one sample a second (no socket: every system, Wine too). The downloader
+// acknowledges `takesBps`; the uploader keeps the system's queue full (data always waits, the link holds it back), up
+// to what the system holds for the connection (`cap`, Qmax: the ideal send backlog; from second `capAtS` on
+// `capAfter`: the system makes it smaller). Of that queue the system tells only the part in flight, at most the
+// downloader's `window`: all of it every other second (Halves), all of it at the sample after each start of the stall
+// window and none else (DipAfterRestart: a downloader that times its window and its acknowledgements against the
+// rule, the review's M1), or any part at random (Random). The rules read written less that: as mx::TakenMeter keeps
+// it, or (`raw`) as before
+enum class Swing { Halves, DipAfterRestart, Random };
+struct WinRun {
+    qint64 stallAtS = -1, slowAtS = -1;   // the second each rule found it (-1: never)
+    qint64 lead = 0, mostHeld = 0;        // the most the figure was above what was acknowledged; the most the system held
+    bool below = false, fell = false;     // the figure was below what was acknowledged; it went back
+};
+struct WinCase {
+    qint64 takesBps = 0, cap = 128 * 1024, window = 64 * 1024;
+    Swing swing = Swing::Halves;
+    qint64 capAfter = -1, capAtS = -1;
+};
+constexpr qint64 kWinPartBps = 10 * 1024;   // its part of the limit: the slow rule's floor is 1 KiB/s, as the stall rule's
+WinRun winModel(const WinCase &c, quint32 seed, bool raw, qint64 seconds)
+{
+    std::mt19937 rnd(seed);
+    mx::TakenMeter meter;
+    mx::StallWatch stall;
+    mx::SlowWatch slow;
+    slow.reset(0);
+    WinRun r;
+    qint64 acked = 0, written = 0, last = 0;
+    bool restarted = true;
+    for (qint64 s = 1; s <= seconds; ++s) {
+        const qint64 now = s * 1000, room = c.capAfter >= 0 && s >= c.capAtS ? c.capAfter : c.cap;
+        written = qMax(written, acked + room);
+        acked = qMin(written, acked + c.takesBps);
+        const qint64 held = written - acked, most = qMin(held, c.window);
+        r.mostHeld = qMax(r.mostHeld, held);
+        const qint64 inFlight = c.swing == Swing::Halves            ? (s % 2 ? most : 0)
+                                : c.swing == Swing::DipAfterRestart ? (restarted ? most : 0)
+                                                                    : qint64(std::uniform_int_distribution<qint64>(0, most)(rnd));
+        const qint64 figure = raw ? written - inFlight : meter.taken(written, inFlight);
+        r.lead = qMax(r.lead, figure - acked);
+        r.below = r.below || figure < acked;
+        r.fell = r.fell || figure < last;
+        last = figure;
+        if (stall.sample(now, figure, true, true) && r.stallAtS < 0) r.stallAtS = s;
+        if (slow.sample(now, figure, kWinPartBps, true, mx::kSlowWindowMs) && r.slowAtS < 0) r.slowAtS = s;
+        restarted = stall.windowMs(now) == 0;
+    }
+    return r;
+}
+} // namespace
 
 class TstUplimit : public QObject {
     Q_OBJECT
@@ -683,15 +776,20 @@ private slots:
     // [limit-617] r4 ctest entries of this one program (CMakeLists.txt): MX_UPLIMIT_PART=judge runs the rows that judge the
     // shares of uploads of several networks (listed here), =slots and =slots2 the rows of the slot rules of issue 69 (the
     // stall rule and the slow rule, listed here), =rules every other row (the limiter's rules; new rows go there unless
-    // listed); unset: all
+    // listed); unset: all. [flakes-618] r3 =limiter the long rows of the limiter alone, timed by the clock (no
+    // sockets, no libtorrent: listed here), their own entry so that uplimit_rules stays under 25 minutes on macOS
     void init()
     {
         static const QSet<QString> judgeRows = {QStringLiteral("realClients"), QStringLiteral("btBeside"), QStringLiteral("mixedShares"),
                                                 QStringLiteral("twoTorrentsOneEd2k"), QStringLiteral("lateReports"), QStringLiteral("judgeSeesOneLowUpload"),
                                                 QStringLiteral("revR3JudgeSeesUnfair"),
-                                                QStringLiteral("slowReader"), QStringLiteral("lanExempt"), QStringLiteral("revOwnerCases")};
+                                                QStringLiteral("slowReader"), QStringLiteral("lanExempt"), QStringLiteral("revOwnerCases"),
+                                                // [i69b-618] here, not in uplimit_rules or uplimit_limiter (macOS part 2 is full)
+                                                QStringLiteral("i69Shapes"), QStringLiteral("ed2kLineBooksClient"), QStringLiteral("spareRules"),
+                                                QStringLiteral("lateTurns"), QStringLiteral("lateStall"), QStringLiteral("ed2kBusyLoop")};
         static const QSet<QString> slotRows = {QStringLiteral("clockFreeze"), QStringLiteral("ed2kStallHoldBindsStart"), QStringLiteral("ed2kSlowDiskNoStall"), QStringLiteral("ed2kSlowAsksOften"),
-            QStringLiteral("ed2kStallKeepsBuddyLink"), QStringLiteral("inFlightRule"), QStringLiteral("netemHealthyBooking"),
+            QStringLiteral("ed2kStallKeepsBuddyLink"), QStringLiteral("inFlightRule"),
+            QStringLiteral("gnutSecondFileKeepsSlot"), QStringLiteral("netemHealthyBooking"),
             QStringLiteral("netemHealthyLink"), QStringLiteral("netemStoppedReader"), QStringLiteral("netemThroughput"), QStringLiteral("ed2kHonestSmallParts"),
             QStringLiteral("reporterSlots"), QStringLiteral("revR2ClockJump"), QStringLiteral("revR2EvenPartCounts"),
             QStringLiteral("revR2SlowAllSlow"), QStringLiteral("revR2SlowLimitCut"), QStringLiteral("revR2SlowOwnLine"),
@@ -703,6 +801,9 @@ private slots:
             QStringLiteral("slowRelease"), QStringLiteral("slowReporter"), QStringLiteral("slowRotation"), QStringLiteral("slowThenFast"),
             QStringLiteral("slowTinyLimit"), QStringLiteral("stallDropNotCounted"), QStringLiteral("stallFreesSharedSlot"),
             QStringLiteral("stallNotForAHeldOne"), QStringLiteral("stallRelease"), QStringLiteral("stallRule")};
+        static const QSet<QString> limiterRows = {QStringLiteral("quietSliceBeforeLate"), QStringLiteral("revFlakesBtTakesLittle"),
+                                                  QStringLiteral("revFlakesReportRhythms"), QStringLiteral("revFlakesEndJitter"),
+                                                  QStringLiteral("revFlakesGraceBetween"), QStringLiteral("revFlakesJitterNoQueue")};
         // [mac-617] the rows with a downloader that reads slowly: not run where the loopback's segments are above its window
         // (loopbackTooCoarse: lo0's MTU not set to 1500), as its rate is then not what it reads; said with the figures
         const auto slowReaderHere = [] {
@@ -730,7 +831,10 @@ private slots:
         static const QSet<QString> slotRowsFirst = {QStringLiteral("slowRotation"), QStringLiteral("stallRule"), QStringLiteral("stallNotForAHeldOne"),
                                                     QStringLiteral("slowRelease"), QStringLiteral("slowTinyLimit"), QStringLiteral("slowReporter"),
                                                     QStringLiteral("reporterSlots"), QStringLiteral("ed2kHonestSmallParts")};
+        // [i69b-618] r2 the reviewer's spare rows, by the clock alone: their own entry (macOS part 2 is full)
         const QLatin1String in = judgeRows.contains(row) ? QLatin1String("judge")
+                                 : limiterRows.contains(row) ? QLatin1String("limiter")
+                                 : row == QLatin1String("revI69Spare") || row == QLatin1String("revI69LateAlways") || row == QLatin1String("revI69Cap") || row == QLatin1String("revI69CapR4") ? QLatin1String("limiter2")
                                  : !slotRows.contains(row) ? QLatin1String("rules")
                                  : slotRowsFirst.contains(row) ? QLatin1String("slots") : QLatin1String("slots2");
         // [mac-617] the repeats of ed2kHonestPaddedEnd's first row, their own entry
@@ -1170,16 +1274,25 @@ private slots:
     // slot beside it; the one that stopped asks again and is queued (its hold). 6.16: Gnutella gave the slot back after
     // 90 s without a write, also with nobody queued, and kept it for a trickle; Soulseek ended the upload after 60 s
     // without a write the same way; the OctoMX network kept both for ever
+    // [stall-618] and with the uploader's figure as on Windows (WindowsFigure): before, the one that stopped kept its slot
+    // there (the figure fell by its swing every round trip: the window started again at each fall)
     void stallRule_data()
     {
         QTest::addColumn<int>("kind");
-        QTest::addRow("Gnutella") << int(Gnut);
-        QTest::addRow("Soulseek") << int(Slsk);
-        QTest::addRow("OctoMX network") << int(Ovl);
+        QTest::addColumn<bool>("windows");
+        QTest::addRow("Gnutella") << int(Gnut) << false;
+        QTest::addRow("Soulseek") << int(Slsk) << false;
+        QTest::addRow("OctoMX network") << int(Ovl) << false;
+        QTest::addRow("Gnutella, Windows figure") << int(Gnut) << true;
+        QTest::addRow("Soulseek, Windows figure") << int(Slsk) << true;
     }
     void stallRule()
     {
         QFETCH(int, kind);
+        QFETCH(bool, windows);
+        if (windows && mx::systemTellsNothing()) QSKIP("the system tells nothing of what waits in a socket: no figure to model");
+        std::optional<WindowsFigure> figure;
+        if (windows) figure.emplace();
         QTemporaryDir root(QDir::currentPath() + QStringLiteral("/uplimit-XXXXXX"));
         Lim lim;
         QTimer tick;
@@ -1188,8 +1301,9 @@ private slots:
         const int kbs = 300;
         const qint64 windowMs = 20000;
         lim.setLimits(0, kbs * 1024);
-        // [upwin-617] below: before the one that stops (its receive buffer 128 KiB) and the one that trickles (16 KiB)
-        const qint64 hidden = mx::systemTellsNothing() ? qMax(systemHoldsForAStoppedReader(), systemHoldsForAStoppedReader(16384)) : 0;
+        // [upwin-617] below: before the one that stops (its receive buffer 128 KiB) and the one that trickles (16 KiB);
+        // [stall-618] Windows tells nothing of it either
+        const qint64 hidden = mx::systemTellsNothing() || windows ? qMax(systemHoldsForAStoppedReader(), systemHoldsForAStoppedReader(16384)) : 0;
         std::unique_ptr<Side> side = make(Kind(kind));
         side->stallTimes(windowMs, 600000);
         QVERIFY(side->start(&lim, root.path(), 3));
@@ -1210,7 +1324,24 @@ private slots:
                 if (QTest::currentTestFailed()) w->print(who);
             }
         });
-        QVERIFY(QTest::qWaitFor([&] { for (Down *d : downs) if (d->got() <= 0) return false; return true; }, 30000));
+        // [mac-617] every one has data. On the OctoMX network a downloader has data once a whole frame came (up to 64
+        // KiB, as large as the limit's share handed to it at once, larger on a slow computer whose pumps come less often):
+        // the one that trickles at 512 B/s had none after 30 s on the arm64 Mac runners (run 10). Up to 150 s there (a
+        // frame of 64 KiB at 512 B/s: 128 s); when each had its first data is said
+        QElapsedTimer firstClock;
+        firstClock.start();
+        QList<qint64> firstAt(downs.size(), -1);
+        const bool allHaveData = QTest::qWaitFor([&] {
+            bool all = true;
+            for (int i = 0; i < downs.size(); ++i) {
+                if (firstAt[i] < 0 && downs[i]->got() > 0) firstAt[i] = firstClock.elapsed();
+                all = all && firstAt[i] >= 0;
+            }
+            return all;
+        }, kind == int(Ovl) ? 150000 : 30000);
+        qInfo("UPLIMIT stallRule %s: first data of the one that stops, trickles, is steady at %s ms", QTest::currentDataTag(),
+              qPrintable(QStringLiteral("%1, %2, %3").arg(firstAt[0]).arg(firstAt[1]).arg(firstAt[2])));
+        QVERIFY2(allHaveData, "a downloader had no data (-1 above)");
         auto lost = [&] {
             int n = 0;
             for (const auto &l : std::as_const(side->log)) n += l.second.contains(QLatin1String("went back to the queue"));
@@ -1233,7 +1364,11 @@ private slots:
         // size is measured beside (Wine's Linux sockets: megabytes, 20 s and more to fill; Windows' dynamic buffering:
         // about the ideal send backlog). Elsewhere within 6 s of the queue
         const qint64 fillMs = hidden * 1000 / (kbs * 1024 / 4);
-        const qint64 lateMs = qMax<qint64>(6000, fillMs + windowMs - (windowMs + 10000) + 6000);
+        // [stall-618] with the Windows figure the figure keeps the highest it saw (mx::TakenMeter), and what the system
+        // holds unseen goes on growing after that fill (the system's buffer grows with the acknowledgements of the one that
+        // trickles, as Windows' ideal send backlog does): each kStallBytes of it starts the window again, once. Measured:
+        // once or twice (Soulseek, 12 s after the queue at the latest); a window more is allowed
+        const qint64 lateMs = qMax<qint64>(6000, fillMs + windowMs - (windowMs + 10000) + 6000) + (windows ? windowMs : 0);
         const int phase2 = int(qMax<qint64>(15000, lateMs + 2000));
         const qint64 steady1 = downs[2]->got();
         while (t.elapsed() < phase2) {
@@ -1547,6 +1682,53 @@ private slots:
         qInfo("STALL %s", qPrintable(text));
         QVERIFY2(cut && bTook, qPrintable(text));
         QVERIFY2(open && told, qPrintable(QStringLiteral("the buddy link was closed or not told | ") + text));
+    }
+
+    // [stall-618] r2 Gnutella, a second file on a kept-alive connection that holds its slot (the review's MEDIUM; the
+    // model: gnutMeterFileSwitch). A reads a first file of 200 KiB at 50 KiB/s (the rules sample it a few times), asks for
+    // the next one on the same connection and reads it at 3 KiB/s: 1.5 times the floor of the stall window of 30 s here.
+    // B is queued. A keeps its slot for two windows. As 42b2d105 fed the meter (the file's count, which starts again at a
+    // new file) the figure stood still for 200 KiB of the new file (67 s): the uploader had written more than that of it
+    // before the next sample (Qt's 128 KiB and the system's queue: 264 KiB measured here); a first file read at once
+    // was never sampled, one larger than what is written ahead showed nothing
+    // [upwin-618] Where the system tells nothing of what waits in it (mx::systemTellsNothing: Windows before 10 1703, Wine)
+    // the figure moves only when the system takes what waits in our socket's buffer, all of it at once: 128 KiB
+    // (kWriteHigh) every 42 s at 3 KiB/s, measured under Wine. The shipped window (60 s) sees each step, one of 30 s
+    // does not: 6.17's Gnutella code lost the slot in this row too. There the row runs with the shipped window
+    // (still a limit there: under about 2.1 KiB/s the step takes longer than 60 s; 1.5 KiB/s lost its slot, 2.5 kept it)
+    void gnutSecondFileKeepsSlot()
+    {
+        QTemporaryDir root(QDir::currentPath() + QStringLiteral("/uplimit-XXXXXX"));
+        Lim lim;
+        QTimer tick;
+        connect(&tick, &QTimer::timeout, &lim, &mx::CoreRateLimiter::tick);
+        tick.start(1000);
+        lim.setLimits(0, 300 * 1024);
+        std::unique_ptr<Side> side = make(Gnut);
+        const int windowMs = mx::systemTellsNothing() ? int(mx::kStallWindowMs) : 30000;   // [upwin-618]
+        side->stallTimes(windowMs, 600000);
+        QVERIFY(side->start(&lim, root.path(), 1));
+        DownOpts o;
+        o.slowBps = 3 * 1024;
+        o.firstFileBytes = 200 * 1024;
+        o.firstFileBps = 50 * 1024;
+        Down *a = side->add(o);
+        QVERIFY(a);
+        QVERIFY(QTest::qWaitFor([&] { return a->got() > o.firstFileBytes; }, 30000));   // the next file's data comes
+        QVERIFY(side->add(DownOpts{}));
+        const qint64 a0 = a->got();
+        QTest::qWait(2 * windowMs);
+        const double aKbs = double(a->got() - a0) / 1024 / (2 * windowMs / 1000.0);
+        QStringList lost;
+        for (const auto &l : std::as_const(side->log))
+            if (l.second.contains(QLatin1String(" bytes in "))) lost << l.second;
+        const QString text = QStringLiteral("Gnutella: A had all of a first file of 200 KiB and reads the next on the same connection at %1 KiB/s; "
+                                            "stall lines %2, slow lines %3 in %5 s (window %6 s) | %4")
+                                 .arg(QString::number(aKbs, 'f', 1), QString::number(stallLines(*side)), QString::number(slowLines(*side)),
+                                      lost.join(QStringLiteral(" / ")), QString::number(2 * windowMs / 1000), QString::number(windowMs / 1000));
+        qInfo("STALL %s", qPrintable(text));
+        QVERIFY2(aKbs > 2.2 && aKbs < 3.8, qPrintable(QStringLiteral("A did not read about 3 KiB/s | ") + text));
+        QVERIFY2(stallLines(*side) == 0, qPrintable(QStringLiteral("an honest downloader lost its slot at its second file | ") + text));
     }
 
     // [ed2kslots-617] r2 rows on a line with a round trip (MX_UPLIMIT_NETEM: the wrapper's loopback with the MTU of an
@@ -2540,6 +2722,74 @@ private slots:
         QVERIFY2(hi <= 2 * part, "a second of the eD2k upload over twice its part beside late reports");
     }
 
+    // [flakes-618] libtorrent's reports every 100 ms (8 peers, no queue told: it wants more by its rate only), then none for
+    // 1 s, as when its worker is busy, beside one eD2k upload at 480 KiB/s; 8 times with a limiter of its own (settled for
+    // 4.5 s), the pause each time at another moment of the limiter's 100 ms slices. While the reports are late the eD2k
+    // upload keeps its part. Rows:
+    // * it moves its whole budget (6.17 and [flakes-618] pass);
+    // * its last report before the pause carries a third of its 100 ms (one 16 KiB block where it sent three, as real
+    //   libtorrent's reports do now and then: lateReports read 0.81 of its budget at such dips): its rate 0.87 of its
+    //   budget, still wanting more. 6.17: one slice between the last report and the hold (150 ms) read libtorrent's rate as
+    //   zero, cut it to 0.69, it no longer wanted more, and the eD2k upload took what its smaller reservation left for the
+    //   whole pause (lateReports: 110 to 370 KiB/s, its part 53). Red without the hold of a slice with no report;
+    // * its last two reports carry a third each: its rate 0.76 of its budget, under 0.85, wanting more only by the grace of
+    //   kHungryMs (kBtGraceUse 0.7). Red without the grace (and without the hold of a slice with no report);
+    // * an I2P session charges its own bytes beside it on its own timer (2 KiB every 100 ms, also during the pause): read
+    //   alone while the main reports were late, they were libtorrent's rate; red without [flakes-618] r2 (lateBytes)
+    void quietSliceBeforeLate_data()
+    {
+        QTest::addColumn<int>("shortReports");
+        QTest::addColumn<int>("sideBytes");
+        QTest::addRow("its whole budget") << 0 << 0;
+        QTest::addRow("a short last report") << 1 << 0;
+        QTest::addRow("two short last reports") << 2 << 0;
+        QTest::addRow("an I2P session's bytes beside") << 0 << 2048;
+    }
+    void quietSliceBeforeLate()
+    {
+        QFETCH(int, shortReports);
+        QFETCH(int, sideBytes);
+        const double limit = 480 * 1024.0;
+        const double part = limit / 9 / 1024;
+        int key = 0;
+        QStringList per;
+        double worst = 0;
+        for (int round = 0; round < 8; ++round) {
+            Lim lim;
+            lim.setLimits(0, int(limit));
+            QElapsedTimer t;
+            t.start();
+            // the pause 13 ms later in the slices each round; settled first (its rate follows its budget with a lag while
+            // the budget climbs: 0.71 to 0.85 of it until about 3 s)
+            const qint64 stopAt = 4500 + 13 * round, endAt = stopAt + 1000;
+            qint64 lastReport = 0, lastSide = 50, quiet = 0;
+            while (t.elapsed() < endAt) {
+                const qint64 now = t.elapsed();
+                if (now < stopAt && now - lastReport >= 100) {
+                    const double share = now + 100 * shortReports >= stopAt ? 0.33 : 1.0;   // the last reports before the pause
+                    const qint64 moved = qint64(share * double(lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent)) * double(now - lastReport) / 1000.0);
+                    lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, moved, moved);
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                    lastReport = now;
+                }
+                if (sideBytes > 0 && now - lastSide >= 100) {   // the I2P session's worker: bytes, no report of peers
+                    lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, sideBytes, sideBytes);
+                    lastSide = now;
+                }
+                const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
+                if (now >= stopAt + 200) quiet += n;   // from the moment the reports are late for certain
+                QThread::msleep(2);
+            }
+            const double kbs = double(quiet) / 1024 / 0.8;
+            per << QString::number(kbs, 'f', 0);
+            worst = qMax(worst, kbs);
+        }
+        qInfo("UPLIMIT quietSliceBeforeLate (%s): the eD2k upload KiB/s while the reports were late, by round: %s, its part %.1f",
+              QTest::currentDataTag(), qPrintable(per.join(QLatin1Char(' '))), part);
+        QVERIFY2(worst <= 1.3 * part, qPrintable(QStringLiteral("the eD2k upload took %1 KiB/s while libtorrent's reports were late, its part %2")
+                                                     .arg(QString::number(worst, 'f', 0), QString::number(part, 'f', 1))));
+    }
+
     // [rev-limit-617 r2] every way BitTorrent goes quiet while the plugin runs: 8 of its peers and 4 Gnutella uploads share
     // 480 KiB/s for 6 s, then BitTorrent moves nothing more and either goes on reporting 0 peers every 100 ms (all its
     // torrents paused, the last one removed, no peer left: the session's stats go on), or ends its reports (stopped,
@@ -3047,6 +3297,264 @@ private slots:
         QVERIFY2(r.payload >= 0.9, qPrintable(QStringLiteral("the downloaders received %1 % of the limit | %2").arg(r.payload * 100, 0, 'f', 1).arg(r.text)));
     }
 
+    // [i69b-618] issue 69 on 6.17 (the reporter's recording, numbers only): eD2k alone under 300 KiB/s, its own 4 slots.
+    // One downloader takes all it gets, two read 50 and 40 KiB/s, one reads in bursts (100 KiB every 6.5 s: 15 KiB/s).
+    // What the three leave goes to the first: about 300 - 50 - 40 - 15 = 195 KiB/s, the downloaders at the limit
+    void i69Shapes()
+    {
+        DownOpts fast, mid50, mid40, burst;
+        mid50.slowBps = 50 * 1024;
+        mid40.slowBps = 40 * 1024;
+        burst.burstBytes = 100 * 1024;
+        burst.burstEveryMs = 6500;
+        QList<Want> wants{{Ed2k, 1, fast}, {Ed2k, 1, mid50}, {Ed2k, 1, mid40}, {Ed2k, 1, burst}};
+        const Result r = measure(QStringLiteral("issue 69 shapes"), 300, wants, 30000, askedAheadSettleMs());
+        qInfo("I69 %s", qPrintable(r.text));
+        QVERIFY2(!r.avg.isEmpty(), qPrintable(r.text));
+        const QString text = QStringLiteral("fast %1, 50: %2, 40: %3, bursts: %4 KiB/s; the downloaders %5 % of the limit, the limiter let through %6 %")
+                                 .arg(r.avg[0], 0, 'f', 1).arg(r.avg[1], 0, 'f', 1).arg(r.avg[2], 0, 'f', 1).arg(r.avg[3], 0, 'f', 1)
+                                 .arg(r.payload * 100, 0, 'f', 1).arg(r.charged * 100, 0, 'f', 1);
+        qInfo("I69 %s", qPrintable(text));
+        QVERIFY2(r.payload >= 0.9, qPrintable(text));
+    }
+
+    // [i69b-618] the upload lines of clients that take less than their part (50, 40 and 15 KiB/s beside one that takes
+    // all, 300 KiB/s, 4 slots: the shape of issue 69): their time is booked to the socket (their clients), not to the
+    // limit. Their sockets are refilled in batches, and the limit's refusals of a batch while what they had still waited
+    // for their clients were booked to the limit (Ed2kConnection::pump, heldWait). The lines' figures are in the log
+    // only: MX_I69_LINES_ONLY prints them without the check. Median of the slow ones' figures: 6.18 40 %, with the spare
+    // tokens alone 31 %, with the booking 0 %
+    // [upwin-618] Where the system tells nothing of what waits in it (mx::systemTellsNothing: Windows before 10 1703,
+    // Wine) the booking cannot know it: while the limit holds data of an upload back, what its client has not read yet
+    // is in the system's buffer, unseen (Ed2kConnection::systemUnsent answers 0 while anything is still ours to send),
+    // so that part of a slow client's time stays booked to the limit (median 27 to 32 % under Wine). The line is less
+    // exact, the sharing is not touched: the limiter does not read the booking. The stall rule and the slow rule do
+    // (at least half of the time for the socket): the part booked to the limit is about the client's rate over its part
+    // of the limit, so small for the clients those rules are for (slowRelease and slowReporter pass there). There the row judges what can be known: the line still tells the slow clients (most of their time
+    // is not the limit's) from the one the limit holds back (nearly all of its time is), and the limit is shared as
+    // elsewhere: the slow ones get what they read, the fast one the rest, the downloaders at the limit
+    void ed2kLineBooksClient()
+    {
+        QTemporaryDir root(QDir::currentPath() + QStringLiteral("/uplimit-XXXXXX"));
+        Lim lim;
+        QTimer tick;
+        connect(&tick, &QTimer::timeout, &lim, &mx::CoreRateLimiter::tick);
+        tick.start(1000);
+        lim.setLimits(0, 300 * 1024);
+        std::unique_ptr<Side> side = make(Ed2k);
+        QVERIFY(side->start(&lim, root.path(), 4));
+        QList<Down *> downs;
+        for (int bps : {0, 50, 40, 15}) {
+            DownOpts o;
+            o.slowBps = bps * 1024;
+            QVERIFY(downs.emplace_back(side->add(o)));
+        }
+        QVERIFY(QTest::qWaitFor([&] { for (Down *d : downs) if (d->got() <= 0) return false; return true; }, 30000));
+        QTest::qWait(askedAheadSettleMs() + 10000);   // and the first line, which has the start
+        const qsizetype logFrom = side->log.size();
+        QList<qint64> got0;
+        for (Down *d : downs) got0 << d->got();
+        QElapsedTimer span;
+        span.start();
+        QTest::qWait(41000);
+        QList<double> kibs;   // what each downloader received, KiB/s
+        for (qsizetype i = 0; i < downs.size(); ++i) kibs << double(downs[i]->got() - got0[i]) * 1000 / 1024 / double(span.elapsed());
+        // the slow ones in each line: all but the upload whose client took most
+        static const QRegularExpression re(QStringLiteral("#\\d+ \\d+ KiB of file data, the client took (\\d+) KiB, part \\d+ KiB/s[^;]*?waited for the limit (\\d+) %, the socket (\\d+) %"));
+        QStringList seen;
+        QList<int> pcts, fastPcts;
+        for (qsizetype k = logFrom; k < side->log.size(); ++k) {
+            const QString &line = side->log[k].second;
+            if (!line.contains(QLatin1String("uploads under the shared limit"))) continue;
+            QList<std::pair<int, int>> ups;   // took, the limit %
+            for (auto m = re.globalMatch(line); m.hasNext();) {
+                const auto x = m.next();
+                ups.append({x.captured(1).toInt(), x.captured(2).toInt()});
+            }
+            if (ups.size() < 4) continue;
+            std::sort(ups.begin(), ups.end());
+            QStringList one;
+            for (qsizetype i = 0; i + 1 < ups.size(); ++i) {
+                pcts << ups[i].second;
+                one << QStringLiteral("%1 KiB: %2 %").arg(ups[i].first).arg(ups[i].second);
+            }
+            fastPcts << ups.last().second;
+            seen << one.join(QStringLiteral(", "));
+        }
+        std::sort(pcts.begin(), pcts.end());
+        std::sort(fastPcts.begin(), fastPcts.end());
+        const double mean = pcts.isEmpty() ? 0 : std::accumulate(pcts.begin(), pcts.end(), 0.0) / pcts.size();
+        const int median = pcts.isEmpty() ? 0 : pcts[pcts.size() / 2];
+        const QString text = QStringLiteral("clients at 50, 40, 15 KiB/s beside one that takes all, 300 KiB/s, their time booked to the limit (took in 10 s: "
+                                            "the limit %) %1; mean %2 %, median %3 %")
+                                 .arg(seen.join(QStringLiteral(" | ")))
+                                 .arg(mean, 0, 'f', 1)
+                                 .arg(median);
+        qInfo("I69 %s", qPrintable(text));
+        QVERIFY2(pcts.size() >= 9, qPrintable(text));
+        if (qEnvironmentVariableIsSet("MX_I69_LINES_ONLY")) return;
+        if (mx::systemTellsNothing()) {   // [upwin-618]
+            const int fastMedian = fastPcts[fastPcts.size() / 2];
+            const double all = std::accumulate(kibs.begin(), kibs.end(), 0.0);
+            const QString untold = QStringLiteral("the system tells nothing of what waits in a socket: the one that takes all waited %1 % for the "
+                                                  "limit (median); received %2, %3, %4, %5 KiB/s, together %6 | %7")
+                                       .arg(QString::number(fastMedian), QString::number(kibs[0], 'f', 1), QString::number(kibs[1], 'f', 1),
+                                            QString::number(kibs[2], 'f', 1), QString::number(kibs[3], 'f', 1), QString::number(all, 'f', 1), text);
+            qInfo("I69 %s", qPrintable(untold));
+            QVERIFY2(median <= 50 && fastMedian >= 90, qPrintable(QStringLiteral("the line does not tell the slow clients from the limit | ") + untold));
+            QVERIFY2(all >= 270 && kibs[1] >= 40 && kibs[2] >= 32 && kibs[3] >= 10 && kibs[0] >= 170,
+                     qPrintable(QStringLiteral("the limit is not shared as the clients take | ") + untold));
+            return;
+        }
+        QVERIFY2(median <= 10, qPrintable(QStringLiteral("their time booked to the limit | ") + text));
+    }
+
+    // [i69b-618] r2 the reporter's shape on a loaded computer (issue 69, 6.17: 4 to 8 uploads held by the limit that took
+    // 0.5 to 0.7 of their parts, the limit used 58 %): eD2k alone under 300 KiB/s, its own 4 slots, four downloaders
+    // that take all, while the uploader's event loop is held busy: 100 ms of every 140, or blocks of 50 to 250 ms at
+    // random with 40 ms between. Its upload turns (the pacer's 40 ms) come late; the limit must still be used
+    void ed2kBusyLoop_data()
+    {
+        QTest::addColumn<int>("block");
+        QTest::addColumn<int>("block2");
+        QTest::addRow("100 ms of every 140") << 100 << 100;
+        QTest::addRow("50 to 250 ms at random, 40 ms between") << 50 << 250;
+    }
+    void ed2kBusyLoop()
+    {
+        QFETCH(int, block);
+        QFETCH(int, block2);
+        QTemporaryDir root(QDir::currentPath() + QStringLiteral("/uplimit-XXXXXX"));
+        Lim lim;
+        QTimer tick;
+        connect(&tick, &QTimer::timeout, &lim, &mx::CoreRateLimiter::tick);
+        tick.start(1000);
+        lim.setLimits(0, 300 * 1024);
+        std::unique_ptr<Side> side = make(Ed2k);
+        QVERIFY(side->start(&lim, root.path(), 4));
+        QList<Down *> downs;
+        for (int i = 0; i < 4; ++i) QVERIFY(downs.emplace_back(side->add(DownOpts{})));
+        QVERIFY(QTest::qWaitFor([&] { for (Down *d : downs) if (d->got() <= 0) return false; return true; }, 30000));
+        quint32 rnd = 4711;
+        QTimer busy;
+        busy.setSingleShot(true);
+        busy.setTimerType(Qt::PreciseTimer);
+        connect(&busy, &QTimer::timeout, &busy, [&] {
+            rnd = rnd * 1103515245u + 12345u;
+            QThread::msleep(quint32(block + (block2 > block ? int((rnd >> 16) % quint32(block2 - block + 1)) : 0)));
+            busy.start(40);
+        });
+        busy.start(40);
+        QTest::qWait(askedAheadSettleMs() + 5000);
+        QList<qint64> g0;
+        for (Down *d : downs) g0 << d->got();
+        const qsizetype logFrom = side->log.size();
+        QElapsedTimer t;
+        t.start();
+        // [rev-i69c-618] what the downloaders had, sampled as the loop allows: the worst second (1 to 1.3 s windows)
+        QList<QPair<qint64, qint64>> samples;
+        auto had = [&] { qint64 s = 0; for (Down *d : downs) s += d->got(); return s; };
+        while (t.elapsed() < 25000) {
+            samples.append({t.elapsed(), had()});
+            QTest::qWait(50);
+        }
+        const double secs = t.elapsed() / 1000.0;
+        busy.stop();
+        double worst1 = 0;
+        for (qsizetype i = 0, j = 0; i < samples.size(); ++i) {
+            while (j < samples.size() && samples[j].first - samples[i].first < 1000) ++j;
+            if (j == samples.size()) break;
+            worst1 = qMax(worst1, double(samples[j].second - samples[i].second) / 1024 / ((samples[j].first - samples[i].first) / 1000.0));
+        }
+        qInfo("REVI69C busy loop (%s): the downloaders' worst second %.3f of the limit", QTest::currentDataTag(), worst1 / 300);
+        QStringList each;
+        double all = 0;
+        for (int i = 0; i < downs.size(); ++i) {
+            const double r = double(downs[i]->got() - g0[i]) / 1024 / secs;
+            all += r;
+            each << QString::number(r, 'f', 1);
+        }
+        static const QRegularExpression re(QStringLiteral("waited for the limit (\\d+) %"));
+        QList<int> pcts;
+        for (qsizetype k = logFrom; k < side->log.size(); ++k)
+            if (side->log[k].second.contains(QLatin1String("uploads under the shared limit")))
+                for (auto m = re.globalMatch(side->log[k].second); m.hasNext();) pcts << m.next().captured(1).toInt();
+        std::sort(pcts.begin(), pcts.end());
+        const QString text = QStringLiteral("a busy event loop (%1): downloaders %2 KiB/s, total %3 (%4 of the limit); the uploads' \"waited for the limit\" median %5 %")
+                                 .arg(QString::fromLatin1(QTest::currentDataTag()), each.join(QStringLiteral(", ")), QString::number(all, 'f', 1),
+                                      QString::number(all / 300, 'f', 3), QString::number(pcts.isEmpty() ? -1 : pcts[pcts.size() / 2]));
+        qInfo("I69 %s", qPrintable(text));
+        QVERIFY2(all >= 0.95 * 300, qPrintable(text));
+    }
+
+    // [i69b-618] the same, watched (a diagnosis, not run by ctest: MX_I69_WATCH): the flows that want more (wantingFlows)
+    // every 50 ms, what the downloaders received per 10 s, and the upload lines. MX_I69_NOBURST: the one in bursts reads
+    // 15 KiB/s steadily; MX_I69_IDLE: the other networks beside it with nothing to upload
+    void i69Watch()
+    {
+        if (!qEnvironmentVariableIsSet("MX_I69_WATCH")) QSKIP("a diagnosis: MX_I69_WATCH");
+        QTemporaryDir root(QDir::currentPath() + QStringLiteral("/uplimit-XXXXXX"));
+        Lim lim;
+        QTimer tick;
+        connect(&tick, &QTimer::timeout, &lim, &mx::CoreRateLimiter::tick);
+        tick.start(1000);
+        lim.setLimits(0, 300 * 1024);
+        std::unique_ptr<Side> side = make(Ed2k);
+        QVERIFY(side->start(&lim, root.path(), 4));
+        // MX_I69_IDLE: Gnutella, Soulseek, the OctoMX network and BitTorrent (a torrent seeded, no peer) beside it, with
+        // no download of their own
+        std::vector<std::unique_ptr<Side>> idle;
+        if (qEnvironmentVariableIsSet("MX_I69_IDLE")) {
+            for (Kind k : {Gnut, Slsk, Ovl, Bt1}) {
+                idle.push_back(make(k));
+                QVERIFY(idle.back()->start(&lim, root.path() + QStringLiteral("/idle%1").arg(int(k)), 1));
+            }
+        }
+        DownOpts fast, mid50, mid40, burst;
+        mid50.slowBps = 50 * 1024;
+        mid40.slowBps = 40 * 1024;
+        burst.burstBytes = 100 * 1024;
+        burst.burstEveryMs = 6500;
+        if (qEnvironmentVariableIsSet("MX_I69_NOBURST")) burst = mid50, burst.slowBps = 15 * 1024;
+        QList<Down *> downs;
+        // MX_I69_ALLFAST: four downloaders that take all they get (the reporter's log of 6.17: every upload held by the limit)
+        if (qEnvironmentVariableIsSet("MX_I69_ALLFAST")) mid50 = mid40 = burst = fast;
+        for (const DownOpts &o : {fast, mid50, mid40, burst}) QVERIFY(downs.emplace_back(side->add(o)));
+        QVERIFY(QTest::qWaitFor([&] { for (Down *d : downs) if (d->got() <= 0) return false; return true; }, 30000));
+        QTest::qWait(3000);
+        QList<qint64> g0;
+        for (Down *d : downs) g0 << d->got();
+        const qint64 logFrom = side->log.size();
+        QMap<int, int> hist;
+        QElapsedTimer t;
+        t.start();
+        QStringList per10;
+        QList<qint64> g10 = g0;
+        qint64 next10 = 10000;
+        while (t.elapsed() < 30000) {
+            QTest::qWait(50);
+            ++hist[lim.wantingFlows(mx::RateLimiter::Up, mx::Net::Unknown)];
+            if (t.elapsed() >= next10) {
+                next10 += 10000;
+                QStringList e;
+                qint64 sum = 0;
+                for (int i = 0; i < downs.size(); ++i) {
+                    e << QString::number(double(downs[i]->got() - g10[i]) / 10240, 'f', 0);
+                    sum += downs[i]->got() - g10[i];
+                    g10[i] = downs[i]->got();
+                }
+                per10 << QStringLiteral("[%1] %2").arg(e.join(QLatin1Char(' '))).arg(double(sum) / 10240, 0, 'f', 0);
+            }
+        }
+        QStringList each, h;
+        for (int i = 0; i < downs.size(); ++i) each << QString::number(double(downs[i]->got() - g0[i]) / 1024 / 30, 'f', 1);
+        for (auto it = hist.cbegin(); it != hist.cend(); ++it) h << QStringLiteral("%1:%2").arg(it.key()).arg(it.value());
+        qInfo("I69W KiB/s fast, 50, 40, bursts: %s | per 10 s %s | flows wanting more (samples) %s", qPrintable(each.join(QStringLiteral(", "))),
+              qPrintable(per10.join(QStringLiteral(", "))), qPrintable(h.join(QLatin1Char(' '))));
+        for (qsizetype k = logFrom; k < side->log.size(); ++k)
+            if (side->log[k].second.contains(QLatin1String("uploads under the shared limit"))) qInfo("I69W %s", qPrintable(side->log[k].second));
+    }
+
     // ------------------------------------------------------------ [ed2kslots-617] r2 the slow rule (mx/upload_stall.h)
     static int slowLines(const Side &s) { return linesWith(s, "a slow upload went back to the queue"); }
     static int stallLines(const Side &s) { return linesWith(s, " bytes in "); }   // every network's stall line has it
@@ -3063,18 +3571,28 @@ private slots:
     // B's all it gets; C is queued once both have data. A's slot goes to C once A's window from its first byte is past (not
     // before: a fresh upload has the whole window), B keeps its slot, A asks again and is queued (no ban, no refusal:
     // Gnutella answers 503 with a place), and it is not a stall (1.5 KiB/s is above the stall rule's 1 KiB/s)
+    // [stall-618] and with the uploader's figure as on Windows (WindowsFigure): before, the slow one kept its slot there
+    // (the figure fell by its swing every round trip, and the slow rule's window started again at every fall)
     void slowRelease_data()
     {
         QTest::addColumn<int>("kind");
-        QTest::addRow("eD2k") << int(Ed2k);
-        QTest::addRow("Gnutella") << int(Gnut);
-        QTest::addRow("Soulseek") << int(Slsk);
-        QTest::addRow("OctoMX network") << int(Ovl);
+        QTest::addColumn<bool>("windows");
+        QTest::addRow("eD2k") << int(Ed2k) << false;
+        QTest::addRow("Gnutella") << int(Gnut) << false;
+        QTest::addRow("Soulseek") << int(Slsk) << false;
+        QTest::addRow("OctoMX network") << int(Ovl) << false;
+        QTest::addRow("eD2k, Windows figure") << int(Ed2k) << true;
+        QTest::addRow("Gnutella, Windows figure") << int(Gnut) << true;
+        QTest::addRow("Soulseek, Windows figure") << int(Slsk) << true;
     }
     void slowRelease()
     {
         QFETCH(int, kind);
+        QFETCH(bool, windows);
+        if (windows && mx::systemTellsNothing()) QSKIP("the system tells nothing of what waits in a socket: no figure to model");
         const SlowTimesForRows times;
+        std::optional<WindowsFigure> figure;
+        if (windows) figure.emplace();
         QTemporaryDir root(QDir::currentPath() + QStringLiteral("/uplimit-XXXXXX"));
         Lim lim;
         QTimer tick;
@@ -3085,8 +3603,13 @@ private slots:
         // the OctoMX network count what went to the system as taken: A is seen once the system's buffer before it is
         // full (mx/upload_stall.h), at A's part (150 KiB/s), its size measured here (Wine: megabytes); eD2k counts A's
         // requests (Ed2kConnection::systemUnsent)
-        const qint64 hidden = kind != int(Ed2k) && mx::systemTellsNothing() ? systemHoldsForAStoppedReader(16384) : 0;
-        const qint64 fillMs = hidden * 1000 / (150 * 1024);
+        // [stall-618] on Windows every network counts what the system holds unsent as taken (eD2k too)
+        const qint64 hidden = windows || (kind != int(Ed2k) && mx::systemTellsNothing()) ? systemHoldsForAStoppedReader(16384) : 0;
+        // [stall-618] with the Windows figure: what the system holds unseen counts as taken once (mx::TakenMeter), and it goes
+        // on growing after the fill (the system's buffer grows with A's acknowledgements, as Windows' ideal send backlog
+        // does). A falls short of a tenth of its part by 270 KiB a window, more than it holds: one window more at most
+        // (measured: Soulseek 31 s after it opened, the others 22 s)
+        const qint64 fillMs = hidden * 1000 / (150 * 1024) + (windows ? 20000 : 0);
         std::unique_ptr<Side> side = make(Kind(kind));
         side->stallTimes(600000, 600000);   // the stall rows' downloaders (Gnutella: a file each); no stall in the row
         QVERIFY(side->start(&lim, root.path(), 2));
@@ -3139,7 +3662,7 @@ private slots:
 
     // The case of issue 69 the review named (finding 3): four eD2k clients at 1.5 KiB/s hold the four slots under 300
     // KiB/s, ten wait. Once their windows are past one slot goes per gap (6 s here, a minute for real), the queued clients
-    // start (the first four take all they get until 60 s after their first data ([mac-617] was 30; still 30 where the system tells nothing), then stop asking: their slots are given
+    // start (the first four take all they get until the downloaders' rate is measured ([mac-617] was 30 s after their first data; still that where the system tells nothing), then stop asking: their slots are given
     // back as slots without requests; the next six stop asking after 2 s), the downloaders get 90 % of the limit or more
     // while the first four run; the slow clients ask again and are queued (no ban), and later get a slot again
     // [upwin-617] Where the system tells nothing of what waits in it (mx::systemTellsNothing) the four have all they asked
@@ -3173,10 +3696,14 @@ private slots:
             // [mac-617] the first four until 60 s after their first data (was 30): the downloaders' 10 s below come after
             // the fourth slow slot went, and that one goes later where the even part fell to under half while its window
             // ran (the slow rule's window then starts again: Mac run 9, the fourth at 55 s); with 30 s the first ones had
-            // stopped asking by then and the downloaders got 88 % of the limit. Where the system tells nothing the four
-            // slots go at about 7 s by the rule of slots without requests: 30 s as before (with 60 no slow one got a slot
-            // again within the wait)
-            q.stopAskAfterMs = i < 4 ? (untold ? 30000 : 60000) : 2000;
+            // stopped asking by then and the downloaders got 88 % of the limit. Now they ask until the downloaders' 10 s
+            // are measured, however late the fourth goes (its window can start again twice: the part falls under half as
+            // the slots change hands, then rises over twice as the old ones leave the count; arm64 Mac runner, run 10:
+            // the fourth at 73 s), and stop then (ed2kStopAsking below). Not later: a queued client's connection with no
+            // word on it for 60 s is closed (Ed2kConnection's idle time; the queue moves no more while the four hold
+            // their slots), and a fake client cannot be called back. Where the system tells nothing the four slots go at
+            // about 7 s by the rule of slots without requests: 30 s from their first data as before
+            q.stopAskAfterMs = i < 4 ? (untold ? 30000 : -1) : 2000;
             QVERIFY(queued.emplace_back(side->add(q)));
         }
         QList<qint64> at;
@@ -3192,7 +3719,7 @@ private slots:
             for (int i = 0; i < slows.size(); ++i)
                 if (wentAt[i] < 0 && !ed2kUploaderOpen(side.get(), slows[i])) wentAt[i] = t.elapsed();
         };
-        while (t.elapsed() < 60000 && at.size() < 4) {
+        while (t.elapsed() < 120000 && at.size() < 4) {   // [mac-617] was 60 s: the four must go, the time is not the point
             QTest::qWait(100);
             noteWent();
             while (at.size() < went()) at << t.elapsed();
@@ -3208,6 +3735,8 @@ private slots:
         for (Down *d : queued) sum1 += d->got();
         for (Down *d : slows) sum1 += d->got();
         const double total = double(sum1 - sum0) / 1024 / 10.0;
+        if (!untold)
+            for (int i = 0; i < 4; ++i) ed2kStopAsking(queued[i]);   // [mac-617] their slots go as slots without requests
         // the slow clients ask again (their connections were closed)
         // [mac-617] 1: queued, 0: a slot at once (OP_ACCEPTUPLOADREQ), -1: no answer within 5 s, -9: its connection still
         // open. A slot at once is right once its hold is over and a slot is free (mayStart): the asks come about 12 s after
@@ -3218,6 +3747,7 @@ private slots:
         QList<int> again;
         QList<qint64> got0, askAt;
         for (Down *d : slows) {
+            noteWent();
             askAt << t.elapsed();
             again << (ed2kUploaderOpen(side.get(), d) ? -9 : side->askAgain(d));
             got0 << d->got();
@@ -3234,7 +3764,8 @@ private slots:
         const bool servedAgain = QTest::qWaitFor([&] {
             for (int i = 0; i < slows.size(); ++i) if (slows[i]->got() > got0[i] + 4096) return true;
             return false;
-        }, 90000);   // [mac-617] was 60 s: the first four now ask until 60 s after their first data
+        }, 90000);
+        asks << QStringLiteral("one served again %1 s after the asks").arg(double(t.elapsed() - askAt.value(0)) / 1000, 0, 'f', 1);   // [mac-617] was 60 s: the four that took the slots stop asking only now, then six take them for 2 s each
         QStringList times_, ag;
         for (qint64 x : std::as_const(at)) times_ << QString::number(double(x) / 1000, 'f', 1);
         for (int x : std::as_const(again)) ag << QString::number(x);
@@ -4123,10 +4654,25 @@ private slots:
     }
 
     // An honest client keeps its slot: an eD2k client that takes 60 KiB/s (40 % of its part 150 under 300 KiB/s, beside a
-    // fast one) with a client queued, a window and 15 s
+    // fast one) with a client queued, a window and 15 s. [stall-618] And with the uploader's figure as on Windows
+    // (WindowsFigure), at 40 % and at 20 % of its part (twice the rule's floor): what the system holds unsent counts as
+    // taken there, and the figure the rule reads never goes back
+    void slowHonestKept_data()
+    {
+        QTest::addColumn<int>("kbs");
+        QTest::addColumn<bool>("windows");
+        QTest::newRow("40 %") << 60 << false;
+        QTest::newRow("40 %, Windows figure") << 60 << true;
+        QTest::newRow("20 %, Windows figure") << 30 << true;
+    }
     void slowHonestKept()
     {
+        QFETCH(int, kbs);
+        QFETCH(bool, windows);
+        if (windows && mx::systemTellsNothing()) QSKIP("the system tells nothing of what waits in a socket: no figure to model");
         const SlowTimesForRows times;
+        std::optional<WindowsFigure> figure;
+        if (windows) figure.emplace();
         QTemporaryDir root(QDir::currentPath() + QStringLiteral("/uplimit-XXXXXX"));
         Lim lim;
         QTimer tick;
@@ -4136,7 +4682,7 @@ private slots:
         std::unique_ptr<Side> side = make(Ed2k);
         QVERIFY(side->start(&lim, root.path(), 2));
         DownOpts honest;
-        honest.slowBps = 60 * 1024;
+        honest.slowBps = kbs * 1024;
         Down *a = side->add(honest), *b = side->add(DownOpts{});
         QVERIFY(a && b);
         QVERIFY(QTest::qWaitFor([&] { return a->got() > 0 && b->got() > 0; }, 30000));
@@ -4144,10 +4690,152 @@ private slots:
         const qint64 a0 = a->got();
         QTest::qWait(35000);
         const double aKbs = double(a->got() - a0) / 1024 / 35.0;
-        const QString text = QStringLiteral("a client at %1 KiB/s of its part 150: slow lines %2 | %3").arg(aKbs, 0, 'f', 1).arg(slowLines(*side)).arg(slowText(*side));
+        const QString text = QStringLiteral("a client at %1 KiB/s of its part 150: slow lines %2, stall lines %4 | %3")
+                                 .arg(aKbs, 0, 'f', 1).arg(slowLines(*side)).arg(slowText(*side)).arg(stallLines(*side));
         qInfo("SLOW %s", qPrintable(text));
-        QVERIFY2(aKbs > 30 && aKbs < 75, qPrintable(QStringLiteral("the client did not take about 40 % of its part | ") + text));
-        QVERIFY2(slowLines(*side) == 0, qPrintable(QStringLiteral("an honest client lost its slot | ") + text));
+        QVERIFY2(aKbs > kbs / 2.0 && aKbs < kbs * 1.25, qPrintable(QStringLiteral("the client did not take about the rate it reads at | ") + text));
+        QVERIFY2(slowLines(*side) == 0 && stallLines(*side) == 0, qPrintable(QStringLiteral("an honest client lost its slot | ") + text));
+    }
+
+    // [stall-618] The figure the rules read never goes back, is never below what was acknowledged and never above it by
+    // more than the most the system held (mx::TakenMeter). A downloader under the floor (1 KiB/s: under mx::kStallBytes a
+    // window, under a tenth of its part over the slow rule's) is found by both rules within the bound of that lead, had
+    // once: the stall rule a window after at most cap / (kStallBytes - what it took in a window) windows that started again,
+    // the slow rule a window after at most cap / (what it fell short by in a window) more. One at twice the floor keeps its
+    // slot while what the figure does not see of what it took in a stall window stays under what it takes above the floor
+    // there (60 KiB): the system's queue made smaller, and the part in flight at the end of the window above the part in
+    // flight when the figure was highest before it (the figure stays at its highest until that is made up; the rows: a
+    // queue 48 KiB smaller, and any part of 32 KiB, or of 8 KiB with the smaller queue, in flight). Before (`raw`, logged) the figure
+    // fell with each swing: the slow rule's window started again at every fall and never ended (the review's HIGH), and
+    // a stall window started again at the dip and credited the swing once a window (M1)
+    void winModelRules_data()
+    {
+        QTest::addColumn<qint64>("takesBps");
+        QTest::addColumn<qint64>("window");
+        QTest::addColumn<int>("swing");
+        QTest::addColumn<qint64>("capAfter");
+        QTest::addColumn<bool>("found");
+        const int halves = int(Swing::Halves), dip = int(Swing::DipAfterRestart), random = int(Swing::Random);
+        QTest::newRow("takes nothing, swing every other second") << qint64(0) << qint64(64 * 1024) << halves << qint64(-1) << true;
+        QTest::newRow("takes nothing, dip after each start") << qint64(0) << qint64(64 * 1024) << dip << qint64(-1) << true;
+        QTest::newRow("takes nothing, any part in flight") << qint64(0) << qint64(64 * 1024) << random << qint64(-1) << true;
+        QTest::newRow("half the floor, dip after each start") << qint64(512) << qint64(32 * 1024) << dip << qint64(-1) << true;
+        QTest::newRow("half the floor, swing every other second") << qint64(512) << qint64(64 * 1024) << halves << qint64(-1) << true;
+        QTest::newRow("half the floor, any part in flight") << qint64(512) << qint64(64 * 1024) << random << qint64(-1) << true;
+        QTest::newRow("twice the floor, swing every other second") << qint64(2048) << qint64(64 * 1024) << halves << qint64(-1) << false;
+        QTest::newRow("twice the floor, dip after each start") << qint64(2048) << qint64(64 * 1024) << dip << qint64(-1) << false;
+        QTest::newRow("twice the floor, any part of 32 KiB in flight") << qint64(2048) << qint64(32 * 1024) << random << qint64(-1) << false;
+        QTest::newRow("twice the floor, the system's queue 48 KiB smaller") << qint64(2048) << qint64(64 * 1024) << halves << qint64(80 * 1024) << false;
+        QTest::newRow("twice the floor, 48 KiB smaller, any part of 8 KiB in flight") << qint64(2048) << qint64(8 * 1024) << random << qint64(80 * 1024) << false;
+    }
+    void winModelRules()
+    {
+        QFETCH(qint64, takesBps);
+        QFETCH(qint64, window);
+        QFETCH(int, swing);
+        QFETCH(qint64, capAfter);
+        QFETCH(bool, found);
+        WinCase c;
+        c.takesBps = takesBps;
+        c.window = window;
+        c.swing = Swing(swing);
+        c.capAfter = capAfter;
+        c.capAtS = 200;
+        const qint64 seconds = 3600;
+        const int seeds = c.swing == Swing::Random ? 50 : 1;
+        // the bounds above, and 2 s for the samples' edges
+        const qint64 shortStall = mx::kStallBytes - takesBps * mx::kStallWindowMs / 1000;
+        const qint64 stallBoundS = found ? mx::kStallWindowMs / 1000 * (1 + c.cap / shortStall) + 2 : -1;
+        const qint64 shortSlow = (kWinPartBps / mx::kSlowPartDivisor - takesBps) * (mx::kSlowWindowMs / 1000);
+        const qint64 slowBoundS = found ? mx::kSlowWindowMs / 1000 * (1 + (c.cap + shortSlow - 1) / shortSlow) + 2 : -1;
+        QStringList bad;
+        qint64 stallLast = 0, slowLast = 0, leadMost = 0;
+        for (int seed = 1; seed <= seeds; ++seed) {
+            const WinRun r = winModel(c, quint32(seed), false, seconds);
+            leadMost = qMax(leadMost, r.lead);
+            stallLast = qMax(stallLast, r.stallAtS < 0 ? seconds + 1 : r.stallAtS);
+            slowLast = qMax(slowLast, r.slowAtS < 0 ? seconds + 1 : r.slowAtS);
+            if (r.below || r.fell || r.lead > r.mostHeld)
+                bad << QStringLiteral("seed %1: the figure went back %2, below what was acknowledged %3, led by %4 with %5 held at most")
+                           .arg(seed).arg(r.fell).arg(r.below).arg(r.lead).arg(r.mostHeld);
+            if (found && (r.stallAtS < 0 || r.stallAtS > stallBoundS)) bad << QStringLiteral("seed %1: the stall rule at %2 s").arg(seed).arg(r.stallAtS);
+            if (found && (r.slowAtS < 0 || r.slowAtS > slowBoundS)) bad << QStringLiteral("seed %1: the slow rule at %2 s").arg(seed).arg(r.slowAtS);
+            if (!found && (r.stallAtS >= 0 || r.slowAtS >= 0))
+                bad << QStringLiteral("seed %1: an honest one lost its slot (stall rule at %2 s, slow rule at %3 s)").arg(seed).arg(r.stallAtS).arg(r.slowAtS);
+        }
+        const WinRun before = winModel(c, 1, true, seconds);
+        const QString text = QStringLiteral("takes %1 B/s, window %2 KiB: the stall rule at %3 s at the latest (bound %4 s), the slow rule at %5 s (bound %6 s), "
+                                            "the figure led by %7 KiB at most (the system held %8 KiB); as before 6.18: stall rule at %9 s, slow rule at %10 s "
+                                            "(-1: never in %11 s; %12 runs)")
+                                 .arg(takesBps).arg(window / 1024).arg(stallLast).arg(stallBoundS).arg(slowLast).arg(slowBoundS).arg(leadMost / 1024)
+                                 .arg(c.cap / 1024).arg(before.stallAtS).arg(before.slowAtS).arg(seconds).arg(seeds);
+        qInfo("WINMODEL %s", qPrintable(text));
+        QVERIFY2(bad.isEmpty(), qPrintable(bad.mid(0, 5).join(QStringLiteral("; ")) + QStringLiteral(" | ") + text));
+    }
+
+    // [stall-618] mx::TakenMeter: the highest figure so far; a count of what was written that went back is a new count
+    void takenMeter()
+    {
+        mx::TakenMeter m;
+        QCOMPARE(m.taken(1000, 400), qint64(600));
+        QCOMPARE(m.taken(1500, 1200), qint64(600));   // more waits for it than was written since: stays
+        QCOMPARE(m.taken(2000, 100), qint64(1900));
+        QCOMPARE(m.taken(2000, 2000), qint64(1900));
+        QCOMPARE(m.taken(500, 300), qint64(200));     // a new count (what was dropped taken off, a new file)
+        QCOMPARE(m.taken(500, 400), qint64(200));
+        QCOMPARE(m.taken(900, 100), qint64(800));
+    }
+
+    // [rev-stall-618] Gnutella, a second file on a keep-alive connection that holds its slot (gnut_upload.cpp serveFile:
+    // m_sentTotal = 0, no TakenMeter call there; checkStall samples once a second). The downloader asks for the next file
+    // once it has all of the first (X bytes on this session): the uploader writes ahead at once up to what its buffers take
+    // (Qt's kWriteHigh 128 KiB and the system's queue, here 64 KiB), so at the next sample the new count is already above
+    // X: the meter does not see that it went back and keeps X, and the downloader must take X of the new file before the
+    // figure moves. A model of what checkStall feeds StallWatch (Linux: what waits is all that is not acknowledged), an
+    // honest downloader at 2 KiB/s (twice the floor), the stall window of 60 s, 300 s: no stall line may come. Logged: the
+    // figure as 6.17 read it (written less what waits) and with the meter started again at the new file.
+    // [stall-618] r2 checkStall feeds the meter what was written to the CONNECTION (UploadSession::m_written, every file):
+    // modelled as mode 0 now; as 42b2d105 fed it (the file's count, mode 3) logged with the others
+    void gnutMeterFileSwitch_data()
+    {
+        QTest::addColumn<qint64>("firstFile");
+        QTest::newRow("first file 96 KiB") << qint64(96 * 1024);
+        QTest::newRow("first file 160 KiB") << qint64(160 * 1024);
+    }
+    void gnutMeterFileSwitch()
+    {
+        QFETCH(qint64, firstFile);
+        const qint64 rate = 2048, buffers = (128 + 64) * 1024, secondFile = 4 * 1024 * 1024;
+        // mode 0: as 6.18 (the meter, of the connection's count); 1: as 6.17 (the raw figure); 2: the meter started again
+        // at the switch; 3: as 42b2d105 (the meter, of the file's count, nothing at the switch)
+        auto run = [&](int mode) {
+            mx::TakenMeter meter;
+            mx::StallWatch stall;
+            qint64 acked = 0, written = 0, size = firstFile, base = 0;   // acked/written: of this file's count
+            bool second = false;
+            for (qint64 s = 1; s <= 300; ++s) {
+                written = qMin(size, acked + buffers);
+                acked = qMin(written, acked + rate);
+                if (!second && acked >= firstFile) {   // it has all of the first file and asks for the next one
+                    second = true;
+                    base += acked;
+                    acked = 0;
+                    size = secondFile;
+                    if (mode == 2) meter = mx::TakenMeter();
+                    written = qMin(size, buffers);   // written ahead before the next sample
+                }
+                const qint64 wait = written - acked;
+                const qint64 figure = mode == 1 ? written - wait : meter.taken(mode == 0 ? base + written : written, wait);
+                if (stall.sample(s * 1000, figure, true, true)) return s;
+            }
+            return qint64(-1);
+        };
+        const qint64 now = run(0), before = run(1), reset = run(2), r1 = run(3);
+        const QString text = QStringLiteral("first file %1 KiB, a downloader at 2 KiB/s: stall line at %2 s as 6.18, %3 s as 6.17, %4 s with the meter "
+                                            "started again at the new file, %5 s as 42b2d105 (-1: none in 300 s)")
+                                 .arg(firstFile / 1024).arg(now).arg(before).arg(reset).arg(r1);
+        qInfo("REV %s", qPrintable(text));
+        QVERIFY2(now < 0, qPrintable(text));
     }
 
     // ------------------------------------------------------------ [rev-ed2kslots-617 r2] the reviewer's rows of round 2
@@ -4641,6 +5329,1631 @@ private slots:
         QVERIFY2(b1.size() == 2, qPrintable(QStringLiteral("not two uploads | ") + text));
         QVERIFY2(kbs > 0.8 * 600, qPrintable(QStringLiteral("the uploads did not take the limit | ") + text));
         QVERIFY2(most <= 25, qPrintable(QStringLiteral("a healthy upload booked to the link | ") + text));
+    }
+
+    // [rev-flakes-618] BitTorrent truly NOT hungry: its 8 peers take only `takes` KiB/s (in whole 16 KiB blocks, or
+    // smoothly), no queue told, reports every 100 to 115 ms (a timer's jitter: some slices get none) beside one eD2k
+    // upload (or 3) at 480 KiB/s. The eD2k uploads should get what BitTorrent leaves (480 - takes), not be held to their
+    // parts beside 8 of BitTorrent by a BitTorrent that is counted hungry again and again. Logs the eD2k rate 4-12 s and
+    // the share of 100 ms windows in which they got no more than twice their parts
+    void revFlakesBtTakesLittle_data()
+    {
+        QTest::addColumn<int>("takes");
+        QTest::addColumn<bool>("blocks");
+        QTest::addColumn<int>("ed2kUploads");
+        QTest::addRow("50 KiB/s in blocks") << 50 << true << 1;
+        QTest::addRow("100 KiB/s in blocks") << 100 << true << 1;
+        QTest::addRow("100 KiB/s in blocks, 3 eD2k uploads") << 100 << true << 3;
+        QTest::addRow("200 KiB/s in blocks") << 200 << true << 1;
+        QTest::addRow("300 KiB/s in blocks") << 300 << true << 1;
+        QTest::addRow("200 KiB/s smooth") << 200 << false << 1;
+        QTest::addRow("300 KiB/s smooth") << 300 << false << 1;
+    }
+    void revFlakesBtTakesLittle()
+    {
+        QFETCH(int, takes);
+        QFETCH(bool, blocks);
+        QFETCH(int, ed2kUploads);
+        Lim lim;
+        const double limit = 480 * 1024.0;
+        lim.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        quint32 rnd = 12345;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, gap = 100;
+        double pending = 0;
+        int keys[3] = {};
+        constexpr int kEndMs = 12000;
+        QList<qint64> otherBy100(kEndMs / 100 + 1, 0), btBy100(kEndMs / 100 + 1, 0);
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (now - lastBt >= gap) {
+                pending += qMin(double(takes) * 1024.0, double(budget)) * double(now - lastBt) / 1000.0;
+                const qint64 n = blocks ? qint64(pending / 16384.0) * 16384 : qint64(pending);
+                pending -= double(n);
+                if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                btBy100[int(now / 100)] += n;
+                lastBt = now;
+                gap = 100 + next(16);
+            }
+            if (now - lastPoll >= 200) {
+                budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                lastPoll = now;
+            }
+            for (int k = 0; k < ed2kUploads; ++k) otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &keys[k], 10240);
+            QThread::msleep(2);
+        }
+        auto kbs = [&](const QList<qint64> &l, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        const double part = limit / 1024 / (8 + ed2kUploads) * ed2kUploads;   // all eD2k uploads' parts while BitTorrent's 8 are held
+        int held = 0, windows = 0;
+        for (int i = 40; i < kEndMs / 100; ++i, ++windows)
+            if (double(otherBy100[i]) / 1024 * 10 <= 2 * part) ++held;
+        QStringList per;
+        for (int s = 0; s < kEndMs / 1000; ++s) per << QString::number(kbs(otherBy100, s * 1000, s * 1000 + 1000), 'f', 0);
+        const double ed2k = kbs(otherBy100, 4000, kEndMs), bt = kbs(btBy100, 4000, kEndMs);
+        qInfo("REVFLAKES btTakesLittle (%s): eD2k KiB/s by second %s; 4-12 s eD2k %.0f, BitTorrent %.0f, total %.0f of 480; "
+              "eD2k held to <= 2 parts in %d of %d windows",
+              QTest::currentDataTag(), qPrintable(per.join(QLatin1Char(' '))), ed2k, bt, ed2k + bt, held, windows);
+        QVERIFY2(ed2k + bt <= 1.05 * limit / 1024, "over the limit");
+        // 6.17 (and the change without its kHungryMs grace in slice() and take()): 0.97 to 1.0 of the limit with one eD2k
+        // upload; with 3 it was 0.875 to 0.885 already (its 3 flows held to their parts: [limit-616]); 3481e39a 0.82 to
+        // 0.94 with one (50, 100, 200 KiB/s in blocks), 0.77 to 0.79 with 3
+        QVERIFY2(ed2k + bt >= (ed2kUploads > 1 ? 0.85 : 0.93) * limit / 1024, "BitTorrent took little, but the eD2k uploads did not get the rest: the limit was not used");
+    }
+
+    // [rev-flakes-618] libtorrent's reports in odd rhythms while it moves what it is handed (8 peers, queue told) beside
+    // one eD2k upload at 480 KiB/s: bursts (two reports 3 ms apart, 200 ms between the pairs), every 150 ms, every 500 ms,
+    // random gaps of 30 to 500 ms. Each report carries what it moved since the last one. The eD2k upload keeps about its
+    // part (no second over twice it, none under a third), and the total of every 2 s stays near the limit
+    void revFlakesReportRhythms_data()
+    {
+        QTest::addColumn<int>("mode");   // 0 bursts, 1 every 150 ms, 2 every 500 ms, 3 random 30-500 ms
+        QTest::addRow("bursts") << 0;
+        QTest::addRow("every 150 ms") << 1;
+        QTest::addRow("every 500 ms") << 2;
+        QTest::addRow("random 30-500 ms") << 3;
+    }
+    void revFlakesReportRhythms()
+    {
+        QFETCH(int, mode);
+        Lim lim;
+        const double limit = 480 * 1024.0;
+        lim.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        quint32 rnd = 777;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, gap = 100, owed = 0;
+        bool second = false;
+        int key = 0;
+        constexpr int kEndMs = 13000;
+        QList<qint64> otherBy100(kEndMs / 100 + 1, 0), btBy100(kEndMs / 100 + 1, 0);
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (now - lastPoll >= 20) {   // libtorrent moves what it is handed all along
+                const qint64 n = qint64(double(budget) * double(now - lastPoll) / 1000.0);
+                owed += n;
+                btBy100[int(now / 100)] += n;
+                if (now / 200 != lastPoll / 200) budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                lastPoll = now;
+            }
+            if (now - lastBt >= gap) {
+                if (owed > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, owed, owed);
+                lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                lim.reportWaiting(mx::RateLimiter::Up, mx::Net::BitTorrent, 262144);
+                owed = 0;
+                lastBt = now;
+                switch (mode) {
+                case 0: gap = (second = !second) ? 3 : 197; break;
+                case 1: gap = 150; break;
+                case 2: gap = 500; break;
+                default: gap = 30 + next(471); break;
+                }
+            }
+            otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
+            QThread::msleep(2);
+        }
+        auto kbs = [&](const QList<qint64> &l, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        const double part = limit / 1024 / 9;
+        QStringList per, tot;
+        double lo = 1e18, hi = 0, worstTotal = 0;
+        for (int s = 3; s < 13; ++s) {
+            const double e = kbs(otherBy100, s * 1000, s * 1000 + 1000);
+            per << QString::number(e, 'f', 0);
+            lo = qMin(lo, e);
+            hi = qMax(hi, e);
+        }
+        for (int s = 3; s + 2 <= 13; s += 2) {
+            const double v = kbs(otherBy100, s * 1000, s * 1000 + 2000) + kbs(btBy100, s * 1000, s * 1000 + 2000);
+            tot << QString::number(v, 'f', 0);
+            worstTotal = qMax(worstTotal, v);
+        }
+        double worst1 = 0;   // [i69b-618] r3 by 100 ms (BitTorrent's bytes as they moved)
+        for (int ms = 3000; ms + 1000 <= 13000; ms += 100) worst1 = qMax(worst1, kbs(otherBy100, ms, ms + 1000) + kbs(btBy100, ms, ms + 1000));
+        qInfo("REVFLAKES reportRhythms (%s): eD2k KiB/s by second (from 3 s) %s, its part %.1f; total by 2 s %s of 480, worst 1 s %.3f of the limit; "
+              "BitTorrent 3-13 s %.0f",
+              QTest::currentDataTag(), qPrintable(per.join(QLatin1Char(' '))), part, qPrintable(tot.join(QLatin1Char(' '))), worst1 / (limit / 1024),
+              kbs(btBy100, 3000, 13000));
+        QVERIFY2(hi <= 2 * part, "a second of the eD2k upload over twice its part");
+        QVERIFY2(lo >= part / 3, "a second of the eD2k upload under a third of its part");
+        QVERIFY2(worstTotal <= 1.08 * limit / 1024, "2 s over the limit");
+    }
+
+    // [rev-flakes-618] BitTorrent's last upload ends while its reports come every 100 to 130 ms (jitter: slices without a
+    // report), with and without a queue told before: the 4 Gnutella uploads get the whole limit within 1.5 s ([limit-617]
+    // 10 reports of no peer end the holds), not later because quiet slices keep its "wants more"
+    void revFlakesEndJitter_data()
+    {
+        QTest::addColumn<bool>("queue");
+        QTest::addRow("queue told") << true;
+        QTest::addRow("rate only") << false;
+    }
+    void revFlakesEndJitter()
+    {
+        QFETCH(bool, queue);
+        Lim lim;
+        const double limit = 480 * 1024.0;
+        lim.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        quint32 rnd = 4242;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, gap = 100;
+        int keys[4] = {};
+        constexpr int kEndMs = 10000, kQuietMs = 6000;
+        QList<qint64> otherBy100(kEndMs / 100 + 1, 0);
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (now - lastBt >= gap) {
+                if (now < kQuietMs) {
+                    const qint64 n = qint64(double(budget) * double(now - lastBt) / 1000.0);
+                    lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                    if (queue) lim.reportWaiting(mx::RateLimiter::Up, mx::Net::BitTorrent, 262144);
+                } else {
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 0);
+                }
+                lastBt = now;
+                gap = 100 + next(31);
+            }
+            if (now - lastPoll >= 200) {
+                budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                lastPoll = now;
+            }
+            for (int &k : keys) otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::Gnutella, &k, 4096);
+            QThread::msleep(2);
+        }
+        auto rate = [&](int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += otherBy100[i];
+            return double(n) / ((toMs - fromMs) / 1000.0);
+        };
+        int wholeAt = -1;
+        for (int ms = kQuietMs; ms + 500 <= kEndMs; ms += 100) {
+            bool all = true;
+            for (int m = ms; m + 500 <= kEndMs && all; m += 500) all = rate(m, m + 500) >= 0.9 * limit;
+            if (all) { wholeAt = ms - kQuietMs; break; }
+        }
+        QStringList per;
+        for (int s = 0; s < kEndMs / 1000; ++s) per << QString::number(rate(s * 1000, s * 1000 + 1000) / 1024, 'f', 0);
+        qInfo("REVFLAKES endJitter (%s): the 4 uploads KiB/s by second %s; whole limit from %d ms after the last BitTorrent upload",
+              QTest::currentDataTag(), qPrintable(per.join(QLatin1Char(' '))), wholeAt);
+        QVERIFY2(wholeAt >= 0 && wholeAt <= 1500, "the whole limit came back too late after BitTorrent's last upload");
+    }
+
+    // [rev2-flakes-618] the cases between kBtGraceUse and 0.85: BitTorrent's 8 peers take `takes` KiB/s (lumps of 16 KiB
+    // or smooth) at a limit of `kbs`, beside one eD2k upload; reports every 100 to 115 ms, no queue told. A `climb` row
+    // starts at half the limit and sets the whole one at 6 s (the budget climbs again). Logs the use of the limit and the
+    // 100 ms windows in which the eD2k upload was held to <= 2 of its parts beside 8; checks the limit is used and kept
+    void revFlakesGraceBetween_data()
+    {
+        QTest::addColumn<int>("kbs");
+        QTest::addColumn<int>("takes");
+        QTest::addColumn<bool>("blocks");
+        QTest::addColumn<bool>("climb");
+        for (int t : {250, 300, 350, 400}) QTest::addRow("480: %d in blocks", t) << 480 << t << true << false;
+        for (int t : {250, 300, 350}) QTest::addRow("480: %d smooth", t) << 480 << t << false << false;
+        for (int t : {24, 32, 40, 48}) QTest::addRow("64: %d in blocks", t) << 64 << t << true << false;
+        QTest::addRow("240 -> 480 at 6 s: 300 in blocks") << 480 << 300 << true << true;
+    }
+    void revFlakesGraceBetween()
+    {
+        QFETCH(int, kbs);
+        QFETCH(int, takes);
+        QFETCH(bool, blocks);
+        QFETCH(bool, climb);
+        Lim lim;
+        const double limit = kbs * 1024.0;
+        lim.setLimits(0, int(climb ? limit / 2 : limit));
+        QElapsedTimer t;
+        t.start();
+        quint32 rnd = 9876;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(span)); };
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, gap = 100;
+        double pending = 0;
+        int key = 0;
+        bool raised = false;
+        constexpr int kEndMs = 14000;
+        QList<qint64> otherBy100(kEndMs / 100 + 1, 0), btBy100(kEndMs / 100 + 1, 0);
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (climb && !raised && now >= 6000) {
+                raised = true;
+                lim.setLimits(0, int(limit));
+            }
+            if (now - lastBt >= gap) {
+                pending += qMin(double(takes) * 1024.0, double(budget)) * double(now - lastBt) / 1000.0;
+                const qint64 n = blocks ? qint64(pending / 16384.0) * 16384 : qint64(pending);
+                pending -= double(n);
+                if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                btBy100[int(now / 100)] += n;
+                lastBt = now;
+                gap = 100 + next(16);
+            }
+            if (now - lastPoll >= 200) {
+                budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                lastPoll = now;
+            }
+            otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
+            QThread::msleep(2);
+        }
+        auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        const int from = climb ? 7000 : 4000;
+        const double part = limit / 1024 / 9;
+        int held = 0, windows = 0;
+        for (int i = from / 100; i < kEndMs / 100; ++i, ++windows)
+            if (double(otherBy100[i]) / 1024 * 10 <= 2 * part) ++held;
+        QStringList per, tot;
+        double worst2 = 0;
+        for (int s = 0; s < kEndMs / 1000; ++s) per << QString::number(rate(otherBy100, s * 1000, s * 1000 + 1000), 'f', 0);
+        for (int s = from; s + 2000 <= kEndMs; s += 1000) worst2 = qMax(worst2, rate(otherBy100, s, s + 2000) + rate(btBy100, s, s + 2000));
+        double worst1 = 0;   // [i69b-618] r3 by 100 ms (BitTorrent's bytes as reported)
+        for (int ms = from; ms + 1000 <= kEndMs; ms += 100) worst1 = qMax(worst1, rate(otherBy100, ms, ms + 1000) + rate(btBy100, ms, ms + 1000));
+        const double ed2k = rate(otherBy100, from, kEndMs), bt = rate(btBy100, from, kEndMs);
+        qInfo("REVFLAKES2 graceBetween (%s): eD2k KiB/s by second %s; from %d s eD2k %.1f, BitTorrent %.1f, total %.1f of %d (%.3f), worst 1 s %.3f, "
+              "worst 2 s %.3f; eD2k held in %d of %d windows",
+              QTest::currentDataTag(), qPrintable(per.join(QLatin1Char(' '))), from / 1000, ed2k, bt, ed2k + bt, kbs, (ed2k + bt) / kbs, worst1 / kbs,
+              worst2 / kbs, held, windows);
+        QVERIFY2(worst2 <= 1.08 * kbs, "2 s over the limit");
+        QVERIFY2(ed2k >= 0.75 * part, "the eD2k upload got less than its part");
+        // at 64 KiB/s libtorrent is handed whole blocks for 2 s turns, whose 3 s hold of its "wants more" keeps the eD2k
+        // upload at its part whatever BitTorrent uses (6.17 the same: 0.55 to 0.86 of the limit used): logged only
+        if (kbs < 480) return;
+        // what BitTorrent leaves goes to the eD2k upload. 6.17 and dd1bce55 without its grace: 0.987 to 0.996 at 350 and
+        // 400; dd1bce55: 0.918 to 0.938 (the grace holds BitTorrent hungry while it uses 0.82 to 0.94 of its budget).
+        // [flakes-618] r3 the grace only after a short reading: 0.966 to 1.006; the grace as in dd1bce55 again: 0.927 to
+        // 0.952, the row at 400 under 0.95 in every run (0.938 to 0.948)
+        QVERIFY2(ed2k + bt >= 0.95 * kbs, "the limit was not used");
+    }
+
+    // [i69b-618] r2 turns that come late (a loaded window's thread: issue 69's log, 6.17, 4 to 8 uploads held by the
+    // limit that took 0.5 to 0.7 of their parts). Four uploads whose clients take all, each in turns as eD2k's pacer
+    // runs them: at its turn an upload asks for its packet (10 KiB, less the credit it has) and goes on with the next
+    // packet while it gets all, until one is refused. Turns every `ms` ms (or at random from `ms` to `ms2`); `late`:
+    // only the first upload has those turns, the other three every 40 ms. Measured from 2 s to 9 s: the total, each
+    // upload against its part, the worst 1 s and 2 s
+    void lateTurns_data()
+    {
+        QTest::addColumn<int>("ms");
+        QTest::addColumn<int>("ms2");
+        QTest::addColumn<bool>("late");
+        for (int ms : {40, 100, 140, 250, 500}) QTest::addRow("every %d ms", ms) << ms << ms << false;
+        QTest::addRow("at random 50 to 250 ms") << 50 << 250 << false;
+        QTest::addRow("one every 250 ms, three every 40") << 250 << 250 << true;
+    }
+    void lateTurns()
+    {
+        QFETCH(int, ms);
+        QFETCH(int, ms2);
+        QFETCH(bool, late);
+        Lim lim;
+        constexpr int kbs = 300, kEndMs = 9000, kFrom = 2000;
+        lim.setLimits(0, kbs * 1024);
+        quint32 rnd = 777;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(qMax(1, span))); };
+        QList<TurnFlow> fl(4);
+        for (int i = 0; i < 4; ++i) {
+            fl[i].by100 = QList<qint64>(kEndMs / 100 + 2, 0);
+            fl[i].nextMs = i * 3;
+        }
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            for (int i = 0; i < 4; ++i) {
+                if (now < fl[i].nextMs) continue;
+                const bool slowOne = !late || i == 0;
+                fl[i].nextMs = now + (slowOne ? ms + (ms2 > ms ? next(ms2 - ms + 1) : 0) : 40);
+                turnAsk(lim, fl[i], now);
+            }
+            QThread::msleep(2);
+        }
+        auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        auto total = [&](int fromMs, int toMs) {
+            double s = 0;
+            for (const TurnFlow &f : fl) s += rate(f.by100, fromMs, toMs);
+            return s;
+        };
+        double w1 = 0, w2 = 0;
+        for (int s = kFrom; s + 1000 <= kEndMs; s += 100) w1 = qMax(w1, total(s, s + 1000));
+        for (int s = kFrom; s + 2000 <= kEndMs; s += 100) w2 = qMax(w2, total(s, s + 2000));
+        QStringList each;
+        double lo = 1e18;
+        for (const TurnFlow &f : fl) {
+            const double r = rate(f.by100, kFrom, kEndMs);
+            each << QString::number(r, 'f', 1);
+            lo = qMin(lo, r);
+        }
+        const double all = total(kFrom, kEndMs), part = kbs / 4.0;
+        qInfo("LATETURNS %s at %d KiB/s: uploads %s (part %.0f), total %.1f (%.3f of the limit), worst 1 s %.3f, worst 2 s %.3f",
+              QTest::currentDataTag(), kbs, qPrintable(each.join(QStringLiteral(", "))), part, all, all / kbs, w1 / kbs, w2 / kbs);
+        // turns further apart than kCatchUpMs (300) are made up for that long only: every 500 ms, 0.6 of the limit
+        // (6.18: 0.23); the uploads share what there is
+        const bool beyond = ms > 300;
+        QVERIFY2(all >= (beyond ? 0.55 : 0.95) * kbs, "the limit was not used: the late turns lost their tokens");
+        QVERIFY2(lo >= 0.85 * qMin(part, all / 4), "an upload got under its part");
+        QVERIFY2(w2 <= 1.08 * kbs, "2 s over the limit");
+        QVERIFY2(w1 <= 1.16 * kbs, "a second over the hard cap (CoreRateLimiter::kWinCap)");   // [i69b-618] r3
+        // [i69b-618] r3 the running sum of what the uploads refused at their last ask own (waitingOwn()) never under the
+        // loop over every flow: else more spare tokens than the rule gives
+        const auto wc = lim.waitChecks();
+        qInfo("LATETURNS %s: waitingOwn's running sum checked %lld times against the loop, under it %lld times, over it by at most %.2f of the bucket",
+              QTest::currentDataTag(), wc.checks, wc.under, wc.overMax);
+        QCOMPARE(wc.under, qint64(0));
+        QVERIFY(wc.checks > 0);
+    }
+
+    // [i69b-618] r2 the window's thread stops for `stall` ms (no upload asks) while four uploads are held by the limit,
+    // then the turns go on every 40 ms: the catch-up gives at most kCatchUpMs of the limit at once (CoreRateLimiter::
+    // capacityAt()), not the whole stall (before: 0.18 s of the limit, worst 1 s 1.08, 2 s 1.05). Worst 1 s and 2 s over the whole run, and the limit used apart from the stall
+    void lateStall_data()
+    {
+        QTest::addColumn<int>("stall");
+        QTest::addColumn<int>("kbs");
+        for (int st : {300, 1000, 5000}) QTest::addRow("%d ms at 300 KiB/s", st) << st << 300;
+        QTest::addRow("1000 ms at 30 KiB/s") << 1000 << 30;
+    }
+    void lateStall()
+    {
+        QFETCH(int, stall);
+        QFETCH(int, kbs);
+        Lim lim;
+        const int kStallAt = 3000, kEndMs = 3000 + stall + 5000;
+        lim.setLimits(0, kbs * 1024);
+        QList<TurnFlow> fl(4);
+        for (int i = 0; i < 4; ++i) {
+            fl[i].by100 = QList<qint64>(kEndMs / 100 + 2, 0);
+            fl[i].nextMs = i * 3;
+        }
+        QElapsedTimer t;
+        t.start();
+        bool stalled = false;
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (!stalled && now >= kStallAt) {
+                stalled = true;
+                QThread::msleep(quint32(stall));
+                continue;
+            }
+            for (TurnFlow &f : fl) {
+                if (now < f.nextMs) continue;
+                f.nextMs = now + 40;
+                turnAsk(lim, f, now);
+            }
+            QThread::msleep(2);
+        }
+        auto total = [&](int fromMs, int toMs) {
+            qint64 n = 0;
+            for (const TurnFlow &f : fl)
+                for (int i = fromMs / 100; i < toMs / 100; ++i) n += f.by100[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        double w1 = 0, w2 = 0, first = 0;
+        for (int s = 1000; s + 1000 <= kEndMs; s += 100) w1 = qMax(w1, total(s, s + 1000));
+        for (int s = 1000; s + 2000 <= kEndMs; s += 100) w2 = qMax(w2, total(s, s + 2000));
+        const int back = kStallAt + stall;
+        first = total(back, back + 100) / 10;   // KiB in the first 100 ms after it
+        const double after = total(back + 1000, kEndMs);
+        qInfo("LATESTALL %s: worst 1 s %.3f, worst 2 s %.3f of the limit, the first 100 ms after it %.1f KiB (%.2f s of the limit), "
+              "from 1 s after it %.3f of the limit",
+              QTest::currentDataTag(), w1 / kbs, w2 / kbs, first, first / kbs, after / kbs);
+        // kCatchUpMs (300) of the limit at once at the most (measured 0.38 s with what comes in those 100 ms, after a stall
+        // of 300 ms): the worst 1 s 1 + 0.3 of the limit, the worst 2 s 1 + 0.15 (measured 1.27 to 1.28, 1.14 to 1.15). A
+        // stall over kCatchUpMs + kHungryMs is not made up for at all (capacityAt()): 0.18 s, 1.07 to 1.08, 1.04 to 1.05
+        // [i69b-618] r3 the hard cap (kWinCap): the worst 1 s 1.150 after a stall of 300 ms (2 s 1.13 to 1.14)
+        QVERIFY2(first <= 0.45 * kbs, "more than the catch-up at once after the stall");
+        QVERIFY2(w1 <= 1.16 * kbs, "a second after the stall over the hard cap (CoreRateLimiter::kWinCap)");
+        QVERIFY2(w2 <= 1.19 * kbs, "2 s after the stall over 1.19 times the limit");
+        QVERIFY2(after >= 0.95 * kbs, "the limit was not used after the stall");
+    }
+
+    // [i69b-618] the spare tokens of take() (what nobody takes goes to whoever asks), on the limiter alone, by the clock.
+    // Each upload asks in turns as the plugins' pacers do: one whose client takes all (0) asks for 64 KiB at each turn;
+    // one whose client takes `client` KiB/s has 64 KiB in its socket and asks again for all of it once the client took
+    // it (a batch, as Ed2kConnection::pump refills its socket), at each turn until it has it. Turns every `ms` ms, or at
+    // random from `ms` to `ms2` (late retries of a loaded event loop). BitTorrent (`bt` KiB/s moved, its 8 peers take
+    // that much of its budget) reports every 100 to 115 ms. Measured from 4 s to 14 s: what each upload got, the total,
+    // the worst 2 s. An upload: "network client ms ms2" (e: eD2k, g: Gnutella; its client's KiB/s, 0: all it gets; its
+    // turns every ms, or at random from ms to ms2)
+    void spareRules_data()
+    {
+        QTest::addColumn<int>("kbs");
+        QTest::addColumn<int>("bt");
+        QTest::addColumn<QString>("spec");
+        QTest::addColumn<bool>("even");   // those that take all have the same turns: they split what the others leave evenly
+        // (a) one that wants more asks late (60 to 150 ms), one asks every 40 ms, one takes 40 KiB/s
+        QTest::addRow("late retries") << 300 << 0 << QStringLiteral("e 0 40 40, e 0 60 150, e 40 40 40") << false;
+        // (b) two that take all, two that take 50 and 40 KiB/s: the two split what the others leave
+        QTest::addRow("two fast, two slow") << 300 << 0 << QStringLiteral("e 0 40 40, e 0 40 40, e 50 40 40, e 40 40 40") << true;
+        // (c) the same across networks: eD2k (40 ms) and Gnutella (25 ms)
+        QTest::addRow("two networks") << 300 << 0 << QStringLiteral("e 0 40 40, g 0 25 25, e 50 40 40, g 40 25 25") << true;
+        // (d) BitTorrent moves less than its budget (its peers take 100 KiB/s): the others may use what it leaves
+        QTest::addRow("BitTorrent under its budget") << 480 << 100 << QStringLiteral("e 0 40 40, e 40 40 40") << false;
+        // [i69b-618] r2 (e) the first phase of issue 69's log: eight eD2k uploads that take all, two Gnutella uploads whose
+        // clients take 30 and 67 KiB/s, BitTorrent's peers take little (5 KiB/s); (f) the same with eD2k's turns late
+        const QString early = QStringLiteral("e 0 40 40, e 0 40 40, e 0 40 40, e 0 40 40, e 0 40 40, e 0 40 40, e 0 40 40, e 0 40 40, g 30 25 25, g 67 25 25");
+        QTest::addRow("eight eD2k, two Gnutella, BitTorrent little") << 300 << 5 << early << true;
+        QString lateEarly = early;
+        QTest::addRow("the same, eD2k's turns late") << 300 << 5 << lateEarly.replace(QLatin1String("e 0 40 40"), QLatin1String("e 0 60 250")) << false;
+    }
+    void spareRules()
+    {
+        QFETCH(int, kbs);
+        QFETCH(int, bt);
+        QFETCH(QString, spec);
+        QFETCH(bool, even);
+        struct SpareFlow {
+            mx::Net net;
+            int client, ms, ms2;
+        };
+        QList<SpareFlow> flows;
+        for (const QString &one : spec.split(QLatin1Char(','))) {
+            const QStringList w = one.simplified().split(QLatin1Char(' '));
+            QCOMPARE(w.size(), 4);
+            flows.append({w[0] == QLatin1String("g") ? mx::Net::Gnutella : mx::Net::ED2K, w[1].toInt(), w[2].toInt(), w[3].toInt()});
+        }
+        Lim lim;
+        const double limit = kbs * 1024.0;
+        lim.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        quint32 rnd = 4242;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(qMax(1, span))); };
+        constexpr int kEndMs = 14000, kFrom = 4000;
+        constexpr double kBatch = 64 * 1024;
+        struct St {
+            qint64 nextMs = 0;
+            double held = 0;     // in its socket, not taken yet
+            double want = 0;     // of the batch still to get
+            QList<qint64> by100;
+        };
+        QList<St> st(flows.size());
+        for (int i = 0; i < flows.size(); ++i) {
+            st[i].by100 = QList<qint64>(kEndMs / 100 + 1, 0);
+            st[i].nextMs = i * 7;
+        }
+        QList<qint64> btBy100(kEndMs / 100 + 1, 0);
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, lastMs = 0, btGap = 100;
+        double btPending = 0;
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            const double dt = double(now - lastMs) / 1000.0;
+            lastMs = now;
+            if (bt > 0) {
+                if (now - lastBt >= btGap) {
+                    btPending += qMin(double(bt) * 1024.0, double(budget)) * double(now - lastBt) / 1000.0;
+                    const qint64 n = qint64(btPending);
+                    btPending -= double(n);
+                    if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                    btBy100[int(now / 100)] += n;
+                    lastBt = now;
+                    btGap = 100 + next(16);
+                }
+                if (now - lastPoll >= 200) {
+                    budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                    lastPoll = now;
+                }
+            }
+            for (int i = 0; i < flows.size(); ++i) {
+                const SpareFlow &f = flows[i];
+                St &s = st[i];
+                if (f.client > 0) {
+                    s.held = qMax(0.0, s.held - f.client * 1024.0 * dt);
+                    if (s.held <= 0 && s.want <= 0) s.want = kBatch;   // all of it taken: the next batch
+                }
+                if (now < s.nextMs) continue;
+                s.nextMs = now + f.ms + (f.ms2 > f.ms ? next(f.ms2 - f.ms + 1) : 0);
+                const qint64 ask = f.client > 0 ? qint64(s.want) : qint64(kBatch);
+                if (ask <= 0) continue;
+                const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, f.net, &s, ask);
+                s.by100[int(now / 100)] += n;
+                if (f.client > 0) {
+                    s.want -= double(n);
+                    s.held += double(n);
+                }
+            }
+            QThread::msleep(2);
+        }
+        auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        QStringList each;
+        double total = rate(btBy100, kFrom, kEndMs), slowTake = total, worst2 = 0;
+        QList<double> got;
+        int fast = 0;
+        for (int i = 0; i < flows.size(); ++i) {
+            got << rate(st[i].by100, kFrom, kEndMs);
+            total += got.back();
+            if (flows[i].client > 0) slowTake += got.back();
+            else ++fast;
+            each << QStringLiteral("%1%2 %3").arg(flows[i].client > 0 ? QStringLiteral("takes %1: ").arg(flows[i].client) : QStringLiteral("all: "))
+                        .arg(flows[i].ms2 > flows[i].ms ? QStringLiteral("(%1-%2 ms) ").arg(flows[i].ms).arg(flows[i].ms2) : QString())
+                        .arg(got.back(), 0, 'f', 1);
+        }
+        for (int s = kFrom; s + 2000 <= kEndMs; s += 500) {
+            double w = rate(btBy100, s, s + 2000);
+            for (const St &x : st) w += rate(x.by100, s, s + 2000);
+            worst2 = qMax(worst2, w);
+        }
+        double worst1 = 0;   // [i69b-618] r3 by 100 ms
+        for (int s = kFrom; s + 1000 <= kEndMs; s += 100) {
+            double w = rate(btBy100, s, s + 1000);
+            for (const St &x : st) w += rate(x.by100, s, s + 1000);
+            worst1 = qMax(worst1, w);
+        }
+        double lo = 1e18, hi = 0;
+        for (int i = 0; i < flows.size(); ++i)
+            if (flows[i].client == 0) {
+                lo = qMin(lo, got[i]);
+                hi = qMax(hi, got[i]);
+            }
+        const double part = fast ? (kbs - slowTake) / fast : 0;   // what the others leave, an even part of it each
+        qInfo("SPARE %s at %d KiB/s: %s%s; total %.1f (%.3f of the limit), worst 1 s %.3f, worst 2 s %.3f, those that take all: smallest/largest %.2f, "
+              "smallest against an even part of what the others leave (%.1f) %.2f",
+              QTest::currentDataTag(), kbs, qPrintable(each.join(QStringLiteral(", "))),
+              bt > 0 ? qPrintable(QStringLiteral(", BitTorrent %1").arg(rate(btBy100, kFrom, kEndMs), 0, 'f', 1)) : "", total, total / kbs, worst1 / kbs,
+              worst2 / kbs, hi > 0 ? lo / hi : 0, part, part > 0 ? lo / part : 0);
+        QVERIFY2(worst2 <= 1.08 * kbs, "2 s over the limit");
+        QVERIFY2(worst1 <= 1.16 * kbs, "a second over the hard cap (CoreRateLimiter::kWinCap)");   // [i69b-618] r3
+        QVERIFY2(total >= 0.95 * kbs, "the limit was not used");
+        QVERIFY2(lo >= 0.75 * part, "an upload that takes all got under three quarters of an even part of what the others leave");
+        // without the turn of the one that had least (take(): spareFloor) 0.66 here: the first to ask after the bucket
+        // filled took the spare tokens every time. [i69b-618] r2 0.88 since the own tokens of the one that asks are no
+        // longer spare (waitingOwn()); with the turn 0.97 to 1.00. Eight that take all: 0.91 to 0.94 (before the network's
+        // part was booked as the flow's, take(): netOver, 0.34 to 0.45)
+        if (even) QVERIFY2(lo >= (fast > 2 ? 0.85 : 0.93) * hi, "those that take all did not split what the others leave evenly");
+    }
+
+    // [rev2-flakes-618] BitTorrent uses its whole budget (8 peers, no queue told: it wants more by its rate only) while its
+    // reports come at uneven times (30 to 170 ms apart, or 30 to 250 ms), each with what it moved since the last; one eD2k
+    // upload beside it at 480 KiB/s. Its rate reads under its budget now and then: the eD2k upload must not take the limit
+    // (no second over twice its part) and the total stays in the limit
+    void revFlakesJitterNoQueue_data()
+    {
+        QTest::addColumn<int>("span");
+        QTest::addRow("30 to 170 ms") << 141;
+        QTest::addRow("30 to 250 ms") << 221;
+    }
+    void revFlakesJitterNoQueue()
+    {
+        QFETCH(int, span);
+        Lim lim;
+        const double limit = 480 * 1024.0;
+        lim.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        quint32 rnd = 31337;
+        auto next = [&rnd](int sp) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(sp)); };
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, gap = 100, owed = 0;
+        int key = 0;
+        constexpr int kEndMs = 14000;
+        QList<qint64> otherBy100(kEndMs / 100 + 1, 0), btBy100(kEndMs / 100 + 1, 0);
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (now - lastPoll >= 20) {
+                const qint64 n = qint64(double(budget) * double(now - lastPoll) / 1000.0);
+                owed += n;
+                btBy100[int(now / 100)] += n;
+                if (now / 200 != lastPoll / 200) budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                lastPoll = now;
+            }
+            if (now - lastBt >= gap) {
+                if (owed > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, owed, owed);
+                lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                owed = 0;
+                lastBt = now;
+                gap = 30 + next(span);
+            }
+            otherBy100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &key, 10240);
+            QThread::msleep(2);
+        }
+        auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        const double part = limit / 1024 / 9;
+        QStringList per;
+        double hi = 0, worst2 = 0;
+        for (int s = 4; s < kEndMs / 1000; ++s) {
+            const double e = rate(otherBy100, s * 1000, s * 1000 + 1000);
+            per << QString::number(e, 'f', 0);
+            hi = qMax(hi, e);
+        }
+        for (int s = 4000; s + 2000 <= kEndMs; s += 1000) worst2 = qMax(worst2, rate(otherBy100, s, s + 2000) + rate(btBy100, s, s + 2000));
+        double worst1 = 0;   // [i69b-618] r3 by 100 ms
+        for (int ms = 4000; ms + 1000 <= kEndMs; ms += 100) worst1 = qMax(worst1, rate(otherBy100, ms, ms + 1000) + rate(btBy100, ms, ms + 1000));
+        qInfo("REVFLAKES2 jitterNoQueue (%s): eD2k KiB/s by second (from 4 s) %s, its part %.1f; BitTorrent 4-14 s %.0f; worst 1 s total %.3f, "
+              "worst 2 s total %.3f of the limit",
+              QTest::currentDataTag(), qPrintable(per.join(QLatin1Char(' '))), part, rate(btBy100, 4000, kEndMs), worst1 / (limit / 1024),
+              worst2 / (limit / 1024));
+        QVERIFY2(hi <= 2 * part, "a second of the eD2k upload over twice its part");
+        QVERIFY2(worst2 <= 1.08 * limit / 1024, "2 s over the limit");
+    }
+
+    // [rev-i69b-618] the spare tokens (take(): what nobody takes goes to whoever asks) under many shapes, on the limiter
+    // alone, by the clock: the limit (worst 1 s and 2 s of all that went out), the uploads that take all (they split
+    // what the others leave evenly, whatever their turns), BitTorrent beside them in every state. An upload: "net client
+    // ms ms2 [from to]": e eD2k, g Gnutella, s Soulseek, o OctoMX, d ed3k; client KiB/s (0: all it gets; bN/M: N KiB at
+    // once every M ms), its turns every ms (or at random from ms to ms2), asking from `from` to `to` ms (a late joiner, a
+    // pause: "p from to" pauses it from..to). BitTorrent: "none", or "mode X" with its 8 peers taking X KiB/s (0: all its
+    // budget): steady (no queue told), queue (queue told: it wants more), late (its reports stop at 8 s for 3 s, then
+    // one lump), start (from 8 s), stop (0 peers from 8 s), pause (0 peers 8 to 10 s, then again), finish (its 8 peers
+    // at 8 s: 1 peer that takes 20 KiB/s), idle (a torrent seeded, no peer). A row is about 16 s
+    void revI69Spare_data()
+    {
+        QTest::addColumn<int>("kbs");
+        QTest::addColumn<QString>("spec");
+        QTest::addColumn<QString>("bt");
+        // fairness of those that take all, different turns and networks
+        QTest::addRow("2 fast e40 g25 + 2 slow at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25, e 50 40 40, e 40 40 40") << QStringLiteral("none");
+        QTest::addRow("2 fast e40 g25 alone at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("none");
+        QTest::addRow("3 fast e40 g25 d50 + slow at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25, d 0 50 50, e 30 40 40") << QStringLiteral("none");
+        QTest::addRow("5 fast mixed + 2 slow at 1024") << 1024 << QStringLiteral("e 0 40 40, g 0 25 25, s 0 25 25, o 0 25 40, d 0 50 50, e 50 40 40, g 20 25 25") << QStringLiteral("none");
+        QTest::addRow("fast e40 + fast g25 late join at 8 s + slow") << 300 << QStringLiteral("e 0 40 40, g 0 25 25 8000 99999, e 40 40 40") << QStringLiteral("none");
+        QTest::addRow("fast e40 paused 6-9 s + fast g25 + slow") << 300 << QStringLiteral("e 0 40 40 p 6000 9000, g 0 25 25, e 40 40 40") << QStringLiteral("none");
+        QTest::addRow("one just over its part + fast + 2 slow at 300") << 300 << QStringLiteral("e 0 40 40, e 110 40 40, e 30 40 40, e 20 40 40") << QStringLiteral("none");
+        // the fairness turn: a second taker that can take only a little beyond its part sets the floor
+        QTest::addRow("fast + reader 80 + 2 batch readers 15 at 300") << 300 << QStringLiteral("e 0 40 40, e 80 40 40, e 15 40 40, e 15 40 40") << QStringLiteral("none");
+        QTest::addRow("fast g25 + reader 80 e40 + 2 batch readers 15 at 300") << 300 << QStringLiteral("g 0 25 25, e 80 40 40, e 15 40 40, e 15 40 40") << QStringLiteral("none");
+        QTest::addRow("fast + reader 6 + 2 batch readers 1 at 20") << 20 << QStringLiteral("e 0 40 40, e 6 40 40, e 1 40 40, e 1 40 40") << QStringLiteral("none");
+        QTest::addRow("bursts + fast + slow at 300") << 300 << QStringLiteral("e 0 40 40, e b100/6500 40 40, e b64/1000 40 40, e 40 40 40") << QStringLiteral("none");
+        QTest::addRow("late retries 60-150 + fast + slow at 300") << 300 << QStringLiteral("e 0 60 150, g 0 25 25, e 40 40 40") << QStringLiteral("none");
+        // small and large limits
+        QTest::addRow("2 fast + slow at 20") << 20 << QStringLiteral("e 0 40 40, g 0 25 25, e 3 40 40") << QStringLiteral("none");
+        QTest::addRow("2 fast + slow at 64") << 64 << QStringLiteral("e 0 40 40, g 0 25 25, e 10 40 40") << QStringLiteral("none");
+        QTest::addRow("2 fast + slow at 5000") << 5000 << QStringLiteral("e 0 40 40, g 0 25 25, e 500 40 40") << QStringLiteral("none");
+        QTest::addRow("30 flows at 1024") << 1024 << QStringLiteral("e 0 40 40, e 0 40 40, e 0 40 40, g 0 25 25, g 0 25 25, g 0 25 25, s 0 25 25, s 0 25 25, o 0 25 40, o 0 25 40, "
+                                                                   "e 20 40 40, e 20 40 40, e 20 40 40, e 20 40 40, e 20 40 40, g 15 25 25, g 15 25 25, g 15 25 25, g 15 25 25, g 15 25 25, "
+                                                                   "s 10 25 25, s 10 25 25, s 10 25 25, s 10 25 25, s 10 25 25, d 5 50 50, d 5 50 50, d 5 50 50, d 5 50 50, d 5 50 50") << QStringLiteral("none");
+        // BitTorrent beside them
+        QTest::addRow("BT queue (wants more) + 2 fast at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("queue 0");
+        QTest::addRow("BT takes 40 + fast + slow at 500") << 500 << QStringLiteral("e 0 40 40, e 40 40 40") << QStringLiteral("steady 40");
+        QTest::addRow("BT late + 2 fast at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("late 0");
+        QTest::addRow("BT starts at 8 s + 2 fast at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("start 0");
+        QTest::addRow("BT stops at 8 s + 2 fast at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("stop 0");
+        QTest::addRow("BT pauses 8-10 s + 2 fast at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("pause 0");
+        QTest::addRow("BT finishes at 8 s + 2 fast at 300") << 300 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("finish 0");
+        QTest::addRow("BT queue + 2 fast at 64") << 64 << QStringLiteral("e 0 40 40, g 0 25 25") << QStringLiteral("queue 0");
+        QTest::addRow("BT idle seed (0 peers) + reporter shape at 100") << 100 << QStringLiteral("e 0 40 40, e 50 40 40, e 40 40 40, e b100/6500 40 40") << QStringLiteral("idle 0");
+        QTest::addRow("BT one slow peer 5 + reporter shape at 150") << 150 << QStringLiteral("e 0 40 40, e 50 40 40, e 40 40 40, e b100/6500 40 40") << QStringLiteral("steady 5");
+        QTest::addRow("BT one slow peer 5 + reporter shape at 100") << 100 << QStringLiteral("e 0 40 40, e 50 40 40, e 40 40 40, e b100/6500 40 40") << QStringLiteral("steady 5");
+        // [i69b-618] r2 the same at 300
+        QTest::addRow("BT one slow peer 5 + reporter shape at 300") << 300 << QStringLiteral("e 0 40 40, e 50 40 40, e 40 40 40, e b100/6500 40 40") << QStringLiteral("steady 5");
+        QTest::addRow("BT idle seed (0 peers) + reporter shape at 150") << 150 << QStringLiteral("e 0 40 40, e 50 40 40, e 40 40 40, e b100/6500 40 40") << QStringLiteral("idle 0");
+        // [rev-i69c-618] the network's part not charged for a flow's spare tokens (take(): netOver), on the other networks
+        QTest::addRow("8 Gnutella fast + 2 eD2k readers + BT 5 at 300") << 300 << QStringLiteral("g 0 25 25, g 0 25 25, g 0 25 25, g 0 25 25, g 0 25 25, g 0 25 25, g 0 25 25, g 0 25 25, e 30 40 40, e 67 40 40") << QStringLiteral("steady 5");
+        QTest::addRow("4 Soulseek + 4 OctoMX fast + 2 Gnutella readers + BT 5 at 300") << 300 << QStringLiteral("s 0 25 25, s 0 25 25, s 0 25 25, s 0 25 25, o 0 25 40, o 0 25 40, o 0 25 40, o 0 25 40, g 30 25 25, g 67 25 25") << QStringLiteral("steady 5");
+        QTest::addRow("reporter shape at 150, no BT") << 150 << QStringLiteral("e 0 40 40, e 50 40 40, e 40 40 40, e b100/6500 40 40") << QStringLiteral("none");
+    }
+    void revI69Spare()
+    {
+        QFETCH(int, kbs);
+        QFETCH(QString, spec);
+        QFETCH(QString, bt);
+        struct F {
+            mx::Net net;
+            int client = 0, burstKb = 0, burstMs = 0, ms = 40, ms2 = 40;
+            qint64 from = 0, to = 1 << 30, pauseFrom = -1, pauseTo = -1;
+        };
+        QList<F> flows;
+        for (const QString &one : spec.split(QLatin1Char(','))) {
+            const QStringList w = one.simplified().split(QLatin1Char(' '));
+            QVERIFY(w.size() >= 4);
+            F f;
+            const QString n = w[0];
+            f.net = n == QLatin1String("g") ? mx::Net::Gnutella : n == QLatin1String("s") ? mx::Net::Soulseek : n == QLatin1String("o") ? mx::Net::Overlay
+                  : n == QLatin1String("d") ? mx::Net::Ed3k : mx::Net::ED2K;
+            if (w[1].startsWith(QLatin1Char('b'))) {
+                const QStringList b = w[1].mid(1).split(QLatin1Char('/'));
+                f.burstKb = b[0].toInt();
+                f.burstMs = b[1].toInt();
+            } else {
+                f.client = w[1].toInt();
+            }
+            f.ms = w[2].toInt();
+            f.ms2 = w[3].toInt();
+            if (w.size() >= 7 && w[4] == QLatin1String("p")) {
+                f.pauseFrom = w[5].toInt();
+                f.pauseTo = w[6].toInt();
+            } else if (w.size() >= 6) {
+                f.from = w[4].toInt();
+                f.to = w[5].toInt();
+            }
+            flows.append(f);
+        }
+        const QStringList bw = bt.split(QLatin1Char(' '));
+        const QString btMode = bw[0];
+        const int btTakes = bw.size() > 1 ? bw[1].toInt() : 0;
+        const bool btOn = btMode != QLatin1String("none");
+        // [i69b-618] r2 10 s for a row without BitTorrent and without a late joiner or a pause (its uploads are steady
+        // from 4 s), else 16 s
+        bool events = btOn;
+        for (const F &f : std::as_const(flows)) events = events || f.from > 0 || f.pauseFrom >= 0;
+        Lim lim;
+        const double limit = kbs * 1024.0;
+        lim.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        quint32 rnd = 777;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(qMax(1, span))); };
+        const int kEndMs = events ? 16000 : 10000;
+        constexpr int kFrom = 4000;
+        constexpr double kBatch = 64 * 1024;   // a client's batch, and what an upload that takes all asks for at least
+        const double kAll = qMax(kBatch, limit / 10);   // the pacers ask for up to 100 ms of the limit
+        struct St {
+            qint64 nextMs = 0;
+            double held = 0, want = 0, burstLeft = 0;
+            qint64 burstAt = -1;
+            QList<qint64> by100;
+        };
+        QList<St> st(flows.size());
+        for (int i = 0; i < flows.size(); ++i) {
+            st[i].by100 = QList<qint64>(kEndMs / 100 + 1, 0);
+            st[i].nextMs = i * 7;
+        }
+        QList<qint64> btBy100(kEndMs / 100 + 1, 0);
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, lastMs = 0, btGap = 100, btMoveMs = 0;
+        double btOwed = 0;
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            const double dt = double(now - lastMs) / 1000.0;
+            lastMs = now;
+            if (btOn) {
+                // what its peers take now (KiB/s, 0: its whole budget) and how many take data
+                int peers = 8;
+                double takes = btTakes > 0 ? btTakes * 1024.0 : 1e12;
+                if (btMode == QLatin1String("idle")) peers = 0, takes = 0;
+                if (btMode == QLatin1String("start") && now < 8000) peers = 0, takes = 0;
+                if (btMode == QLatin1String("stop") && now >= 8000) peers = 0, takes = 0;
+                if (btMode == QLatin1String("pause") && now >= 8000 && now < 10000) peers = 0, takes = 0;
+                if (btMode == QLatin1String("finish") && now >= 8000) peers = 1, takes = 20 * 1024.0;
+                if (now - btMoveMs >= 10) {   // libtorrent moves what it is handed (or what its peers take) all along
+                    const double n = qMin(takes, double(budget)) * double(now - btMoveMs) / 1000.0;
+                    btOwed += n;
+                    btBy100[int(now / 100)] += qint64(n);
+                    btMoveMs = now;
+                }
+                const bool lateNow = btMode == QLatin1String("late") && now >= 8000 && now < 11000;
+                if (!lateNow && now - lastBt >= btGap) {
+                    qint64 n = qint64(btOwed);
+                    btOwed -= double(n);
+                    if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, peers);
+                    if (btMode == QLatin1String("queue") && peers > 0) lim.reportWaiting(mx::RateLimiter::Up, mx::Net::BitTorrent, 262144);
+                    lastBt = now;
+                    btGap = 100 + next(16);
+                }
+                if (now - lastPoll >= 200) {
+                    budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                    lastPoll = now;
+                }
+            }
+            for (int i = 0; i < flows.size(); ++i) {
+                const F &f = flows[i];
+                St &s = st[i];
+                if (f.client > 0) {
+                    s.held = qMax(0.0, s.held - f.client * 1024.0 * dt);
+                    if (s.held <= 0 && s.want <= 0) s.want = kBatch;
+                } else if (f.burstMs > 0) {
+                    if (s.burstAt < 0 || now - s.burstAt >= f.burstMs) {
+                        s.burstAt = now;
+                        s.held = qMax(0.0, s.held - f.burstKb * 1024.0);
+                        if (s.held <= 0 && s.want <= 0) s.want = kBatch;
+                    }
+                }
+                if (now < f.from || now >= f.to || (now >= f.pauseFrom && now < f.pauseTo) || now < s.nextMs) continue;
+                s.nextMs = now + f.ms + (f.ms2 > f.ms ? next(f.ms2 - f.ms + 1) : 0);
+                const bool batch = f.client > 0 || f.burstMs > 0;
+                const qint64 ask = batch ? qint64(s.want) : qint64(kAll);
+                if (ask <= 0) continue;
+                const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, f.net, &s, ask);
+                s.by100[int(now / 100)] += n;
+                if (batch) {
+                    s.want -= double(n);
+                    s.held += double(n);
+                }
+            }
+            QThread::msleep(2);
+        }
+        auto rate = [&](const QList<qint64> &l, int fromMs, int toMs) {
+            qint64 n = 0;
+            for (int i = fromMs / 100; i < toMs / 100; ++i) n += l[i];
+            return double(n) / ((toMs - fromMs) / 1000.0) / 1024;
+        };
+        auto totalIn = [&](int fromMs, int toMs) {
+            double w = rate(btBy100, fromMs, toMs);
+            for (const St &x : st) w += rate(x.by100, fromMs, toMs);
+            return w;
+        };
+        double worst1 = 0, worst2 = 0;
+        for (int ms = 1000; ms + 1000 <= kEndMs; ms += 100) worst1 = qMax(worst1, totalIn(ms, ms + 1000));
+        for (int ms = 1000; ms + 2000 <= kEndMs; ms += 100) worst2 = qMax(worst2, totalIn(ms, ms + 2000));
+        QStringList each;
+        double lo = 1e18, hi = 0;
+        for (int i = 0; i < flows.size(); ++i) {
+            const F &f = flows[i];
+            const int a = int(qMax<qint64>(kFrom, f.from + 3000)), z = int(qMin<qint64>(kEndMs, f.to));
+            const double g = a < z ? rate(st[i].by100, a, z) : 0;
+            each << QString::number(g, 'f', 1);
+            const bool fast = f.client == 0 && f.burstMs == 0;
+            if (fast && f.pauseFrom < 0 && f.from == 0) {   // those that took all, the whole time
+                lo = qMin(lo, rate(st[i].by100, kFrom, kEndMs));
+                hi = qMax(hi, rate(st[i].by100, kFrom, kEndMs));
+            }
+        }
+        QStringList perS;
+        for (int s = 0; s < kEndMs / 1000; ++s) perS << QString::number(totalIn(s * 1000, s * 1000 + 1000) / kbs, 'f', 2);
+        const double total = totalIn(kFrom, kEndMs);
+        qInfo("REVI69 spare (%s) at %d: uploads KiB/s %s%s; total %.3f of the limit (by second %s), worst 1 s %.3f, 2 s %.3f; fast ones smallest/largest %.2f",
+              QTest::currentDataTag(), kbs, qPrintable(each.join(QLatin1Char(' '))),
+              btOn ? qPrintable(QStringLiteral(", BitTorrent %1 (4-8 s %2, 12-16 s %3)").arg(rate(btBy100, kFrom, kEndMs), 0, 'f', 1)
+                                    .arg(rate(btBy100, 4000, 8000), 0, 'f', 1).arg(rate(btBy100, 12000, 16000), 0, 'f', 1))
+                   : "",
+              total / kbs, qPrintable(perS.join(QLatin1Char(' '))), worst1 / kbs, worst2 / kbs, hi > 0 ? lo / hi : 0);
+        // the limit: 6.17 (no spare tokens) 1.00 to 1.04 in these rows (BitTorrent handed whole blocks under 160 KiB/s:
+        // up to 1.064 at 64). BitTorrent's reports 3 s late, then one lump: 6.17 1.006 to 1.009; d2dc99b4 1.043 to 1.072
+        // in 6 runs, straight after the lump (its reading is capped at 2 s of its budget, so it reads under its budget
+        // and does not want more for a moment, its reservation follows that rate, and the uploads beside it take the
+        // spare tokens while libtorrent moves its whole budget); with btWants held 1 s after its reports were late
+        // 1.005 to 1.011 in 5 runs
+        // [i69b-618] r2 btWants held kBtCalmMs after a late report: 1.003 to 1.011; BitTorrent stops: 1.007 to 1.013 (no
+        // spare tokens for kBtCalmMs after its reservation went back), d2dc99b4 1.030 to 1.046
+        const double bound = btMode == QLatin1String("late") || btMode == QLatin1String("stop") ? 1.03 : btOn && kbs < 160 ? 1.08 : 1.05;
+        QVERIFY2(worst2 <= bound * kbs, "2 s over the limit");
+        // [i69b-618] r2 BitTorrent's peers take less than its budget, whole blocks or not: what it leaves is used. d2dc99b4
+        // (no spare tokens while it is handed whole blocks): 0.920 with 40 at 500, 0.936 and 0.956 with one peer of 5 at
+        // 150 and 100; now 0.996 to 0.999
+        if (btMode == QLatin1String("steady")) QVERIFY2(total >= 0.97 * kbs, "the limit was not used beside a BitTorrent under its budget");
+        if (hi > 0 && lo < 1e17) QVERIFY2(lo >= 0.8 * hi, "uploads that take all did not split evenly");
+        // what nobody takes is taken (6.17: 0.77 to 0.94 of the limit in the rows without BitTorrent)
+        if (!btOn) QVERIFY2(total >= 0.96 * kbs, "the limit was not used");
+        QVERIFY2(worst1 <= 1.16 * kbs, "a second over the hard cap (CoreRateLimiter::kWinCap)");   // [i69b-618] r3
+        QCOMPARE(lim.waitChecks().under, qint64(0));   // [i69b-618] r3 as in lateTurns
+        // [i69b-618] r3 an upload that pauses, refused at its last ask: what was kept for its next turn (waitingOwn()) is
+        // time gone once it stays away for kCatchUpMs + kHungryMs, not spare tokens for the others at once
+        // (CoreRateLimiter::waitRecount()). Kept in the bucket: the largest 100 ms after the pause 1.40 to 1.86 times the
+        // limit (29 runs, 16 at once beside each other: 1.58 to 1.65), 0.6 s after the pause began, and the worst 1 s 1.04
+        // to 1.09; now 1.12 to 1.36 (35 runs; 1.34 once beside the other parts) and 1.02 to 1.04
+        for (const F &f : std::as_const(flows)) {
+            if (f.pauseFrom < 0) continue;
+            double peak = 0;
+            for (int ms = int(f.pauseFrom); ms + 100 <= qMin(kEndMs, int(f.pauseFrom) + 1500); ms += 100) peak = qMax(peak, totalIn(ms, ms + 100));
+            qInfo("REVI69 spare (%s): the largest 100 ms in the 1.5 s from the pause %.2f of the limit", QTest::currentDataTag(), peak / kbs);
+            double peak2 = 0, peak3 = 0;   // [rev-i69c-618] r3 two and three bins: the same lump whatever the bins' phase
+            for (int ms = int(f.pauseFrom); ms + 200 <= qMin(kEndMs, int(f.pauseFrom) + 1500); ms += 100) peak2 = qMax(peak2, totalIn(ms, ms + 200));
+            for (int ms = int(f.pauseFrom); ms + 300 <= qMin(kEndMs, int(f.pauseFrom) + 1500); ms += 100) peak3 = qMax(peak3, totalIn(ms, ms + 300));
+            qInfo("REVI69 spare (%s): the largest 200 ms %.2f, 300 ms %.2f of the limit", QTest::currentDataTag(), peak2 / kbs, peak3 / kbs);
+            QVERIFY2(peak <= 1.45 * kbs, "what was kept for the paused upload went out at once");
+        }
+    }
+
+    // [rev-i69c-618] r3 the hard cap (take(): kWinCap, winSum() in 20 bins of 50 ms) and the store while capped (refill()),
+    // measured EXACTLY: every grant and every BitTorrent byte with its time, every window of 1 s (10 s, 100 ms) that
+    // starts at one of them. On the limiter alone, by the clock. Modes:
+    //   edge     one upload, idle 1.5 s, then it asks for 1 MiB at 48 ms into a bin of 50 ms and every 5 ms after
+    //   late400  one upload that asks for 1 MiB every 400 ms beside two on time (40 ms)
+    //   alt600   one upload that asks every 5 ms for 600 ms and is silent for 600 ms, beside one on time: the long average
+    //   rate     two uploads that take all; the limit to half at 6 s, off at 9 s, on again at 10 s (measured against the
+    //            limit of each moment)
+    //   btlump   BitTorrent at its budget, its reports 1.5 s late at 8 s; one eD2k upload beside it: how long it gets 0
+    //   btcut    BitTorrent at its budget, its reports 3 s late at 8 s, two eD2k uploads that take all: the largest 100 ms
+    //            from its hold's end (slice(): the bucket cut when btWants goes, CoreRateLimiter r3)
+    // [rev-i69c-618] r4 on the limiter's test clock: (a) the exact window's cost at a high limit (many small takes, and
+    // BitTorrent's reports a second apart, spread back over that second in the middle of the window's parts); (b) what
+    // goes out ON THE WIRE, BitTorrent included, when libtorrent itself sends more than it was handed (an unchoke burst),
+    // and how long its debt takes to go; (c) the first second after all uploads stood still 10 s
+    void revI69CapR4_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addRow("perf: 100 MB/s, 8 eD2k flows of 1460-byte takes, no BitTorrent") << QStringLiteral("perf");
+        QTest::addRow("perf: the same, BitTorrent reports 1 s apart") << QStringLiteral("perfbt");
+        QTest::addRow("btburst: libtorrent sends 2 times its budget for 0.5 s at 8 s, 2 eD2k at 300") << QStringLiteral("btburst");
+        QTest::addRow("btburst4: libtorrent sends 4 times its budget for 1 s at 8 s, 2 eD2k at 300") << QStringLiteral("btburst4");
+        QTest::addRow("suspend: all stand still 10 s at 6 s, 2 eD2k at 300") << QStringLiteral("suspend");
+        // [i69b-618] r5 the same burst with LAN peers not limited (the default): libtorrent's report holds its LAN class,
+        // what lies beyond btAllow is not its debt then
+        QTest::addRow("btburst4lan: the same, LAN peers not limited") << QStringLiteral("btburst4lan");
+        // [i69b-618] r5 a full debt (4 s of the limit, in one report) at a twentieth of the limit: 19 eD2k uploads beside
+        // BitTorrent; how long it is paid back and what BitTorrent is handed meanwhile
+        QTest::addRow("debtfull: 4 s of the limit at once, BitTorrent at a twentieth, 19 eD2k at 300") << QStringLiteral("debtfull");
+        // [rev-i69c-618] r5 its budget high and low by turns (8 more eD2k uploads ask only every other second), 70 s:
+        // libtorrent that keeps the highest budget it was told in the last second (btalt, btaltlan with LAN peers not
+        // limited), and libtorrent that moves the budget it was told one poll late (btaltobey). Note: here the bucket
+        // leaves 0.13 of the limit unused (the 8 uploads' part while they want little), so these rows do not show a
+        // wire excess; they show that libtorrent keeping the budget it was told in the last second stays within btAllow
+        // (accrued at the highest budget of 500 ms, btPeak): btalt and btaltlan alike, its debt bounded (93 KiB)
+        QTest::addRow("btalt: told high and low every second, libtorrent keeps the high one") << QStringLiteral("btalt");
+        QTest::addRow("btaltlan: the same, LAN peers not limited") << QStringLiteral("btaltlan");
+        QTest::addRow("btaltobey: told high and low every second, libtorrent follows one poll late") << QStringLiteral("btaltobey");
+        // [rev-i69c-618] r5 LAN peers not limited (the default): btburst4's burst every 10 s, 70 s
+        QTest::addRow("btrepeatlan: 4 times its budget for 1 s every 10 s, LAN peers not limited") << QStringLiteral("btrepeatlan");
+        QTest::addRow("btrepeat: the same, LAN peers limited") << QStringLiteral("btrepeat");
+    }
+    void revI69CapR4()
+    {
+        QFETCH(QString, mode);
+        const bool perf = mode.startsWith(QLatin1String("perf"));
+        Lim lim;
+        qint64 vNs = 0;
+        lim.setTestClockNs(vNs);
+        const double limit = perf ? 100.0 * 1000 * 1000 : 300 * 1024.0;
+        lim.setLimits(0, int(limit));
+        struct Ev {
+            qint64 us;
+            double bytes;
+        };
+        QList<Ev> evs;
+        const qint64 kAll = 1 << 20;
+        if (perf) {
+            // 70,000 takes a second of 1460 bytes (8 flows in turn), 5 s; BitTorrent: 10 % of the limit, one report a second
+            int flows[8];
+            QElapsedTimer wall;
+            wall.start();
+            qint64 takes = 0, got = 0, lastBt = 0;
+            const qint64 stepNs = 1000000000LL / 70000;
+            for (qint64 k = 0; vNs < 5000000000LL; ++k) {
+                vNs += stepNs;
+                lim.setTestClockNs(vNs);
+                got += lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &flows[k % 8], 1460);
+                ++takes;
+                if (mode == QLatin1String("perfbt") && vNs - lastBt >= 1000000000LL) {
+                    lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, qint64(limit / 10), qint64(limit / 10));
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                    lastBt = vNs;
+                }
+            }
+            const double us = double(wall.nsecsElapsed()) / 1000.0 / double(takes);
+            qInfo("REVCAP4 %s: %lld takes, %.2f us each (the lock held that long), %.3f of the limit granted", QTest::currentDataTag(), takes, us,
+                  double(got) / limit / 5.0);
+            QVERIFY2(us < 20.0, "a take() costs more than 20 us at a high limit");
+            return;
+        }
+        struct Fl {
+            qint64 nextMs = 0;
+            bool odd = false;   // [rev-i69c-618] r5 asks only in the odd 500 ms (btalt)
+        };
+        QList<Fl> fl = {Fl{0}, Fl{9}};
+        if (mode.startsWith(QLatin1String("btalt")))
+            for (int i = 0; i < 8; ++i) fl.append(Fl{3 + i * 4, true});
+        const bool debtFull = mode == QLatin1String("debtfull");
+        if (debtFull)
+            for (int i = 2; i < 19; ++i) fl.append(Fl{i * 2});
+        if (mode == QLatin1String("btburst4lan") || mode == QLatin1String("btaltlan") || mode == QLatin1String("btrepeatlan")) lim.setLimitLan(false);
+        const bool alt = mode.startsWith(QLatin1String("btalt"));
+        const bool altKeep = alt && mode != QLatin1String("btaltobey");
+        const bool repeat = mode.startsWith(QLatin1String("btrepeat"));
+        const bool bt = mode.startsWith(QLatin1String("btburst")) || debtFull || alt || repeat;
+        const bool four = mode.startsWith(QLatin1String("btburst4")) || repeat;
+        QList<QPair<qint64, int>> told;   // (ms, budget) polled
+        int prevBudget = 0, toldLo = 1 << 30, toldHi = 0;
+        const double burstX = four ? 4.0 : debtFull ? 1.0 : 2.0;
+        const qint64 burstMs = four ? 1000 : 500;
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, btMoveMs = 0, owedGoneMs = -1;
+        double btOwed = 0, owedMax = 0;
+        int budgetBefore = 0, budgetLeast = 1 << 30;
+        QList<Ev> owedAt;   // [i69b-618] r5 BitTorrent's debt after each of its reports
+        const int endMs = debtFull ? 240000 : (alt || repeat) ? 70000 : 24000;
+        double btMoved = 0, edMoved = 0;
+        while (vNs / 1000000 < endMs) {
+            const qint64 now = vNs / 1000000, us = vNs / 1000;
+            if (mode == QLatin1String("suspend") && now >= 6000 && now < 16000) {   // nobody asks, no report: the clock runs on
+                vNs = 16000LL * 1000000;
+                lim.setTestClockNs(vNs);
+                continue;
+            }
+            if (bt) {
+                if (now - btMoveMs >= 10) {   // libtorrent moves its budget, and in its burst more than it was handed
+                    const double x = repeat ? (now >= 8000 && now % 10000 >= 8000 && now % 10000 < 9000 ? burstX : 1.0)
+                                            : alt ? 1.0 : now >= 8000 && now < 8000 + burstMs ? burstX : 1.0;
+                    double rate = budget;
+                    if (altKeep) {   // the highest budget it was told in the last second
+                        for (const auto &t : told)
+                            if (now - t.first <= 1000) rate = qMax(rate, double(t.second));
+                    } else if (alt) {
+                        rate = prevBudget;   // the budget of the poll before
+                    }
+                    const double n = x * rate * double(now - btMoveMs) / 1000.0;
+                    if (now >= 2000) btMoved += n;
+                    btOwed += n;
+                    evs.append({us, n});
+                    btMoveMs = now;
+                }
+                if (now - lastBt >= 100) {
+                    qint64 n = qint64(btOwed);
+                    btOwed -= double(n);
+                    if (debtFull && now >= 8000 && budgetBefore == 0) {   // one report brings 4 s of the limit more
+                        budgetBefore = budget;
+                        n += qint64(4 * limit);
+                        evs.append({us, 4 * limit});
+                    }
+                    if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, debtFull ? 1 : 8);
+                    // [i69b-618] r5 its peers want more than it is handed (it is held by its budget): libtorrent's queue, as the
+                    // worker reports it (wWaiting). Without it, a BitTorrent that pays its debt (handed less, budgetBps()) moved
+                    // under 0.85 of its budget, was taken as not wanting more and its budget fell to what it moved: 360 KiB
+                    // paid back in more than 16 s, its budget down to 12 of 240 KiB/s, and not in the 10 s windows
+                    lim.reportWaiting(mx::RateLimiter::Up, mx::Net::BitTorrent, qMax<qint64>(32768, budget / 2));
+                    lastBt = now;
+                    const double o = lim.btOwed();
+                    owedMax = qMax(owedMax, o);
+                    if (now > 8000 + burstMs && owedGoneMs < 0 && o < 1024) owedGoneMs = now;
+                    owedAt.append({us, o});
+                }
+                if (now - lastPoll >= 200) {
+                    prevBudget = budget;
+                    budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                    lastPoll = now;
+                    told.append({now, budget});
+                    while (!told.isEmpty() && now - told.first().first > 1200) told.removeFirst();
+                    if (now >= 4000) { toldLo = qMin(toldLo, budget); toldHi = qMax(toldHi, budget); }
+                    if (budgetBefore > 0 && owedGoneMs < 0) budgetLeast = qMin(budgetLeast, budget);
+                }
+            }
+            for (Fl &f : fl) {
+                if (now < f.nextMs) continue;
+                f.nextMs = now + (alt && !f.odd ? 5 : 40);   // btalt: the two steady uploads take what is left
+                // the 8 more of btalt: every other second they want all, between they want one byte (they do not ask for more)
+                const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, mx::Net::ED2K, &f, f.odd && (now / 1000) % 2 == 0 ? 1 : kAll);
+                if (n > 0) evs.append({vNs / 1000, double(n)});
+                if (n > 0 && now >= 2000) edMoved += double(n);
+            }
+            lim.setTestClockNs(vNs += 500000);
+        }
+        std::sort(evs.begin(), evs.end(), [](const Ev &a, const Ev &b) { return a.us < b.us; });
+        auto worst = [&](qint64 w, qint64 fromUs, qint64 toUs, qint64 *at) {
+            double best = 0, sum = 0;
+            int z = 0;
+            for (int a = 0; a < evs.size(); ++a) {
+                if (z < a) { z = a; sum = 0; }
+                while (z < evs.size() && evs[z].us < evs[a].us + w) sum += evs[z++].bytes;
+                if (evs[a].us >= fromUs && evs[a].us + w <= toUs && sum / (limit * double(w) / 1e6) > best) {
+                    best = sum / (limit * double(w) / 1e6);
+                    if (at) *at = evs[a].us / 1000;
+                }
+                sum -= evs[a].bytes;
+            }
+            return best;
+        };
+        qint64 at1 = 0, at10 = 0, at100 = 0;
+        const double w1 = worst(1000000, 2000000, qint64(endMs) * 1000, &at1);
+        const double w10 = worst(10000000, 2000000, qint64(endMs) * 1000, &at10);
+        const double w100 = worst(100000, 2000000, qint64(endMs) * 1000, &at100);
+        // what BitTorrent sent beyond what it was handed (the burst's extra), in seconds of the limit
+        const double extra = bt ? (burstX - 1.0) * double(burstMs) / 1000.0 * double(lim.limitBps(mx::RateLimiter::Up) > 0 ? 1 : 1) : 0;
+        qInfo("REVCAP4 %s: on the wire: worst exact 1 s %.3f (at %lld ms), 10 s %.3f (at %lld ms), 100 ms %.2f (at %lld ms); BitTorrent owed at most %.0f KiB, "
+              "under 1 KiB again at %lld ms; handed %d B/s before the debt, at least %d while it was paid",
+              QTest::currentDataTag(), w1, at1, w10, at10, w100, at100, owedMax / 1024, owedGoneMs, budgetBefore, budgetLeast);
+        Q_UNUSED(extra)
+        if (alt || repeat) {
+            // [rev-i69c-618] r5 the long windows on the wire, and what BitTorrent and eD2k moved (from 2 s)
+            qint64 at60 = 0;
+            const double w60 = worst(60000000, 2000000, qint64(endMs) * 1000, &at60);
+            const double secs = double(endMs - 2000) / 1000.0;
+            qInfo("REVCAP5 %s: told %d to %d B/s; on the wire: 1 s %.3f, 10 s %.3f (at %lld ms), 60 s %.3f (at %lld ms); owed at most %.0f KiB, at the end %.0f KiB;"
+                  " BitTorrent moved %.3f of the limit, eD2k %.3f",
+                  QTest::currentDataTag(), toldLo, toldHi, w1, w10, at10, w60, at60, owedMax / 1024, lim.btOwed() / 1024,
+                  btMoved / limit / secs, edMoved / limit / secs);
+            if (mode == QLatin1String("btrepeatlan"))
+                QEXPECT_FAIL("", "LAN peers not limited: libtorrent's bytes beyond btAllow are not paid back", Continue);
+            QVERIFY2(w60 * 60.0 <= 60.0 + 0.15 + 2.0 * double(toldHi) / limit, "60 s on the wire over the limit plus the bucket and 2 s of BitTorrent's told budget");
+            return;
+        }
+        if (mode == QLatin1String("suspend")) {
+            QVERIFY2(w1 <= 1.16, "the first second after a stand-still over the cap");
+            QVERIFY2(w100 <= 5.5, "more than the catch-up, the bucket and the store at once after a stand-still");
+        }
+        if (debtFull) {
+            // [i69b-618] r5 a full debt (2 x maxDebt(), 4 s of the limit) paid back by a BitTorrent handed a twentieth h of
+            // the limit: handed at least half of h meanwhile (budgetBps()), what it is not handed pays it, so it is paid in
+            // 4 s x limit / (h / 2) = 8 x 20 = 160 s (the time at a whole share h, 80 s, at half the rate). Measured: 151 s,
+            // handed 8 of 12 KiB/s (now and then 4: whole blocks of 2 s turns, handedBt()). The others are not held for it
+            const double bound = 8.0 * limit / double(qMax(1, budgetBefore));
+            qInfo("REVCAP4 %s: paid back in %.1f s, the bound %.1f s", QTest::currentDataTag(), double(owedGoneMs - 8000) / 1000.0, bound);
+            // (less what it may move by what it was told: 64 KiB, accountTraffic() btToldAllow)
+            QVERIFY2(owedMax >= 3.5 * limit, "the full debt was not taken");
+            QVERIFY2(owedGoneMs > 0 && double(owedGoneMs - 8000) / 1000.0 <= 1.15 * bound, "a full debt paid back slower than at half its share");
+            QVERIFY2(budgetLeast >= budgetBefore / 4, "BitTorrent handed less than a quarter of its share while it pays");
+            return;
+        }
+        // the long windows on the wire: the limit times 10 s plus the bucket (0.1 s), BitTorrent's debt paid back inside
+        // btburst (2 times for 0.5 s): its debt (66 KiB) is paid back in about 9.4 s, 10 s on the wire 0.999, the worst
+        // second 1.37 (1.33 with its debt counted in the window as in r3).
+        // [i69b-618] r5 btburst4 (4 times for 1 s): 360 KiB of its debt (r4: only 84 KiB charged, at most btAllow, the
+        // rest neither counted nor paid back: the worst second 2.95, 10 s 1.151). What is on the wire in a window is
+        // what the bucket granted (the limit times its length plus the bucket, 0.15 s with the store) and what BitTorrent
+        // added to its debt in it less what it paid back of it: any 10 s within the limit x 10.15 s plus the rise of its
+        // debt over those 10 s (owed at the end less at the start, never more than its cap, 4 s of the limit; here at
+        // most its largest debt, 360 KiB, 1.2 s: 1.135). Measured: the worst 10 s 1.017 (2 to 12 s: 99 KiB still owed at
+        // its end, 0.33 s), less the rise of its debt at most 0.003 s over 10 s (r4: 1.3 s, 1.151 with 84 KiB owed).
+        // With LAN peers not limited (btburst4lan, the default) the bytes beyond btAllow are not its debt (its report
+        // holds its LAN class): 10 s 1.18
+        if (mode == QLatin1String("btburst4lan"))
+            QEXPECT_FAIL("", "LAN peers not limited: libtorrent's bytes beyond btAllow cannot be told from its LAN class", Continue);
+        if (bt) QVERIFY2(w10 * 10.0 <= 10.0 + 0.1 + 0.05 + owedMax / limit, "10 s on the wire over the limit plus the bucket and BitTorrent's debt");
+        if (bt && mode != QLatin1String("btburst4lan")) {
+            auto owedBy = [&](qint64 atUs) {
+                double o = 0;
+                for (const Ev &e : owedAt) {
+                    if (e.us > atUs) break;
+                    o = e.bytes;
+                }
+                return o;
+            };
+            double over = 0, sum = 0;
+            qint64 overAt = 0;
+            int z = 0;
+            const qint64 w = 10000000;
+            for (int a = 0; a < evs.size(); ++a) {
+                if (z < a) { z = a; sum = 0; }
+                while (z < evs.size() && evs[z].us < evs[a].us + w) sum += evs[z++].bytes;
+                if (evs[a].us >= 2000000 && evs[a].us + w <= qint64(endMs) * 1000) {
+                    const double rise = qMax(0.0, owedBy(evs[a].us + w) - owedBy(evs[a].us));
+                    const double o = (sum - rise) / limit - 10.0;
+                    if (o > over) { over = o; overAt = evs[a].us / 1000; }
+                }
+                sum -= evs[a].bytes;
+            }
+            qInfo("REVCAP4 %s: 10 s on the wire less the rise of BitTorrent's debt: at most %.3f s of the limit over 10 s (at %lld ms)",
+                  QTest::currentDataTag(), over, overAt);
+            // the bucket and the store (0.15 s), and its debt read every 100 ms (what it pays back between: 0.05 s)
+            QVERIFY2(over <= 0.1 + 0.05 + 0.05, "10 s on the wire, less what BitTorrent added to its debt, over the limit plus the bucket");
+        }
+    }
+
+    void revI69Cap_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<int>("kbs");
+        QTest::addRow("edge at 300") << QStringLiteral("edge") << 300;
+        QTest::addRow("late400 + 2 on time at 300") << QStringLiteral("late400") << 300;
+        QTest::addRow("alt600 + 1 on time at 300") << QStringLiteral("alt600") << 300;
+        QTest::addRow("rate 300 -> 150 -> off -> 300") << QStringLiteral("rate") << 300;
+        QTest::addRow("cut 300 -> 150 at 6 s, 10 s after") << QStringLiteral("cut") << 300;
+        QTest::addRow("btlump + 1 eD2k at 300") << QStringLiteral("btlump") << 300;
+        QTest::addRow("btcut + 2 eD2k at 300") << QStringLiteral("btcut") << 300;
+        QTest::addRow("btcut2: BT at 3 tenths of its budget for 1.5 s after its reports + 2 eD2k at 300") << QStringLiteral("btcut2") << 300;
+        QTest::addRow("raise 150 -> 300 at 6 s") << QStringLiteral("raise") << 300;
+        QTest::addRow("off for 400 ms at 6 s, then on at 300") << QStringLiteral("onoff") << 300;
+        QTest::addRow("pause: fast e40 paused 6-9 s + fast g25 + slow at 300") << QStringLiteral("pause") << 300;
+        QTest::addRow("stall: 300 ms every 1.7 s, 2 on time at 300") << QStringLiteral("stall") << 300;
+        QTest::addRow("stall13: 300 ms every 1.3 s, 2 on time at 300") << QStringLiteral("stall13") << 300;
+        QTest::addRow("btcut3: reports 1 s late, then BT at 6 tenths for 1.5 s + 2 eD2k at 300") << QStringLiteral("btcut3") << 300;
+        QTest::addRow("btcut4: reports 3 s late, then BT at 3 tenths for 0.5 s + 2 eD2k at 300") << QStringLiteral("btcut4") << 300;
+    }
+    void revI69Cap()
+    {
+        QFETCH(QString, mode);
+        QFETCH(int, kbs);
+        Lim lim;
+        // [i69b-618] r4 on the limiter's test clock (setTestClockNs()): 0.5 ms a turn, no sleeping, the same every run.
+        // MX_REVCAP_REAL=1: by the real clock, as in r3 (about 130 s for the rows of then)
+        const bool real = qEnvironmentVariableIntValue("MX_REVCAP_REAL") > 0;
+        qint64 vNs = 0;
+        if (!real) lim.setTestClockNs(vNs);
+        const double limit = kbs * 1024.0;
+        lim.setLimits(0, int(limit));
+        QElapsedTimer t;
+        t.start();
+        auto clockNs = [&] { return real ? t.nsecsElapsed() : vNs; };
+        struct Ev {
+            qint64 us;
+            double bytes;
+        };
+        QList<Ev> evs;                    // all that went out: grants and BitTorrent's bytes as it moves them
+        QList<std::pair<qint64, double>> limits = {{0, limit}};   // the limit from each moment
+        if (mode == QLatin1String("raise")) {
+            lim.setLimits(0, int(limit / 2));
+            limits = {{0, limit / 2}};
+        }
+        const bool bt = mode.startsWith(QLatin1String("bt"));
+        const int endMs = mode == QLatin1String("alt600") ? 24000 : mode == QLatin1String("cut") || mode == QLatin1String("raise") ? 17000
+                          : mode == QLatin1String("edge") ? 7500 : 16000;
+        const qint64 kAll = 1 << 20;
+        struct Fl {
+            int period = 40;
+            qint64 nextMs = 0, lastGotMs = -1, longestZeroMs = 0, zeroFromMs = -1;
+            qint64 pauseFrom = -1, pauseTo = -1;   // [i69b-618] r4 it does not ask meanwhile
+            double readKBs = 0, held = 0, want = 0;   // a client that reads this fast, in batches of 64 KiB (0: takes all)
+            mx::Net net = mx::Net::ED2K;
+        };
+        QList<Fl> fl;
+        if (mode == QLatin1String("edge")) fl = {Fl{5, 1500 + 48}};
+        else if (mode == QLatin1String("late400")) fl = {Fl{400}, Fl{40, 3}, Fl{40, 7}};
+        else if (mode == QLatin1String("alt600")) fl = {Fl{5}, Fl{40, 3}};
+        else if (mode == QLatin1String("rate") || mode == QLatin1String("cut") || mode == QLatin1String("raise") || mode == QLatin1String("onoff")
+                 || mode.startsWith(QLatin1String("btcut")))
+            fl = {Fl{40}, Fl{40, 9}};
+        else if (mode == QLatin1String("pause")) {   // revI69Spare "fast e40 paused 6-9 s + fast g25 + slow"
+            fl = {Fl{40}, Fl{25, 3}, Fl{40, 7}};
+            fl[0].pauseFrom = 6000, fl[0].pauseTo = 9000;
+            fl[1].net = mx::Net::Gnutella;
+            fl[2].readKBs = 40;
+        } else if (mode.startsWith(QLatin1String("stall"))) {   // two on time; the thread stops for 300 ms every 1.7 (1.3) s
+            fl = {Fl{40}, Fl{40, 9}};
+        }
+        else fl = {Fl{40}};
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+        qint64 lastBt = 0, lastPoll = 0, btMoveMs = 0;
+        double btOwed = 0;
+        // [i69b-618] r4 btcut3: its reports 1 s late, then its peers take 60 % of its budget for 1.5 s; btcut4: 3 s late, then
+        // 30 % for 0.5 s. When its hold ends the last second went out at the limit and the bucket is above what the waiting
+        // uploads own: there the cut rule decides (largest 100 ms after: 1.60 and 1.49 with it, 1.96 and 1.94 without)
+        const qint64 lateFrom = 8000, lateMs = mode == QLatin1String("btlump") ? 1500 : mode == QLatin1String("btcut3") ? 1000 : 3000;
+        const double afterPart = mode == QLatin1String("btcut3") ? 0.6 : 0.3;
+        const int afterMs = mode == QLatin1String("btcut4") ? 500 : 1500;
+        const bool partAfter = mode == QLatin1String("btcut2") || mode == QLatin1String("btcut3") || mode == QLatin1String("btcut4");
+        bool halved = false, off = false, on = false;
+        qint64 lastMs = 0;
+        while (clockNs() / 1000000 < endMs) {
+            const qint64 now = clockNs() / 1000000;
+            const qint64 us = clockNs() / 1000;
+            const double dt = double(now - lastMs) / 1000.0;
+            lastMs = now;
+            if (mode == QLatin1String("cut") && !halved && now >= 6000) { halved = true; lim.setLimits(0, int(limit / 2)); limits.append({now * 1000, limit / 2}); }
+            // [i69b-618] r4 a raise (150 to 300 at 6 s), and the limit off for 400 ms and on again (at 6 s): the window
+            // starts empty at each change (setLimits())
+            if (mode == QLatin1String("raise") && !halved && now >= 6000) { halved = true; lim.setLimits(0, int(limit)); limits.append({now * 1000, limit}); }
+            if (mode == QLatin1String("onoff")) {
+                if (!off && now >= 6000) { off = true; lim.setLimits(0, 0); limits.append({now * 1000, 0}); }
+                if (!on && now >= 6400) { on = true; lim.setLimits(0, int(limit)); limits.append({now * 1000, limit}); }
+            }
+            // [i69b-618] r4 the thread stops for 300 ms every 1.7 s, from 40 ms into a bin of 50 ms (the catch-up's burst then
+            // starts inside a bin of 50 ms: counted in 20 bins, the second from it held the next burst too, 1.26 (a window of
+            // 950 ms: 1.20)
+            const bool stalled = (mode == QLatin1String("stall") && now >= 2000 && (now - 40) % 1700 < 300)
+                                 || (mode == QLatin1String("stall13") && now >= 2000 && now % 1300 < 300);
+            if (mode == QLatin1String("rate")) {
+                if (!halved && now >= 6000) { halved = true; lim.setLimits(0, int(limit / 2)); limits.append({now * 1000, limit / 2}); }
+                if (!off && now >= 9000) { off = true; lim.setLimits(0, 0); limits.append({now * 1000, 0}); }
+                if (!on && now >= 10000) { on = true; lim.setLimits(0, int(limit)); limits.append({now * 1000, limit}); }
+            }
+            if (bt) {
+                if (now - btMoveMs >= 10) {
+                    // btcut2: its peers take 30 % of its budget for 1.5 s once its reports come again
+                    const double part = partAfter && now >= lateFrom + lateMs && now < lateFrom + lateMs + afterMs ? afterPart : 1.0;
+                    const double n = part * double(budget) * double(now - btMoveMs) / 1000.0;
+                    btOwed += n;
+                    evs.append({us, n});
+                    btMoveMs = now;
+                }
+                const bool late = now >= lateFrom && now < lateFrom + lateMs;
+                if (!late && now - lastBt >= 100) {
+                    const qint64 n = qint64(btOwed);
+                    btOwed -= double(n);
+                    if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                    lastBt = now;
+                }
+                if (now - lastPoll >= 200) {
+                    budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                    lastPoll = now;
+                }
+            }
+            for (int i = 0; i < fl.size(); ++i) {
+                Fl &f = fl[i];
+                if (f.readKBs > 0) {
+                    f.held = qMax(0.0, f.held - f.readKBs * 1024.0 * dt);
+                    if (f.held <= 0 && f.want <= 0) f.want = 64 * 1024;
+                }
+                if (now < f.nextMs || stalled || (now >= f.pauseFrom && now < f.pauseTo)) continue;
+                if (mode == QLatin1String("alt600") && i == 0 && (now / 600) % 2 == 1) continue;
+                f.nextMs = now + f.period;
+                const qint64 ask = f.readKBs > 0 ? qint64(f.want) : kAll;
+                if (ask <= 0) continue;
+                const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, f.net, &f, ask);
+                if (f.readKBs > 0) f.want -= double(n), f.held += double(n);
+                if (n > 0) evs.append({clockNs() / 1000, double(n)});
+                if (now >= 2000) {   // the longest it asked and got nothing
+                    if (n > 0) {
+                        if (f.zeroFromMs >= 0) f.longestZeroMs = qMax(f.longestZeroMs, now - f.zeroFromMs);
+                        f.zeroFromMs = -1;
+                    } else if (f.zeroFromMs < 0) {
+                        f.zeroFromMs = now;
+                    }
+                }
+            }
+            if (real) QThread::usleep(500);
+            else lim.setTestClockNs(vNs += 500000);
+        }
+        std::sort(evs.begin(), evs.end(), [](const Ev &a, const Ev &b) { return a.us < b.us; });
+        auto limitAt = [&](qint64 us) {
+            double l = limits.first().second;
+            for (const auto &x : limits) if (x.first <= us) l = x.second;
+            return l;
+        };
+        // the largest sum in a window of `w` us starting at an event from fromUs (the limit of its start), over the limit
+        auto worst = [&](qint64 w, qint64 fromUs, qint64 toUs, qint64 *at) {
+            double best = 0, sum = 0;
+            int z = 0;
+            for (int a = 0; a < evs.size(); ++a) {
+                if (z < a) { z = a; sum = 0; }
+                while (z < evs.size() && evs[z].us < evs[a].us + w) sum += evs[z++].bytes;
+                const double l = limitAt(evs[a].us);
+                bool same = true;   // no change of the limit inside the window
+                for (const auto &x : limits) same = same && !(x.first > evs[a].us && x.first < evs[a].us + w);
+                if (same && evs[a].us >= fromUs && evs[a].us + w <= toUs && l > 0 && sum / (l * double(w) / 1e6) > best) {
+                    best = sum / (l * double(w) / 1e6);
+                    if (at) *at = evs[a].us / 1000;
+                }
+                sum -= evs[a].bytes;
+            }
+            return best;
+        };
+        qint64 at1 = 0, at10 = 0, at100 = 0;
+        const qint64 endUs = qint64(endMs) * 1000;
+        const double w1 = worst(1000000, 2000000, endUs, &at1);
+        const double w10 = endMs >= 12000 ? worst(10000000, 2000000, endUs, &at10) : 0;
+        double w100after = 0;
+        if (mode.startsWith(QLatin1String("btcut"))) w100after = worst(100000, (lateFrom + lateMs) * 1000, (lateFrom + lateMs + 4000) * 1000, &at100);
+        const double w100 = worst(100000, 2000000, endUs, nullptr);
+        qint64 atPause = 0;   // [i69b-618] r4 revI69Spare's pause check, exact
+        const double w100pause = mode == QLatin1String("pause") ? worst(100000, 6000000, 7500000, &atPause) : 0.0;
+        qint64 zero = 0;
+        for (const Fl &f : fl) zero = qMax(zero, f.longestZeroMs);
+        if (qEnvironmentVariableIsSet("MX_REVCAP_DUMP")) {   // 50 ms bins of the limiter's clock (about), KiB
+            const qint64 a = qEnvironmentVariableIntValue("MX_REVCAP_DUMP"), z = a + 3000;
+            QStringList bins;
+            QList<double> b((z - a) / 50, 0);
+            for (const Ev &e : evs) if (e.us / 1000 >= a && e.us / 1000 < z) b[int((e.us / 1000 - a) / 50)] += e.bytes;
+            for (double v : b) bins << QString::number(v / 1024, 'f', 0);
+            qInfo("REVCAP %s: from %lld ms, KiB per 50 ms: %s", QTest::currentDataTag(), a, qPrintable(bins.join(QLatin1Char(' '))));
+        }
+        double sumAll = 0;
+        for (const Ev &e : evs) if (e.us >= 2000000 && mode != QLatin1String("rate") && mode != QLatin1String("cut")) sumAll += e.bytes;
+        qInfo("REVCAP %s: exact worst 1 s %.3f (at %lld ms), 10 s %.3f (at %lld ms), 100 ms %.2f; long average from 2 s %.3f; "
+              "longest an upload asked and got nothing %lld ms; BitTorrent's hold end: largest 100 ms %.2f (at %lld ms); waitChecks under %lld",
+              QTest::currentDataTag(), w1, at1, w10, at10, w100, mode == QLatin1String("rate") ? 0.0 : sumAll / limit / ((endMs - 2000) / 1000.0),
+              zero, w100after, at100, lim.waitChecks().under);
+        qInfo("REVCAP %s: largest 100 ms from the pause %.2f (at %lld ms); waitChecks %lld", QTest::currentDataTag(), w100pause, atPause,
+              lim.waitChecks().checks);
+        // [i69b-618] r4 the last second counted exactly (CoreRateLimiter::winSum()): 20 bins of 50 ms covered 950 to
+        // 1000 ms, and a burst in the bin that had just left was in the exact second with the next one (by the real clock
+        // 1.19 to 1.26 after a cut of the limit; here the "stall" row: 1.26 in 20 bins, 1.20 with a window of 950 ms)
+        QVERIFY2(w1 <= 1.16, "a second (exact window) over the hard cap");
+        // [i69b-618] r4 long windows: the limit times the window plus the bucket's depth, not a factor: what was in the
+        // bucket when the window began goes out on top of what accrues in it. The depth: kSliceMs of the limit, and
+        // where uploads ask late kCatchUpMs more (catchUpSecs(), roomAt()) and the store (kWinCap - 1 of a second,
+        // refill()). After a cut of the limit (setLimits()) the
+        // window starts empty: kept, the second at the old limit refused every take() for 0.88 s, the store filled and
+        // went out at the cap after (10 s: 0.39 s of the limit over it, 1.039 times; by the real clock 1.037 to 1.047)
+        const bool lateRow = mode == QLatin1String("late400") || mode == QLatin1String("alt600") || mode.startsWith(QLatin1String("stall")) || mode == QLatin1String("pause");
+        const double depthSecs = (mx::CoreRateLimiter::kSliceMs + (lateRow ? mx::CoreRateLimiter::kCatchUpMs : 0)) / 1000.0
+                                 + (lateRow ? mx::CoreRateLimiter::kWinCap - 1.0 : 0.0);
+        if (w10 > 0) QVERIFY2(w10 * 10.0 <= 10.0 + depthSecs, "10 s over the limit times 10 s plus the bucket's depth");
+        // [i69b-618] r4 a change of the limit: the uploads go on at once (with the old second kept after a cut: nothing for
+        // 880 ms)
+        if (mode == QLatin1String("rate") || mode == QLatin1String("cut") || mode == QLatin1String("raise") || mode == QLatin1String("onoff"))
+            QVERIFY2(zero <= 200, "the uploads got nothing for a while after the limit changed");
+        // [i69b-618] r4 the cut rule (slice()): 1.24 to 1.61 with it on the four rows, 1.84 to 1.96 without (btcut2..4)
+        if (mode.startsWith(QLatin1String("btcut"))) QVERIFY2(w100after <= 1.7, "the bucket kept for BitTorrent went out at once when its hold ended");
+        // [i69b-618] r4 revI69Spare's pause check, exact: 1.28, without the time gone (waitRecount()) 1.97
+        if (mode == QLatin1String("pause")) QVERIFY2(w100pause <= 1.6, "what was kept for the paused upload went out at once");
+        // [i69b-618] r4 after a stop: at most the catch-up's room (kCatchUpMs), the bucket's 100 ms and the store
+        // (kWinCap - 1 of a second, refill()) at once: in an exact 100 ms at most 5.5 times the limit. With the store of
+        // r3 (a second of the limit) the stored second went out in one take after each stop ("stall13": 10.8 times). The
+        // long average of "stall13" is the cap's price: 1.3 s of the limit to send in 1 s of turns at 1.15 times it
+        if (mode.startsWith(QLatin1String("stall"))) {
+            QVERIFY2(w100 <= 5.5 * 1.01, "more than the catch-up, the bucket and the store at once");
+            QVERIFY2(sumAll / limit / ((endMs - 2000) / 1000.0) >= (mode == QLatin1String("stall") ? 0.95 : 0.85), "the limit was not used");
+        }
+        if (mode == QLatin1String("btlump")) QVERIFY2(zero <= 1250, "an eD2k upload got nothing beside BitTorrent's lump");
+    }
+
+    // [rev-i69c-618] the catch-up of late turns (take(): catchUpSecs(), capacityAt(), waitingOwn()) on a window's thread
+    // that is late ALL the time, as the reporter's: every upload asks at the thread's turns only, those come every 100 to
+    // 250 ms at random, and now and then (one turn in `stallEvery`) the thread stops for 300 to 3000 ms. On the limiter
+    // alone, by the clock. An upload asks packet after packet (10 KiB) while it gets all, as Ed2kConnection::pump does.
+    // "gamer": three uploads ask every 40 ms (on time) and one asks for 1 MiB, is refused, and asks again `gap` ms
+    // later, again and again: it must not get more than the others. "alone": that one alone. BitTorrent ("bt"): 8 peers
+    // that take all of its budget, its reports on time (libtorrent's own thread). Measured from 2 s: the long average,
+    // the worst 1 s, 2 s and 10 s (by 100 ms), and how many 1 s windows went over 1.1 and 1.2 times the limit.
+    // MX_REV_LATE_SECS: a longer run (default 15 s). Measured on d203a5ac (120 s, 8 stalls): long average 0.904, worst 1 s
+    // 1.22, 2 s 1.12, 10 s 1.02, 11 % of the 1 s windows over 1.1 (kCatchUpMs 100: 0.508, 0.80). "gamer 550 ms beside 3
+    // on time": d203a5ac 0.888 of the limit used (the late one 41, the others held to 75: its part beyond kCatchUpMs is
+    // reserved and lost), kCatchUpMs 100: 1.001 (the late one 6.9)
+    // [i69b-618] r3 with the hard cap (kWinCap 1.15) and the room for what a late upload owns (roomAt()), 15 s: late all
+    // the time 0.998, worst 1 s 1.150, 2 s 1.10 (cap off: 0.998, 1.18 to 1.19, 1.08 to 1.09); gamer 550 ms beside 3
+    // 1.004 (the late one 48, the others 84 each: its part beyond kCatchUpMs goes to them); gamer 299 ms alone 0.973 (cap
+    // off 1.014: four of its lumps of 0.3 s fit in one second, so the cap holds each to 0.29 s)
+    void revI69LateAlways_data()
+    {
+        QTest::addColumn<int>("kbs");
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<int>("flows");
+        QTest::addColumn<int>("gap");
+        QTest::addRow("late all the time, 4 eD2k at 300") << 300 << QStringLiteral("late") << 4 << 0;
+        QTest::addRow("late all the time, 8 eD2k and Gnutella at 1024") << 1024 << QStringLiteral("late") << 8 << 0;
+        QTest::addRow("late all the time, 4 eD2k + BitTorrent at 300") << 300 << QStringLiteral("late bt") << 4 << 0;
+        QTest::addRow("gamer 299 ms beside 3 on time at 300") << 300 << QStringLiteral("gamer") << 4 << 299;
+        QTest::addRow("gamer 150 ms beside 3 on time at 300") << 300 << QStringLiteral("gamer") << 4 << 150;
+        QTest::addRow("gamer 550 ms beside 3 on time at 300") << 300 << QStringLiteral("gamer") << 4 << 550;
+        QTest::addRow("gamer 299 ms alone at 300") << 300 << QStringLiteral("alone") << 1 << 299;
+        QTest::addRow("gamer 550 ms alone at 300") << 300 << QStringLiteral("alone") << 1 << 550;
+    }
+    void revI69LateAlways()
+    {
+        QFETCH(int, kbs);
+        QFETCH(QString, mode);
+        QFETCH(int, flows);
+        QFETCH(int, gap);
+        const bool late = mode.startsWith(QLatin1String("late")), btOn = mode.endsWith(QLatin1String("bt"));
+        const bool gamer = mode == QLatin1String("gamer") || mode == QLatin1String("alone");
+        const int secsRun = qEnvironmentVariableIsSet("MX_REV_LATE_SECS") ? qEnvironmentVariableIntValue("MX_REV_LATE_SECS") : 15;
+        const int kEndMs = secsRun * 1000, kFrom = 2000;
+        constexpr int stallEvery = 60;
+        Lim lim;
+        const double limit = kbs * 1024.0;
+        lim.setLimits(0, int(limit));
+        quint32 rnd = 4242;
+        auto next = [&rnd](int span) { rnd = rnd * 1103515245u + 12345u; return int((rnd >> 16) % quint32(qMax(1, span))); };
+        struct F {
+            qint64 credit = 0, nextMs = 0;
+            QList<qint64> by100;
+        };
+        QList<F> fl(flows);
+        for (F &f : fl) f.by100 = QList<qint64>(kEndMs / 100 + 2, 0);
+        QList<qint64> btBy100(kEndMs / 100 + 2, 0);
+        auto turn = [&](int i, qint64 now) {
+            const mx::Net net = i % 2 && kbs > 500 ? mx::Net::Gnutella : mx::Net::ED2K;
+            F &f = fl[i];
+            if (gamer && i == 0) {   // asks for much more than it can have: refused at every ask
+                f.by100[int(now / 100)] += lim.acquireFlow(mx::RateLimiter::Up, net, &f, 1 << 20);
+                return;
+            }
+            for (int k = 0; k < 256; ++k) {
+                const qint64 n = lim.acquireFlow(mx::RateLimiter::Up, net, &f, 10240 - f.credit);
+                f.credit += n;
+                f.by100[int(now / 100)] += n;
+                if (f.credit < 10240) break;
+                f.credit = 0;
+            }
+        };
+        QElapsedTimer t;
+        t.start();
+        qint64 threadNext = 0, lastBt = 0, lastPoll = 0, btMoveMs = 0, btGap = 100;
+        double btOwed = 0;
+        int budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent), stalls = 0, ticks = 0;
+        while (t.elapsed() < kEndMs) {
+            const qint64 now = t.elapsed();
+            if (btOn) {
+                if (now - btMoveMs >= 10) {
+                    const double n = double(budget) * double(now - btMoveMs) / 1000.0;
+                    btOwed += n;
+                    btBy100[int(now / 100)] += qint64(n);
+                    btMoveMs = now;
+                }
+                if (now - lastBt >= btGap) {
+                    const qint64 n = qint64(btOwed);
+                    btOwed -= double(n);
+                    if (n > 0) lim.accountTraffic(mx::RateLimiter::Up, mx::Net::BitTorrent, n, n);
+                    lim.reportFlows(mx::RateLimiter::Up, mx::Net::BitTorrent, 8);
+                    lastBt = now;
+                    btGap = 100 + next(16);
+                }
+                if (now - lastPoll >= 200) {
+                    budget = lim.budgetBps(mx::RateLimiter::Up, mx::Net::BitTorrent);
+                    lastPoll = now;
+                }
+            }
+            if (late) {   // the window's thread: all uploads at its turns
+                if (now >= threadNext) {
+                    for (int i = 0; i < flows; ++i) turn(i, now);
+                    ++ticks;
+                    const bool stall = next(stallEvery) == 0;
+                    if (stall) ++stalls;
+                    threadNext = now + (stall ? 300 + next(2701) : 100 + next(151));
+                }
+            } else {
+                for (int i = 0; i < flows; ++i) {
+                    if (now < fl[i].nextMs) continue;
+                    fl[i].nextMs = now + (i == 0 ? gap : 40);
+                    turn(i, now);
+                }
+            }
+            QThread::msleep(2);
+        }
+        const int bins = kEndMs / 100;
+        QList<double> tot(bins, 0);
+        for (int k = 0; k < bins; ++k) {
+            double s = double(btBy100[k]);
+            for (const F &f : fl) s += double(f.by100[k]);
+            tot[k] = s;
+        }
+        auto win = [&](int fromBin, int n) {
+            double s = 0;
+            for (int k = fromBin; k < fromBin + n; ++k) s += tot[k];
+            return s / (n / 10.0) / limit;
+        };
+        double w1 = 0, w2 = 0, w10 = 0;
+        int over11 = 0, over12 = 0, windows = 0;
+        for (int k = kFrom / 100; k + 10 <= bins; ++k, ++windows) {
+            const double r = win(k, 10);
+            w1 = qMax(w1, r);
+            if (r > 1.1) ++over11;
+            if (r > 1.2) ++over12;
+        }
+        for (int k = kFrom / 100; k + 20 <= bins; ++k) w2 = qMax(w2, win(k, 20));
+        for (int k = kFrom / 100; k + 100 <= bins; ++k) w10 = qMax(w10, win(k, 100));
+        const double avg = win(kFrom / 100, bins - kFrom / 100);
+        QStringList each;
+        QList<double> r;
+        for (const F &f : fl) {
+            qint64 n = 0;
+            for (int k = kFrom / 100; k < bins; ++k) n += f.by100[k];
+            r << double(n) / ((kEndMs - kFrom) / 1000.0) / 1024;
+            each << QString::number(r.back(), 'f', 1);
+        }
+        qInfo("REVI69C late (%s) %d s: uploads KiB/s %s%s; long average %.3f of the limit, worst 1 s %.3f, 2 s %.3f, 10 s %.3f; "
+              "1 s windows over 1.1: %d of %d (%.1f %%), over 1.2: %d; thread turns %d, stalls %d",
+              QTest::currentDataTag(), secsRun, qPrintable(each.join(QLatin1Char(' '))),
+              btOn ? qPrintable(QStringLiteral(", BitTorrent %1").arg(double(std::accumulate(btBy100.begin() + kFrom / 100, btBy100.end(), qint64(0))) / ((kEndMs - kFrom) / 1000.0) / 1024, 0, 'f', 1)) : "",
+              avg, w1, w2, w10, over11, windows, 100.0 * over11 / qMax(1, windows), over12, ticks, stalls);
+        // the long run never above the limit (the catch-up gives tokens that accrued, never more)
+        QVERIFY2(avg <= 1.01, "the long average over the limit");
+        if (secsRun >= 12) QVERIFY2(w10 <= 1.04, "10 s over the limit");
+        // [i69b-618] r3 the hard cap (CoreRateLimiter::kWinCap): see the head of this function
+        QVERIFY2(w1 <= 1.16, "a second over the hard cap");
+        const auto wc = lim.waitChecks();   // as in lateTurns
+        qInfo("REVI69C late (%s): waitingOwn's running sum checked %lld times, under the loop %lld times, over it by at most %.2f of the bucket",
+              QTest::currentDataTag(), wc.checks, wc.under, wc.overMax);
+        QCOMPARE(wc.under, qint64(0));
+        if (flows > 1) QVERIFY(wc.checks > 0);
+        if (mode == QLatin1String("gamer")) {   // one that is refused and comes back late gets its part, not more
+            const double others = (r[1] + r[2] + r[3]) / 3;
+            QVERIFY2(r[0] <= 1.1 * others, "the late asker got more than the uploads on time");
+            QVERIFY2(avg >= 0.95, "what the late asker leaves was not used");
+        }
     }
 };
 

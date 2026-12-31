@@ -326,6 +326,7 @@ void TstPublishView::shutdownDuringCount()
         auto *owner = new QObject;   // RealCore: the view is its child and outlives the library
         auto *lib = new Library(&settings, &db);
         lib->start();
+        QTRY_VERIFY_WITH_TIMEOUT(lib->cacheLoaded(), 30000);   // [i77c-618] read on the scan's thread
         auto *view = new PublishView(rig.nm, lib, owner);
         lib->setPublishView(view);
         if (round % 8 == 4)   // a slow disk: the read is surely still running when the library goes

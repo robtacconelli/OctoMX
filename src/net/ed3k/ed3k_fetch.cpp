@@ -84,7 +84,10 @@ void NodeListFetch::run(const QList<Source> &sources, const Accept &accept)
         return;
     }
     m_running = n;
-    for (int i = 0; i < n; ++i) fetchOne(m_spare.takeFirst());
+    // the run's sources are taken before any starts: one that fails at once takes the next spare in done()
+    const QList<Source> now = m_spare.mid(0, n);
+    m_spare.remove(0, n);
+    for (const Source &src : now) fetchOne(src);
 }
 
 void NodeListFetch::fetchOne(const Source &src)

@@ -9,6 +9,7 @@
 #include <QtCore/QFileInfo>
 #include <QtCore/QDateTime>
 #include <QtCore/QFile>
+#include <QtCore/QSaveFile>
 #include <QtCore/QTimeZone>
 #include <QtCore/QSet>
 
@@ -527,7 +528,8 @@ int applyLeftWord(DiskPlan &plan, const QList<qint64> &written, const QMap<int, 
     return proved;
 }
 
-DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs, ListMode mode, const ListLimits &limits, Stamps *stamps)
+DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs, ListMode mode, const ListLimits &limits, Stamps *stamps,
+                          Stays *stays)
 {
     DownloadDiskInfo di;
     di.known = true;
@@ -536,10 +538,22 @@ DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs, ListMode
     if (!planProblem(plan).isEmpty()) return di;   // [del2] when in doubt, the files stay
     const bool keptOnly = mode == ListMode::KeptOnly;
     const Claims claims(limits.claims);
+    // [i77e-618] a file of the plan on the disk that does not go: named with why (the caller's outcome counts it)
+    const auto stay = [stays](const QString &p, const char *why) {
+        if (!stays) return;
+        stays->paths << p;
+        stays->why << QString::fromLatin1(why);
+    };
     // [del2] a file the delete may take: not claimed by another download, not changed after the limit (links: stay)
     const auto mayTake = [&](const QFileInfo &fi) {
-        if (claims.covers(fi.absoluteFilePath())) return false;
-        if (limits.notAfterMs > 0 && (isLink(fi) || changedAtMs(fi) > limits.notAfterMs)) return false;
+        if (claims.covers(fi.absoluteFilePath())) {
+            stay(fi.absoluteFilePath(), "another download's");
+            return false;
+        }
+        if (limits.notAfterMs > 0 && (isLink(fi) || changedAtMs(fi) > limits.notAfterMs)) {
+            stay(fi.absoluteFilePath(), isLink(fi) ? "a link" : "changed after the delete was asked");
+            return false;
+        }
         return true;
     };
     QStringList own, kept;
@@ -568,17 +582,20 @@ DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs, ListMode
                     d = up;
                 }
             }
-            bool stays = !plan.ownKnown || pre.contains(rel);
+            const bool unknown = !plan.ownKnown, there = pre.contains(rel);
+            bool before = unknown || there;
             // [own2-612] nothing of it written by this download: it goes only as proven its own
-            const auto up = stays ? plan.unproven.constEnd() : plan.unproven.constFind(rel);
-            if (keptOnly && !stays && up == plan.unproven.constEnd()) continue;   // only the files that stay are looked at
+            const auto up = before ? plan.unproven.constEnd() : plan.unproven.constFind(rel);
+            if (keptOnly && !before && up == plan.unproven.constEnd()) continue;   // only the files that stay are looked at
             if (!onDisk(p)) continue;
             const QFileInfo fi(p);
-            if (up != plan.unproven.constEnd() && !provenOwn(p, fi, up->toMap(), plan.takenMs, keptOnly, mode == ListMode::Dispose || limits.readContent, limits))
-                stays = true;
+            const bool unproven = up != plan.unproven.constEnd()
+                                  && !provenOwn(p, fi, up->toMap(), plan.takenMs, keptOnly, mode == ListMode::Dispose || limits.readContent, limits);
             // [del2] below a link or junction (the file is elsewhere), a folder at a file's path, a junction there
-            if (stays || linkBetween(save, p, linkCache) || (fi.isDir() && !fi.isSymLink()) || fi.isJunction()) {
+            if (before || unproven || linkBetween(save, p, linkCache) || (fi.isDir() && !fi.isSymLink()) || fi.isJunction()) {
                 kept << p;
+                // [i77e-618] r2: the words of Download::keptWhy
+                stay(p, there ? "there before it" : unknown || unproven ? "cannot tell whether this download created it" : "below a link or not a file");
                 continue;
             }
             if (keptOnly) continue;
@@ -614,6 +631,7 @@ DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs, ListMode
             di.folder = fi.absolutePath();
             if (plan.adopted) {
                 kept << p;
+                stay(p, "there before it");
             } else if (keptOnly) {
                 break;
             } else if (fi.isFile() && !fi.isJunction() && (plan.size <= 0 || fi.size() == plan.size)) {
@@ -623,6 +641,7 @@ DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs, ListMode
                 di.bytes = trash::allocatedSize(p);   // [del-611] what its delete frees
             } else {
                 kept << p;
+                stay(p, "not its size or not a file");
             }
         }
         break;
@@ -635,6 +654,7 @@ DownloadDiskInfo listDisk(const DiskPlan &plan, QStringList *pruneDirs, ListMode
             di.folder = fi.absolutePath();
             if ((fi.isDir() && !fi.isSymLink()) || fi.isJunction()) {   // [del2] never a folder
                 kept << p;
+                stay(p, "below a link or not a file");
             } else if (keptOnly || mayTake(fi)) {
                 own << p;
                 if (stamps) stamps->insert(p, stampOf(p));
@@ -1156,7 +1176,7 @@ DisposeDone runDispose(const DisposeJob &job, const std::atomic<bool> *stop, con
         prune.clear();
         ListLimits limits = job.limits;
         limits.stop = closing ? closing : stop;   // [own2-612] a long read (DiskPlan::unproven "zeros") ends: the file stays
-        const DownloadDiskInfo di = listDisk(job.plan, &prune, ListMode::Dispose, limits, &out.stamps);
+        const DownloadDiskInfo di = listDisk(job.plan, &prune, ListMode::Dispose, limits, &out.stamps, &out.stays);
         cut = limits.stop && limits.stop->load();   // (not everything may have been looked at)
         paths = di.paths;
         out.folder = di.folder;
@@ -1235,6 +1255,27 @@ DisposeDone runDispose(const DisposeJob &job, const std::atomic<bool> *stop, con
     out.disposeMs = t.elapsed();
     out.stopped = (stop && stop->load()) || cut;
     return out;
+}
+
+SaveOutcome saveIfChanged(const QString &path, const QByteArray &bytes, SavedFile *last, qint64 *writeMs)
+{
+    if (writeMs) *writeMs = 0;
+    if (last->known && last->bytes == bytes) {
+        const mx::FileIdentity now = mx::fileIdentityOf(path);
+        if (now.sameFile(last->id) && now.size == last->id.size && now.ctimeTrusted && now.changed != 0 && now.changed == last->id.changed)
+            return SaveOutcome::Same;
+    }
+    last->forget();
+    QElapsedTimer t;
+    t.start();
+    QSaveFile f(path);
+    const bool ok = f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size() && f.commit();
+    if (writeMs) *writeMs = t.elapsed();
+    if (!ok) return SaveOutcome::Failed;
+    last->id = mx::fileIdentityOf(path);
+    last->known = last->id.known;
+    if (last->known) last->bytes = bytes;
+    return SaveOutcome::Written;
 }
 
 Disposer::Disposer()

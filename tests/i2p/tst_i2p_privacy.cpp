@@ -9,6 +9,7 @@
 #include <QtCore/QProcess>
 #include <QtCore/QSemaphore>
 #include <QtCore/QUrlQuery>
+#include <QtNetwork/QNetworkInterface>
 #include <QtNetwork/QTcpServer>
 
 #include "engine_env.h"
@@ -573,6 +574,37 @@ private slots:
         types.removeAll(QStringLiteral("hello"));
         QCOMPARE(types, QStringList());
         QVERIFY2(peer.topics.filter(QStringLiteral("mx/search")).isEmpty() && peer.topics.filter(QStringLiteral("mx/hashlinks")).isEmpty(), qPrintable(peer.topics.join(QLatin1Char(','))));
+    }
+
+    // [addr-618] "also over I2P": the hello on a link that runs over I2P tells the I2P destination alone (it told the
+    // clear-net addresses, loopback and home network among them, before). What is flooded to the whole mesh (presence,
+    // relay requests) carries the clear-net addresses as in 6.17, so that clear-net users reach the user: whoever sees
+    // both can link the two by the node id (the release notes say so)
+    void alsoTellsOnlyItsDestinationOverI2p()
+    {
+        // [winrows-618] wine 10: GetAdaptersAddresses with GAA_FLAG_INCLUDE_PREFIX answers ERROR_INVALID_DATA, so Qt lists no
+        // adapter and the program has no clear-net address to tell
+        if (QNetworkInterface::allAddresses().isEmpty()) QSKIP("this system lists no network adapter (wine): there is no clear-net address to tell");
+        FakeSam sam;
+        WirePeer w(sam, fresh(QStringLiteral("addr-also-w")));
+        HiddenCore c(fresh(QStringLiteral("addr-also")), &sam, {}, QStringLiteral("also"));
+        QVERIFY(w.linkTo(c.ovl));
+        QTRY_VERIFY_WITH_TIMEOUT(!w.told().filter(QStringLiteral("presence ")).isEmpty(), 15000);
+        w.quiet();   // (a relay request takes the presence's list: OverlayPlugin::tellToEveryone)
+        QStringList told;
+        for (const QJsonObject &o : std::as_const(w.got))
+            for (const QJsonValue &v : o.value(QStringLiteral("addrs")).toArray()) told << o.value(QStringLiteral("t")).toString() + QLatin1Char(' ') + v.toString();
+        for (const QJsonObject &o : std::as_const(w.bodies))
+            for (const QJsonValue &v : o.value(QStringLiteral("addrs")).toArray()) told << o.value(QStringLiteral("t")).toString() + QLatin1Char(' ') + v.toString();
+        qInfo().noquote() << "told over I2P:" << told.join(QStringLiteral(", "));
+        QVERIFY2(!told.filter(QStringLiteral("hello ")).isEmpty() && !told.filter(QStringLiteral("presence ")).isEmpty(), qPrintable(told.join(QLatin1Char(' '))));
+        bool clearNetInPresence = false;
+        for (const QString &t : std::as_const(told)) {
+            const bool i2p = ovl::I2pNode::isI2pAddress(t.section(QLatin1Char(' '), 1));
+            if (t.startsWith(QLatin1String("hello "))) QVERIFY2(i2p, qPrintable(QStringLiteral("a clear-net address in the hello over I2P: ") + t));
+            if (t.startsWith(QLatin1String("presence ")) && !i2p) clearNetInPresence = true;
+        }
+        QVERIFY2(clearNetInPresence, qPrintable(QStringLiteral("the presence carries no clear-net address: ") + told.join(QLatin1Char(' '))));
     }
 
     // 4, 5: what can be asked has one answer, whatever the user's settings, lists and uploads are

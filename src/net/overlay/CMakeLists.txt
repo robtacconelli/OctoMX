@@ -33,6 +33,7 @@ set(RATS_VERSION_OVERRIDE 3.0.6)   # shallow clone has no tags; do not depend on
 # changes; the checkout stays at the pin (one checkout serves every tree). one-family-dials: a node bound to an address
 # of one family dials no address of the other that a peer, peers.json or peer exchange names. [net-612]
 # seen-after-validation: a gossip message is marked seen once a copy of it is valid (a broken copy hid the good one)
+# pex-dials-public-only: with public_only, peer exchange also dials no private or loopback address a peer names [priv-618]
 set(_rats_src ${MX_LIBRATS_DIR})
 file(GLOB _rats_patches CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/librats-patches/*.patch)
 if(_rats_patches)
@@ -93,6 +94,8 @@ set(MX_OVERLAY_SOURCES
     overlay_search.cpp
     overlay_transfer.h
     overlay_transfer.cpp
+    handed_order.h       # [upspeed-618] r2 whose bytes a link still holds: the Speed column of each upload
+    handed_order.cpp
     overlay_probe.cpp     # [diag-1] Connection Test: diagnostics + "probe my ports"
     overlay_map.cpp       # [maps-1] the network's map
 )

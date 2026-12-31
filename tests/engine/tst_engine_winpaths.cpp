@@ -104,7 +104,9 @@ int indexOf(const Fixture &f, int k)
 
 QString magnetOf(const Fixture &f) { return QStringLiteral("magnet:?xt=urn:btih:%1&dn=Ready%20Queue").arg(f.tid); }
 
-// one file of the torrent from Search, found on eD2k, with the torrent as its source "BT (inside ...)"
+// one file of the torrent from Search, found by name and size on a network that tells no file hash, with the torrent as
+// its source "BT (inside ...)": the torrent may take it over. (Found with a file hash of its own, eD2k's or SHA-1, the
+// file keeps that hash as its judge: the torrent another party named beside it is a hint and never takes it over)
 SearchHit insideHit(const Fixture &f, int k)
 {
     const int idx = indexOf(f, k);
@@ -112,7 +114,6 @@ SearchHit insideHit(const Fixture &f, int k)
     h.key = QStringLiteral("file-%1").arg(k);
     h.fileName = QFileInfo(kFiles.at(k)).fileName();
     h.size = kSizes.at(k);
-    h.hashes = hashesOf(f.data.at(k), 3);
     SearchSource s;
     s.net = Net::BitTorrent;
     s.uri = magnetOf(f) + QStringLiteral("&so=%1").arg(idx);

@@ -60,6 +60,43 @@ class TstMapKad : public QObject {
         for (const MapHit &h : c->hits()) l << h.tipText();
         return l;
     }
+    // [kadfit-618] the cells of the routing table: one for each contact, at most ten a zone
+    int cellsOfTable() const
+    {
+        const NetworkMap m = map();
+        int want = 0;
+        for (const km::Zone &z : m.detail.get<km::Figures>()->zones) want += qMin(10, z.count());
+        return want;
+    }
+    // [kadfit-618] the routing table drawn at `size`: nothing outside it (no mark, no word); its `want` cells under the
+    // "10", or in a canvas too low for ten rows fewer under a "..."; lower than a line of text nothing at all. Empty: all
+    // right
+    QString tableLies(const QSize &size, int want) const
+    {
+        maptest::TextLog log(size.expandedTo(QSize(1, 1)));
+        QList<MapHit> hits;
+        {
+            QPainter p(&log);
+            p.setFont(m_table->font());
+            m_table->painter()(p, QRect(QPoint(0, 0), size), hits);
+        }
+        const QRectF all(QPointF(0, 0), QSizeF(size));
+        int drawn = 0;
+        for (const MapHit &h : std::as_const(hits)) {
+            if (!maptest::inside(all, h))
+                return QStringLiteral("drawn outside: %1,%2 %3 x %4").arg(QString::number(h.area.x()), QString::number(h.area.y()), QString::number(h.area.width()), QString::number(h.area.height()));
+            if (h.look.isMark()) ++drawn;
+        }
+        QStringList texts;
+        for (const auto &[text, box] : log.places()) {
+            if (!all.adjusted(-0.5, -0.5, 0.5, 0.5).contains(box.adjusted(0.5, 0.5, -0.5, -0.5))) return QStringLiteral("\"%1\" leaves it").arg(text);
+            texts << text;
+        }
+        const bool more = texts.contains(QStringLiteral("...")), ten = texts.contains(QStringLiteral("10"));
+        if (size.height() < QFontMetrics(m_table->font()).height()) return hits.isEmpty() && texts.isEmpty() ? QString() : QStringLiteral("drawn lower than a line");
+        if ((drawn == want && ten && !more) || (more && !ten && drawn > 0 && drawn < want)) return {};
+        return QStringLiteral("%1 of %2 cells drawn; %3").arg(QString::number(drawn), QString::number(want), texts.join(QLatin1Char('|')));
+    }
     void click(MapCanvas *c, const QRectF &area) { QTest::mouseClick(c, Qt::LeftButton, {}, (area.center() + c->contentsRect().topLeft()).toPoint()); }
 
     void open()
@@ -721,16 +758,9 @@ private slots:
                     const QString where = QStringLiteral("%1, %2 px, %3: %4 px").arg(QLatin1String(theme)).arg(s.width()).arg(c->objectName()).arg(pane->width());
                     const QRectF all(QPointF(0, 0), QSizeF(c->contentsRect().size()));
                     QVERIFY2(!c->hits().isEmpty(), qPrintable(where));
-                    // [mac-617] a KNOWN FAULT of 6.17, kept visible: the routing table needs its ten rows of at least two lines
-                    // each and its line of words under them (KadView::tableLayout: pitch >= 2 lines); a canvas lower than
-                    // that draws the top rows above itself, cut off. It is lower in a window under about 500 px of the design
-                    // high (1,000 px at 200 %): the Mac runners' 970 px work area at 200 %. Expected to fail exactly there, so
-                    // the row turns red (XPASS) once the table keeps inside its canvas
-                    const bool tableTooLow = c == m_table && all.height() < QFontMetrics(c->font()).height() + S(2) + 1 + 10 * 2 * uiLine();
+                    // [kadfit-618] also where the screen is lower than the window (the Mac runners' 970 px at 200 %): the
+                    // routing table keeps inside its canvas (6.17 drew its top rows above it, lowWindows below)
                     const bool allInside = std::all_of(c->hits().cbegin(), c->hits().cend(), [&](const MapHit &h) { return maptest::inside(all, h); });
-                    if (tableTooLow)
-                        QEXPECT_FAIL("", "known fault of 6.17: the Kad routing table draws its top rows above a canvas lower than its ten rows "
-                                         "of two lines (a window under about 500 px of the design high)", Continue);
                     QVERIFY2(allInside, qPrintable(QStringLiteral("%1, canvas %2 px high").arg(where).arg(all.height())));
                     QVERIFY2(pane->legendFits(), qPrintable(where));
                     int checked = 0;                                    // drawn in the colours of this theme
@@ -738,6 +768,32 @@ private slots:
                     QVERIFY2(wrong.isEmpty() && (checked > 0 || !asked), qPrintable(where + QLatin1String(": ") + wrong));
                 }
             }
+        }
+        // [kadfit-618] the low windows (maptest::lowWindowLies): 6.17 drew the table's top rows above its canvas in a window
+        // under about 480 px of the design high. The table shows a cell for each contact a column has room for, or, where
+        // the canvas is too low for its ten rows, the rows it has room for under a "..."
+        if (scale == 1.25) return;
+        if (qEnvironmentVariableIsSet("MX_MAP_SHOTS")) {               // pictures for the eye (maptest::saveShot), light
+            const QSize window = scale == 2.0 ? QSize(1920, 970) : scale == 1.0 ? QSize(800, 400) : QSize();
+            m_app.core->settings()->setValue(QStringLiteral("ui/colorTheme"), QStringLiteral("light"));
+            if (window.isValid()) {
+                m_app.mw->resize(window);
+                QTest::qWait(20);
+                maptest::saveShot(m_tab, QStringLiteral("kad-%1-%2x%3").arg(QString::number(qRound(scale * 100)), QString::number(m_app.mw->width()),
+                                                                             QString::number(m_app.mw->height())));
+            }
+        }
+        m_app.mw->resize(SS(800, 600));
+        const int cells = cellsOfTable();
+        const auto rowsShown = [this, cells](MapCanvas *c) { return c == m_table ? tableLies(c->contentsRect().size(), cells) : QString(); };
+        const QString low = maptest::lowWindowLies(m_app.mw, m_tab, rowsShown);
+        QVERIFY2(low.isEmpty(), qPrintable(low));
+        // and at every height up to that of its ten rows of two lines with the words under them (a pane can be lower than
+        // the window gives it: a splitter)
+        const int width = m_table->contentsRect().width(), roomy = QFontMetrics(m_table->font()).height() + S(2) + 1 + 10 * 2 * uiLine() + S(8);
+        for (int h = 0; h <= roomy; ++h) {
+            const QString lies = tableLies(QSize(width, h), cells);
+            QVERIFY2(lies.isEmpty(), qPrintable(QStringLiteral("%1 x %2: %3").arg(QString::number(width), QString::number(h), lies)));
         }
     }
 

@@ -168,4 +168,7 @@ signals:
 // Factory. The returned object is-a NetworkPlugin, TorrentBackend and BitTorrentControl.
 NetworkPlugin *createBitTorrentPlugin(QObject *parent = nullptr);
 
+// [i77-618] tests: how many BitTorrent plugins of the process hold a shared list they have not taken yet (its paths are
+// asked off the window's thread first)
+int btListsWaitingForTests();
 } // namespace mx

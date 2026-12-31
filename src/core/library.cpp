@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "mx/value_formats.h"
 #include "core/library.h"
+#include "core/one_pass.h"
 #include "core/profile_sweep.h"
 #include "mx/file_fate.h"
 #include "core/publish_view.h"
@@ -9,6 +10,7 @@
 #include "core/dao.h"
 #include "core/database.h"
 #include "core/log.h"
+#include "core/hash_keep.h"
 #include "core/media_info.h"
 
 #include "mx/log_text.h"
@@ -17,6 +19,7 @@
 #include "mxhash/multi_hasher.h"
 
 #include <QtConcurrent/QtConcurrentRun>
+#include <QtCore/QStorageInfo>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDateTime>
 #include <QtCore/QDeadlineTimer>
@@ -34,12 +37,15 @@
 #include <QtCore/QUuid>
 
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
+
+#include <string>
 #else
 #include <sys/stat.h>
 #endif
@@ -52,6 +58,12 @@ struct Library::ScanItem {
     qint64 mtimeMs = 0;
     bool cached = false;
     LibraryRecord rec;
+    // [hashkeep-618] what core/hash_keep.h decided for a file whose record differs (Keep), why, and where its record was
+    enum Keep { KeepNone, KeepAdopt, KeepChanging, KeepRehash, KeepMoved };
+    Keep keep = KeepNone;
+    hashkeep::Why why = hashkeep::Why::None;
+    QString root;        // its shared folder
+    QString movedFrom;   // the record's path before (rule 4)
 };
 
 struct Library::ScanResult {
@@ -73,6 +85,9 @@ struct Library::ScanResult {
     QList<SharedFile> missing;   // cached files missing below a shared folder (90 days: awayFiles())
     QString gap;           // why not (no names)
     int stamped = 0, expired = 0;   // hash cache rows of files outside the shares: stamped now, gone after 90 days
+    hashkeep::Counts keep;          // [hashkeep-618]
+    QList<hashkeep::Quorum> quorums;   // [hashkeep-618] of the shared folders where a recorded file's time changed
+    QHash<QString, hashkeep::Volume> volumes;   // [hashkeep-618] shared folder that is there -> its volume now
 };
 
 struct Library::HashResult {
@@ -92,6 +107,8 @@ struct Library::HashResult {
     QList<QByteArray> ed2kParts;
     QList<QByteArray> aichParts;
     MediaInfo media;
+    int passKinds = 0;          // [onepass-618] asked of the read beyond the hashes (FilePass kinds)
+    FilePass pass;              // ... and what it gave (kinds 0: nothing)
 };
 
 namespace {
@@ -117,6 +134,76 @@ int minuteMs()
     const int t = qEnvironmentVariableIntValue("MX_TEST_MINUTE_MS", &ok);
     return ok && t > 0 ? t : 60 * 1000;
 }
+
+// [hashkeep-618] how long a file whose time changed must have been still before it is read (two minutes), and
+// how long a new file waits after its last write before it is read (10 s: a file still being copied in)
+qint64 keepStillMs()
+{
+    return 2 * qint64(minuteMs());
+}
+qint64 newFileStillMs()
+{
+    // MX_TEST_NEW_FILE_MS: the tests that write their files a moment before the library lists them (0: no wait)
+    bool ok = false;
+    const int t = qEnvironmentVariableIntValue("MX_TEST_NEW_FILE_MS", &ok);
+    return ok && t >= 0 ? t : minuteMs() / 6;
+}
+
+hashkeep::Known knownOf(const LibraryRecord &r)
+{
+    hashkeep::Known k;
+    k.size = r.size;
+    k.mtimeMs = r.mtimeMs;
+    return k;
+}
+
+// [hashkeep-618] the record takes a time a system gave the file: its distance from the last write to the reading moves
+// with it; after a time zone step it is a record of the UTC offset now
+void adoptTime(LibraryRecord &r, qint64 mtimeMs, int utcOffsetS)
+{
+    if (r.hashedAt.isValid()) r.hashedAt = r.hashedAt.addMSecs(mtimeMs - r.mtimeMs);
+    r.mtimeMs = mtimeMs;
+    r.utcOffsetS = utcOffsetS;
+}
+
+#ifdef Q_OS_WIN
+// [hashkeep-618] round 5: the volume's serial number, which a format gives anew; its own, not file_fate's drive identity
+// (that one is the volume GUID path again, as 6.17 noted it: Windows makes it per install, another computer or a
+// reinstall gives the same stick another one). None for a serial of 0 or when it cannot be read
+QString volumeSerialOf(const QString &root)
+{
+    std::wstring r = QDir::toNativeSeparators(root).toStdWString();
+    if (r.empty()) return QString();
+    if (r.back() != L'\\') r.push_back(L'\\');
+    DWORD serial = 0;
+    const UINT was = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);   // no "insert a disk" box
+    const BOOL got = GetVolumeInformationW(r.c_str(), nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
+    SetErrorMode(was);
+    if (!got || serial == 0) return QString();
+    return QStringLiteral("serial:") + QStringLiteral("%1").arg(qulonglong(serial), 8, 16, QLatin1Char('0')).toUpper();
+}
+#endif
+
+// [hashkeep-618] a shared folder's volume: its file system type and its identity, used only by the kept hashes (kv
+// hashkeepVolume, the FAT step). Windows: the volume serial (volumeSerialOf), none for a remote drive. Linux, macOS: the
+// file system's UUID as file_fate reads it ("uuid:"; "fsid:" when Linux has no /dev/disk/by-uuid link yet, a device
+// number that hash_keep never takes as stable: a flip between the two gives "not known", so files are read, never cut)
+hashkeep::Volume volumeOfFolder(const QString &folder)
+{
+    const QStorageInfo st(folder);
+#ifdef Q_OS_WIN
+    hashkeep::Volume v{QString::fromLatin1(st.fileSystemType()), QString(), false};
+    // on Windows the type name of a network drive is the server's: a remote drive or a UNC path is never a local one
+    const QString root = QDir::toNativeSeparators(st.rootPath());
+    v.remote = folder.startsWith(QLatin1String("//")) || folder.startsWith(QLatin1String("\\\\"))
+               || GetDriveTypeW(reinterpret_cast<const wchar_t *>(root.utf16())) == DRIVE_REMOTE;
+    if (!v.remote) v.identity = volumeSerialOf(root);
+#else
+    hashkeep::Volume v{QString::fromLatin1(st.fileSystemType()), volumeIdentityOf(storageRootOf(folder + QStringLiteral("/."))), false};
+#endif
+    return v;
+}
+const QString kVolumeNs = QStringLiteral("hashkeepVolume");
 
 // [mine-614k] how long a file a download let go of stays held while its readings are refused: five minutes, as
 // mine-614b holds a file let go of when no scan comes. A virus scanner or a backup lets go of a file within seconds;
@@ -277,9 +364,40 @@ Library::Library(Settings *settings, Database *db, QObject *parent)
     if (types.isValid() && isLegacySharedTypeList(types.toStringList()))
         m_settings->setValue(keys::library::SharedTypes,
                              normalizeSharedTypeIds(types.toStringList(), m_settings->b(keys::library::ShareUnlistedTypes)));
-    m_scanPool.setMaxThreadCount(1);
+    m_scanPool->setMaxThreadCount(1);
+    m_busyLookPool->setMaxThreadCount(1);   // [i77-618]
+    m_spellPool->setMaxThreadCount(1);      // [i77c-618] review L6
+    // [onepass-618] the catch-up reads and the hand-over of what a read gave beyond the hashes
+    // r3: what a read gave goes to the networks only for a file offered now (a folder removed or a type unshared while
+    // it was read: the entry stays until the scan ends); else its hashes go nowhere and a waiting network asks again
+    m_onePass = new OnePass(m_gate, [this](const QString &p, SharedFile *out) { return sharedFileAt(p, out) && offeredNow(p); },
+                            [this](const FilePass &pass) {
+                                if (!pass.kinds || offeredNow(pass.path)) {
+                                    FilePass p = pass;
+                                    p.listsBefore = m_listsMade;
+                                    emit filePassed(p);
+                                    return;
+                                }
+                                qCInfo(lcLibrary) << "[onepass-618] the read of" << userText(pass.path)
+                                                  << "goes to no network: the file is not shared now";
+                                FilePass none;
+                                none.path = pass.path;
+                                none.size = pass.size;
+                                none.asked = pass.asked | pass.kinds;
+                                none.catchUp = pass.catchUp;
+                                emit filePassed(none);
+                            }, this);
     // [hash-1] the threads lower themselves (mx/background.h): what Qt's priorities do not reach
     applyHashSettings();
+    // [pub-618] round 3: the reading held back by the memory pressure (or no longer): the status says it at once, not
+    // only with the next file. Called under the gate's lock on a reading thread: posted (dropped once this is gone)
+    m_gate->setOnPressureHeld([this] {
+        QMetaObject::invokeMethod(this, [this] {
+            if (m_inFlight == 0 && m_hashQueue.isEmpty() && m_promptQueue.isEmpty()) return;
+            m_lastProgressMs = 0;
+            emitProgress(m_current);
+        }, Qt::QueuedConnection);
+    });
 
     m_updateTimer.setSingleShot(true);
     m_updateTimer.setInterval(500);
@@ -287,9 +405,13 @@ Library::Library(Settings *settings, Database *db, QObject *parent)
     m_pushTimer.setSingleShot(true);
     m_pushTimer.setInterval(2000);
     connect(&m_pushTimer, &QTimer::timeout, this, [this] {
+        if (!m_loaded) return;   // [i77c-618] takeCache pushes the first list
         QElapsedTimer t;
         t.start();
-        emit sharedFilesUpdated(sharedFiles());
+        ++m_listsMade;
+        const QList<SharedFile> list = sharedFiles();
+        emit sharedFilesUpdated(list);
+        noteFigures(int(list.size()));   // [libfix3-618]
         // [hash-1] with 100 000 files one push takes a second of the main thread, and hashing wants one
         // every 2 s for hours
         m_pushTimer.setInterval(pushIntervalMs(t.elapsed()));
@@ -334,8 +456,11 @@ Library::Library(Settings *settings, Database *db, QObject *parent)
 void Library::applyHashSettings()
 {
     const int threads = qBound(1, m_settings->i(keys::library::HashThreads), 8);
-    m_hashPool.setMaxThreadCount(threads);
-    m_promptPool.setMaxThreadCount(threads);
+    m_hashPool->setMaxThreadCount(threads);
+    // [onereader-618] the same number for ALL background reading (this hashing, the ed3k trees, the torrents of library
+    // seeds): at most that many files read at once (HashGate::setReaders); finished downloads are not counted
+    m_gate->setReaders(threads);
+    m_promptPool->setMaxThreadCount(threads);
     m_gate->setPaused(m_settings->b(keys::library::HashPaused));
     m_gate->setLimit(qint64(m_settings->i(keys::library::HashLimit)) << 20);
     m_gate->setLoad(m_settings->b(keys::library::HashGiveWay) ? m_load : HashGate::Load::None);
@@ -358,15 +483,34 @@ QString Library::hashingNote() const
     if (giveWay && m_load == HashGate::Load::Downloads) return MX_TR("slower while downloads run");
     // [hash-612] other programs use the disk, or memory is short; [hash-612c] only with library/hashByDisk
     if (m_settings->b(keys::library::HashByDisk) && m_gate->diskBusy()) return MX_TR("slower while the disk is busy");
+    // [pub-618] round 3: held back while programs wait for memory (HashGate::pressureHeld): a reading that stands still
+    // says why, with the same words
+    if (m_gate->pressureHeld()) return MX_TR("slower while the disk is busy");
     return QString();
 }
 
 Library::~Library()
 {
+    m_gate->setOnPressureHeld({});   // [pub-618] the pools' threads may still read: nothing is posted to this any more
     if (m_publishView)   // [pubview] no list read on a worker thread from here on
         m_publishView->stop();
     stop(5000);
-    if (m_scanning) {
+    // [i77c-618] review L7: no wait without an end. A task that did not end in stop()'s time (a read or a look at a drive
+    // that does not answer) is let go of with its pool: it holds what it touches (the gate, the look's state, copies of
+    // the rules and of the profile's clock; the scan and the cache read open their own database connection) and posts
+    // nothing after stop() (under the state's lock); its result is not taken
+    const auto letGo = [](std::unique_ptr<QThreadPool> &pool, int ms, const char *what) {
+        if (pool->waitForDone(ms)) return false;
+        qCWarning(lcLibrary) << what << "did not end at the end: let go of";
+        (void)pool.release();
+        return true;
+    };
+    const bool scanLeft = letGo(m_scanPool, 0, "the scan");
+    letGo(m_hashPool, 0, "a reading of the shares");
+    letGo(m_promptPool, 0, "a reading asked for");
+    letGo(m_busyLookPool, 2000, "a look at the folders of the downloads");
+    letGo(m_spellPool, 1000, "a look at a file asked for");
+    if (m_scanning && !scanLeft) {
         m_scanWatcher.waitForFinished();
         delete m_scanWatcher.result();
     }
@@ -378,7 +522,7 @@ void Library::start()
     if (m_started) return;
     m_started = true;
     m_stopped = false;
-    m_cancel = false;
+    m_look->cancel = false;
     // [mine-614k] a library is started once: m_started stays true after stop(), so this never runs again (no state of
     // the looks to renew)
     m_gate->reset();
@@ -398,48 +542,272 @@ void Library::start()
             else kv.remove(QStringLiteral("libraryKeptOut"), k);
         }
     }
+    {   // [libfix3-618] the figures of the last list, until the cache is taken in (one row of the kv table, as above)
+        // ("files bytes listed": the shared files as fileCount and totalBytes count them, and those the list offered)
+        const QList<QByteArray> v = KvStore(m_db).get(QStringLiteral("libraryFigures"), QStringLiteral("shared")).split(' ');
+        bool okN = false, okB = false, okL = false;
+        const qint64 n = v.value(0).toLongLong(&okN), b = v.value(1).toLongLong(&okB), listed = v.value(2).toLongLong(&okL);
+        if (v.size() == 3 && okN && okB && okL && n >= 0 && n <= std::numeric_limits<int>::max() && b >= 0 && listed >= 0
+            && listed <= std::numeric_limits<int>::max() && !m_loaded) {
+            m_noted = {n, b, listed};
+            m_lastListed = int(listed);
+            m_storedBytes = b;
+            m_storedListed = listed;
+            m_storedCount = n;
+        }
+    }
     loadFolderNets();   // [net-611] before any entry: each is stamped with them
     loadDriveNotes();
     // [iss-47] B6 a folder that is not there now: its cached files are kept, not offered (the scan looks again)
     QStringList offlineRoots;
     for (const SharedFolder &f : effectiveFolders())
         if (!QFileInfo(f.path).isDir()) offlineRoots << f.path;
-    // seed the in-memory list from the cache so plugins get the share list immediately
-    {
-        QWriteLocker l(&m_lock);
-        const QList<QRegularExpression> patterns = compilePatterns(m_settings->sl(keys::library::ExcludePatterns));
-        for (const LibraryRecord &r : m_dao->all()) {
-            // [set-1] the same rules as the scan (it used to take every cached file under a shared
-            // folder: an excluded, hidden or no longer shared type was offered until the scan ended)
-            if (r.hashes.ed2k.isEmpty() || r.size <= 0 || !isUnderSharedFolder(r.path, &patterns)) continue;   // [hot-603b] no empty file
-            Entry e;
-            e.file.path = r.path;
-            e.file.name = QFileInfo(r.path).fileName().normalized(QString::NormalizationForm_C);   // [mac-1] NFC (macOS: NFD names)
-            e.file.size = r.size;
-            e.file.mtime = QDateTime::fromMSecsSinceEpoch(r.mtimeMs);
-            e.file.type = mediaTypeForFileName(e.file.name);
-            e.file.durationSec = r.durationSec;
-            e.file.bitrateKbps = r.bitrateKbps;
-            e.file.sampleRateHz = r.sampleRateHz;
-            dropNonAudioMedia(e.file.type, &e.file.durationSec, &e.file.bitrateKbps, &e.file.sampleRateHz);
-            e.file.hashes = r.hashes;
-            e.file.hashed = true;
-            e.file.uploadedBytes = r.uploaded;
-            e.file.requests = r.requests;
-            e.ed2kParts = r.ed2kParts;
-            e.aichParts = r.aichParts;
-            e.offline = underAny(r.path, QSet<QString>(offlineRoots.cbegin(), offlineRoots.cend()));   // [iss-47] B6
-            stampLocked(e);   // [net-611]
-            m_entries.insert(r.path, e);
-            if (!e.offline) indexEntryLocked(e);
-        }
-    }
-    entriesChanged();   // [iss-64]
+    // seed the in-memory list from the cache so plugins get the share list soon. [i77c-618] read and built on the scan's
+    // thread (before the scan: one thread, in order), taken in by takeCache; the scan starts then
     setOfflineRoots(offlineRoots);
-    emitOfflineFiles();
     const int min = m_settings->i(keys::library::RescanIntervalMin);
     if (min > 0) m_rescanTimer.start(min * minuteMs());
-    scheduleUpdate();
+    m_rescanPending = true;   // (waitIdle waits for the load too)
+    const CacheRules rules = cacheRules();
+    const QSet<QString> offlineSet(offlineRoots.cbegin(), offlineRoots.cend());
+    const QString dbPath = m_db->path();
+    const std::atomic<bool> *cancel = &m_look->cancel;
+    const std::shared_ptr<LookState> lookState = m_look;
+    QPointer<Library> self(this);
+    m_scanPool->start([self, rules, offlineSet, offlineRoots, dbPath, cancel, lookState] {
+        background::lowerThread(background::Level::Low);
+        auto *c = new LoadedCache;
+        buildFromCache(dbPath, rules, offlineSet, c, cancel);
+        // [mine-614j] as the scan's posts: never after stop() has returned
+        std::lock_guard<std::mutex> l(lookState->mutex);
+        if (cancel->load() || lookState->stop.load()) {
+            delete c;
+            return;
+        }
+        QMetaObject::invokeMethod(qApp, [self, c, rules, offlineRoots] {
+            const std::shared_ptr<LoadedCache> own(c);
+            if (!self || self->m_stopped) return;
+            auto take = [self, own, rules, offlineRoots] {
+                if (self && !self->m_stopped) self->takeCache(own.get(), rules, offlineRoots);
+            };
+            if (self->m_holdCache) self->m_heldTake = take;   // [libfix-618] holdCacheForTest
+            else take();
+        }, Qt::QueuedConnection);
+    });
+}
+
+bool Library::CacheRules::operator==(const CacheRules &o) const
+{
+    if (folders.size() != o.folders.size()) return false;
+    for (qsizetype i = 0; i < folders.size(); ++i)
+        if (folders.at(i).path != o.folders.at(i).path || folders.at(i).recursive != o.folders.at(i).recursive) return false;
+    return excluded == o.excluded && patterns == o.patterns && hidden == o.hidden && typeIds == o.typeIds && otherExt == o.otherExt
+           && unlisted == o.unlisted && nets == o.nets;
+}
+
+Library::CacheRules Library::cacheRules() const
+{
+    CacheRules r;
+    r.folders = effectiveFolders();
+    r.excluded = m_excluded;
+    r.patterns = m_settings->sl(keys::library::ExcludePatterns);
+    r.hidden = m_settings->b(keys::library::ShareHidden);
+    r.typeIds = sharedTypes();
+    r.otherExt = otherExtensions();
+    r.unlisted = m_settings->b(keys::library::ShareUnlistedTypes);
+    r.nets = m_nets;
+    return r;
+}
+
+// [i77c-618] on the scan's thread: the rows of the hash cache, by the rules of isUnderSharedFolder() as they were at the
+// start (the same tests, with the copies of rules), each entry stamped and indexed in containers of its own
+void Library::buildFromCache(const QString &dbPath, const CacheRules &rules, const QSet<QString> &offline, LoadedCache *out,
+                             const std::atomic<bool> *cancel)
+{
+    if (dbPath.isEmpty()) return;
+    QElapsedTimer t;
+    t.start();
+    QHash<QString, LibraryRecord> rows;
+    {
+        const QString conn = QStringLiteral("mxlib-cache-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QSqlDatabase db = Database::openThreadConnection(dbPath, conn);
+        if (db.isValid()) rows = LibraryDao::loadAll(conn);
+        db = QSqlDatabase();
+        Database::closeThreadConnection(conn);
+    }
+    out->readMs = t.restart();
+    out->rows = int(rows.size());
+    const QList<QRegularExpression> patterns = compilePatterns(rules.patterns);
+    QHash<QString, bool> hiddenDirs;   // each folder asked once (Windows, macOS: a question to the disk)
+    auto under = [&](const QString &path) {
+        const QFileInfo fi(path);
+        const QString name = fi.fileName();
+        if (octomxWorkFile(name)) return false;   // [frag-611]
+        if (!fileMatchesSharedTypes(name, rules.typeIds, rules.otherExt, rules.unlisted)) return false;   // [glue-3]
+        for (const QRegularExpression &re : patterns)
+            if (re.match(name).hasMatch()) return false;
+        for (const SharedFolder &f : rules.folders) {
+            if (!(f.recursive ? isUnder(path, f.path) : fi.absolutePath() == f.path)) continue;
+            for (const QString &ex : rules.excluded)
+                if (isUnder(path, ex)) return false;
+            if (!rules.hidden) {
+                for (QString p = path; p.size() > f.path.size() && isUnder(p, f.path); p = QFileInfo(p).absolutePath()) {
+                    const bool folder = p.size() != path.size();
+                    if (folder) {
+                        if (const auto known = hiddenDirs.constFind(p); known != hiddenDirs.cend()) {
+                            if (*known) return false;
+                            continue;
+                        }
+                    }
+                    const QFileInfo pi(p);
+                    const bool isHidden = pi.fileName().startsWith(QLatin1Char('.')) || pi.isHidden();
+                    if (folder) hiddenDirs.insert(p, isHidden);
+                    if (isHidden) return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    };
+    out->entries.reserve(rows.size());
+    for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+        if (cancel && cancel->load()) return;
+        const LibraryRecord &r = it.value();
+        // [set-1] the same rules as the scan (it used to take every cached file under a shared
+        // folder: an excluded, hidden or no longer shared type was offered until the scan ended)
+        if (r.hashes.ed2k.isEmpty() || r.size <= 0 || !under(r.path)) continue;   // [hot-603b] no empty file
+        Entry e;
+        e.file.path = r.path;
+        e.file.name = QFileInfo(r.path).fileName().normalized(QString::NormalizationForm_C);   // [mac-1] NFC (macOS: NFD names)
+        e.file.size = r.size;
+        e.file.mtime = QDateTime::fromMSecsSinceEpoch(r.mtimeMs);
+        e.file.type = mediaTypeForFileName(e.file.name);
+        e.file.durationSec = r.durationSec;
+        e.file.bitrateKbps = r.bitrateKbps;
+        e.file.sampleRateHz = r.sampleRateHz;
+        dropNonAudioMedia(e.file.type, &e.file.durationSec, &e.file.bitrateKbps, &e.file.sampleRateHz);
+        e.file.hashes = r.hashes;
+        e.file.hashed = true;
+        e.file.uploadedBytes = r.uploaded;
+        e.file.requests = r.requests;
+        e.ed2kParts = r.ed2kParts;
+        e.aichParts = r.aichParts;
+        e.offline = underAny(r.path, offline);   // [iss-47] B6
+        e.file.netsOff = rules.nets.offAt(e.file.path);   // [net-611] (stampLocked)
+        if (!e.offline) {   // (indexEntryLocked)
+            const FileHashes &h = e.file.hashes;
+            addIndex(out->index, 'e', h.ed2k, e.file.path);
+            addIndex(out->index, 'a', h.aich, e.file.path);
+            addIndex(out->index, 's', h.sha1, e.file.path);
+            addIndex(out->index, 't', h.tth, e.file.path);
+            addIndex(out->index, '2', h.sha256, e.file.path);
+            addIndex(out->index, 'm', h.md5, e.file.path);
+        }
+        out->entries.insert(r.path, e);
+    }
+    out->buildMs = t.elapsed();
+}
+
+// [i77c-618] the window's thread: the entries built on the scan's thread swapped in (what came meanwhile, a file hashed
+// on request, stays as it is). A change of the rules meanwhile (a folder, an exclusion, a pattern: rare in that second)
+// is judged again here, with the rules as they are now
+void Library::takeCache(LoadedCache *c, const CacheRules &rules, const QStringList &offlineRoots)
+{
+    QElapsedTimer t;
+    t.start();
+    const bool again = !(rules == cacheRules());
+    {
+        QWriteLocker l(&m_lock);
+        if (again) {
+            const QList<QRegularExpression> patterns = compilePatterns(m_settings->sl(keys::library::ExcludePatterns));
+            QHash<QString, bool> hiddenDirs;
+            for (auto it = c->entries.begin(); it != c->entries.end();) {
+                if (isUnderSharedFolder(it.key(), &patterns, &hiddenDirs)) {
+                    stampLocked(*it);
+                    ++it;
+                    continue;
+                }
+                const FileHashes &h = it->file.hashes;
+                const std::pair<char, const QByteArray *> kinds[] = {{'e', &h.ed2k}, {'a', &h.aich}, {'s', &h.sha1},
+                                                                     {'t', &h.tth}, {'2', &h.sha256}, {'m', &h.md5}};
+                for (const auto &k : kinds)
+                    if (!k.second->isEmpty()) c->index.remove(k.first + *k.second, it.key());
+                it = c->entries.erase(it);
+            }
+        }
+        QSet<QString> fresh;   // [i77d-618]
+        for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it) {   // what came meanwhile wins
+            Entry e = it.value();
+            if (const auto old = c->entries.constFind(it.key()); old != c->entries.cend()) {
+                const FileHashes &h = old->file.hashes;
+                const std::pair<char, const QByteArray *> kinds[] = {{'e', &h.ed2k}, {'a', &h.aich}, {'s', &h.sha1},
+                                                                     {'t', &h.tth}, {'2', &h.sha256}, {'m', &h.md5}};
+                for (const auto &k : kinds)
+                    if (!k.second->isEmpty()) c->index.remove(k.first + *k.second, it.key());
+                // [i77d-618] review LOW 3: with its totals (read anew meanwhile it began at 0; the database keeps them)
+                e.file.uploadedBytes += old->file.uploadedBytes;
+                e.file.requests += old->file.requests;
+            }
+            fresh.insert(it.key());
+            c->entries.insert(it.key(), e);
+            if (!it->offline) {
+                const FileHashes &h = it->file.hashes;
+                addIndex(c->index, 'e', h.ed2k, it.key());
+                addIndex(c->index, 'a', h.aich, it.key());
+                addIndex(c->index, 's', h.sha1, it.key());
+                addIndex(c->index, 't', h.tth, it.key());
+                addIndex(c->index, '2', h.sha256, it.key());
+                addIndex(c->index, 'm', h.md5, it.key());
+            }
+        }
+        m_entries.swap(c->entries);
+        m_index.swap(c->index);
+        m_loaded = true;
+        m_storedCount = -1;   // [libfix3-618] the entries count from here on
+        m_storedBytes = -1;
+        m_storedListed = -1;
+        // [i77d-618] review LOW 4: deleted or renamed in OctoMX during the load (forgetPaths, renamePaths: no entry then);
+        // the read may hold the old names. Not what came meanwhile (a new file under an old name)
+        for (const auto &mv : std::as_const(m_inLoad)) {
+            QStringList keys;
+            for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it)
+                if (!fresh.contains(it.key()) && isUnder(it.key(), mv.first)) keys << it.key();
+            for (const QString &k : std::as_const(keys)) {
+                Entry e = m_entries.take(k);
+                unindexLocked(e);
+                const QString np = mv.second + k.mid(mv.first.size());
+                if (mv.second.isEmpty() || m_entries.contains(np)) continue;   // deleted; or read under its new name
+                e.file.path = np;
+                e.file.name = QFileInfo(np).fileName().normalized(QString::NormalizationForm_C);   // [mac-1]
+                e.file.type = mediaTypeForFileName(e.file.name);
+                stampLocked(e);
+                if (e.file.hashed && !e.offline) indexEntryLocked(e);
+                m_entries.insert(np, e);
+            }
+        }
+        m_inLoad.clear();
+        // [i77d-618] review LOW 1: let go of by a download during the load (setBusyPaths marked no entry then): not
+        // offered until compared with the disk, as at any release
+        for (auto it = m_entries.constBegin(); !m_released.isEmpty() && it != m_entries.constEnd(); ++it)
+            if (!it->offline && !busyLocked(it.key()))
+                for (auto r = m_released.cbegin(); r != m_released.cend(); ++r)
+                    if (isUnder(it.key(), r.key())) {
+                        m_afterBusy.insert(it.key(), AfterBusy{r.value(), true});
+                        m_toLook.insert(it.key());
+                        break;
+                    }
+    }
+    entriesChanged();   // [iss-64]
+    lookAfterBusy();   // [i77d-618]
+    qCInfo(lcLibrary) << "the hash cache read:" << c->rows << "rows in" << c->readMs << "ms," << m_entries.size()
+                      << "shared files built in" << c->buildMs << "ms on the scan's thread, taken in" << t.elapsed() << "ms"
+                      << (again ? "(the rules changed meanwhile: judged again)" : "");
+    setOfflineRoots(offlineRoots);
+    emitOfflineFiles();
+    // [onepass-618] asks that came before the cache: taken now (one not shared is answered as not done by the catch-up)
+    for (const auto &a : std::exchange(m_asksBeforeCache, {})) m_onePass->ask(a.first, a.second);
+    scheduleUpdate();   // the first list (as the start's before: the push timer)
+    m_rescanPending = false;
     startScan();
 }
 
@@ -447,34 +815,40 @@ void Library::stop(int waitMs)
 {
     if (m_stopped) return;
     m_stopped = true;
-    m_cancel = true;
+    m_look->cancel = true;
     {   // [mine-614i] a look that runs gives nothing more (not waited for). [mine-614j] under its lock: once this
         // returns, no look posts anything (the application may be gone after it)
         std::lock_guard<std::mutex> l(m_look->mutex);
         m_look->stop = true;
     }
     m_gate->cancel();
+    m_onePass->stop(waitMs);   // [onepass-618]
     m_hashQueue.clear();
     m_promptQueue.clear();
     m_queued.clear();
     m_changedTries.clear();   // [net-612]
-    m_hashPool.clear();
-    m_promptPool.clear();
+    m_hashPool->clear();
+    m_promptPool->clear();
     m_rescanTimer.stop();
     m_watchDebounce.stop();
     m_offlineTimer.stop();   // [iss-47]
-    if (!m_hashPool.waitForDone(waitMs) || !m_promptPool.waitForDone(waitMs))
+    if (!m_hashPool->waitForDone(waitMs) || !m_promptPool->waitForDone(waitMs))
         qCWarning(lcLibrary) << "hash workers did not stop in time";
-    m_scanPool.waitForDone(waitMs);
+    m_scanPool->waitForDone(waitMs);
     if (m_pushTimer.isActive()) {
         m_pushTimer.stop();
-        emit sharedFilesUpdated(sharedFiles());
+        if (m_loaded) {   // [i77c-618] none before the cache was taken in
+            ++m_listsMade;
+            const QList<SharedFile> list = sharedFiles();
+            emit sharedFilesUpdated(list);
+            m_lastListed = int(list.size());
+        }
     }
     // deliver results that were queued by workers before they stopped, then persist them
     QCoreApplication::sendPostedEvents(this, QEvent::MetaCall);
+    noteFigures(m_lastListed);   // [libfix3-618] at the quit: the figures the next start shows first
     m_db->flush();
-    delete m_watcher;
-    m_watcher = nullptr;
+    stopWatcher(waitMs);   // [i77c-618] the program ends: its thread ends first (not into the program's exit)
 }
 
 bool Library::waitIdle(int timeoutMs)
@@ -486,7 +860,9 @@ bool Library::waitIdle(int timeoutMs)
     tick.start(5);
     while (!dl.hasExpired()) {
         QCoreApplication::processEvents(QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents);
-        if (!m_scanning && !m_rescanPending && m_inFlight == 0 && m_hashQueue.isEmpty() && m_promptQueue.isEmpty())
+        if (!m_scanning && !m_rescanPending && m_inFlight == 0 && m_spellsOut == 0 && m_hashQueue.isEmpty() && m_promptQueue.isEmpty()
+            && m_watchAsks->load() == 0   // [i77-618] and the folders given to the watcher's thread are watched
+            && m_settling.isEmpty())      // [hashkeep-618] a new file that waits a moment is work to come
             return true;
     }
     return false;
@@ -512,7 +888,7 @@ QList<SharedFolder> Library::effectiveFolders() const
     return out;
 }
 
-bool Library::isUnderSharedFolder(const QString &path, const QList<QRegularExpression> *patterns) const
+bool Library::isUnderSharedFolder(const QString &path, const QList<QRegularExpression> *patterns, QHash<QString, bool> *hiddenDirs) const
 {
     // [set-1] every rule of the scan, also for files that arrive another way (a completed download
     // hashed on request, the hash cache at start): the Shared File Types, "Never share files
@@ -532,8 +908,17 @@ bool Library::isUnderSharedFolder(const QString &path, const QList<QRegularExpre
                 // the file and every folder between the shared folder and the file, as the scan
                 // skips them (dot names count as hidden on every platform)
                 for (QString p = path; p.size() > f.path.size() && isUnder(p, f.path); p = QFileInfo(p).absolutePath()) {
+                    const bool folder = p.size() != path.size();
+                    if (folder && hiddenDirs) {
+                        if (const auto known = hiddenDirs->constFind(p); known != hiddenDirs->cend()) {
+                            if (*known) return false;
+                            continue;
+                        }
+                    }
                     const QFileInfo pi(p);
-                    if (pi.fileName().startsWith(QLatin1Char('.')) || pi.isHidden()) return false;
+                    const bool isHidden = pi.fileName().startsWith(QLatin1Char('.')) || pi.isHidden();
+                    if (folder && hiddenDirs) hiddenDirs->insert(p, isHidden);
+                    if (isHidden) return false;
                 }
             }
             return true;
@@ -594,6 +979,8 @@ void Library::removeFolder(const QString &path)
         if (m_folders.at(i).path == p) { m_folders.removeAt(i); removed = true; }
     }
     if (removed) m_dao->removeFolder(p);
+    if (removed && m_volumeNotes.remove(p) + int(!KvStore(m_db).get(kVolumeNs, p).isEmpty()) > 0)
+        KvStore(m_db).remove(kVolumeNs, p);   // [hashkeep-618] its volume note means nothing any more
     if (m_settings->b(keys::transfers::ShareCompleted) && normPath(m_settings->s(keys::transfers::IncomingDir)) == p)
         m_settings->setValue(keys::transfers::ShareCompleted, false);
     dropUnheldRestrictions();   // [net-611] what only this shared folder held
@@ -685,6 +1072,8 @@ void Library::forgetPaths(const QStringList &paths)
     for (const QString &x : paths)
         if (const QString p = normPath(x); !p.isEmpty()) ps << p;
     if (ps.isEmpty()) return;
+    if (m_started && !m_loaded)   // [i77d-618] the cache's entries come later: taken out then too (takeCache)
+        for (const QString &p : std::as_const(ps)) m_inLoad << qMakePair(p, QString());
     auto gone = [&ps](const QString &q) {
         for (const QString &p : ps)
             if (isUnder(q, p)) return true;
@@ -868,8 +1257,8 @@ void Library::lookUnsharedSoon(const QStringList &paths)
     if (paths.isEmpty() || !m_started || m_stopped) return;
     QPointer<Library> self(this);
     const UnsharedRules rules = unsharedRules();
-    std::atomic<qint64> *counter = &m_unsharedLooked;   // (a member: the pool, declared after it, waits for its tasks)
-    m_scanPool.start([self, paths, rules, counter, state = m_look] {
+    std::atomic<qint64> *counter = &m_look->unsharedLooked;   // (in the state the task holds)
+    m_scanPool->start([self, paths, rules, counter, state = m_look] {
         const QHash<QString, UnsharedInfo> looked = lookUnshared(paths, rules, &state->stop, counter);
         // [mine-614j] the flag and the post under one lock with stop(): never a post after stop() has returned
         std::lock_guard<std::mutex> l(state->mutex);
@@ -1026,7 +1415,7 @@ QStringList Library::suggestMediaFolders() const
 void Library::startScan()
 {
     if (!m_started || m_stopped) return;
-    if (m_scanning) {
+    if (m_scanning || !m_loaded) {   // [i77c-618] not loaded: takeCache starts it
         m_rescanPending = true;
         return;
     }
@@ -1047,7 +1436,9 @@ void Library::startScan()
     const QHash<QString, QString> netIds = m_netIds;
     const QHash<QString, DriveNote> notes = m_drives;
     const int session = m_session;
-    const ProfileClock *profileClock = &m_db->clock();   // [audit-611] stamps and their 90 days: mx/profile_clock.h
+    // [audit-611] stamps and their 90 days: mx/profile_clock.h. [i77c-618] review L7: a copy (a scan let go of at the end
+    // reads no database that is gone)
+    const auto profileClock = std::make_shared<const ProfileClock>(m_db->clock());
     const bool probeSet = m_probeSet;
     const mx::FateProbe probe = m_probe;
     const QList<QRegularExpression> patterns = compilePatterns(m_settings->sl(keys::library::ExcludePatterns));
@@ -1056,8 +1447,22 @@ void Library::startScan()
     const QString otherExt = otherExtensions();
     const bool unlisted = m_settings->b(keys::library::ShareUnlistedTypes);
     const QString dbPath = m_db->path();
-    std::atomic<bool> *cancel = &m_cancel;
+    std::atomic<bool> *cancel = &m_look->cancel;
     const auto listedHook = m_listedHook;   // [rehash-617] tests
+    const qint64 stillMs = keepStillMs();   // [hashkeep-618]
+    const int offsetNow = utcOffsetNow();
+    const auto volumeOf = m_volumeOf ? m_volumeOf : std::function<hashkeep::Volume(const QString &)>(volumeOfFolder);
+    QHash<QString, hashkeep::Volume> notedVolumes;   // at the last complete scan
+    {
+        KvStore kv(m_db);
+        for (const SharedFolder &f : folders) {
+            if (!m_volumeNotes.contains(f.path)) {
+                const QList<QByteArray> v = kv.get(kVolumeNs, f.path).split('\n');
+                if (v.size() == 2) m_volumeNotes.insert(f.path, {QString::fromUtf8(v.at(0)), QString::fromUtf8(v.at(1))});
+            }
+            if (const auto n = m_volumeNotes.constFind(f.path); n != m_volumeNotes.cend()) notedVolumes.insert(f.path, *n);
+        }
+    }
     QSet<QString> busy;   // [up-1] files running downloads still write: not hashed, not shared
     QHash<qint64, QList<FileIdentity>> held;   // [del-611]
     {
@@ -1068,11 +1473,11 @@ void Library::startScan()
     m_db->flush(); // make our deferred hash results visible to the scanner's connection
     // [unshared-617] the unshared paths are looked at first (a few stats each), the answer before the walk ends
     const QStringList unsharedAsk = unsharedToLook();
-    std::atomic<qint64> *unsharedLooked = &m_unsharedLooked;
+    std::atomic<qint64> *unsharedLooked = &m_look->unsharedLooked;
     const std::shared_ptr<LookState> lookState = m_look;   // [unshared-617] round 2 ([mine-614j])
     QPointer<Library> self(this);
 
-    m_scanWatcher.setFuture(QtConcurrent::run(&m_scanPool, [=]() -> ScanResult * {
+    m_scanWatcher.setFuture(QtConcurrent::run(m_scanPool.get(), [=]() -> ScanResult * {
         background::lowerThread(background::Level::Low);
         auto *res = new ScanResult;
         if (!unsharedAsk.isEmpty()) {
@@ -1107,6 +1512,34 @@ void Library::startScan()
         QSet<QString> unreadable;   // [audit-611] folders that could not be listed: what is below them is not known
         QStringList emptied;        // [audit-611] shared folders that have none of their cached files any more
         QSet<QString> seen;
+        // [hashkeep-618] core/hash_keep.h: a file whose record differs is judged here; a time that differs waits for its
+        // shared folder's quorum, files without a record for the records that vanished (moves), both after the walk
+        const qint64 wallNow = QDateTime::currentMSecsSinceEpoch();
+        // moved: the vanished record of a move, -1: none; offsetS: the UTC offset of the record's reading
+        struct Timed { qint64 oldMs, newMs; int item; int moved; int offsetS; };
+        QHash<QString, QList<Timed>> folderTimes;   // shared folder -> its recorded files that kept their size
+        QList<int> arrivedIdx;
+        QList<hashkeep::Arrived> arrived;
+        auto judge = [&](ScanItem &item, const LibraryRecord &rec, const QString &root) {
+            item.rec = rec;
+            item.root = root;
+            switch (hashkeep::verdict(knownOf(rec), {item.size, item.mtimeMs}, wallNow, stillMs)) {
+            case hashkeep::Verdict::Same: item.cached = true; break;
+            case hashkeep::Verdict::StillChanging:
+                item.keep = ScanItem::KeepChanging;
+                item.why = hashkeep::Why::Changing;
+                break;
+            case hashkeep::Verdict::TimeDiffers:   // read in full, unless its folder's quorum takes the time
+                item.keep = ScanItem::KeepRehash;
+                item.why = hashkeep::Why::Time;
+                break;
+            case hashkeep::Verdict::Rehash:
+                item.keep = ScanItem::KeepRehash;
+                item.why = hashkeep::Why::Size;
+                return;
+            }
+            folderTimes[root] << Timed{rec.mtimeMs, item.mtimeMs, int(res->items.size()), -1, rec.utcOffsetS};
+        };
         auto isExcluded = [&](const QString &p) {
             for (const QString &ex : excluded)
                 if (isUnder(p, ex)) return true;
@@ -1118,6 +1551,7 @@ void Library::startScan()
                 res->offline << folder.path;   // [iss-47] B6 (it used to lose every entry and cached hash below it)
                 continue;
             }
+            res->volumes.insert(folder.path, volumeOf(folder.path));   // [hashkeep-618] rule 3 (d)
             QStringList stack{folder.path};
             while (!stack.isEmpty() && !cancel->load()) {
                 const QString dir = stack.takeLast();
@@ -1180,10 +1614,16 @@ void Library::startScan()
                     }
                     // [share-ed2k] B4 and from one eD2k part up (9,728,000 bytes) its part hashes: without them no
                     // hashset request is answered, and an eMule asks for the hashset before it asks for a slot
-                    if (c != cache.constEnd() && c->size == item.size && c->mtimeMs == item.mtimeMs
-                        && !c->hashes.ed2k.isEmpty() && (item.size < 9728000 || !c->ed2kParts.isEmpty())) {
+                    const bool whole = c != cache.constEnd() && !c->hashes.ed2k.isEmpty() && (c->size < 9728000 || !c->ed2kParts.isEmpty());
+                    if (whole && c->size == item.size && c->mtimeMs == item.mtimeMs) {
                         item.cached = true;
                         item.rec = c.value();
+                        folderTimes[folder.path] << Timed{item.mtimeMs, item.mtimeMs, -1, -1, c->utcOffsetS};   // [hashkeep-618] rule 3 (b)
+                    } else if (whole) {
+                        judge(item, c.value(), folder.path);   // [hashkeep-618]
+                    } else if (c == cache.constEnd()) {
+                        arrivedIdx << int(res->items.size());
+                        arrived << hashkeep::Arrived{path, folder.path, item.size, item.mtimeMs};
                     }
                     res->items << item;
                 }
@@ -1201,6 +1641,100 @@ void Library::startScan()
                     }
                 if (any && !there) emptied << folder.path;
             }
+        }
+        if (!cancel->load()) {   // [hashkeep-618] rule 4: the records of files moved follow them; rule 3: each folder's quorum
+            QList<hashkeep::Vanished> vanished;
+            auto follow = [&](int arrivedAt, int vanishedAt) {
+                ScanItem &item = res->items[arrivedIdx.at(arrivedAt)];
+                const QString from = vanished.at(vanishedAt).path;
+                item.rec = cache.value(from);
+                item.rec.path = item.path;
+                item.root = arrived.at(arrivedAt).root;
+                item.cached = true;
+                item.keep = ScanItem::KeepMoved;
+                if (!QFileInfo::exists(from)) item.movedFrom = from;   // moved (not the same file under a second spelling)
+            };
+            QList<hashkeep::Moved> moved;
+            if (!arrived.isEmpty()) {
+                for (auto it = cache.constBegin(); it != cache.constEnd(); ++it)
+                    if (!seen.contains(it.key()) && !it->hashes.ed2k.isEmpty() && (it->size < 9728000 || !it->ed2kParts.isEmpty()))
+                        vanished << hashkeep::Vanished{it.key(), knownOf(it.value())};
+                QStringList roots;
+                for (const SharedFolder &f : folders) roots << f.path;
+                moved = hashkeep::matchMoved(
+                    arrived, vanished, roots, wallNow, stillMs,
+                    [&](const QString &p) { return !QFileInfo::exists(p) && !underAny(p, unreadable); },
+                    [](const QString &a, const QString &b) { return fileIdentityOf(a).sameFile(fileIdentityOf(b)); });
+                for (int n = 0; n < moved.size(); ++n) {
+                    if (moved.at(n).vanished < 0) continue;
+                    if (moved.at(n).exact) {   // its time kept: one of its folder's files that kept their time (rule 3 (b))
+                        follow(n, moved.at(n).vanished);
+                        folderTimes[arrived.at(n).root] << Timed{arrived.at(n).mtimeMs, arrived.at(n).mtimeMs, -1, -1, hashkeep::kNoOffset};
+                    } else   // the same name and size, another time: its folder's quorum decides
+                        folderTimes[arrived.at(n).root] << Timed{vanished.at(moved.at(n).vanished).known.mtimeMs, arrived.at(n).mtimeMs, n,
+                                                                 moved.at(n).vanished, cache.value(vanished.at(moved.at(n).vanished).path).utcOffsetS};
+                }
+            }
+            for (auto f = folderTimes.cbegin(); f != folderTimes.cend(); ++f) {
+                QList<QPair<qint64, qint64>> times;
+                times.reserve(f->size());
+                for (const Timed &t : *f) times << qMakePair(t.oldMs, t.newMs);
+                hashkeep::Quorum q = hashkeep::settleFolder(times);
+                q.folder = f.key();
+                // (d) the volume explains it, or the files are read: a step only on a volume of local times and by the
+                // UTC offsets, a cut only on another volume than at the last complete scan
+                auto shows = [&q, offsetNow](const Timed &t) {
+                    return t.oldMs != t.newMs && q.t.apply(t.oldMs) == t.newMs
+                           && (q.t.steps == 0 || hashkeep::offsetExplains(q.t.steps, offsetNow, t.offsetS));
+                };
+                if (q.adopted) {
+                    const hashkeep::Volume now = res->volumes.value(f.key());
+                    QStringList said;
+                    if (q.t.unitMs != 0) {
+                        switch (hashkeep::volumeChange(notedVolumes.value(f.key()), now)) {
+                        case hashkeep::VolumeChange::Changed: said << QStringLiteral("another volume than at the last scan"); break;
+                        case hashkeep::VolumeChange::Same:
+                            q.adopted = false;
+                            said << QStringLiteral("the same volume as at the last scan");
+                            break;
+                        case hashkeep::VolumeChange::Unknown:
+                            q.adopted = false;
+                            said << QStringLiteral("not known whether the volume changed");
+                            break;
+                        }
+                    }
+                    if (q.t.steps != 0) {
+                        const bool local = hashkeep::localTimeVolume(now);
+                        if (!local) q.adopted = false;
+                        said << (local ? QStringLiteral("local times") : QStringLiteral("no local times"));
+                        if (local && std::count_if(f->cbegin(), f->cend(), shows) < hashkeep::kQuorum) {
+                            q.adopted = false;
+                            said << QStringLiteral("the UTC offsets do not explain it");
+                        }
+                    }
+                    q.volume = said.join(QStringLiteral(", "));
+                }
+                if (q.files - q.kept > 0) res->quorums << q;
+                const int newOffset = q.t.steps != 0 ? offsetNow : hashkeep::kNoOffset;
+                for (const Timed &t : *f) {
+                    if (!q.adopted || !shows(t)) continue;
+                    if (t.moved >= 0) {
+                        follow(t.item, t.moved);
+                        ScanItem &item = res->items[arrivedIdx.at(t.item)];
+                        adoptTime(item.rec, item.mtimeMs, newOffset == hashkeep::kNoOffset ? item.rec.utcOffsetS : newOffset);
+                        item.why = q.why();
+                        continue;
+                    }
+                    ScanItem &item = res->items[t.item];
+                    if (item.keep != ScanItem::KeepRehash || item.why != hashkeep::Why::Time) continue;   // (still changing)
+                    item.cached = true;
+                    adoptTime(item.rec, item.mtimeMs, newOffset == hashkeep::kNoOffset ? item.rec.utcOffsetS : newOffset);
+                    item.keep = ScanItem::KeepAdopt;
+                    item.why = q.why();
+                }
+            }
+            for (const ScanItem &item : std::as_const(res->items))
+                if (!item.movedFrom.isEmpty()) cache.remove(item.movedFrom);
         }
         // [net-611] folders with choices and unshared paths: there (a folder's identity is noted), really deleted, or away
         if (!cancel->load()) {
@@ -1413,6 +1947,17 @@ void Library::onScanDone()
                 m_drives.insert(it.key(), DriveNote{it.value(), m_session});
                 QJsonObject o{{QLatin1String("drive"), it.value()}, {QLatin1String("session"), m_session}};
                 kv.put(QStringLiteral("folderDrives"), it.key(), QJsonDocument(o).toJson(QJsonDocument::Compact));
+            } else if (!sameDrive(n->drive, it.value()) && mx::normalizedRoot(n->drive) == mx::normalizedRoot(it.value())
+                       && !mx::volumeIdentityOf(it.value()).isEmpty()
+                       && mx::compareIdentities(n->drive, it.value()) == mx::IdentityMatch::CannotTell) {
+                // [btaway-618] review item 6: the same place, its identity read in another kind than the one noted: Linux
+                // only ("fsid:" against "uuid:": /dev/disk/by-uuid had no link for it in one of the two sessions: udev late
+                // at boot or just after the plug, a sandbox or container, a device-mapper or loop mount; Windows has one
+                // kind, "guid:"): it cannot be told from the noted drive. Nothing below it is deleted on it in this scan (sameDrive stays false); the note is written
+                // again in the kind read now, as of this session (a later session decides on it again)
+                m_drives.insert(it.key(), DriveNote{it.value(), m_session});
+                QJsonObject o{{QLatin1String("drive"), it.value()}, {QLatin1String("session"), m_session}};
+                kv.put(QStringLiteral("folderDrives"), it.key(), QJsonDocument(o).toJson(QJsonDocument::Compact));
             } else if (!sameDrive(n->drive, it.value()) && !m_otherDriveSaid.contains(it.key())) {
                 m_otherDriveSaid.insert(it.key());
                 qCInfo(lcLibrary) << "another drive is at the place of" << userText(it.key())
@@ -1448,8 +1993,16 @@ void Library::onScanDone()
         }
         forgetExcluded(excludedGone, "deleted");
     }
-    QSet<QString> found;
+    // [i77c-618] the entries it lists are marked (it built a set of every path: 48,000 names, a large part of the window's
+    // thread's 170 ms here)
+    const quint32 gen = ++m_scanGen;
     QStringList toQueue;
+    // [hashkeep-618] files still changing (looked at again later), new files that wait a moment, the items with a decision
+    // of core/hash_keep.h (their records and the log, after the lock)
+    QStringList changing;
+    QList<QPair<QString, qint64>> settle;
+    QList<const ScanItem *> kept;
+    const qint64 wallNow = QDateTime::currentMSecsSinceEpoch();
     int cachedCount = 0;
     int removed = 0;   // [net-3] files that left the shares
     int back = 0;      // [iss-47] B6 files of a folder that is there again
@@ -1461,17 +2014,23 @@ void Library::onScanDone()
         QWriteLocker l(&m_lock);
         for (const ScanItem &item : std::as_const(r->items)) {
             if (!lateExcluded.isEmpty() && underAny(item.path, lateExcluded)) continue;
-            found.insert(item.path);
+            if (item.keep != ScanItem::KeepNone) kept << &item;   // [hashkeep-618]
+            if (!item.movedFrom.isEmpty())   // [hashkeep-618] its record followed it: the entry of the old path goes
+                if (const auto o = m_entries.find(item.movedFrom); o != m_entries.end()) eraseEntryLocked(o);
+            // [hashkeep-618] a recorded file whose time changed (not its folder's system's): not offered from now on until
+            // its reading ends (offline for the networks meanwhile: offlineFiles)
+            if (item.keep == ScanItem::KeepChanging || item.keep == ScanItem::KeepRehash) m_rereads.insert(item.path);
             auto it = m_entries.find(item.path);
             // [mine-614h] a file let go of by a download before this scan started: what the scan found is what is there.
             // [mine-614i] settled when the scan gives its hashes (the same as the entry, or the cache's): one that is
             // to be read again stays hidden, and held, until it is read (onHashed)
-            const auto ab = m_afterBusy.constFind(item.path);
+            const auto ab = m_afterBusy.isEmpty() ? m_afterBusy.cend() : m_afterBusy.constFind(item.path);
             const bool settles = ab != m_afterBusy.cend() && ab->sinceMs < m_scanStartMs;
             if (it != m_entries.end() && it->file.size == item.size
                 && it->file.mtime.toMSecsSinceEpoch() == item.mtimeMs) {
                 if (settles && it->file.hashed) m_afterBusy.erase(ab);
                 it->shared = true;
+                it->scanMark = gen;
                 if (std::exchange(it->offline, false)) {   // [iss-47] B6 as it was: offered again, not read again
                     if (it->file.hashed) indexEntryLocked(*it);
                     ++back;
@@ -1509,19 +2068,23 @@ void Library::onScanDone()
             if (!e.file.hashed && ab == m_afterBusy.cend())
                 if (const qint64 rel = releasedAt(item.path); rel >= 0) m_afterBusy.insert(item.path, AfterBusy{rel, true});
             stampLocked(e);   // [net-611]
+            e.scanMark = gen;
             m_entries.insert(item.path, e);
             if (e.file.hashed) indexEntryLocked(e);
             else if (m_running.contains(item.path)) m_again.insert(item.path);   // [hash-1]
+            else if (item.keep == ScanItem::KeepChanging) changing << item.path;   // [hashkeep-618] not offered, not read yet
+            else if (item.keep == ScanItem::KeepNone && wallNow - item.mtimeMs >= 0 && wallNow - item.mtimeMs < newFileStillMs())
+                settle << qMakePair(item.path, item.mtimeMs);   // [hashkeep-618] a new file written a moment ago
             else toQueue << item.path;
         }
         for (auto it = m_entries.begin(); it != m_entries.end();) {
-            if (it->shared && !found.contains(it.key()) && underAny(it.key(), offline)) {   // [iss-47] B6 kept
+            if (it->shared && it->scanMark != gen && underAny(it.key(), offline)) {   // [iss-47] B6 kept
                 if (!std::exchange(it->offline, true)) {
                     unindexLocked(*it);
                     ++removed;
                 }
                 ++it;
-            } else if (it->shared && !found.contains(it.key())) {
+            } else if (it->shared && it->scanMark != gen) {
                 it = eraseEntryLocked(it);
                 ++removed;
             } else {
@@ -1539,8 +2102,66 @@ void Library::onScanDone()
         m_hashQueue << p;
         ++m_hashTotal;
     }
+    {   // [hashkeep-618] what core/hash_keep.h decided: the records, the log, the waits
+        hashkeep::Counts c;
+        for (const hashkeep::Quorum &q : std::as_const(r->quorums)) {
+            c.add(q);
+            qCInfo(lcLibrary).noquote() << hashkeep::quorumLine(q);
+            // [hashkeep-618] round 3: why a drive's files are offline for a while, once per folder and scan
+            const auto hidden = std::count_if(kept.cbegin(), kept.cend(), [&q](const ScanItem *item) {
+                return item->keep == ScanItem::KeepRehash && item->why == hashkeep::Why::Time && item->root == q.folder;
+            });
+            if (hidden > 0)
+                qCInfo(lcLibrary).noquote() << QStringLiteral("%1 files of").arg(hidden) << userText(q.folder)
+                                            << "changed their time in a way the system does not explain: they are read again one "
+                                               "at a time and are not offered until each is read";
+        }
+        for (const ScanItem *item : std::as_const(kept)) {
+            const QString &p = item->path;
+            switch (item->keep) {
+            case ScanItem::KeepAdopt:
+                ++(item->why == hashkeep::Why::Shift ? c.shifted : c.cut);
+                m_dao->store(item->rec);
+                break;
+            case ScanItem::KeepMoved:
+                ++c.moved;
+                if (!item->movedFrom.isEmpty()) m_dao->renameFiles({qMakePair(item->movedFrom, p)});
+                m_dao->store(item->rec);
+                break;
+            case ScanItem::KeepChanging:
+                ++c.changing;
+                break;
+            case ScanItem::KeepRehash:
+                ++c.reread;
+                qCInfo(lcLibrary).noquote() << "reading again" << userText(p) << "-" << hashkeep::whyText(item->why);
+                break;
+            default:
+                break;
+            }
+        }
+        m_keepRound.add(c);
+        for (const QString &p : std::as_const(changing))
+            if (!m_changedTries.contains(p) && !m_queued.contains(p)) queueChangedLater(p);
+        for (const auto &w : std::as_const(settle)) waitStill(w.first, w.second);
+    }
     // (the stale cache rows went on the scan's thread: [audit-611])
     m_lastComplete = r->complete;
+    if (r->complete) {   // [hashkeep-618] each shared folder's volume as this complete scan saw it (rule 3 (d))
+        KvStore kv(m_db);
+        // and none of a folder not shared any more (unshared while OctoMX was closed, the incoming folder no longer shared)
+        QSet<QString> shared;
+        for (const SharedFolder &f : effectiveFolders()) shared.insert(f.path);
+        for (const QString &key : kv.keys(kVolumeNs))
+            if (!shared.contains(key)) {
+                kv.remove(kVolumeNs, key);
+                m_volumeNotes.remove(key);
+            }
+        for (auto v = r->volumes.cbegin(); v != r->volumes.cend(); ++v) {
+            if (v->type.isEmpty() || m_volumeNotes.value(v.key()) == *v) continue;
+            m_volumeNotes.insert(v.key(), *v);
+            kv.put(kVolumeNs, v.key(), v->type.toUtf8() + '\n' + v->identity.toUtf8());
+        }
+    }
     if (r->walked) {
         noteUnknown(r->unknown);
         QWriteLocker l(&m_lock);
@@ -1569,7 +2190,7 @@ void Library::onScanDone()
     const QStringList offlineRoots = r->offline;   // [iss-47]
     qCInfo(lcLibrary) << "scan done:" << r->items.size() << "files," << cachedCount << "from cache,"
                       << toQueue.size() << "to hash," << r->stale.size() << "stale cache rows";
-    delete r;
+    m_spellPool->start([r] { delete r; });   // [i77c-618] 48,000 items freed: 20 ms of the window's thread
     m_watchDebounce.setInterval(rescanDelayMs(m_scanClock.elapsed()));   // [hash-1]
     setOfflineRoots(offlineRoots);
     emitOfflineFiles();   // [iss-47] B6 before the list that leaves them out
@@ -1590,57 +2211,129 @@ void Library::onScanDone()
     if (m_inFlight == 0 && m_hashQueue.isEmpty() && m_promptQueue.isEmpty()) {
         m_hashTotal = m_hashDone = 0;
         emitProgress(QString());
+        logKeepRound();   // [hashkeep-618]
         emit scanFinished();
     }
 }
 
+// [i77-618] the watch of the shared folders lives on a thread of its own: adding a folder looks at it (statx and an
+// inotify watch per folder, 1,726 at a user's start), on a disk busy with the checks of a start each look may wait. The
+// window's thread keeps the list (m_watched) and sends the changes
 void Library::updateWatcher(const QStringList &dirs)
 {
     if (!m_settings->b(keys::library::WatchFolders)) {
-        delete m_watcher;
-        m_watcher = nullptr;
+        stopWatcher();
         return;
     }
-    if (!m_watcher) {
-        m_watcher = new QFileSystemWatcher(this);
-        connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_watchDebounce.start(); });
+    if (!m_watchHome) {
+        m_watchThread = new QThread;
+        m_watchThread->setObjectName(QStringLiteral("mx.library.watch"));
+        // [winquit-618] the watcher is built on its own thread, not built here and moved there: on Windows Qt's watcher puts
+        // a native event filter (its removable-drive listener) into the event dispatcher of the thread that builds it, and
+        // its end takes it out of the dispatcher of the thread it ends on. Built here and deleted on its thread at the quit,
+        // it stayed in the window thread's list: the next window message called a freed object (6.18: a crash at every quit
+        // on Windows). Now it begins, works and ends on one thread, as a child of m_watchHome
+        m_watchHome = new QObject;
+        m_watchHome->moveToThread(m_watchThread);
+        m_watchLive = std::make_shared<std::atomic<bool>>(true);
+        QObject *home = m_watchHome;
+        const auto live = m_watchLive;
+        // [libgo-618] nothing of the library on that thread (one left at the end may come here after the library is gone):
+        // a change is posted to the window's thread and taken there while the library is there and watches
+        const QPointer<Library> self(this);
+        QMetaObject::invokeMethod(home, [self, home, live] {
+            if (!live->load()) return;   // stopped before its thread came to it: no watcher, nothing tied to the library
+            auto *w = new QFileSystemWatcher(home);
+            connect(w, &QFileSystemWatcher::directoryChanged, w, [self, live] {
+                if (!live->load()) return;   // (none after stopWatcher)
+                QMetaObject::invokeMethod(qApp, [self, live] {
+                    if (self && live->load()) self->m_watchDebounce.start();
+                }, Qt::QueuedConnection);
+            });
+        }, Qt::QueuedConnection);
+        m_watchThread->start();
+        m_watched.clear();
     }
     const QStringList want = dirs.mid(0, 2000);
     const QSet<QString> wantSet(want.begin(), want.end());
-    const QStringList have = m_watcher->directories();
-    QStringList rm;
-    for (const QString &d : have)
+    QStringList rm, add;
+    for (const QString &d : std::as_const(m_watched))
         if (!wantSet.contains(d)) rm << d;
-    if (!rm.isEmpty()) m_watcher->removePaths(rm);
-    const QSet<QString> haveSet(have.begin(), have.end());
-    QStringList add;
     for (const QString &d : want)
-        if (!haveSet.contains(d)) add << d;
-    if (!add.isEmpty()) m_watcher->addPaths(add);
+        if (!m_watched.contains(d)) add << d;
+    if (rm.isEmpty() && add.isEmpty()) return;
+    m_watched = wantSet;
+    QObject *home = m_watchHome;
+    const auto asks = m_watchAsks;
+    ++*asks;
+    QMetaObject::invokeMethod(home, [home, rm, add, asks] {   // after the watcher's making: the same queue
+        if (auto *w = home->findChild<QFileSystemWatcher *>(QString(), Qt::FindDirectChildrenOnly)) {
+            if (!rm.isEmpty()) w->removePaths(rm);
+            if (!add.isEmpty()) w->addPaths(add);
+        }
+        --*asks;
+    }, Qt::QueuedConnection);
+}
+
+void Library::stopWatcher(int waitMs)
+{
+    if (!m_watchThread) return;
+    // [i77-618] not waited for during the session: it may be adding folders of a slow disk now (minutes for thousands).
+    // It ends after that, the watcher deleted on its own thread, the thread when it has ended. [i77c-618] At the end
+    // (waitMs) it is waited for that long: a thread still adding folders when the program exits could crash it; one that
+    // takes longer than that is left to the exit (its thread object is never destroyed while it runs)
+    m_watchLive->store(false);   // what the watcher still reports is not taken
+    m_watchAsks = std::make_shared<std::atomic<int>>(0);   // (what the old watcher still adds is not waited for)
+    QThread *t = m_watchThread;
+    QObject *home = m_watchHome;
+    connect(t, &QThread::finished, t, &QObject::deleteLater);
+    QMetaObject::invokeMethod(home, [home, t] {
+        delete home;   // [winquit-618] the watcher with it, on the thread that built it
+        t->quit();
+    }, Qt::QueuedConnection);
+    m_watchHome = nullptr;
+    m_watchThread = nullptr;
+    m_watched.clear();
+    if (waitMs > 0 && !t->wait(QDeadlineTimer(waitMs)))
+        qCWarning(lcLibrary) << "the watch of the shared folders did not end in" << waitMs << "ms";
 }
 
 // ---------------------------------------------------------------- hashing
-QList<Library::Root> Library::realRoots() const
+// [i77c-618] review L6: on a thread (m_spellPool): the path under which the scan knows this file (the path itself when
+// it is in no shared folder), with the folders given, and the file's stat
+Library::Spelled Library::spellOf(const QString &asked, const QList<SharedFolder> &folders)
 {
-    QList<Root> out;
-    for (const SharedFolder &f : effectiveFolders())
-        if (const QString real = truePath(f.path); !real.isEmpty()) out << Root{f.path, real};
-    return out;
+    Spelled s;
+    s.path = asked;
+    if (const QString real = truePath(asked); !real.isEmpty()) {
+        QString found;
+        for (const SharedFolder &f : folders) {
+            const QString root = truePath(f.path);
+            if (root.isEmpty() || !isUnder(real, root)) continue;
+            const QString q = joined(f.path, real.mid(root.size() + (root.endsWith(QLatin1Char('/')) ? 0 : 1)));
+            if (q == asked) {
+                found = asked;
+                break;
+            }
+            if (found.isEmpty()) found = q;
+        }
+        if (!found.isEmpty()) s.path = found;
+    }
+    s.stat = statOf(s.path);
+    return s;
 }
 
-// The path under which the scan knows this file; the path itself when it is in no shared folder.
-QString Library::sharedSpelling(const QString &path) const
+Library::FileStat Library::statOf(const QString &path)
 {
-    const QString real = truePath(path);
-    if (real.isEmpty()) return path;
-    QString found;
-    for (const Root &r : realRoots()) {
-        if (!isUnder(real, r.real)) continue;
-        const QString q = joined(r.path, real.mid(r.real.size() + (r.real.endsWith(QLatin1Char('/')) ? 0 : 1)));
-        if (q == path) return path;
-        if (found.isEmpty()) found = q;
+    FileStat st;
+    const QFileInfo fi(path);
+    st.exists = fi.exists();
+    st.isFile = st.exists && fi.isFile();
+    if (st.exists) {
+        st.size = fi.size();
+        st.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
     }
-    return found.isEmpty() ? path : found;
+    return st;
 }
 
 void Library::announce(const SharedFile &f)
@@ -1660,15 +2353,31 @@ void Library::requestHash(const QString &path)
 {
     const QString asked = normPath(path);
     if (asked.isEmpty() || m_stopped) return;
-    // [hash-1] the file may be known under another spelling (issue #16: it was read again)
-    const QString p = sharedSpelling(asked);
+    // [hash-1] the file may be known under another spelling (issue #16: it was read again). [i77c-618] review L6: asked
+    // on m_spellPool (the real place of every shared folder and of the file: a question to the disk each)
+    ++m_spellsOut;
+    QPointer<Library> self(this);
+    m_spellPool->start([self, asked, folders = effectiveFolders(), state = m_look] {
+        const Spelled s = spellOf(asked, folders);
+        std::lock_guard<std::mutex> l(state->mutex);
+        if (state->stop.load()) return;
+        QMetaObject::invokeMethod(qApp, [self, asked, s] {
+            if (!self) return;
+            --self->m_spellsOut;
+            if (!self->m_stopped) self->requestHashAt(asked, s);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void Library::requestHashAt(const QString &asked, const Spelled &s)
+{
+    const QString &p = s.path;
     if (p != asked && !m_spellings.contains(p, asked)) m_spellings.insert(p, asked);
-    const QFileInfo fi(p);
     {
         QWriteLocker l(&m_lock);
         const auto it = m_entries.constFind(p);
-        if (it != m_entries.constEnd() && it->file.hashed && it->file.size == fi.size()
-            && it->file.mtime.toMSecsSinceEpoch() == fi.lastModified().toMSecsSinceEpoch()) {
+        if (it != m_entries.constEnd() && it->file.hashed && s.stat.exists && it->file.size == s.stat.size
+            && it->file.mtime.toMSecsSinceEpoch() == s.stat.mtimeMs) {
             const bool shown = m_afterBusy.remove(p);   // [mine-614h] compared with the disk: the same
             if (shown) entriesChanged();   // [iss-64]
             const SharedFile f = it->file;
@@ -1680,7 +2389,7 @@ void Library::requestHash(const QString &path)
         }
     }
     // the DB hash cache (path + size + mtime): e.g. hashes the engine stored with addHashed()
-    if (deliverFromCache(p, true)) {
+    if (deliverFromCache(p, true, &s.stat)) {
         m_hashQueue.removeAll(p);
         m_promptQueue.removeAll(p);
         if (m_queued.remove(p)) --m_hashTotal;
@@ -1700,12 +2409,12 @@ void Library::requestHash(const QString &path)
     pumpHashQueue();
 }
 
-bool Library::deliverFromCache(const QString &p, bool priority)
+bool Library::deliverFromCache(const QString &p, bool priority, const FileStat *stat)
 {
-    const QFileInfo fi(p);
+    const FileStat st = stat ? *stat : statOf(p);
     LibraryRecord rec;
     m_db->flush();   // [hash-1] hashes stored a moment ago
-    if (!fi.exists() || !m_dao->lookup(p, fi.size(), fi.lastModified().toMSecsSinceEpoch(), &rec) || rec.hashes.ed2k.isEmpty())
+    if (!st.exists || !m_dao->lookup(p, st.size, st.mtimeMs, &rec) || rec.hashes.ed2k.isEmpty())
         return false;
     HashResult r;
     r.path = p;
@@ -1731,38 +2440,81 @@ bool Library::deliverFromCache(const QString &p, bool priority)
 void Library::addHashed(const QString &path, const FileHashes &hashes, const QList<QByteArray> &ed2kParts,
                         const QList<QByteArray> &aichParts)
 {
-    const QString p = m_stopped ? normPath(path) : sharedSpelling(normPath(path));
-    const QFileInfo fi(p);
-    if (p.isEmpty() || !fi.isFile() || hashes.ed2k.isEmpty() || m_stopped) {
-        requestHash(path);
-        return;
+    const QString asked = normPath(path);
+    if (asked.isEmpty() || m_stopped) return;
+    // [i77c-618] review L6: the spelling and the file's size and time on m_spellPool, as requestHash()
+    ++m_spellsOut;
+    QPointer<Library> self(this);
+    // [i77d-618] review LOW 2: the answer to this (alive: posted under the lock with stop(), which runs before the end):
+    // stop() delivers what came before it, and the hashes are stored then too (never read again at the next start)
+    m_spellPool->start([self, lib = this, asked, hashes, ed2kParts, aichParts, folders = effectiveFolders(), state = m_look] {
+        const Spelled s = spellOf(asked, folders);
+        std::lock_guard<std::mutex> l(state->mutex);
+        if (state->stop.load()) return;
+        QMetaObject::invokeMethod(lib, [self, asked, s, hashes, ed2kParts, aichParts] {
+            if (!self) return;
+            --self->m_spellsOut;
+            if (s.path.isEmpty() || !s.stat.isFile || hashes.ed2k.isEmpty()) {
+                if (!self->m_stopped) self->requestHashAt(asked, s);
+                return;
+            }
+            LibraryRecord rec;
+            rec.path = s.path;
+            rec.size = s.stat.size;
+            rec.mtimeMs = s.stat.mtimeMs;
+            rec.hashes = hashes;
+            rec.hashes.btih.clear();
+            rec.hashes.btFileIndex = -1;
+            rec.ed2kParts = ed2kParts;
+            rec.aichParts = aichParts;
+            rec.hashedAt = QDateTime::currentDateTime();
+            rec.utcOffsetS = self->utcOffsetNow();   // [hashkeep-618]
+            self->m_dao->store(rec);
+            if (self->m_stopped) return;   // (stop() flushes it)
+            self->m_db->flush();   // visible to requestHashAt() below and to the scanner's own connection
+            self->m_storedAside.insert(s.path);
+            self->requestHashAt(asked, s);
+        }, Qt::QueuedConnection);
+    });
+}
+
+// [onepass-618]
+void Library::setPassWants(std::function<int(const QString &path)> wants)
+{
+    m_onePass->setWants(std::move(wants));
+}
+
+bool Library::askFilePassFor(const SharedFile &f, int kinds, quint32 deny)
+{
+    if (m_stopped || !m_started || f.path.isEmpty()) return false;
+    const QString p = normPath(f.path);
+    if (deny && (netsOffAt(p) & deny)) return false;   // its folder is switched off for that network
+    if (!m_loaded) {   // before the hash cache is taken in nothing is known yet: asked when it is (takeCache), not refused
+        SharedFile a = f;
+        a.path = p;
+        m_asksBeforeCache.append({a, kinds});
+        return true;
     }
-    LibraryRecord rec;
-    rec.path = p;
-    rec.size = fi.size();
-    rec.mtimeMs = fi.lastModified().toMSecsSinceEpoch();
-    rec.hashes = hashes;
-    rec.hashes.btih.clear();
-    rec.hashes.btFileIndex = -1;
-    rec.ed2kParts = ed2kParts;
-    rec.aichParts = aichParts;
-    rec.hashedAt = QDateTime::currentDateTime();
-    m_dao->store(rec);
-    m_db->flush();   // visible to requestHash() below and to the scanner's own connection
-    m_storedAside.insert(p);
-    requestHash(path);
+    {
+        QReadLocker l(&m_lock);
+        const auto it = m_entries.constFind(p);
+        if (it == m_entries.constEnd() || !it->shared) return false;   // not a file the library shares
+    }
+    SharedFile a = f;
+    a.path = p;
+    return m_onePass->ask(a, kinds);
 }
 
 void Library::pumpHashQueue()
 {
     if (m_stopped) return;
-    while (m_promptRunning < m_promptPool.maxThreadCount() && !m_promptQueue.isEmpty()) {
+    while (m_promptRunning < m_promptPool->maxThreadCount() && !m_promptQueue.isEmpty()) {
         const QString path = m_promptQueue.takeFirst();
         m_queued.remove(path);
         startHashJob(path, true);
     }
     // [hash-1] one job per thread: a job never waits in the pool behind a paused one
-    while (m_bulkRunning < m_hashPool.maxThreadCount() && !m_hashQueue.isEmpty()
+    while (m_bulkRunning < m_hashPool->maxThreadCount() && !m_hashQueue.isEmpty()
            && !m_settings->b(keys::library::HashPaused)) {
         const QString path = m_hashQueue.takeFirst();
         m_queued.remove(path);
@@ -1786,40 +2538,70 @@ void Library::startHashJob(const QString &path, bool prompt)
     else ++m_bulkRunning;
     m_current = QFileInfo(path).fileName();
     emitProgress(m_current);
-    (prompt ? m_promptPool : m_hashPool).start([this, path, job, prompt] {
+    // [onepass-618] what the networks want of this read beyond the hashes (a shared file only), asked here on the main thread
+    bool shared = false;
+    {
+        QReadLocker l(&m_lock);
+        const auto it = m_entries.constFind(path);
+        shared = it != m_entries.constEnd() && it->shared && !it->offline;
+    }
+    const int passKinds = shared ? m_onePass->wantsFor(path) : 0;
+    // [libgo-618] the task holds what it touches (HashTask); the library itself only as the receiver of its result
+    (prompt ? m_promptPool : m_hashPool)->start([lib = this, path, job, prompt, passKinds,
+                                                 t = HashTask{m_gate, m_look, m_hashTaskHook}] {
+        if (t.hook) t.hook("start");
         background::lowerThread(prompt ? background::Level::Low : background::Level::Idle);
-        HashResult r = hashNow(path, *job);
+        HashResult r = hashNow(t, path, *job, passKinds);
         r.read = true;
         r.prompt = prompt;
-        QMetaObject::invokeMethod(this, [this, r, job] {
+        // [i77c-618] review L7: under the lock with stop(): a read that came back after the end posts nothing.
+        // [libgo-618] while the state does not say the end the library is there (stop() takes this lock before ~Library
+        // goes on): it is named only here; stop() delivers what was posted before it
+        std::lock_guard<std::mutex> l(t.state->mutex);
+        if (t.state->stop.load()) {
+            ++t.state->backAfterEnd;
+            return;
+        }
+        QMetaObject::invokeMethod(lib, [lib, r, job] {
             // [hash-614b] under the name it has when the result is taken, on the main thread: a rename moves the job
             // (Library::renamePaths, also on the main thread) up to that moment, its running entry and its marks with it
             HashResult x = r;
-            if (const QString now = m_gate->pathOf(*job); !now.isEmpty()) x.path = now;
-            onHashed(x);
+            if (const QString now = lib->m_gate->pathOf(*job); !now.isEmpty()) x.path = now;
+            lib->onHashed(x);
         }, Qt::QueuedConnection);
     });
 }
 
 // On a hashing thread.
-Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &job)
+Library::HashResult Library::hashNow(const HashTask &t, const QString &path, const HashGate::Job &job, int passKinds)
 {
+    // [i77c-618] review L7, [libgo-618]: only what the task holds (a read that comes back after the library is gone
+    // touches nothing freed)
+    const std::shared_ptr<HashGate> &gate = t.gate;
+    const std::shared_ptr<LookState> &state = t.state;
     HashResult r;
     r.path = path;
+    r.passKinds = passKinds;
     r.error = QStringLiteral("cancelled");
-    if (m_gate->mustWait(job) && !m_gate->wait(job)) return r;
-    if (!job.prompt && isBusy(path)) {   // [hash-1] hashes of a file that is being written are worthless: not read at all
+    // [onereader-618] the reader's place (HashGate::setReaders) goes with the end of this file, whatever the end.
+    // [i77c-618] through the gate's own pointer: a read left running after the library is gone gives it back too
+    const auto place = qScopeGuard([gate, &job] { gate->fileDone(job); });
+    if (gate->mustWait(job) && !gate->wait(job)) return r;
+    if (t.hook) t.hook("gate");
+    // [hash-1] hashes of a file that is being written are worthless: not read at all. [i77c-618] nor one that may be
+    // such a file under another spelling, until that is known
+    if (!job.prompt && busyForTask(*state, path)) {
         r.busy = true;
         r.error = MX_TR("a download is writing it");
         return r;
     }
-    ++m_hashRuns;
+    ++state->hashRuns;
     {   // [set-1] files hashed at the same time (library/hashThreads), for the tests
-        const int now = ++m_hashingNow;
-        int peak = m_hashPeak.load();
-        while (now > peak && !m_hashPeak.compare_exchange_weak(peak, now)) {}
+        const int now = ++state->hashingNow;
+        int peak = state->hashPeak.load();
+        while (now > peak && !state->hashPeak.compare_exchange_weak(peak, now)) {}
     }
-    struct Done { std::atomic<int> &n; ~Done() { --n; } } done{m_hashingNow};
+    struct Done { std::atomic<int> &n; ~Done() { --n; } } done{state->hashingNow};
 
     constexpr qint64 Block = 2 * 1024 * 1024;
     QElapsedTimer clock;
@@ -1829,20 +2611,22 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
     // [hash-612] the disk below it decides how fast too. [hash-614] Known before the file is opened: a rename that holds
     // it (HashGate::hold) makes this job wait with the file closed, and the job reads on under the name the file has
     // then (pathOf: Library::renamePaths moved it), from where it was. Nothing is read twice
-    const QFileInfo before(m_gate->startFile(job, path));
+    const QFileInfo before(gate->startFile(job, path));
     r.size = before.size();
     r.mtimeMs = before.lastModified().toMSecsSinceEpoch();
-    hash::MultiHasher h(hash::MultiHasher::Default);
+    // [onepass-618] in the same read: a library seed's pieces, ed3k's block values (when a network wants them)
+    hash::MultiHasher h(hash::MultiHasher::Default | OnePass::hasherKinds(passKinds),
+                        (passKinds & FilePass::BtPieces) ? OnePass::pieceLength(r.size) : 0);
     background::Reader in(Block);
     QByteArray buf(Block, Qt::Uninitialized);
     const auto openAt = [&](qint64 at) {
         for (;;) {
-            if (m_gate->mustWait(job) && !m_gate->wait(job)) return false;
-            const QString p = m_gate->pathOf(job);
+            if (gate->mustWait(job) && !gate->wait(job)) return false;
+            const QString p = gate->pathOf(job);
             if (in.open(p, at)) {
                 // [hash-614b] a whole rename between the look and the open (held, renamed, released): another file may
                 // have the old name now. Listed as open from here on, so a rename after this waits for it
-                if (m_gate->pathOf(job) == p) return true;
+                if (gate->pathOf(job) == p) return true;
                 in.close();
                 continue;
             }
@@ -1855,8 +2639,8 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
     };
     if (!openAt(0)) return r;
     for (;;) {
-        if (m_cancel.load(std::memory_order_relaxed)) return r;
-        if (m_gate->mustWait(job)) {   // paused for a while, or a rename holds it: the file is not held open meanwhile
+        if (state->cancel.load(std::memory_order_relaxed)) return r;
+        if (gate->mustWait(job)) {   // paused for a while, or a rename holds it: the file is not held open meanwhile
             const qint64 at = in.offset();
             in.close();
             if (!openAt(at)) return r;
@@ -1870,12 +2654,12 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
         }
         if (n == 0) break;
         h.update(buf.constData(), n);
-        if (!m_gate->pace(job, n, clock.nsecsElapsed() / 1000, readUs)) return r;
+        if (!gate->pace(job, n, clock.nsecsElapsed() / 1000, readUs)) return r;
         clock.start();
     }
     in.close();
     h.finish();
-    const QString now = m_gate->pathOf(job);   // [hash-614] renamed meanwhile: the same file under its new name
+    const QString now = gate->pathOf(job);   // [hash-614] renamed meanwhile: the same file under its new name
     const QFileInfo after(now);
     if (after.size() != r.size || after.lastModified().toMSecsSinceEpoch() != r.mtimeMs) {
         r.error = MX_TR("file changed while hashing");
@@ -1884,12 +2668,18 @@ Library::HashResult Library::hashNow(const QString &path, const HashGate::Job &j
     }
     // every file costs the main thread a moment (its row in the database, the progress): thousands of small
     // ones a second took a quarter of it. At most 500 a second
-    m_gate->pace(job, 0, 0, 2000);
+    gate->pace(job, 0, 0, 2000);
     r.ok = true;
     r.error.clear();
     r.hashes = h.hashes();
     r.ed2kParts = h.ed2kPartHashes();
     r.aichParts = h.aichPartHashes();
+    if (passKinds && h.bytesHashed() == r.size) {   // [onepass-618] the file as read: size and time the same before and after
+        r.pass.size = r.size;
+        r.pass.mtimeMs = r.mtimeMs;
+        r.pass.canonPath = after.canonicalFilePath();
+        OnePass::fill(&r.pass, h, passKinds);
+    }
     if (mediaTypeForFileName(now) == MediaType::Audio) r.media = readMediaInfo(now);
     return r;
 }
@@ -1906,8 +2696,57 @@ void Library::store(const HashResult &r)
     rec.durationSec = r.media.durationSec;
     rec.bitrateKbps = r.media.bitrateKbps;
     rec.sampleRateHz = r.media.sampleRateHz;
-    rec.hashedAt = QDateTime::currentDateTime();
+    // [hashkeep-618] when the reading began (what was read is the file as it was then), and the UTC offset then
+    rec.hashedAt = r.startedMs > 0 ? QDateTime::fromMSecsSinceEpoch(r.startedMs) : QDateTime::currentDateTime();
+    rec.utcOffsetS = utcOffsetNow();
     m_dao->store(rec);
+}
+
+// [hashkeep-618] a new file written a moment ago: read when its time has stood for newFileStillMs. Looked at again then:
+// written meanwhile, it waits again from its new time (a copy that goes on after a pause)
+void Library::waitStill(const QString &path, qint64 mtimeMs)
+{
+    if (m_settling.contains(path) || m_queued.contains(path)) return;
+    m_settling.insert(path);
+    const qint64 left = qMax<qint64>(0, newFileStillMs() - (QDateTime::currentMSecsSinceEpoch() - mtimeMs));
+    QTimer::singleShot(left + 50, this, [this, path, mtimeMs] {
+        m_settling.remove(path);
+        if (m_stopped || m_queued.contains(path) || m_running.contains(path)) return;
+        {
+            QReadLocker l(&m_lock);
+            const auto e = m_entries.constFind(path);
+            if (e == m_entries.cend() || !e->shared || e->offline || e->file.hashed) return;
+        }
+        // its time now: a question to the disk, on m_spellPool as requestHash's ([i77c-618] review L6)
+        ++m_spellsOut;
+        QPointer<Library> self(this);
+        m_spellPool->start([self, path, mtimeMs, state = m_look] {
+            const qint64 now = QFileInfo(path).lastModified().toMSecsSinceEpoch();
+            std::lock_guard<std::mutex> l(state->mutex);
+            if (state->stop.load()) return;
+            QMetaObject::invokeMethod(qApp, [self, path, mtimeMs, now] {
+                if (!self) return;
+                --self->m_spellsOut;
+                if (self->m_stopped || self->m_queued.contains(path) || self->m_running.contains(path)) return;
+                const qint64 age = QDateTime::currentMSecsSinceEpoch() - now;
+                if (now != mtimeMs && age >= 0 && age < newFileStillMs()) {
+                    self->waitStill(path, now);
+                    return;
+                }
+                self->m_queued.insert(path);
+                self->m_hashQueue << path;
+                ++self->m_hashTotal;
+                self->pumpHashQueue();
+                self->emitProgress(self->m_current);
+            }, Qt::QueuedConnection);
+        });
+    });
+}
+
+void Library::logKeepRound()
+{
+    if (m_keepRound.any()) qCInfo(lcLibrary).noquote() << hashkeep::countsLine(m_keepRound);
+    m_keepRound = hashkeep::Counts();
 }
 
 void Library::onHashed(const HashResult &result)
@@ -1930,6 +2769,14 @@ void Library::onHashed(const HashResult &result)
         return;
     }
     ++m_hashDone;
+    if (r.read && r.ok) {   // [hashkeep-618] a recorded file read again: offered from now on, no longer offline
+        bool waited = false;
+        {
+            QWriteLocker l(&m_lock);
+            waited = m_rereads.remove(r.path);
+        }
+        if (waited) QTimer::singleShot(0, this, [this] { emitOfflineFiles(); });   // (before the list that has it again)
+    }
     const bool priority = m_priority.remove(r.path);
     if (m_again.remove(r.path) && !r.ok && !m_stopped && !r.busy && !m_queued.contains(r.path)) {
         // [hash-1] a scan found a newer version of the file while the old one was read
@@ -1939,7 +2786,7 @@ void Library::onHashed(const HashResult &result)
     }
     if (r.ok) m_changedTries.remove(r.path);
     else if (r.changed && !m_stopped && !r.busy && !m_queued.contains(r.path)) queueChangedLater(r.path);   // [net-612]
-    if (r.busy || (r.ok && !priority && isBusy(r.path))) {
+    if (r.busy || (r.ok && !priority && (isBusy(r.path) || busyUnsureFor(r.path)))) {
         // [up-1] queued before a download started writing it: hashes of a changing file are worthless
         qCInfo(lcLibrary) << "not sharing" << userText(r.path) << ": a download is still writing it";
         // [hash-1] unless nothing has written it yet (a torrent added for a file that is complete): every
@@ -2011,9 +2858,15 @@ void Library::onHashed(const HashResult &result)
             }
         } else if (keep || priority) {
             store(r);
+            if (keep && r.pass.kinds) {   // [onepass-618] to the networks at once: nothing of it is kept
+                FilePass pass = r.pass;
+                pass.path = r.path;
+                pass.hashes = r.hashes;
+                m_onePass->handOver(pass);
+            }
             announce(file);
         }
-    } else if (!r.ok && !m_cancel) {
+    } else if (!r.ok && !m_look->cancel) {
         qCInfo(lcLibrary) << "could not hash" << userText(r.path) << r.error;
         // [mine-614j] a file a download let go of that cannot be read: still hidden (what the library knows of it is from
         // before). [mine-614k] A refusal may last a moment (a virus scanner that opens a finished file without sharing
@@ -2047,6 +2900,7 @@ void Library::onHashed(const HashResult &result)
         m_shownDone = m_shownTotal = 0;   // [iss-64]
         m_current.clear();
         if (!m_scanning) {
+            logKeepRound();   // [hashkeep-618]
             countShown();   // [iss-64] all of them: N of N
             emit scanProgress(m_countShared, m_countShared, QString());
             emit scanFinished();
@@ -2105,11 +2959,14 @@ void Library::queueChangedLater(const QString &path)
         // other system of a dual boot, a clock set right later): it was taken as written a moment ago until the clock
         // got there, hours in which the file was not offered. Read now: a change during the read is seen as before
         const qint64 ageMs = fi.lastModified().msecsTo(QDateTime::currentDateTime());
-        if (ageMs >= 0 && ageMs < minuteMs() / 6) {
+        // [hashkeep-618] a recorded file whose time a look saw changing: still for two minutes before it is looked at
+        const bool recorded = m_rereads.contains(path);
+        if (ageMs >= 0 && ageMs < (recorded ? keepStillMs() : minuteMs() / 6)) {
             queueChangedLater(path);
             return;
         }
-        qCInfo(lcLibrary) << "hashing again (it changed while it was read):" << userText(path);
+        if (recorded) qCInfo(lcLibrary) << "looking again (it was being written):" << userText(path);
+        else qCInfo(lcLibrary) << "hashing again (it changed while it was read):" << userText(path);
         m_queued.insert(path);
         m_hashQueue << path;
         ++m_hashTotal;
@@ -2180,7 +3037,8 @@ void Library::shownProgress(int *done, int *total, bool keep) const
 
 bool Library::isScanning() const
 {
-    return m_scanning || m_inFlight > 0 || !m_hashQueue.isEmpty() || !m_promptQueue.isEmpty();
+    return m_scanning || m_inFlight > 0 || !m_hashQueue.isEmpty() || !m_promptQueue.isEmpty()
+           || (m_started && !m_stopped && !m_loaded);   // [i77c-618] the hash cache is being read
 }
 
 QString Library::scanStatus() const
@@ -2202,8 +3060,12 @@ QString Library::scanStatus() const
 void Library::pushRemovalNow()
 {
     if (!m_updateTimer.isActive()) m_updateTimer.start();
+    if (!m_loaded) return;   // [i77c-618] no list before the cache is taken in (an empty one would unshare everything)
     m_pushTimer.stop();
-    emit sharedFilesUpdated(sharedFiles());
+    ++m_listsMade;
+    const QList<SharedFile> list = sharedFiles();
+    emit sharedFilesUpdated(list);
+    noteFigures(int(list.size()));   // [libfix3-618]
     m_pushTimer.start();   // the next push (additions) not before 2 s
 }
 
@@ -2273,6 +3135,11 @@ QStringList Library::offlineFiles() const
     QReadLocker l(&m_lock);
     for (const Entry &e : m_entries)
         if (e.shared && e.offline && e.file.hashed) out << e.file.path;
+    // [hashkeep-618] and a recorded file whose time changed, until its reading ends (core/hash_keep.h rules 2 and 3): not
+    // offered meanwhile, but what a network keeps for it stays (back with the same hashes, nothing is made again)
+    for (const QString &p : m_rereads)
+        if (const auto e = m_entries.constFind(p); e != m_entries.cend() && e->shared && !e->file.hashed && !e->offline)
+            out << p;
     l.unlock();
     // [seedkeep-617] and a file missing below a shared folder that is there (it may be a drive not mounted now, files
     // moved out for a while: awayFiles()), for the 90 days its row is kept; not one the user unshared meanwhile
@@ -2321,7 +3188,7 @@ void Library::lookForOfflineRoots()
     m_offlineLooking = true;
     const QStringList roots = m_offlineRoots;
     QPointer<Library> self(this);
-    m_scanPool.start([self, roots] {
+    m_scanPool->start([self, roots] {
         bool any = false;
         for (const QString &r : roots)
             if (QFileInfo(r).isDir()) any = true;
@@ -2357,6 +3224,40 @@ void Library::setHeldFiles(const QList<FileIdentity> &files)   // [del-611]
     if (more && m_started && !m_stopped) m_watchDebounce.start();   // a file of one may be listed under another name: looked at again
 }
 
+namespace {
+QString foldedName(const QString &path)   // [i77c-618] a file's name as the system compares names
+{
+    QString name = path.mid(path.lastIndexOf(QLatin1Char('/')) + 1);
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    name = name.normalized(QString::NormalizationForm_C).toCaseFolded();
+#endif
+    return name;
+}
+} // namespace
+
+bool Library::busyUnsureFor(const QString &path) const
+{
+    QReadLocker l(&m_lock);
+    if (m_busyUnsureNames.isEmpty() || !m_busyUnsureNames.contains(foldedName(path))) return false;
+    m_look->unsureRefused = true;
+    return true;
+}
+
+// [libgo-618] on a hashing thread: isBusy() and busyUnsureFor() asked of the copy in the task's state
+bool Library::busyForTask(LookState &s, const QString &path)
+{
+    QSet<QString> busy, unsure;
+    {
+        std::lock_guard<std::mutex> l(s.busyMutex);
+        busy = s.busy;
+        unsure = s.unsureNames;
+    }
+    if (underAny(normPath(path), busy)) return true;
+    if (unsure.isEmpty() || !unsure.contains(foldedName(path))) return false;
+    s.unsureRefused = true;
+    return true;
+}
+
 bool Library::isBusy(const QString &path) const
 {
     QReadLocker l(&m_lock);
@@ -2366,9 +3267,17 @@ bool Library::isBusy(const QString &path) const
 bool Library::heldForDownload(const QString &path) const
 {
     const QString p = normPath(path);
+    // [i77-618] what a download holds first (memory only): the rules of the shares below ask the disk on Windows and
+    // macOS (hidden, for every folder of the path), only for the few files that are held, not for every file of every
+    // torrent at every list
+    if (!heldByDownload(p)) return false;
     // only a file the user shares (its folder, the types, not unshared): one the user took out while a download held
     // it is not held, it is unshared (main thread, as the rules)
-    if (!isUnderSharedFolder(p)) return false;
+    return isUnderSharedFolder(p);
+}
+
+bool Library::heldByDownload(const QString &p) const
+{
     QReadLocker l(&m_lock);
     if (busyLocked(p) && !underAny(p, m_deleting)) return true;
     // [mine-614i] let go of and hidden until compared with the disk or read again (a long file, hashing paused): held for
@@ -2390,13 +3299,17 @@ bool Library::heldForDownload(const QString &path) const
 
 void Library::setBusyPaths(const QSet<QString> &paths, const QSet<QString> &deleting)
 {
+    m_busyIn = paths;
+    m_busyInDeleting = deleting;
     QSet<QString> norm, normDeleting;   // [del-611] normDeleting: the spellings of what a delete wants
     // [hash-1] and as the shares spell it: a torrent saved through a link to a shared folder writes shared files
-    const QList<Root> roots = realRoots();
-    QHash<QString, QString> dirs;   // folder -> where it really is (a torrent: many files in few folders)
-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
-    QHash<QString, QHash<QString, QString>> names;   // folder -> its entries, by name in lower case
-#endif
+    // [i77-618] from what is known of the folders (m_busyDirs, m_busyRoots); the rest is asked on a thread, then again
+    QStringList rootsKey;
+    for (const SharedFolder &f : effectiveFolders()) rootsKey << f.path;
+    QList<Root> roots;
+    for (const Root &r : std::as_const(m_busyRoots))
+        if (rootsKey.contains(r.path)) roots << r;
+    QStringList unknown;
     for (const QString &path : paths) {
         const QString p = normPath(path);
         if (p.isEmpty()) continue;
@@ -2406,30 +3319,96 @@ void Library::setBusyPaths(const QSet<QString> &paths, const QSet<QString> &dele
         const qsizetype slash = p.lastIndexOf(QLatin1Char('/'));
         const QString dir = p.left(qMax<qsizetype>(slash, 0));
         if (dir.isEmpty()) continue;
-        auto d = dirs.constFind(dir);
-        if (d == dirs.constEnd()) d = dirs.insert(dir, truePath(dir));
+        const auto d = m_busyDirs.constFind(dir);
+        if (d == m_busyDirs.constEnd()) {
+            if (!unknown.contains(dir)) unknown << dir;
+            continue;
+        }
         if (d->isEmpty()) continue;
         QString name = p.mid(slash + 1);
 #if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
-        {   // names are found in any case here: take the one on the disk
-            auto n = names.find(*d);
-            if (n == names.end()) {
-                n = names.insert(*d, {});
-                for (const QString &e : QDir(*d).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
-                    n->insert(e.normalized(QString::NormalizationForm_C).toCaseFolded(), e);
-            }
-            name = n->value(name.normalized(QString::NormalizationForm_C).toCaseFolded(), name);
-        }
+        // names are found in any case here: take the one on the disk
+        name = m_busyNames.value(*d).value(name.normalized(QString::NormalizationForm_C).toCaseFolded(), name);
 #endif
         const QString real = joined(*d, name);
-        for (const Root &r : roots)
+        for (const Root &r : std::as_const(roots))
             if (isUnder(real, r.real)) {
                 const QString spelled = joined(r.path, real.mid(r.real.size() + (r.real.endsWith(QLatin1Char('/')) ? 0 : 1)));
                 norm.insert(spelled);
                 if (del) normDeleting.insert(spelled);
             }
     }
+    if ((!unknown.isEmpty() || rootsKey != m_busyRootsKey) && !m_busyLooking) {
+        m_busyLooking = true;
+        const bool lookRoots = rootsKey != m_busyRootsKey;
+        QPointer<Library> self(this);
+        m_busyLookPool->start([self, unknown, rootsKey, lookRoots, hook = m_busyLookHook] {
+            if (hook) hook();
+            QHash<QString, QString> dirs;
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+            QHash<QString, QHash<QString, QString>> names;
+#endif
+            for (const QString &dir : unknown) {
+                const QString real = truePath(dir);
+                dirs.insert(dir, real);
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+                if (!real.isEmpty() && !names.contains(real)) {
+                    QHash<QString, QString> &n = names[real];
+                    for (const QString &e : QDir(real).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+                        n.insert(e.normalized(QString::NormalizationForm_C).toCaseFolded(), e);
+                }
+#endif
+            }
+            QList<Root> roots;
+            if (lookRoots)
+                for (const QString &f : rootsKey)
+                    if (const QString real = truePath(f); !real.isEmpty()) roots << Root{f, real};
+            QMetaObject::invokeMethod(qApp, [self, dirs, rootsKey, lookRoots, roots
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+                                             , names
+#endif
+            ] {
+                if (!self) return;
+                if (self->m_busyDirs.size() > 20000) self->m_busyDirs.clear();
+                for (auto it = dirs.cbegin(); it != dirs.cend(); ++it) self->m_busyDirs.insert(it.key(), it.value());
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+                if (self->m_busyNames.size() > 2000) self->m_busyNames.clear();
+                for (auto it = names.cbegin(); it != names.cend(); ++it) self->m_busyNames.insert(it.key(), it.value());
+#endif
+                if (lookRoots) {
+                    self->m_busyRoots = roots;
+                    self->m_busyRootsKey = rootsKey;
+                }
+                self->m_busyLooking = false;
+                self->setBusyPaths(self->m_busyIn, self->m_busyInDeleting);   // with what is known now
+            }, Qt::QueuedConnection);
+        });
+    }
     bool released = false, hidden = false;
+    {
+        // [i77c-618] what is not known yet: see m_busyUnsureNames. The names of the busy paths whose folder is not known
+        // (of every busy path while the real places of the shares are not known). A shared file of such a name that is
+        // hashed and offered stays offered (review M1: every cover.jpg of a library went out of every network while a
+        // download held a cover.jpg elsewhere); only its reading and a new offer wait for the answer. [i77d-618] Whatever
+        // is a link: the download's own folder may be one into a share that is not (an incoming folder linked into it)
+        const bool rootsUnknown = rootsKey != m_busyRootsKey;
+        QSet<QString> names;
+        for (const QString &p : std::as_const(norm)) {
+            const QString dir = p.left(qMax<qsizetype>(p.lastIndexOf(QLatin1Char('/')), 0));
+            if (rootsUnknown || unknown.contains(dir)) names.insert(foldedName(p));
+        }
+        bool again = false;
+        {
+            QWriteLocker l(&m_lock);
+            m_busyUnsureNames = names;
+            again = names.isEmpty() && m_look->unsureRefused.exchange(false);
+        }
+        {
+            std::lock_guard<std::mutex> l(m_look->busyMutex);   // [libgo-618]
+            m_look->unsureNames = names;
+        }
+        if (again && m_started && !m_stopped) m_watchDebounce.start();   // what was not hashed meanwhile: looked at again
+    }
     {
         QWriteLocker l(&m_lock);
         if (norm == m_busy && normDeleting == m_deleting) return;
@@ -2458,6 +3437,10 @@ void Library::setBusyPaths(const QSet<QString> &paths, const QSet<QString> &dele
         for (auto it = m_entries.constBegin(); !added.isEmpty() && it != m_entries.constEnd() && !hidden; ++it)
             if (it->shared && underAny(it.key(), added)) hidden = true;
         m_busy = norm;
+        {
+            std::lock_guard<std::mutex> g(m_look->busyMutex);   // [libgo-618] what the hashing tasks ask
+            m_look->busy = norm;
+        }
         entriesChanged();   // [iss-64] (and the marks set above)
         // [del-611] a file a delete is to take is not read on: the read stops at its next block and closes the file (on
         // Windows it is open without FILE_SHARE_DELETE, the delete would fail). A file a download holds is read to its end
@@ -2582,7 +3565,7 @@ QList<SharedFile> Library::files(const QString &folder) const
     out.reserve(m_entries.size());
     m_listed += m_entries.size();
     for (auto it = m_entries.constBegin(); it != m_entries.constEnd(); ++it) {
-        if (!it->shared || hiddenLocked(*it)) continue;
+        if (!offeredLocked(*it)) continue;
         if (!f.isEmpty() && !isUnder(it.key(), f)) continue;
         out << it->file;
     }
@@ -2604,8 +3587,35 @@ QList<MemoryUse> Library::memoryUse() const
             {QStringLiteral("files waiting to be hashed"), qint64(m_queued.size()), qint64(m_queued.size()) * 200}};
 }
 
+void Library::noteFigures(int listed)
+{
+    if (!m_loaded) return;
+    m_lastListed = listed;
+    std::array<qint64, 3> now{0, 0, listed};
+    {
+        QReadLocker l(&m_lock);
+        for (const Entry &e : m_entries)
+            if (e.shared && !hiddenLocked(e)) {
+                ++now[0];
+                now[1] += e.file.size;
+            }
+    }
+    if (now == m_noted) return;
+    m_noted = now;
+    const QByteArray value = QByteArray::number(now[0]) + ' ' + QByteArray::number(now[1]) + ' ' + QByteArray::number(now[2]);
+    m_db->deferWrite([value](QSqlDatabase &db) {
+        QSqlQuery q(db);
+        q.prepare(QStringLiteral("INSERT INTO kv (ns,key,value,updated) VALUES ('libraryFigures','shared',?,?)"
+                                 " ON CONFLICT(ns,key) DO UPDATE SET value=excluded.value, updated=excluded.updated"));
+        q.addBindValue(value);
+        q.addBindValue(QDateTime::currentMSecsSinceEpoch());
+        q.exec();
+    });
+}
+
 int Library::fileCount() const
 {
+    if (const qint64 s = m_storedCount.load(); s >= 0) return int(s);   // [libfix3-618] before the cache is taken in
     QReadLocker l(&m_lock);
     int n = 0;
     for (const Entry &e : m_entries)
@@ -2615,6 +3625,7 @@ int Library::fileCount() const
 
 qint64 Library::totalBytes() const
 {
+    if (const qint64 s = m_storedBytes.load(); s >= 0) return s;   // [libfix3-618]
     QReadLocker l(&m_lock);
     qint64 n = 0;
     for (const Entry &e : m_entries)
@@ -2683,7 +3694,7 @@ QList<SharedFile> Library::sharedFilesFor(quint32 deny) const
     QReadLocker l(&m_lock);
     m_listed += m_entries.size();
     for (const Entry &e : m_entries)
-        if (e.shared && e.file.hashed && !hiddenLocked(e) && !(e.file.netsOff & deny)) out << e.file;
+        if (offeredLocked(e) && e.file.hashed && !(e.file.netsOff & deny)) out << e.file;
     return out;
 }
 
@@ -2712,16 +3723,64 @@ void Library::setPublishView(PublishView *view)
         connect(view, &PublishView::totalsReady, this, &LibraryService::publishTotalsReady);
 }
 
+void Library::holdCacheForTest(bool hold)
+{
+    m_holdCache = hold;
+    if (!hold && m_heldTake) std::exchange(m_heldTake, nullptr)();
+}
+
+bool Library::findByHashAtStart(const FileHashes &h, SharedFile *out) const
+{
+    if (m_loaded || !m_started) return findByHash(h, out);
+    if (h.isEmpty() || QThread::currentThread() != thread()) return false;
+    for (const LibraryRecord &r : m_dao->byHashes(h, 8)) {
+        if (r.hashes.ed2k.isEmpty() || !r.hashes.matches(h) || r.hashes.conflicts(h)) continue;
+        const QString p = normPath(r.path);
+        if (p.isEmpty() || std::any_of(m_offlineRoots.cbegin(), m_offlineRoots.cend(), [&p](const QString &r) { return isUnder(p, r); }))
+            continue;
+        const QFileInfo fi(p);
+        if (!fi.isFile() || fi.size() != r.size || fi.lastModified().toMSecsSinceEpoch() != r.mtimeMs) continue;
+        if (!isUnderSharedFolder(p)) continue;
+        if (out) {
+            SharedFile f;
+            f.path = p;
+            f.name = fi.fileName().normalized(QString::NormalizationForm_C);   // [mac-1]
+            f.size = r.size;
+            f.mtime = fi.lastModified();
+            f.type = mediaTypeForFileName(f.name);
+            f.durationSec = r.durationSec;
+            f.bitrateKbps = r.bitrateKbps;
+            f.hashes = r.hashes;
+            f.hashed = true;
+            *out = f;
+        }
+        qCInfo(lcLibrary) << "found by its stored hashes before the hash cache was taken in:" << userText(p);
+        return true;
+    }
+    return false;
+}
+
 bool Library::sharedFileAt(const QString &path, SharedFile *out) const
 {
     const QString key = normPath(path);
     QReadLocker l(&m_lock);
     const auto it = m_entries.constFind(key);
     // what files() lists (shared, not written by a download), compared the way callers spelled it
-    if (it == m_entries.constEnd() || !it->shared || hiddenLocked(*it) || QFileInfo(it->file.path).absoluteFilePath() != path)
+    if (it == m_entries.constEnd() || !offeredLocked(*it) || QFileInfo(it->file.path).absoluteFilePath() != path)
         return false;
     if (out) *out = it->file;
     return true;
+}
+
+bool Library::offeredNow(const QString &path) const
+{
+    const QString key = normPath(path);
+    {
+        QReadLocker l(&m_lock);
+        const auto it = m_entries.constFind(key);
+        if (it == m_entries.constEnd() || !offeredLocked(*it)) return false;
+    }
+    return isUnderSharedFolder(key);
 }
 
 bool Library::inSharedFolder(const QString &path) const
@@ -2916,6 +3975,7 @@ QList<QPair<QString, QString>> Library::renamePaths(const QString &fromIn, const
     const QString from = normPath(fromIn), to = normPath(toIn);
     QList<QPair<QString, QString>> moves;
     if (from.isEmpty() || to.isEmpty() || from == to) return moves;
+    if (m_started && !m_loaded) m_inLoad << qMakePair(from, to);   // [i77d-618] moved in takeCache too
     auto moved = [&](const QString &p) { return to + p.mid(from.size()); };
     {
         QWriteLocker l(&m_lock);
@@ -2972,7 +4032,7 @@ QList<QPair<QString, QString>> Library::renamePaths(const QString &fromIn, const
             m_running.insert(np, job);
         }
         QWriteLocker l(&m_lock);
-        for (QSet<QString> *set : {&m_again, &m_busyStopped}) {
+        for (QSet<QString> *set : {&m_again, &m_busyStopped, &m_rereads}) {   // [hashkeep-618] hidden until read: so under the new name
             QStringList in;
             for (const QString &p : std::as_const(*set))
                 if (isUnder(p, from)) in << p;
@@ -3191,12 +4251,13 @@ void Library::forgetExcluded(const QStringList &paths, const char *why)
         return;
     }
     const std::shared_ptr<ForgetJob> job = m_forget;
-    std::atomic<bool> *cancel = &m_cancel;
-    m_scanPool.start([job, dbPath, paths, cancel] {
+    std::atomic<bool> *cancel = &m_look->cancel;
+    m_scanPool->start([job, dbPath, paths, cancel, state = m_look] {   // (state: what cancel points into)
         background::lowerThread(background::Level::Low);
         const QString conn = QStringLiteral("mxlib-forget-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
         {
             QSqlDatabase db = Database::openThreadConnection(dbPath, conn);
+            const background::NormalIo io;   // [dblock-618] see sweep::inSlices (a no-op on this Low thread today)
             for (qsizetype at = 0; db.isValid() && at < paths.size() && !cancel->load(); at += 200) {
                 if (at > 0) QThread::msleep(20);
                 if (!db.transaction()) break;
@@ -3241,7 +4302,7 @@ void Library::setFolderNet(const QStringList &foldersIn, Net n, bool on)
         if (!m_nets.choiceOf(f).isEmpty() && !m_netIds.contains(f)) need << f;
     if (!need.isEmpty() && m_started && !m_stopped) {
         QPointer<Library> self(this);
-        m_scanPool.start([self, need] {
+        m_scanPool->start([self, need] {
             QHash<QString, QString> ids;
             for (const QString &f : need)
                 if (const QString id = folderIdentity(f); !id.isEmpty()) ids.insert(f, id);

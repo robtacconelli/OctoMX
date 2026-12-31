@@ -1,0 +1,48 @@
+diff --git a/src/librats/subsystems/peer_exchange.cpp b/src/librats/subsystems/peer_exchange.cpp
+--- a/src/librats/subsystems/peer_exchange.cpp
++++ b/src/librats/subsystems/peer_exchange.cpp
+@@ -203,6 +203,9 @@
+ 
+         if (!id || *id == self || connected.count(*id)) continue;     // us / already linked
+         if (!ip || port == 0 || ip->is_any()) continue;               // not dialable
++        // OctoMX: a node that tells only internet addresses dials only such: a list from a peer that does not keep to
++        // that (an older or a hostile one) does not make it dial addresses of its own network (LAN peers: mDNS)
++        if (config_.public_only && !network_utils::is_public_ip(*ip)) continue;
+         Address addr{*ip, port};
+         if (!should_dial(addr)) continue;                             // cooldown / dedup
+ 
+diff --git a/src/librats/util/network_utils.cpp b/src/librats/util/network_utils.cpp
+--- a/src/librats/util/network_utils.cpp
++++ b/src/librats/util/network_utils.cpp
+@@ -416,11 +416,31 @@
+     return true;
+ }
+ 
++namespace {
++// OctoMX: the IPv4 rules, for an IPv4 address and for one mapped into IPv6 (::ffff:a.b.c.d)
++bool is_public_v4(const uint8_t* b) {
++    const uint8_t o1 = b[0], o2 = b[1];
++    if (o1 == 0) return false;                                   // 0.0.0.0/8
++    if (o1 == 127) return false;                                 // loopback
++    if (o1 == 10) return false;                                  // 10.0.0.0/8
++    if (o1 == 172 && o2 >= 16 && o2 <= 31) return false;         // 172.16.0.0/12
++    if (o1 == 192 && o2 == 168) return false;                    // 192.168.0.0/16
++    if (o1 == 169 && o2 == 254) return false;                    // 169.254.0.0/16 link-local
++    if (o1 == 100 && o2 >= 64 && o2 <= 127) return false;        // 100.64.0.0/10 CGNAT
++    if (o1 >= 224) return false;                                 // multicast / reserved
++    return true;
++}
++}
++
+ bool is_public_ip(const IpAddress& ip) {
+     const ByteView bytes = ip.bytes();
+ 
+     if (ip.is_v6()) {
+         const uint8_t* b = bytes.data();
++        // OctoMX: an IPv4 address mapped into IPv6 (::ffff:10.0.0.1, ::ffff:127.0.0.1) is judged as that IPv4 address
++        bool mapped = b[10] == 0xff && b[11] == 0xff;
++        for (int i = 0; i < 10 && mapped; ++i) mapped = b[i] == 0;
++        if (mapped) return is_public_v4(b + 12);
+         bool all_zero = true;
+         for (int i = 0; i < 16; ++i) { if (b[i]) { all_zero = false; break; } }
+         if (all_zero) return false;                              // ::  (unspecified)

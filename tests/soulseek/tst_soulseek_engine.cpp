@@ -15,6 +15,7 @@
 #include "core/search_merge.h"
 #include "core/upload_tracker.h"
 #include "core/user_manager.h"
+#include "engine_env.h"
 #include "engine_fakes.h"
 
 #include "mx/simple_settings.h"
@@ -73,7 +74,9 @@ struct Engine {
     int retryMs = 300;
     explicit Engine(const QString &name)
     {
-        root = QDir::fromNativeSeparators(QCoreApplication::applicationDirPath()) + QStringLiteral("/soulseek-test-data/engine-") + name;
+        // [winrows-618] with the engine tests' data (MX_ENGINE_TEST_DIR): beside the program it was on wine's Z:, a drive that
+        // cannot be read there, and a download whose part file is gone from such a drive waits for its folder
+        root = etest::testRoot() + QStringLiteral("/slsk-engine-") + name;
         QDir(root).removeRecursively();
         QDir().mkpath(root);
         settings.setValue(QString(k::transfers::IncomingDir), root + QStringLiteral("/incoming"));
@@ -140,7 +143,7 @@ private slots:
     {
         registerMetaTypes();
         // what goes to the trash here stays in the test's folder
-        const QString os = QDir::fromNativeSeparators(QCoreApplication::applicationDirPath()) + QStringLiteral("/soulseek-test-data/engine-os-root");
+        const QString os = etest::testRoot() + QStringLiteral("/slsk-os-root");
         QDir(os).removeRecursively();
         qputenv("MX_OS_ROOT", os.toUtf8());
     }

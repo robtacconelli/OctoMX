@@ -77,6 +77,7 @@ src/mock/mock_data.cpp|disc
 src/mock/mock_data.cpp|rng.bounded(10, 999)
 src/mock/mock_data.cpp|sep
 src/mock/mock_data.cpp|t.id
+src/net/bt/bt_worker.cpp|foreign
 src/net/bt/bt_worker.cpp|m.proto
 src/net/bt/bt_worker.cpp|qs(la->address.to_string())
 src/net/bt/bt_worker.cpp|qs(lf->address.to_string())
@@ -136,7 +137,6 @@ src/net/gnutella/gnut_util.cpp|(ip >> 16) & 0xff
 src/net/gnutella/gnut_util.cpp|(ip >> 8) & 0xff
 src/net/gnutella/gnut_util.cpp|ip >> 24
 src/net/http/http_source.cpp|pos
-src/net/overlay/overlay_plugin.cpp|ha.toString()
 src/net/overlay/rats_search_plugin.cpp|fc
 src/net/overlay/rats_search_plugin.cpp|minutes
 src/net/overlay/rats_search_plugin.cpp|nodes
@@ -186,3 +186,9 @@ src/core/profile_sweep.cpp|c.packages
 src/core/profile_sweep.cpp|c.sources
 src/core/profile_sweep.cpp|c.uploads
 src/api/disk_system.cpp|major(dev)
+src/core/engine/engine.cpp|QLatin1String(kMarkRunning)
+src/net/bt/bt_worker.cpp|id.known ? 1 : 0
+src/net/bt/bt_worker.cpp|id.volume
+src/net/bt/bt_worker.cpp|QString::fromLatin1(id.id.toHex())
+src/net/bt/bt_worker.cpp|id.birth
+src/net/bt/bt_worker.cpp|id.changed

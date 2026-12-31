@@ -4,6 +4,7 @@
 #include "bt_test_util.h"
 #include "bt_plugin_impl.h"   // [iss-9] the plugin's counts
 
+#include "mx/background.h"   // [pub-618] what a library seed leaves in the disk cache
 #include "mx/durable_file.h"
 #include "mx/folder_nets.h"
 #include "mx/offline_files.h"
@@ -12,14 +13,21 @@
 #ifdef MX_HAVE_CORE   // [seedkeep-617] the library as in the program
 #include "core/database.h"
 #include "core/library.h"
+#include "core/rate_limiter.h"   // [seedcopy-618]
 #include "mx/simple_settings.h"
 #include "mx/types.h"
 #endif
 
 #include <atomic>
 
+#if defined(Q_OS_LINUX)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QRegularExpression>
+#include <QtCore/QScopeGuard>   // [pub-618]
 #include <QtNetwork/QNetworkInterface>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QNetworkDatagram>
@@ -182,6 +190,7 @@ private slots:
     // [seedkeep-617] a file away below a shared folder that is there (the library's awayFiles(), told as offline)
     void awaySeedKeptAndBack();
     void awaySeedBackChanged();
+    void awaySeedBackSameHashes();   // [hashkeep-618]
     void awaySeedDropped();
     void awaySeedSilentAtStart();
     void awaySeedCopyListed();
@@ -190,6 +199,18 @@ private slots:
     void revAwayThroughLink();
     void revBackChangedNothingListed();
     void revMovedWithinShares();
+    void rev2CopyAcrossCycles();   // [rev2-seedkeep-617]
+    // [seedcopy-618] the same file at two shared places (one torrent), one of them going and coming
+    void copyStaysUploadsGoOn();
+    void copyAwayTorrentGoesToCopy();
+    void copyAwayAtNextStart();
+    void copyAwayBackChanged();
+    void copyChangedSinceReadIsReadAgain();
+    void copyStayingUnsharedWhileAway();
+    void copyStayingGoesWhileAway();
+    void copyUnsharedPlaceGoes();
+    void revCopyChangedSameTimeNotServed();   // [rev-seedcopy-618]
+    void librarySeedLeavesNoDiskCache();      // [pub-618] issue 78
 };
 
 void TstBtLibrary::downloadsFindPeersWhileALibraryIsSeeded()
@@ -842,6 +863,10 @@ void TstBtLibrary::librarySeedsQuietOnTheLan()
             QString err;
             own = a.be->addTorrent(QString(), makeTorrent(mine, 0), root + QStringLiteral("/dl"), false, {}, &err);
             QVERIFY2(!own.isEmpty(), qPrintable(err));
+            // its first LAN announce before the library seeds join libtorrent's announce queue (one entry per tick; each
+            // seed uses up its tick sending nothing: disable_lsd): else the own torrent sits behind ~300 of them and its
+            // first announce comes minutes later (a weakness of the program, noted in docs/status; not this row's)
+            QVERIFY(QTest::qWaitFor([&] { listen(); return heard.value(own) > 0; }, 10000));
         }
         a.plugin->setSharedFiles(lib);
         if (round == 0) {
@@ -1173,6 +1198,58 @@ void TstBtLibrary::awaySeedBackChanged()
     QCOMPARE(countsOf(a).seedHashes, 4);   // once each
 }
 
+// [hashkeep-618] the library's lists carry its hashes: a file back with only another time and the same SHA-1 (the library
+// took a time a system gave it, or found its sampled parts the same) is the same file: its torrent stays, nothing is read.
+// One back with another size is made again
+void TstBtLibrary::awaySeedBackSameHashes()
+{
+    Season s(QStringLiteral("away-same-hashes"));
+    auto listed = [](const QStringList &paths) {
+        QList<mx::SharedFile> out = listedNow(paths);
+        for (mx::SharedFile &f : out) {
+            QFile h(f.path);
+            if (h.open(QIODevice::ReadOnly)) f.hashes.sha1 = QCryptographicHash::hash(h.readAll(), QCryptographicHash::Sha1);
+        }
+        return out;
+    };
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    a.plugin->setSharedFiles(listed(s.files));
+    QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == s.files.size(); }, 30000));
+    QStringList ids;
+    for (const QString &f : std::as_const(s.files)) ids << a.seeded.value(QFileInfo(f).canonicalFilePath());
+    QVERIFY(!ids.contains(QString()));
+    QVERIFY(QTest::qWaitFor([&] { return countsOf(a).seedHashes == 2 && recordsThere(a, ids.at(0)) && recordsThere(a, ids.at(1)); }, 30000));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QVERIFY(moveAll(s.files, s.moved));
+    sink->setOfflineFiles(s.files);
+    a.plugin->setSharedFiles({});
+    QVERIFY(QTest::qWaitFor([&] { return allPaused(a, ids); }, 10000));
+    {
+        QFile f(s.moved.at(0));
+        QVERIFY(f.open(QIODevice::Append));
+        f.write(QByteArray(1000, 'x'));
+    }
+    {
+        const QDateTime later = QFileInfo(s.moved.at(1)).lastModified().addSecs(3600);
+        QFile f(s.moved.at(1));
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(later, QFileDevice::FileModificationTime));
+    }
+    QVERIFY(moveAll(s.moved, s.files));
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listed(s.files));
+    QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(ids.at(0)); }, 10000));
+    QVERIFY2(QTest::qWaitFor([&] { return countsOf(a).seedHashes == 3; }, 30000), qPrintable(QString::number(countsOf(a).seedHashes)));
+    QVERIFY(QTest::qWaitFor([&] { return allSeeding(a, {ids.at(1)}); }, 30000));
+    QTest::qWait(1000);
+    QVERIFY(!a.removed.contains(ids.at(1)));
+    QCOMPARE(countsOf(a).seedHashes, 3);   // the longer one made again, the other kept
+}
+
 // [seedkeep-617] what keeps an away file's torrent ends with it: BitTorrent switched off for its folder (one season), the
 // library's row of it gone (the other: its 90 days, its shared folder removed). The torrent and its record go
 void TstBtLibrary::awaySeedDropped()
@@ -1469,6 +1546,498 @@ void TstBtLibrary::revMovedWithinShares()
     a.plugin->setSharedFiles(listedNow({to}));   // a later list keeps it so
     QTest::qWait(1000);
     QVERIFY(!a.snap(id).paused);
+}
+
+// [rev2-seedkeep-617] the same episode under the same name in two shared folders, one on a drive that comes and goes (an
+// external disk: its folder offline, or a disk under a mount point: away). Each time the drive goes and comes, nothing
+// should be read again: the copy that stays is there all along, the other comes back as it was
+void TstBtLibrary::rev2CopyAcrossCycles()
+{
+    const QString root = freshDir(QStringLiteral("rev2-copy-cycles"));
+    const QString onDisk = root + QStringLiteral("/disk/Sample Show/Sample Show S01E05.mkv");
+    const QString copy = root + QStringLiteral("/share/Sample Show/Sample Show S01E05.mkv");
+    const QString aside = root + QStringLiteral("/aside/5.mkv");
+    makeFile(onDisk, 250 * 1024, 7341);
+    makeFile(copy, 250 * 1024, 7341);
+    QDir().mkpath(QFileInfo(aside).absolutePath());
+    Node a(root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    QStringList ids;
+    QVERIFY(seedSeason(a, {onDisk, copy}, &ids));
+    QCOMPARE(ids.at(0), ids.at(1));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QTest::qWait(500);
+    const int hashedAtFirst = countsOf(a).seedHashes;
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        QVERIFY(QFile::rename(onDisk, aside));   // the drive goes
+        sink->setOfflineFiles({onDisk});
+        a.plugin->setSharedFiles(listedNow({copy}));
+        QTest::qWait(3000);
+        QVERIFY(QFile::rename(aside, onDisk));   // and comes back as it was
+        sink->setOfflineFiles({});
+        a.plugin->setSharedFiles(listedNow({onDisk, copy}));
+        QTest::qWait(3000);
+    }
+    qInfo("files read to make torrents: %d at first, %d after two cycles", hashedAtFirst, countsOf(a).seedHashes);
+    QCOMPARE(countsOf(a).seedHashes, hashedAtFirst);
+}
+
+namespace {
+// [seedcopy-618] the same episode in two shared folders: one on a drive that comes and goes, the other on the disk of the
+// computer; `aside` is where the drive's file is while the drive is not there
+struct Copies {
+    QString root, onDrive, copy, aside;
+    Copies(const QString &name, quint32 seed, qint64 size = 250 * 1024)
+    {
+        root = freshDir(name);
+        onDrive = root + QStringLiteral("/drive/Sample Show/Sample Show S01E06.mkv");
+        copy = root + QStringLiteral("/share/Sample Show/Sample Show S01E06.mkv");
+        aside = root + QStringLiteral("/aside/6.mkv");
+        makeFile(onDrive, size, seed);
+        makeFile(copy, size, seed);
+        QDir().mkpath(QFileInfo(aside).absolutePath());
+    }
+};
+
+// `first` seeded alone (its torrent is made there), then both listed: the other is read once, and is a copy of that
+// torrent. The torrent's id, empty when it did not go so
+QString seedWithCopy(Node &a, const QString &first, const QString &second)
+{
+    QStringList ids;
+    if (!seedSeason(a, {first}, &ids))
+        return QString();
+    a.plugin->setSharedFiles(listedNow({first, second}));
+    const QString c = QFileInfo(second).canonicalFilePath();
+    if (!QTest::qWaitFor([&] { return a.seeded.value(c) == ids.at(0); }, 30000) || countsOf(a).seedHashes != 2)
+        return QString();
+    return ids.at(0);
+}
+
+// the torrent seeds from that file (its record is of that place), whole
+bool seedsFrom(const Node &n, const QString &id, const QString &path)
+{
+    const mx::TorrentSnapshot s = n.snap(id);
+    return s.finished && !s.paused && s.savePath == QFileInfo(path).absolutePath() && s.seededPath == QFileInfo(path).canonicalFilePath()
+           && s.have.count(true) == s.have.size() && recordsThere(n, id);
+}
+
+QString whereIs(const Node &n, const QString &id)
+{
+    const mx::TorrentSnapshot s = n.snap(id);
+    return QStringLiteral("paused %1 finished %2 at %3").arg(int(s.paused)).arg(int(s.finished)).arg(s.seededPath);
+}
+
+// the drive goes (its file away below its shared folder, or the folder offline: told alike) and comes back
+void driveGoes(Node &a, const Copies &s, const QStringList &listed)
+{
+    QVERIFY(QFile::rename(s.onDrive, s.aside));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    sink->setOfflineFiles({s.onDrive});
+    a.plugin->setSharedFiles(listedNow(listed));
+}
+void driveComes(Node &a, const Copies &s, const QStringList &listed)
+{
+    QVERIFY(QFile::rename(s.aside, s.onDrive));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listedNow(listed));
+}
+} // namespace
+
+// [seedcopy-618] the torrent is made at the copy that stays. Another user downloads it while the drive goes and comes,
+// twice: the upload goes on to its end, the torrent is never paused nor removed, nothing is read again
+void TstBtLibrary::copyStaysUploadsGoOn()
+{
+#ifndef MX_HAVE_CORE
+    QSKIP("needs the rate limiter (mxcore)");
+#else
+    CheckWatch watch;
+    Copies s(QStringLiteral("copy-uploads"), 7351, 3 * 1024 * 1024);
+    mx::CoreRateLimiter limiter(nullptr);   // the seed sends slowly: the download runs while the drive goes and comes
+    QTimer tick;
+    tick.setInterval(1000);
+    connect(&tick, &QTimer::timeout, &limiter, &mx::CoreRateLimiter::tick);
+    tick.start();
+    limiter.setLimits(0, 150 * 1024);
+    Node a(s.root + QStringLiteral("/a"), /*limitLan*/ true);
+    a.limiter = &limiter;
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.copy, s.onDrive);
+    QVERIFY(!id.isEmpty());
+    QVERIFY(seedsFrom(a, id, s.copy));
+    Node b(s.root + QStringLiteral("/b"));
+    b.create();
+    QVERIFY(b.start());
+    QString err;
+    QCOMPARE(b.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:%1").arg(id), QByteArray(), s.root + QStringLiteral("/dl"), false, {}, &err), id);
+    b.ctl->addPeer(id, a.endpoint());
+    QVERIFY2(QTest::qWaitFor([&] { return b.snap(id).totalDone > 200 * 1024 && !a.uploads.isEmpty(); }, 60000), qPrintable(b.snap(id).statusText));
+    bool paused = false;
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        driveGoes(a, s, {s.copy});
+        for (int i = 0; i < 15; ++i, QTest::qWait(100))
+            paused = paused || a.snap(id).paused;
+        driveComes(a, s, {s.onDrive, s.copy});
+        for (int i = 0; i < 15; ++i, QTest::qWait(100))
+            paused = paused || a.snap(id).paused;
+    }
+    QVERIFY2(!b.snap(id).finished, "the download ended before the drive went and came: the row proves nothing");
+    QVERIFY(!paused);
+    QVERIFY(!a.removed.contains(id));
+    QVERIFY2(QTest::qWaitFor([&] { return b.snap(id).finished; }, 120000), qPrintable(b.snap(id).statusText));
+    for (const mx::TransferInfo &t : std::as_const(a.uploads))
+        QVERIFY2(!QString(t.statusText).startsWith(QLatin1String("Stopped")), qPrintable(QString(t.statusText)));
+    QCOMPARE(countsOf(a).seedHashes, 2);
+    QCOMPARE(g_checkedAgain.load(), 0);
+    QVERIFY(seedsFrom(a, id, s.copy));
+    QVERIFY(!a.removed.contains(id));
+#endif
+}
+
+// [seedcopy-618] the torrent is made on the drive. The drive goes: the torrent goes on from the copy, without a reading
+// (removed and added again there: its record is of the copy's place now). The drive comes back as it was: nothing
+// happens; it goes again: nothing happens (the torrent is the copy's)
+void TstBtLibrary::copyAwayTorrentGoesToCopy()
+{
+    CheckWatch watch;
+    Copies s(QStringLiteral("copy-goes-to-copy"), 7352);
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.onDrive, s.copy);
+    QVERIFY(!id.isEmpty());
+    QVERIFY(seedsFrom(a, id, s.onDrive));
+    driveGoes(a, s, {s.copy});
+    QVERIFY2(QTest::qWaitFor([&] { return seedsFrom(a, id, s.copy); }, 30000), qPrintable(whereIs(a, id)));
+    QTest::qWait(1000);
+    QCOMPARE(countsOf(a).seedHashes, 2);
+    QCOMPARE(g_checkedAgain.load(), 0);
+    const int removals = int(a.removed.count(id));
+    driveComes(a, s, {s.onDrive, s.copy});
+    QTest::qWait(1500);
+    QVERIFY(seedsFrom(a, id, s.copy));
+    driveGoes(a, s, {s.copy});
+    QTest::qWait(1500);
+    QVERIFY2(seedsFrom(a, id, s.copy), qPrintable(whereIs(a, id)));
+    driveComes(a, s, {s.onDrive, s.copy});
+    QTest::qWait(1500);
+    QVERIFY(seedsFrom(a, id, s.copy));
+    QCOMPARE(int(a.removed.count(id)), removals);
+    QCOMPARE(countsOf(a).seedHashes, 2);
+    QCOMPARE(g_checkedAgain.load(), 0);
+}
+
+// [seedcopy-618] the drive is not there at the next start, the torrent's record is of its place. The library's first list
+// (its records) has both: the copy is read, as at every start (no record names it). The library's scan finds the drive's
+// file away: the torrent goes on from the copy, without a second reading; back as it was, nothing more
+void TstBtLibrary::copyAwayAtNextStart()
+{
+    CheckWatch watch;
+    Copies s(QStringLiteral("copy-next-start"), 7353);
+    QString id;
+    const QList<mx::SharedFile> listed = listedNow({s.onDrive, s.copy});
+    {
+        Node a(s.root + QStringLiteral("/a"));
+        a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+        a.create();
+        QVERIFY(a.start());
+        id = seedWithCopy(a, s.onDrive, s.copy);
+        QVERIFY(!id.isEmpty());
+        QTest::qWait(500);
+        a.plugin->stop();
+    }
+    QVERIFY(QFile::rename(s.onDrive, s.aside));   // the drive is not mounted at the next start
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listed);   // from the library's records
+    QVERIFY(a.start());
+    QVERIFY(QTest::qWaitFor([&] { return countsOf(a).libraryArrived == 1; }, 30000));
+    const QString c = QFileInfo(s.copy).canonicalFilePath();
+    QVERIFY(QTest::qWaitFor([&] { return a.seeded.value(c) == id; }, 30000));
+    QCOMPARE(countsOf(a).seedHashes, 1);
+    sink->setOfflineFiles({s.onDrive});   // the library's scan: away
+    a.plugin->setSharedFiles(listedNow({s.copy}));
+    QVERIFY2(QTest::qWaitFor([&] { return seedsFrom(a, id, s.copy); }, 30000), qPrintable(whereIs(a, id)));
+    QTest::qWait(1000);
+    QCOMPARE(countsOf(a).seedHashes, 1);
+    driveComes(a, s, {s.onDrive, s.copy});
+    QTest::qWait(1500);
+    QVERIFY(seedsFrom(a, id, s.copy));
+    QCOMPARE(countsOf(a).seedHashes, 1);
+    QCOMPARE(g_checkedAgain.load(), 0);
+}
+
+// [seedcopy-618] the drive's file comes back changed (a tag written while it was away): it is read again, as a file of its
+// own (another torrent); the torrent of the copy stays as it is
+void TstBtLibrary::copyAwayBackChanged()
+{
+    Copies s(QStringLiteral("copy-back-changed"), 7354);
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.onDrive, s.copy);
+    QVERIFY(!id.isEmpty());
+    driveGoes(a, s, {s.copy});
+    QVERIFY2(QTest::qWaitFor([&] { return seedsFrom(a, id, s.copy); }, 30000), qPrintable(whereIs(a, id)));
+    const int removals = int(a.removed.count(id));
+    {
+        QFile f(s.aside);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write(QByteArray(1000, 'x'));
+    }
+    driveComes(a, s, {s.onDrive, s.copy});
+    const QString c = QFileInfo(s.onDrive).canonicalFilePath();
+    QVERIFY(QTest::qWaitFor([&] { return !a.seeded.value(c).isEmpty() && a.seeded.value(c) != id; }, 30000));
+    const QString other = a.seeded.value(c);
+    QVERIFY(QTest::qWaitFor([&] { return seedsFrom(a, other, s.onDrive); }, 30000));
+    QTest::qWait(500);
+    QCOMPARE(countsOf(a).seedHashes, 3);
+    QVERIFY(seedsFrom(a, id, s.copy));
+    QCOMPARE(int(a.removed.count(id)), removals);
+}
+
+// [seedcopy-618] the copy was touched after it was read (here only its time): when the drive goes it is not known to be
+// the torrent's file. As before 6.18, the torrent goes and the copy is read again, once; then it seeds from there
+void TstBtLibrary::copyChangedSinceReadIsReadAgain()
+{
+    Copies s(QStringLiteral("copy-changed-since"), 7355);
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.onDrive, s.copy);
+    QVERIFY(!id.isEmpty());
+    {
+        const QDateTime later = QFileInfo(s.copy).lastModified().addSecs(3600);
+        QFile f(s.copy);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(later, QFileDevice::FileModificationTime));
+    }
+    a.plugin->setSharedFiles(listedNow({s.onDrive, s.copy}));
+    QTest::qWait(500);
+    driveGoes(a, s, {s.copy});
+    QVERIFY2(QTest::qWaitFor([&] { return countsOf(a).seedHashes == 3; }, 30000), qPrintable(QString::number(countsOf(a).seedHashes)));
+    QVERIFY2(QTest::qWaitFor([&] { return seedsFrom(a, id, s.copy); }, 30000), qPrintable(whereIs(a, id)));
+    driveComes(a, s, {s.onDrive, s.copy});
+    QTest::qWait(1500);
+    QCOMPARE(countsOf(a).seedHashes, 4);   // the drive's file: nothing of it was kept when the torrent went
+    QVERIFY(seedsFrom(a, id, s.copy));
+}
+
+// [seedcopy-618] the drive is away and the user unshares the copy that carries the torrent: the torrent goes with its
+// record, as for any file no longer shared (no place of it is listed). The drive's file, back, is read once
+void TstBtLibrary::copyStayingUnsharedWhileAway()
+{
+    Copies s(QStringLiteral("copy-unshared-away"), 7356);
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.copy, s.onDrive);
+    QVERIFY(!id.isEmpty());
+    driveGoes(a, s, {s.copy});
+    QTest::qWait(1000);
+    QVERIFY(seedsFrom(a, id, s.copy));
+    QVERIFY(!a.removed.contains(id));
+    a.plugin->setSharedFiles({});   // the copy unshared; the drive's file is still away
+    QVERIFY(QTest::qWaitFor([&] { return a.removed.contains(id) && recordsGone(a, id); }, 10000));
+    QVERIFY(QFileInfo::exists(s.copy) && QFileInfo::exists(s.aside));   // no file of the user's is touched
+    driveComes(a, s, {s.onDrive});
+    QVERIFY2(QTest::qWaitFor([&] { return countsOf(a).seedHashes == 3 && seedsFrom(a, id, s.onDrive); }, 30000), qPrintable(whereIs(a, id)));
+}
+
+// [seedcopy-618] the drive is away and the copy that carries the torrent goes too (deleted or moved out: the library
+// tells it away): the torrent is kept, paused (6.17). The drive's file comes back as it was: the torrent goes on from it
+// without a reading (it was read in this session as a copy)
+void TstBtLibrary::copyStayingGoesWhileAway()
+{
+    CheckWatch watch;
+    Copies s(QStringLiteral("copy-both-away"), 7357);
+    const QString copyAside = s.root + QStringLiteral("/aside/copy.mkv");
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.copy, s.onDrive);
+    QVERIFY(!id.isEmpty());
+    driveGoes(a, s, {s.copy});
+    QTest::qWait(1000);
+    QVERIFY(seedsFrom(a, id, s.copy));
+    auto *sink = dynamic_cast<mx::OfflineFilesSink *>(a.plugin.get());
+    QVERIFY(sink);
+    QVERIFY(QFile::rename(s.copy, copyAside));
+    sink->setOfflineFiles({s.onDrive, s.copy});
+    a.plugin->setSharedFiles({});
+    QVERIFY(QTest::qWaitFor([&] { return a.snap(id).paused; }, 10000));
+    QTest::qWait(500);
+    QVERIFY(allKept(a, {id}));
+    QVERIFY(QFile::rename(s.aside, s.onDrive));   // the drive comes back, as it was
+    sink->setOfflineFiles({s.copy});
+    a.plugin->setSharedFiles(listedNow({s.onDrive}));
+    QVERIFY2(QTest::qWaitFor([&] { return seedsFrom(a, id, s.onDrive); }, 30000), qPrintable(whereIs(a, id)));
+    QTest::qWait(1000);
+    QCOMPARE(countsOf(a).seedHashes, 2);
+    QVERIFY(QFile::rename(copyAside, s.copy));   // and the copy too
+    sink->setOfflineFiles({});
+    a.plugin->setSharedFiles(listedNow({s.onDrive, s.copy}));
+    QTest::qWait(1500);
+    QVERIFY(seedsFrom(a, id, s.onDrive));
+    QCOMPARE(countsOf(a).seedHashes, 2);
+    QCOMPARE(g_checkedAgain.load(), 0);
+}
+
+// [seedcopy-618] the user unshares the place the torrent was made at while the copy stays listed: the torrent goes on from
+// the copy without a reading. Shared again, that place is read once (nothing of it is kept once it is unshared)
+void TstBtLibrary::copyUnsharedPlaceGoes()
+{
+    Copies s(QStringLiteral("copy-unshared-place"), 7358);
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.onDrive, s.copy);
+    QVERIFY(!id.isEmpty());
+    a.plugin->setSharedFiles(listedNow({s.copy}));   // unshared, not away
+    QVERIFY2(QTest::qWaitFor([&] { return seedsFrom(a, id, s.copy); }, 30000), qPrintable(whereIs(a, id)));
+    QTest::qWait(500);
+    QCOMPARE(countsOf(a).seedHashes, 2);
+    a.plugin->setSharedFiles(listedNow({s.onDrive, s.copy}));   // shared again
+    const QString c = QFileInfo(s.onDrive).canonicalFilePath();
+    QVERIFY(QTest::qWaitFor([&] { return countsOf(a).seedHashes == 3 && a.seeded.value(c) == id; }, 30000));
+    QTest::qWait(500);
+    QVERIFY(seedsFrom(a, id, s.copy));
+}
+
+// [rev-seedcopy-618] the copy was changed after its reading but keeps its size and time (written in place, its time set
+// back: the limit of the library's own rule). The drive goes: the torrent moves to the copy without a reading, in seed
+// mode. libtorrent checks each piece before it sends it: another user never completes the torrent from the wrong bytes,
+// and the torrent is made again from the copy as it is now
+void TstBtLibrary::revCopyChangedSameTimeNotServed()
+{
+    Copies s(QStringLiteral("rev-copy-same-time"), 7351);
+    Node a(s.root + QStringLiteral("/a"));
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    const QString id = seedWithCopy(a, s.onDrive, s.copy);
+    QVERIFY(!id.isEmpty());
+    QVERIFY(QTest::qWaitFor([&] { return seedsFrom(a, id, s.onDrive); }, 10000));
+    {   // the copy: other bytes in its first piece, the same size, its time set back
+        const QDateTime was = QFileInfo(s.copy).lastModified();
+        QFile f(s.copy);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        f.write(QByteArray(4096, 'Z'));
+        f.close();
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(was, QFileDevice::FileModificationTime));
+        f.close();
+        QCOMPARE(QFileInfo(s.copy).lastModified(), was);
+    }
+    driveGoes(a, s, {s.copy});
+    QVERIFY2(QTest::qWaitFor([&] { return a.snap(id).seededPath == QFileInfo(s.copy).canonicalFilePath() || a.removed.contains(id); }, 15000), qPrintable(whereIs(a, id)));
+    const int hashedAfterMove = countsOf(a).seedHashes;
+    Node b(s.root + QStringLiteral("/b"));
+    b.create();
+    QVERIFY(b.start());
+    QString err;
+    QCOMPARE(b.be->addTorrent(QStringLiteral("magnet:?xt=urn:btih:%1").arg(id), QByteArray(), s.root + QStringLiteral("/dl"), false, {}, &err), id);
+    b.ctl->addPeer(id, a.endpoint());
+    QElapsedTimer t;
+    t.start();
+    bool done = false;
+    while (t.elapsed() < 20000 && !done) {
+        done = b.snap(id).finished;
+        QTest::qWait(200);
+    }
+    const QString c = QFileInfo(s.copy).canonicalFilePath();
+    qInfo("moved without reading: %d; peer finished: %d; a now: %s; made again: %s (reads %d -> %d)", int(hashedAfterMove == 2), int(done),
+          qPrintable(whereIs(a, id)), qPrintable(a.seeded.value(c)), hashedAfterMove, countsOf(a).seedHashes);
+    QVERIFY2(!done, "another user completed the torrent from bytes that are not its file");
+    // libtorrent found a piece that does not match: checked, not whole, the torrent goes ([lt-1] "the file changed"); the
+    // copy is seeded as it is now from the library's next list (its time did not change: no list of its own comes)
+    QVERIFY2(QTest::qWaitFor([&] { return a.removed.contains(id); }, 30000), qPrintable(whereIs(a, id)));
+    a.plugin->setSharedFiles(listedNow({s.copy}));
+    QVERIFY2(QTest::qWaitFor([&] { return !a.seeded.value(c).isEmpty() && a.seeded.value(c) != id; }, 30000),
+             "the copy as it is now is not seeded with a torrent of its own");
+}
+
+// [pub-618] issue 78: making the torrent of a big shared file reads all of it, on a machine with little memory too. What
+// it read does not stay in the system's disk cache (mx::background::Reader drops the pages behind the read), and adding
+// the torrent (seed mode) reads nothing more. Linux only: mincore() tells what is in the cache
+void TstBtLibrary::librarySeedLeavesNoDiskCache()
+{
+#if !defined(Q_OS_LINUX)
+    QSKIP("only Linux tells which pages of a file are in the disk cache");
+#else
+    // a gigabyte read at the idle priority of the library's hashing: a ctest entry of its own (bt_library_cache), and
+    // only on purpose (review 6: it writes a gigabyte), as the long uplimit rows
+    if (!qEnvironmentVariableIsSet("MX_BT_CACHE_ROW"))
+        QSKIP("run as bt_library_cache");
+    if (!qEnvironmentVariableIsSet("MX_REV_LIMIT"))
+        QSKIP("writes a gigabyte: MX_REV_LIMIT=1");
+    struct Lib : mx::LibraryAccess {
+        std::shared_ptr<mx::HashGate> gate = std::make_shared<mx::HashGate>();
+        QList<mx::SharedFile> sharedFiles() const override { return {}; }
+        bool findByHash(const mx::FileHashes &, mx::SharedFile *) const override { return false; }
+        QByteArray read(const mx::FileHashes &, qint64, qint64) override { return {}; }
+        QList<QByteArray> ed2kPartHashes(const mx::FileHashes &) const override { return {}; }
+        std::shared_ptr<mx::HashGate> hashGate() const override { return gate; }
+    } lib;
+    constexpr qint64 MB = 1024 * 1024;
+    const qint64 size = qEnvironmentVariableIntValue("MX_BT_CACHE_MB") > 0 ? qEnvironmentVariableIntValue("MX_BT_CACHE_MB") * MB : 1024 * MB;
+    const QString root = freshDir(QStringLiteral("cache"));
+    // review 6: the big file under a folder of a FIXED name (not the run's own, which carries its process id), emptied
+    // first: what a run stopped by the watchdog left is removed by the next one
+    const QString bigDir = (qEnvironmentVariableIsSet("MX_BT_TEST_DIR") ? qEnvironmentVariable("MX_BT_TEST_DIR") : QCoreApplication::applicationDirPath())
+                           + QStringLiteral("/bt-cache-row");
+    QDir(bigDir).removeRecursively();
+    const auto gone = qScopeGuard([bigDir] { QDir(bigDir).removeRecursively(); });
+    const QString path = bigDir + QStringLiteral("/lib/movie.bin");
+    makeFile(path, size, 78);
+    {
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(fdatasync(f.handle()), 0);
+        posix_fadvise(f.handle(), 0, 0, POSIX_FADV_DONTNEED);
+    }
+    const double before = mx::background::cachedShare(path);
+    if (before < 0 || before > 0.01) {
+        QFile::remove(path);
+        QSKIP("this file system keeps the pages (tmpfs) or does not tell");
+    }
+    qInfo("%s: the file is written and out of the cache, its torrent is made now", qPrintable(QTime::currentTime().toString()));
+    Node a(root + QStringLiteral("/a"));
+    a.library = &lib;
+    a.settings.setValue(QString(mx::keys::bt::SeedLibrary), true);
+    a.create();
+    QVERIFY(a.start());
+    a.plugin->setSharedFiles(listedNow({path}));
+    QVERIFY(QTest::qWaitFor([&] { return a.seeded.size() == 1; }, 240000));
+    qInfo("%s: made", qPrintable(QTime::currentTime().toString()));
+    const QString id = a.seeded.begin().value();
+    QVERIFY(QTest::qWaitFor([&] { return a.snap(id).finished; }, 20000));
+    QTest::qWait(2000);   // libtorrent has it in seed mode: nothing more is read
+    const double after = mx::background::cachedShare(path);
+    qInfo("a library seed of %lld MiB: %.1f MiB of it in the disk cache after its torrent was made", static_cast<long long>(size / MB),
+          after * double(size) / double(MB));
+    a.plugin->stop();
+    a.destroy();
+    QFile::remove(path);
+    QVERIFY2(after >= 0 && after * double(size) <= double(8 * MB), qPrintable(QString::number(after * double(size) / double(MB))));
+#endif
 }
 
 #include "tst_bt_library.moc"

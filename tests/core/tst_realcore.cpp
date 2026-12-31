@@ -246,6 +246,7 @@ private slots:
         QVERIFY(core->library()->folders().size() >= 1);
         QCOMPARE(core->library()->folders().at(0).path, QDir::cleanPath(m_share));
         auto *lib = static_cast<RealCore *>(core)->libraryImpl();
+        QTRY_VERIFY_WITH_TIMEOUT(lib->cacheLoaded(), 10000);   // [i77c-618] read on the scan's thread
         QCOMPARE(lib->sharedFiles().size(), 1);
         QSignalSpy hashed(lib, &Library::fileHashed);
         QVERIFY(lib->waitIdle(10000));

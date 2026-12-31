@@ -137,6 +137,12 @@ if(TARGET mxcore)
         ENVIRONMENT "MX_PORT_MAPPING=0;QT_QPA_PLATFORM=offscreen;HOME=${CMAKE_BINARY_DIR}/test-home;XDG_DOWNLOAD_DIR=${CMAKE_BINARY_DIR}/test-home/Downloads;XDG_CONFIG_HOME=${CMAKE_BINARY_DIR}/test-home/.config;XDG_DATA_HOME=${CMAKE_BINARY_DIR}/test-home/.local/share;MX_OS_ROOT=${CMAKE_BINARY_DIR}/os-root")
 endif()
 
+# [onepass-618] one read per shared file: the BLAKE3 values from the library's read, asked for, not read here
+add_executable(tst_ed3k_onepass tst_ed3k_onepass.cpp ed3k_test_util.h)
+target_link_libraries(tst_ed3k_onepass PRIVATE mxnet_ed3k Qt6::Test Qt6::Network)
+add_test(NAME ed3k_onepass COMMAND tst_ed3k_onepass)
+set_tests_properties(ed3k_onepass PROPERTIES TIMEOUT 300)
+
 # ed3k_probe: a light look at the public ed3k network (needs a node list file); not a test
 add_executable(ed3k_probe ed3k_probe.cpp)
 target_link_libraries(ed3k_probe PRIVATE mxnet_ed3k Qt6::Network)

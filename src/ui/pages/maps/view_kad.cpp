@@ -237,6 +237,9 @@ private:
     // where the routing table goes in its canvas (paintTable)
     struct TableLayout {
         int left = 0, bottom = 0, top = 0, pitch = 0, cell = 0, tall = 0;
+        int rows = 0;                          // [kadfit-618] the rows drawn: kRoom, fewer only in a canvas too low for them
+        bool words = true;                     // [kadfit-618] the line of words under the table
+        bool squeezed = false;                 // [kadfit-618] less room than the table had before 6.18 (a low canvas)
         double wide = 0;
         int columnX(int i) const { return left + int(i * wide) + (int(wide) - cell) / 2; }
     };
@@ -481,6 +484,7 @@ void KadView::paintTable(QPainter &p, const QRect &r, QList<MapHit> &hits) const
 {
     if (m_zones.isEmpty()) return;             // the hint says it
     const TableLayout t = tableLayout(r, QFontMetrics(p.font()));
+    if (t.rows < 1) return;                    // [kadfit-618] lower than a line: no room for a picture
     drawTableFrame(p, r, t);
     drawZones(p, t, hits);
     drawTree(p, r, t);
@@ -494,10 +498,20 @@ KadView::TableLayout KadView::tableLayout(const QRect &r, const QFontMetrics &fm
     t.wide = double(r.right() - S(4) - t.left) / n;
     const int foot = fm.height() + S(2);
     t.pitch = qMax(2 * line, qMin(qMin(int(t.wide), S(11)), (r.height() - foot - S(6)) * 3 / 5 / kRoom));
+    // [kadfit-618] in a canvas too low for that (a window under about 480 px of the design high) nothing goes above the
+    // canvas, as in the other maps the picture takes the room there is: the pitch it has room for, down to a cell of one
+    // line over a gap of one pixel; then without the line of words under it; then only the rows it has room for, from
+    // the bottom, under a "...". Lower than a line of text: no picture
+    const int least = line + 1, top = r.top();
+    t.words = r.bottom() - foot - top >= kRoom * least;
+    t.bottom = r.bottom() - (t.words ? foot : line);
+    const int wanted = t.pitch;
+    t.pitch = qMax(least, qMin(t.pitch, (t.bottom - top) / kRoom));
+    t.rows = r.height() < fm.height() ? 0 : qMin(kRoom, (t.bottom - top) / t.pitch);
     t.cell = qMax(line, qMin(int(t.wide), S(11)) - line);
-    t.tall = t.pitch - line;
-    t.bottom = r.bottom() - foot;
-    t.top = t.bottom - kRoom * t.pitch;
+    t.tall = t.pitch - qMin(line, t.pitch - line);      // a gap of one line, or of what is left below two lines
+    t.top = t.bottom - t.rows * t.pitch;
+    t.squeezed = t.pitch < wanted || !t.words || t.rows < kRoom;
     return t;
 }
 
@@ -507,19 +521,27 @@ void KadView::drawTableFrame(QPainter &p, const QRect &r, const TableLayout &t) 
     const QFontMetrics fm(p.font());
     const QColor text = color(colors::GraphText);
     p.setPen(text);
-    draw::text(&p, QRect(r.left(), t.top - fm.height() / 2 + S(2), t.left - S(4) - r.left(), fm.height()), Qt::AlignRight, QString::number(kRoom));
-    draw::text(&p, QRect(r.left(), t.bottom - fm.height() + S(2), t.left - S(4) - r.left(), fm.height()), Qt::AlignRight, QStringLiteral("0"));
-    //: Networks page, Kad, under the routing table: its left end (the arrow points to the left)
-    const QString nearEnd = tr("< nearest to your ID");
-    //: Networks page, Kad, under the routing table: its right end (the arrow points to the right)
-    const QString farEnd = tr("the far half of the network >");
-    const QRect under(t.left, t.bottom + S(1), r.right() - S(4) - t.left, fm.height());
-    p.setPen(color(colors::MapYou));
-    draw::text(&p, under, Qt::AlignLeft, fmt::elide(nearEnd, fm, under.width()));
-    p.setPen(text);
-    if (fm.horizontalAdvance(nearEnd) + S(20) + fm.horizontalAdvance(farEnd) <= under.width()) draw::text(&p, under, Qt::AlignRight, farEnd);
+    // [kadfit-618] the numbers inside the canvas; in a squeezed table the "0" only where it does not meet the upper one,
+    // and over fewer rows than kRoom the upper one is a "...": the column goes on above
+    const int numbersWide = t.left - S(4) - r.left();
+    const QRect upper(r.left(), qBound(r.top(), t.top - fm.height() / 2 + S(2), r.bottom() + 1 - fm.height()), numbersWide, fm.height());
+    const QRect lower(r.left(), qMin(t.bottom - fm.height() + S(2), r.bottom() + 1 - fm.height()), numbersWide, fm.height());
+    draw::text(&p, upper, Qt::AlignRight, t.rows < kRoom ? QStringLiteral("...") : QString::number(kRoom));
+    if (!t.squeezed || !lower.intersects(upper)) draw::text(&p, lower, Qt::AlignRight, QStringLiteral("0"));
+    if (t.words) {
+        //: Networks page, Kad, under the routing table: its left end (the arrow points to the left)
+        const QString nearEnd = tr("< nearest to your ID");
+        //: Networks page, Kad, under the routing table: its right end (the arrow points to the right)
+        const QString farEnd = tr("the far half of the network >");
+        const QRect under(t.left, t.bottom + S(1), r.right() - S(4) - t.left, fm.height());
+        p.setPen(color(colors::MapYou));
+        draw::text(&p, under, Qt::AlignLeft, fmt::elide(nearEnd, fm, under.width()));
+        p.setPen(text);
+        if (fm.horizontalAdvance(nearEnd) + S(20) + fm.horizontalAdvance(farEnd) <= under.width()) draw::text(&p, under, Qt::AlignRight, farEnd);
+    }
     p.setPen(QPen(mapdraw::gridColor(), uiLine()));   // a full zone reaches the upper line
-    for (const int have : {0, kRoom / 2, kRoom}) p.drawLine(t.left, t.bottom - have * t.pitch, r.right() - S(4), t.bottom - have * t.pitch);
+    for (const int have : {0, kRoom / 2, kRoom})
+        if (have <= t.rows) p.drawLine(t.left, t.bottom - have * t.pitch, r.right() - S(4), t.bottom - have * t.pitch);
 }
 
 // each zone a column: its contacts from the bottom, each a row of the list; over the limit of the map only their looks
@@ -537,13 +559,13 @@ void KadView::drawZones(QPainter &p, const TableLayout &t, QList<MapHit> &hits) 
         const QList<int> &in = m_inZone.at(i);
         if (in.size() == z.count()) {
             for (const int at : in) {
-                if (k >= kRoom) break;
+                if (k >= t.rows) break;
                 const MapNode &n = nodes.at(at);
                 mapdraw::cell(&p, hits, place(), lookOf(ageOf(n)), n.id, [n] { return contactTip(n); });
             }
         } else {
             for (int age = 0; age < km::kAges; ++age)
-                for (int c = 0; c < z.contacts[age] && k < kRoom; ++c) mapdraw::cell(&p, hits, place(), lookOf(km::Age(age)));
+                for (int c = 0; c < z.contacts[age] && k < t.rows; ++c) mapdraw::cell(&p, hits, place(), lookOf(km::Age(age)));
         }
     }
 }

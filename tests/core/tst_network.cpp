@@ -159,7 +159,7 @@ private slots:
             f.path = QStringLiteral("/x/song.mp3");
             net.setSharedFiles({f});
             QCOMPARE(ed->sharedLists.size(), 1);
-            QCOMPARE(gn->sharedLists.size(), 1);
+            QTRY_COMPARE(gn->sharedLists.size(), 1);   // [i77c-618] one network per turn of the event loop
             QCOMPARE(bt->sharedLists.size(), 0);
 
             QSignalSpy overall(&net, &NetworkService::overallChanged);

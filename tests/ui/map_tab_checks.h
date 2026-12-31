@@ -13,6 +13,7 @@
 // Each returns what is wrong as text; empty: all right.
 #pragma once
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QPointer>
 #include <QtCore/QScopeGuard>
 #include <QtCore/QRegularExpression>
@@ -968,6 +969,95 @@ inline QStringList addressesOf(const mx::NetworkMap &map, const QStringList &mor
     }
     l.removeDuplicates();
     return l;
+}
+
+// [kadfit-618] with MX_MAP_SHOTS set to a folder (the switch of the pictures of tst_network_tabs), a picture of `w` is
+// saved there as <name>.png (for the eye; nothing is checked)
+inline void saveShot(QWidget *w, const QString &name)
+{
+    const QString dir = qEnvironmentVariable("MX_MAP_SHOTS");
+    if (dir.isEmpty()) return;
+    w->grab().save(dir + QLatin1Char('/') + name + QStringLiteral(".png"));
+}
+
+// [kadfit-618] the main window sizes of the low-window row: as low as the program lets it be (300 px of the design; at
+// its least width, 682 px above 100 %) and two heights in between, where the pictures have less room than at 800 x 600
+inline QList<QSize> lowWindowSizes() { return {QSize(400, 300), QSize(640, 380), QSize(800, 460)}; }
+
+// [kadfit-618] r2: the work areas of real screens (device px) that hold the window above 100 %: wine's 1600 x 1178, a
+// 1080p screen at 200 % with a task bar (1920 x 970), a 1366 x 768 laptop (1366 x 728). The window is the first-run
+// size (800 x 600 of the design) bounded to the screen (MainWindow), and the screen itself (maximized); a screen the
+// program does not use this scale on (maxScaleForArea) is left out
+inline QList<QSize> screenWindowSizes()
+{
+    QList<QSize> l;
+    if (mx::ui::uiScale() <= 1.0) return l;
+    for (const QSize screen : {QSize(1600, 1178), QSize(1920, 970), QSize(1366, 728)}) {
+        if (mx::ui::maxScaleForArea(screen) < mx::ui::uiScale() - 1e-6) continue;
+        for (const QSize w : {mx::ui::SS(800, 600).boundedTo(screen), screen})
+            if (!l.contains(w)) l << w;
+    }
+    return l;
+}
+
+// [kadfit-618] what a canvas shows: its sentence, or a mark or a word of its picture (a chart's empty frame is nothing)
+inline bool showsSomething(MapCanvas *c) { return !c->message().isEmpty() || !marks(c).isEmpty() || !textPlaces(c).isEmpty(); }
+
+// [kadfit-618] THE low-window row, for every tab with pictures: in the main window at each of lowWindowSizes() and, above
+// 100 %, at each of screenWindowSizes(), nothing a picture of the tab draws leaves its canvas: no mark (maptest::inside)
+// and no word (its box, as the font engine gives it: up to S(2) beyond the edge is the empty room under the letters of
+// some fonts, not a cut word). [r2] At the sizes of real screens a canvas with room for two lines of text shows something
+// (a picture that has no room for all of it shows less of it, never nothing). `more`: a check of the view's own for each
+// canvas at each size (empty: all right). With MX_MAP_SHOTS the tab at 200 % in the first-run window of the screens of
+// 1178 and 970 px is saved (saveShot). The window has its size of before again at the end. Empty: all right
+inline QString lowWindowLies(QWidget *window, mx::ui::NetworkTab *tab, const std::function<QString(MapCanvas *)> &more = {})
+{
+    const QSize before = window->size();
+    QElapsedTimer took;
+    took.start();
+    QStringList wrong;
+    QList<QPair<QSize, bool>> sizes;                     // device px, a real screen's
+    for (const QSize &s : lowWindowSizes()) sizes << qMakePair(mx::ui::SS(s), false);
+    for (const QSize &s : screenWindowSizes()) sizes << qMakePair(s, true);
+    for (const auto &[size, screen] : std::as_const(sizes)) {
+        window->resize(size);                            // (never below its minimum)
+        QTest::qWait(20);
+        const QString at = QStringLiteral("window %1 x %2").arg(QString::number(window->width()), QString::number(window->height()));
+        if (screen && qRound(mx::ui::uiScale() * 100) == 200 && window->width() == 1600) {
+            const QString name = QStringLiteral("%1-200-%2x%3").arg(tab->key(), QString::number(window->width()), QString::number(window->height()));
+            saveShot(tab, name);
+            const QString dir = qEnvironmentVariable("MX_MAP_SHOTS");
+            for (MapCanvas *c : tab->findChildren<MapCanvas *>())   // each picture alone too: they compare (the list's times change)
+                if (c->isVisible() && !dir.isEmpty()) c->picture().save(dir + QLatin1Char('/') + name + QLatin1Char('-') + c->objectName() + QStringLiteral(".png"));
+        }
+        for (MapCanvas *c : tab->findChildren<MapCanvas *>()) {
+            if (!c->isVisible()) continue;
+            const QRectF all(QPointF(0, 0), QSizeF(c->contentsRect().size()));
+            const QString where = QStringLiteral("%1, %2 (%3 x %4)").arg(at, c->objectName(), QString::number(all.width()), QString::number(all.height()));
+            int out = 0;
+            QRectF first;
+            for (const MapHit &h : c->hits())
+                if (!inside(all, h) && !out++) first = h.area;
+            if (out > 0)
+                wrong << QStringLiteral("%1: %2 mark(s) outside, the first at %3,%4 %5 x %6")
+                             .arg(where, QString::number(out), QString::number(first.x()), QString::number(first.y()), QString::number(first.width()),
+                                  QString::number(first.height()));
+            const double slack = 0.5 + mx::ui::S(2);
+            for (const auto &[text, box] : textPlaces(c))
+                if (!all.adjusted(-slack, -slack, slack, slack).contains(box)) {
+                    wrong << QStringLiteral("%1: \"%2\" leaves it (%3,%4 %5 x %6)")
+                                 .arg(where, text, QString::number(box.x()), QString::number(box.y()), QString::number(box.width()), QString::number(box.height()));
+                    break;
+                }
+            if (screen && all.height() >= 2 * c->fontMetrics().height() && !showsSomething(c)) wrong << where + QStringLiteral(": shows nothing");
+            if (more)
+                if (const QString w = more(c); !w.isEmpty()) wrong << where + QStringLiteral(": ") + w;
+        }
+    }
+    window->resize(before);
+    QTest::qWait(20);
+    qInfo("low windows at %d %%: %lld ms", mx::ui::S(100), took.elapsed());   // (what the row costs the suite)
+    return wrong.join(QStringLiteral("; "));
 }
 
 } // namespace maptest

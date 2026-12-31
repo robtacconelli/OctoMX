@@ -252,7 +252,8 @@ void ChatManager::onIncoming(const ChatMessage &in)
         ChatRoomInfo &r = m_joined[m.roomId];
         if (r.topic != m.text) {
             r.topic = m.text;
-            emit roomUpdated(r);
+            const ChatRoomInfo info = r;   // a copy: a slot may join a room, which moves `r` in m_joined
+            emit roomUpdated(info);
         }
     }
     append(m.roomId, m);

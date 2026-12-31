@@ -102,7 +102,7 @@ private:
     void addPreviewEntry(QMenu *menu, const mx::TransferInfo &t, int selectedCount);
     // [ver-1] Verify File / Restart Download... (every selected download that can)
     void addVerifyEntries(QMenu *menu, const QList<mx::TransferInfo> &targets);
-    void verifyDownloads(const QStringList &ids);
+    void verifyDownloads(const QStringList &ids, int answer = 0);   // answer: 0 = ask for a row kept as changed (default No)
     QString restartQuestion(const QList<mx::TransferInfo> &items) const;
     void addTrackersEntry(QMenu *menu, const QList<mx::TransferInfo> &targets);   // [trk-1]
     void editTrackers(const QStringList &ids, int skipped = 0);   // [iss-3] skipped: selected rows that are no torrent

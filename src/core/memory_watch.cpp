@@ -4,6 +4,7 @@
 
 #include "core/log.h"
 #include "mx/child_process.h"
+#include "mx/pressure.h"   // [pub-618]
 
 #include <QtCore/QDir>
 #include <QtCore/QFile>
@@ -69,18 +70,6 @@ static QByteArray readSmall(const QString &path, qint64 max = 4096)
 {
     QFile f(path);
     return f.open(QIODevice::ReadOnly) ? f.read(max) : QByteArray();
-}
-
-// [iss-11] #37 "some avg10=0.12 avg60=0.05 avg300=0.00 total=1\nfull avg10=..." -> "some 0.12/0.05, full ..."
-static QString psiText(const QByteArray &t)
-{
-    QStringList parts;
-    for (const QByteArray &l : t.split('\n')) {
-        const QList<QByteArray> w = l.split(' ');
-        if (w.size() < 3 || !w[1].startsWith("avg10=") || !w[2].startsWith("avg60=")) continue;
-        parts << QStringLiteral("%1 %2/%3").arg(QString::fromLatin1(w[0]), QString::fromLatin1(w[1].mid(6)), QString::fromLatin1(w[2].mid(6)));
-    }
-    return parts.join(QStringLiteral(", "));
 }
 
 static qint64 cgroupValue(const QString &path)   // bytes; -1: "max" (no limit) or not there
@@ -167,7 +156,8 @@ ProcessMemory ProcessMemory::now()
     m.openFiles = int(QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::Files | QDir::System | QDir::NoDotAndDotDot).size());
     if (m.openFiles > 0) --m.openFiles;   // the listing itself
     // [iss-11] #37 what systemd-oomd looks at: memory pressure, of the system and of our cgroup (v2)
-    m.pressure = psiText(readSmall(QStringLiteral("/proc/pressure/memory")));
+    // [pub-618] the reader the hashing gate's back-off uses too (mx/pressure.h): "some 0.12/0.05, full ..."
+    m.pressure = pressure::text(pressure::system().memory);
     for (const QByteArray &l : readSmall(QStringLiteral("/proc/self/cgroup")).split('\n')) {
         if (!l.startsWith("0::/")) continue;
         const QString rel = QString::fromLocal8Bit(l.mid(3)).trimmed();
@@ -177,7 +167,7 @@ ProcessMemory ProcessMemory::now()
         m.cgroupCurrent = cgroupValue(dir + QStringLiteral("/memory.current"));
         m.cgroupMax = cgroupValue(dir + QStringLiteral("/memory.max"));
         m.cgroupHigh = cgroupValue(dir + QStringLiteral("/memory.high"));
-        m.cgroupPressure = psiText(readSmall(dir + QStringLiteral("/memory.pressure")));
+        m.cgroupPressure = pressure::text(pressure::parse(readSmall(dir + QStringLiteral("/memory.pressure"))));
         break;
     }
     // the programs it started (the I2P router): the children of every thread
